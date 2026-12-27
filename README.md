@@ -6,7 +6,7 @@
 
 **Редактор историй и миров для писателей, сценаристов и разработчиков игр.** Пишите сцены, связывайте развилки на доске и отмечайте места на карте. Текст, персонажи, локации и сюжет остаются в одном проекте.
 
-**[Скачать для Windows x64 (beta.10)](https://github.com/S-kotji/World-Writer/releases/download/v0.80-beta.10/WorldWriter-Windows-x64-v0.80-beta.10.zip)** · [Что изменилось](https://github.com/S-kotji/World-Writer/releases/tag/v0.80-beta.10) · [Все выпуски](https://github.com/S-kotji/World-Writer/releases)
+**[Скачать для Windows x64 (0.80)](https://github.com/S-kotji/World-Writer/releases/download/v0.80/WorldWriter-Windows-x64-v0.80.zip)** · [Что изменилось](https://github.com/S-kotji/World-Writer/releases/tag/v0.80) · [Все выпуски](https://github.com/S-kotji/World-Writer/releases)
 
 ## WorldWriter в работе: «Последний маяк»
 
@@ -37,7 +37,7 @@
 1. Скачайте Windows ZIP и распакуйте его в отдельную папку.
 2. Запустите `WriterWorld.exe`. Для готовой сборки Rust не нужен.
 
-Это **бета**. Если открываете существующий проект, работайте с копией файла `.nw` и его папки ресурсов.
+Перед обновлением сделайте резервную копию существующего проекта `.nw` и его папки ресурсов.
 
 <details>
 <summary>Сборка из исходников</summary>
@@ -49,7 +49,7 @@ cd writer-world-app
 cargo build --release
 ```
 
-Сборка по тегу `v0.80-beta.10` соответствует исходникам десятой беты; ветка `main` может отличаться. Подробнее: [инструкция запуска](README-run.txt).
+Сборка по тегу `v0.80` соответствует исходникам стабильной версии 0.80; ветка `main` может отличаться. Подробнее: [инструкция запуска](README-run.txt).
 
 Интерфейс: [`writer-world-app/`](writer-world-app/). Модели и логика: [`writer-world-core/`](writer-world-core/). Стек: Rust, iced, SQLite.
 

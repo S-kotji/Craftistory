@@ -192,6 +192,62 @@ impl Widget<Message,Theme,Renderer> for PageRowWidget<'_>{
     }
 }
 
+/// Pages uses a vertically scrolling, start-aligned tree. Iced clamps an
+/// absolute offset to the currently scrollable height when drawing/events,
+/// but retains the original hidden value. Once a folder shrinks the list,
+/// growing it again can resurrect that hidden offset and move the folder.
+/// Commit the actual clamped translation at layout time. This leaves regular
+/// wheel/drag geometry untouched and does not change any other scroller.
+struct PagesScroll<'a> { child: Element<'a, Message> }
+
+pub(super) fn pages_scrollable<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
+    let child = iced::widget::scrollable(content).height(Length::Fill).into();
+    Element::new(PagesScroll { child })
+}
+
+struct CommitClampedOffset;
+impl widget::Operation for CommitClampedOffset {
+    fn container(&mut self, _: Option<&widget::Id>, _: Rectangle, _: &mut dyn FnMut(&mut dyn widget::Operation)) {
+        // Only visit the Pages scroller itself, not its contents.
+    }
+    fn scrollable(&mut self, state: &mut dyn widget::operation::Scrollable, _: Option<&widget::Id>,
+        _: Rectangle, _: Rectangle, translation: iced::Vector) {
+        state.scroll_to(iced::widget::scrollable::AbsoluteOffset { x: translation.x, y: translation.y });
+    }
+}
+impl Widget<Message, Theme, Renderer> for PagesScroll<'_> {
+    // The wrapped Widget is always the same standard Scrollable: preserve all
+    // of its state/children, pointer transactions, hit testing and overlays.
+    fn tag(&self) -> tree::Tag { self.child.as_widget().tag() }
+    fn state(&self) -> tree::State { self.child.as_widget().state() }
+    fn children(&self) -> Vec<Tree> { self.child.as_widget().children() }
+    fn diff(&self, tree: &mut Tree) { self.child.as_widget().diff(tree); }
+    fn size(&self) -> Size<Length> { self.child.as_widget().size() }
+    fn size_hint(&self) -> Size<Length> { self.child.as_widget().size_hint() }
+    fn layout(&self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        let node = self.child.as_widget().layout(tree, renderer, limits);
+        self.child.as_widget().operate(tree, Layout::new(&node), renderer, &mut CommitClampedOffset);
+        node
+    }
+    fn operate(&self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn widget::Operation) {
+        self.child.as_widget().operate(tree, layout, renderer, operation);
+    }
+    fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+        self.child.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+    }
+    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
+        self.child.as_widget().mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+    fn on_event(&mut self, tree: &mut Tree, event: Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer,
+        clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, viewport: &Rectangle) -> event::Status {
+        self.child.as_widget_mut().on_event(tree, event, layout, cursor, renderer, clipboard, shell, viewport)
+    }
+    fn overlay<'a>(&'a mut self, tree: &'a mut Tree, layout: Layout<'_>, renderer: &Renderer, translation: iced::Vector)
+        -> Option<iced::advanced::overlay::Element<'a, Message, Theme, Renderer>> {
+        self.child.as_widget_mut().overlay(tree, layout, renderer, translation)
+    }
+}
+
 /// Layout the branch once at full height, and expose only a changing vertical
 /// slice. Following rows move smoothly; the real child hitboxes remain aligned.
 /// Closing ghost rows are never interactive; opening rows are only interactive

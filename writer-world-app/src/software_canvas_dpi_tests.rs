@@ -260,3 +260,115 @@ fn real_map_canvas_ink_and_logical_hitbox_agree_at_pan_and_zoom_after_physical_s
             if id==marker&&dx.abs()<0.01&&dy.abs()<0.01));
     }}
 }
+
+#[test]
+fn automatic_manuscript_black_matches_real_explicit_reference_and_preserves_links() {
+    use writer_world_core::document::{CharStyle, Inline};
+    let _lock=PAGE_ZOOM_TEST_LOCK.lock().unwrap();
+    struct RestoreZoom(u32);
+    impl Drop for RestoreZoom {
+        fn drop(&mut self){PAGE_ZOOM.store(self.0,std::sync::atomic::Ordering::Relaxed);}
+    }
+    let _restore=RestoreZoom(PAGE_ZOOM.load(std::sync::atomic::Ordering::Relaxed));
+    PAGE_ZOOM.store(100,std::sync::atomic::Ordering::Relaxed);
+
+    assert_eq!(manuscript_run_color(&CharStyle::default()),Color::BLACK);
+    assert_eq!(manuscript_run_color(&CharStyle{color:Some("#0e1014".into()),..Default::default()}),INK);
+    assert_eq!(manuscript_run_color(&CharStyle{color:Some("#c040b0".into()),..Default::default()}),Color::from_rgb8(0xc0,0x40,0xb0));
+    assert_eq!(manuscript_run_color(&CharStyle{link:Some("writerworld-page://7".into()),..Default::default()}),INK);
+    assert_eq!(manuscript_run_color(&CharStyle{color:Some("#3975b7".into()),link:Some("writerworld-page://7".into()),..Default::default()}),Color::from_rgb8(0x39,0x75,0xb7));
+    assert_eq!(parse_color("invalid"),INK); // shared non-manuscript fallback is unchanged.
+
+    let doc=Document::from_html(concat!(
+        "<p><span style='font-size:28pt;font-weight:700;'>DEFAULT BLACK</span></p>",
+        "<p><span style='font-size:28pt;font-weight:700;color:#0e1014;'>EXPLICIT OLD</span></p>",
+        "<p><a href='writerworld-page://7'><span style='font-size:28pt;font-weight:700;color:#3975b7;'>BLUE LINK</span></a></p>",
+        "<p><a href='https://example.invalid'><span style='font-size:28pt;font-weight:700;'>LEGACY LINK</span></a></p>",
+        "<table><tr><td><p><span style='font-size:24pt;font-weight:700;'>CELL BLACK</span></p></td>",
+        "<td><p><span style='font-size:24pt;font-weight:700;color:#c040b0;'>CELL COLOR</span></p></td></tr></table>",
+        "<ul><li><b>List marker</b></li></ul>"
+    ));
+    // Independent explicit-color oracle: should rasterize identically, but does
+    // not depend on manuscript_run_color's automatic-color branch.
+    fn apply_oracle(blocks:&mut [Block]) {
+        for block in blocks {
+            match block {
+                Block::Paragraph(p)=>for inline in &mut p.inlines {
+                    if let Inline::Text{style,..}=inline {
+                        if style.color.is_none() {
+                            style.color=Some(if style.link.is_some(){"#0e1014"}else{"#000000"}.into());
+                        }
+                    }
+                },
+                Block::Table(t)=>for row in &mut t.rows{for cell in row{apply_oracle(&mut cell.blocks);}},
+                Block::PageBreak=>{},
+            }
+        }
+    }
+    let mut oracle=doc.clone();apply_oracle(&mut oracle.blocks);
+    let canonical=doc.to_html();
+    assert!(canonical.contains("#0e1014"));
+    assert!(canonical.contains("#3975b7"));
+    assert!(!canonical.contains("#000000")); // automatic stays implicit in storage
+    assert_eq!(Document::from_html(&canonical),doc);
+    fn render(doc:&Document,dpi:f32)->tiny_skia::Pixmap {
+        let geometry=DocumentLayout::compute(doc,LayoutConfig::default(),&measurer());
+        let images=HashMap::new();
+        let size=Size::new(1100.,900.);let bounds=Rectangle::with_size(size);
+        let element:Element<'_,Message>=Element::new(ViewportPageCanvas{
+            revision:0,program:PageCanvas{doc,layout:&geometry,caret:None,selection:None,image_handles:&images,dragging:false,ctrl:false,hover:None,ink:None},
+            width:Length::Fixed(size.width),height:Length::Fixed(size.height)
+        });
+        let tree=Tree::new(element.as_widget());
+        let node=layout::Node::new(size);
+        draw_widget(&element,&tree,&node,bounds,dpi)
+    }
+    for dpi in [1.,1.25] {
+        let actual=render(&doc,dpi);let reference=render(&oracle,dpi);
+        assert!(actual.data()==reference.data(),"automatic manuscript color disagrees with explicit reference at DPI {dpi}");
+        let pixels=actual.data().chunks_exact(4);
+        let count=|rgb:[u8;3]| pixels.clone().filter(|p|
+            *p==[rgb[0],rgb[1],rgb[2],255]||*p==[rgb[2],rgb[1],rgb[0],255]).count();
+        let black=count([0,0,0]);let old=count([0x0e,0x10,0x14]);let blue=count([0x39,0x75,0xb7]);let custom=count([0xc0,0x40,0xb0]);
+        assert!(black>50&&old>50&&blue>50&&custom>50,"glyph colors black={black} old={old} blue={blue} custom={custom}");
+        eprintln!("MANUSCRIPT COLOR dpi={dpi}: explicit-reference exact, black={black} old={old} blue={blue} custom={custom}");
+    }
+    assert_eq!(doc.to_html(),canonical);
+}
+
+#[test]
+fn new_automatic_text_and_opening_existing_manuscript_keep_implicit_color_in_storage() {
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("automatic-black.nw");
+    let db=ProjectDatabase::open(&path).unwrap();
+    let id=db.create_page("QA",PageKind::Page,None).unwrap();
+    let raw="<p>Старый текст</p><p><span style='color:#0e1014;'>Старый явный цвет</span></p><p><a href='writerworld-page://7'><span style='color:#3975b7;'>Ссылка</span></a></p>";
+    db.update_page(id,&PagePatch{content:Some(raw.into()),..Default::default()}).unwrap();
+    drop(db);
+    let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();
+    let _=app.update(Message::MainWindowOpened(win));
+    app.settings.recent=vec![path.to_string_lossy().to_string()];
+    let _=app.update(Message::OpenRecent(0));
+    assert!(app.editor.cursor_color().is_none());
+    let original=app.editor.document().clone();
+    let writes=app.project.as_ref().unwrap().db.connection().total_changes();
+    let _=app.update(Message::Tool(Tool::Save));
+    assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),writes);
+    let external=ProjectDatabase::open(&path).unwrap();
+    assert_eq!(external.get_page(id).unwrap().unwrap().content,raw);
+    app.editor.set_cursor(EditorPosition{block:0,offset:12},false);
+    let _=app.update(Message::Key(win,Key::Character("!".into()),Modifiers::empty(),Some("!".into())));
+    assert!(app.editor.cursor_color().is_none());
+    let Block::Paragraph(first)=&app.editor.document().blocks[0]else{panic!()};
+    assert_eq!(first.plain_text(),"Старый текст!");
+    assert!(first.inlines.iter().all(|i|matches!(i,writer_world_core::document::Inline::Text{style,..} if style.color.is_none())));
+    assert_eq!(&app.editor.document().blocks[1..],&original.blocks[1..]);
+    let last=app.editor_dirty_since.unwrap();
+    let _=app.update(Message::AutosaveTick(last+Duration::from_millis(700)));
+    assert!(app.editor_dirty_since.is_none());
+    let saved=external.get_page(id).unwrap().unwrap().content;
+    assert_eq!(saved,app.editor.document().to_html());
+    assert!(!saved.contains("#000000"));
+    assert!(saved.contains("#0e1014")&&saved.contains("#3975b7"));
+    assert_eq!(Document::from_html(&saved),*app.editor.document());
+}

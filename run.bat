@@ -10,7 +10,7 @@ where cargo >nul 2>nul
 if errorlevel 1 goto no_rust
 if not exist "Cargo.toml" goto project_dir_failed
 
-echo Building Writer World - v0.80-beta.10...
+echo Building Writer World - v0.80...
 rem Remove the old EXE so a failed build cannot launch a stale version.
 if exist "%~dp0WriterWorld.exe" del /q "%~dp0WriterWorld.exe"
 if errorlevel 1 goto build_failed
@@ -25,10 +25,10 @@ if not exist "target\release\writer-world-app.exe" goto exe_missing
 copy /y "target\release\writer-world-app.exe" "%~dp0WriterWorld.exe" >nul
 if errorlevel 1 goto copy_failed
 
-echo v0.80-beta.10>"%~dp0BUILD_VERSION.txt"
+echo v0.80>"%~dp0BUILD_VERSION.txt"
 if errorlevel 1 goto version_failed
 echo.
-echo Done: WriterWorld.exe (v0.80-beta.10)
+echo Done: WriterWorld.exe (v0.80)
 echo Starting Writer World...
 start "" "%~dp0WriterWorld.exe"
 if errorlevel 1 goto launch_failed

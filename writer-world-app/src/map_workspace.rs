@@ -388,7 +388,7 @@ pub(super) fn leaves_name_edit(message: &Message) -> bool {
         Message::MapContextSelectAndClearImage(_) | Message::MapContextSetKind { .. } |
         Message::MapContextDeleteMarker(_) | Message::MapContextDeleteConnection(_) |
         Message::MapDeleteGroup(_) | Message::MapOpenWorldObject(_) |
-        Message::MarkerBrowserToggle | Message::MapReload | Message::MapRemovalConfirm |
+        Message::MarkerBrowserToggle | Message::MapReload | Message::MapRemovalConfirm | Message::MapBrushPalette |
         Message::Tool(Tool::MapView | Tool::MapSelect | Tool::AddMarker | Tool::MapLink | Tool::MapDraw |
             Tool::CloseProject | Tool::Open | Tool::New | Tool::Quit) |
         Message::TreeAction(_) | Message::WindowCloseRequested(_) |
@@ -476,6 +476,10 @@ impl App {
         self.map_link_mode = false;
         self.map_link_from = None;
         self.map_drawing_mode = false;
+        if self.map_studio.brush_palette_open {
+            self.map_studio.brush_palette_open = false;
+            self.color_window = false;
+        }
         if self.pending_map_stroke.is_none() { self.map_drawing_points.clear(); }
         self.cancel_map_drag();
         self.map_studio.confirm = None;
@@ -577,11 +581,11 @@ impl App {
         }
         let active = self.map_studio.placing || self.map_drawing_mode || self.map_link_mode;
         let icon = |bytes, label, action, selected| outlined_icon_button(bytes, label, action, selected, TOOL_BTN, TOOL_BTN);
-        // Selection is the default mode. Each active tool can be toggled off;
-        // Escape also returns to selection without adding an Overview tool.
+        // Selection is the default mode. The pencil first selects drawing and
+        // then opens its color palette; Escape/Cancel returns to selection.
         let swatch = parse_color(self.map_studio.brush_color());
         let brush_color = tip(button(row![
-            toolbar_icon(include_bytes!("../assets/icons/map-pencil.svg"), self.map_studio.brush_palette_open),
+            toolbar_icon(include_bytes!("../assets/icons/map-pencil.svg"), self.map_drawing_mode),
             container(text("")).width(Length::Fixed(13.)).height(Length::Fixed(13.))
                 .style(move |_| container::Style {
                     background:Some(Background::Color(swatch)),
@@ -589,12 +593,11 @@ impl App {
                 }),
         ].spacing(5).align_y(iced::Alignment::Center))
             .width(Length::Fixed(48.)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
-            .style(ui_btn_style(self.map_studio.brush_palette_open)).on_press(Message::MapBrushPalette),
-            format!("Цвет карандаша: {}",self.map_studio.brush_color()),tooltip::Position::Bottom);
+            .style(ui_btn_style(self.map_drawing_mode)).on_press(Message::MapBrushPalette),
+            format!("{}: {}",if self.map_drawing_mode { "Цвет карандаша" } else { "Рисовать карандашом" },self.map_studio.brush_color()),tooltip::Position::Bottom);
         let mut tools = row![
             icon(ICON_MARKER_NEW, "Добавить место", Message::Tool(Tool::AddMarker), self.map_studio.placing),
             icon(ICON_LINK_CARDS, "Соединить места маршрутом", Message::Tool(Tool::MapLink), self.map_link_mode),
-            icon(ICON_MAP_DRAW, "Кисть: рисовать на карте", Message::Tool(Tool::MapDraw), self.map_drawing_mode),
             brush_color,
             icon(ICON_SEARCH, "Поиск мест (Ctrl+F)", Message::MarkerBrowserToggle, self.browser_open),
             icon(if self.map_labels_visible { ICON_LABELS_ON } else { ICON_LABELS_OFF },

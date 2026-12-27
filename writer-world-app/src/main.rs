@@ -28,6 +28,8 @@ mod world_cards;
 mod software_dpi_tests;
 #[cfg(test)]
 mod software_canvas_dpi_tests;
+#[cfg(test)]
+mod hyperlink_atomic_delete_tests;
 use clipped_canvas::{clipped_canvas, clipped_frame};
 use board_workspace::{BoardCableMenu, BoardPreview, board_port_at, cable_target};
 mod map_workspace;
@@ -100,8 +102,9 @@ const PAGE_FORMATS: [(&str, f32, f32, f32); 7] = [
     ("Executive (184×267 мм)", 696.0, 1008.0, 96.0),
 ];
 const WORLD_MIN_W: f32 = 360.0;
-// Full original formatting row: 873 px of controls and gaps, 12 px padding.
-const FORMAT_TOOLBAR_WIDTH: f32 = 885.0;
+// Full formatting row including the new pencil: 880 px of controls/gaps,
+// 12 px padding. Separator lines occupy a regular 4px gap (not 9px).
+const FORMAT_TOOLBAR_WIDTH: f32 = 892.0;
 // Reserve the two PaneGrid separators as well as the toolbar itself.
 const EDITOR_MIN_W: f32 = FORMAT_TOOLBAR_WIDTH + 2.0;
 const MAIN_WINDOW_MIN_W: f32 = 1500.0;
@@ -111,7 +114,10 @@ const WORLD_AUTO_HIDE_W: f32 = 0.0;
 const PAGES_AUTO_HIDE_W: f32 = 0.0;
 const SCREEN_GAP: f32 = 24.0;
 const PAGE_TOP_GAP: f32 = 48.0;
+// Preserve the historical fallback for explicit invalid colors and imported
+// colorless hyperlinks; it is not the automatic color of ordinary manuscript text.
 const INK: Color = Color::from_rgb(0x0E as f32 / 255.0, 0x10 as f32 / 255.0, 0x14 as f32 / 255.0);
+const MANUSCRIPT_TEXT: Color = Color::BLACK;
 const MUTED: Color = Color::from_rgb(0x5B as f32 / 255.0, 0x64 as f32 / 255.0, 0x70 as f32 / 255.0);
 static DARK_ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(settings::DARK_DEFAULT_ACCENT);
 static LIGHT_ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(settings::LIGHT_DEFAULT_ACCENT);
@@ -191,7 +197,7 @@ const ICON_ALIGN_CENTER: &[u8] = include_bytes!("../assets/icons/139-align-cente
 const ICON_ALIGN_RIGHT: &[u8] = include_bytes!("../assets/icons/140-align-right.svg");
 const SAMPLE: &str = "<p>Первая строка текста для проверки редактора.</p><p>Вторая строка.</p>";
 
-/// `#rrggbb` в цвет iced; при ошибке — цвет текста по умолчанию.
+/// `#rrggbb` в цвет iced; при ошибке — прежний цвет отката.
 fn parse_color(value: &str) -> Color {
     let hex = value.trim_start_matches('#');
     if hex.len() == 6 {
@@ -200,6 +206,14 @@ fn parse_color(value: &str) -> Color {
         }
     }
     INK
+}
+
+/// The automatic manuscript foreground is pure black on the white sheet.
+/// Explicit colors, including the old near-black, and hyperlink styling keep
+/// their exact previous rendering semantics. No color is written into HTML.
+fn manuscript_run_color(style: &writer_world_core::document::CharStyle) -> Color {
+    style.color.as_deref().map(parse_color)
+        .unwrap_or(if style.link.is_some() { INK } else { MANUSCRIPT_TEXT })
 }
 
 /// Совпадает ли название с запросом (без учёта регистра); пустой запрос совпадает со всем.
@@ -1066,13 +1080,15 @@ fn color_value(name: &str) -> Option<String> {
 
 /// Вертикальный разделитель между группами кнопок.
 fn separator() -> Element<'static, Message> {
-    container(text(""))
+    container(container(text(""))
         .width(Length::Fixed(1.0))
         .height(Length::Fixed(TOOL_BTN - 6.0))
         .style(|_theme| container::Style {
             background: Some(Background::Color(pal_border())),
             ..Default::default()
-        })
+        }))
+        .center_x(Length::Fixed(TOOL_GAP))
+        .center_y(Length::Fixed(TOOL_BTN))
         .into()
 }
 
@@ -1218,7 +1234,7 @@ struct CreationDraft {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum FloatKind { Object, Table, Color, Link, Format, Creation, BoardCard, BoardEdge, BoardDialogue, BoardVars, BoardReport }
+enum FloatKind { Object, Table, Color, Link, Format, Creation, Ink, BoardCard, BoardEdge, BoardDialogue, BoardVars, BoardReport }
 
 #[derive(Debug, Clone)]
 enum Message {
@@ -2289,8 +2305,10 @@ struct App {
     object_images: HashMap<i64, ImageHandle>,
     project: Option<OpenProject>,
     status: String,
-    /// Моменты последнего изменения для отложенного автосохранения.
+    /// Last manuscript edit (idle debounce), and start of its pending save
+    /// window (maximum wait even while edits keep arriving).
     editor_dirty_since: Option<Instant>,
+    editor_dirty_started_at: Option<Instant>,
     editor_saved_html: Option<(PathBuf, i64, String)>,
     // Exact SQLite source when it differs from the canonical editor HTML.
     // The identity belongs to editor_saved_html; these are reset together.
@@ -2373,7 +2391,7 @@ impl App {
         let panes = pane_grid::State::with_configuration(pane_configuration);
         let (main_window_id, open_main_window) = iced::window::open(main_window_settings());
         let world_gallery = initial_settings.world_gallery;
-        (App { ink: ink_annotations::State::default(), board_preview: None, board_cable_menu: None, choice_cable_label: None, board_author: BoardAuthor::default(), board_viewport: std::cell::Cell::new(None), board_port_anchor: None, editor, graph_view: false, graph_cards: Vec::new(), graph_edges: Vec::new(), graph_image_handles: HashMap::new(), drag: None, port_from: None, port_pointer: None, font_grid_open: false, object_window: false, object_rename: None, next_object_rename: 0, object_window_pos: (360.0, 90.0), table_window: false, color_window: false, color_accent: false, dialog_task: None, project_creation: None, project_creation_format: 0, creation_draft: None, creation_window_pos: (480.0, 90.0), next_creation_request: 0, picked_image: None, image_project_epoch: 0, next_image_pick: 0, pending_image_pick: None, pending_paste_pick: None, font_preview: None, format_window: false, format_window_pos: (480.0, 140.0), hover_page: None, over_pages: false, drag_page: None, link_window_pos: (380.0, 160.0), hover_item: None, drag_link: None, link_hover: None, color_window_pos: (460.0, 120.0), color_hsv: (0.0, 0.8, 0.9), table_window_pos: (420.0, 140.0), table_size: (3, 3), float_drag: None, font_pos: (0.0, 0.0), selected_edge: None, card_edit: None, edge_edit: None, flow_report: None, board_ux: board_ux::BoardUx::default(), modifiers: iced::keyboard::Modifiers::default(), board_multi: HashSet::new(), board_band: None, map_multi: HashSet::new(), cursor_pos: (0.0, 0.0), ctx_pos: (0.0, 0.0), selected: None, link_mode: false, link_from: None, layout, layout_revision, layout_instance, layout_is_placeholder: true, paragraph_layout_cache, goal_x: None, image_handles, map_view: false, map: MapData::default(), map_drag: None, map_selected: None, map_connection_selected: None, map_connection_title: String::new(), map_connection_source: String::new(), map_connection_target: String::new(), map_connection_world_object: String::new(), map_connection_color_input: String::new(), map_world_object_names: HashMap::new(), map_marker_color_input: String::new(), map_offset: (0.0, 0.0), map_link_mode: false, map_link_from: None, map_studio: MapStudio::default(), map_drawing_mode: false, map_drawing_points: Vec::new(), pending_map_stroke: None, map_rename_text: String::new(), map_image_handles: HashMap::new(), map_image_sizes: HashMap::new(), pages: Vec::new(), page_rows_version: None, expanded: HashSet::new(), tree_motion: None, tree_selected: None, rename_target: None, rename_text: String::new(), menu_open: None, settings: initial_settings, show_pages, show_world, ctx: None, board_zoom: 1.0, graph_offset: (0.0, 0.0), graph_pan_last: None, map_zoom: 1.0, link_input: String::new(), link_open: false, open_tabs: Vec::new(), active_space: None, active_map_file: None, page_search_open: false, world_search_open: false, world_category_prompt: false, world_category_name: String::new(), world_category_edit_id: None, world_object_prompt: false, world_create_object_name: String::new(), world_list_view: world_gallery, pages_w, world_w, window_w: MAIN_WINDOW_MIN_W, window_h: 900.0, drag_split: None, panes, main_window_id: None, main_window_opening: Some(main_window_id), shutdown: ShutdownState::Running, detached_windows: HashMap::new(), detached_kinds: HashSet::new(), saved_panel_layout: None, pending_detach: None, pending_detach_queue: VecDeque::new(), detached_position_dirty_since: None, vars_open: false, dialogue_import_open: false, dialogue_import_title: String::from("Новый диалог"), dialogue_import_purpose: String::new(), dialogue_import_script: text_editor::Content::new(), browser_open: false, map_marker_search: String::new(), map_labels_visible: true, variables: Vec::new(), var_name: String::new(), var_type: String::from("boolean"), var_initial: String::new(), var_description: String::new(), var_edit_id: None, search: String::new(), object_search: String::new(), world_mode: false, categories: Vec::new(), selected_category: None, objects: Vec::new(), selected_object: None, object_name: String::new(), object_short: String::new(), object_desc: String::new(), object_extra_json: text_editor::Content::with_text("{}"), object_typed_values: HashMap::new(), object_images: HashMap::new(), project: None, status, editor_dirty_since: None, editor_saved_html: None, editor_saved_raw: None, page_recovery_needed: false, page_conflict_needed: false, object_dirty_since: None, card_dirty_since: None }, open_main_window.map(Message::MainWindowOpened))
+        (App { ink: ink_annotations::State::default(), board_preview: None, board_cable_menu: None, choice_cable_label: None, board_author: BoardAuthor::default(), board_viewport: std::cell::Cell::new(None), board_port_anchor: None, editor, graph_view: false, graph_cards: Vec::new(), graph_edges: Vec::new(), graph_image_handles: HashMap::new(), drag: None, port_from: None, port_pointer: None, font_grid_open: false, object_window: false, object_rename: None, next_object_rename: 0, object_window_pos: (360.0, 90.0), table_window: false, color_window: false, color_accent: false, dialog_task: None, project_creation: None, project_creation_format: 0, creation_draft: None, creation_window_pos: (480.0, 90.0), next_creation_request: 0, picked_image: None, image_project_epoch: 0, next_image_pick: 0, pending_image_pick: None, pending_paste_pick: None, font_preview: None, format_window: false, format_window_pos: (480.0, 140.0), hover_page: None, over_pages: false, drag_page: None, link_window_pos: (380.0, 160.0), hover_item: None, drag_link: None, link_hover: None, color_window_pos: (460.0, 120.0), color_hsv: (0.0, 0.8, 0.9), table_window_pos: (420.0, 140.0), table_size: (3, 3), float_drag: None, font_pos: (0.0, 0.0), selected_edge: None, card_edit: None, edge_edit: None, flow_report: None, board_ux: board_ux::BoardUx::default(), modifiers: iced::keyboard::Modifiers::default(), board_multi: HashSet::new(), board_band: None, map_multi: HashSet::new(), cursor_pos: (0.0, 0.0), ctx_pos: (0.0, 0.0), selected: None, link_mode: false, link_from: None, layout, layout_revision, layout_instance, layout_is_placeholder: true, paragraph_layout_cache, goal_x: None, image_handles, map_view: false, map: MapData::default(), map_drag: None, map_selected: None, map_connection_selected: None, map_connection_title: String::new(), map_connection_source: String::new(), map_connection_target: String::new(), map_connection_world_object: String::new(), map_connection_color_input: String::new(), map_world_object_names: HashMap::new(), map_marker_color_input: String::new(), map_offset: (0.0, 0.0), map_link_mode: false, map_link_from: None, map_studio: MapStudio::default(), map_drawing_mode: false, map_drawing_points: Vec::new(), pending_map_stroke: None, map_rename_text: String::new(), map_image_handles: HashMap::new(), map_image_sizes: HashMap::new(), pages: Vec::new(), page_rows_version: None, expanded: HashSet::new(), tree_motion: None, tree_selected: None, rename_target: None, rename_text: String::new(), menu_open: None, settings: initial_settings, show_pages, show_world, ctx: None, board_zoom: 1.0, graph_offset: (0.0, 0.0), graph_pan_last: None, map_zoom: 1.0, link_input: String::new(), link_open: false, open_tabs: Vec::new(), active_space: None, active_map_file: None, page_search_open: false, world_search_open: false, world_category_prompt: false, world_category_name: String::new(), world_category_edit_id: None, world_object_prompt: false, world_create_object_name: String::new(), world_list_view: world_gallery, pages_w, world_w, window_w: MAIN_WINDOW_MIN_W, window_h: 900.0, drag_split: None, panes, main_window_id: None, main_window_opening: Some(main_window_id), shutdown: ShutdownState::Running, detached_windows: HashMap::new(), detached_kinds: HashSet::new(), saved_panel_layout: None, pending_detach: None, pending_detach_queue: VecDeque::new(), detached_position_dirty_since: None, vars_open: false, dialogue_import_open: false, dialogue_import_title: String::from("Новый диалог"), dialogue_import_purpose: String::new(), dialogue_import_script: text_editor::Content::new(), browser_open: false, map_marker_search: String::new(), map_labels_visible: true, variables: Vec::new(), var_name: String::new(), var_type: String::from("boolean"), var_initial: String::new(), var_description: String::new(), var_edit_id: None, search: String::new(), object_search: String::new(), world_mode: false, categories: Vec::new(), selected_category: None, objects: Vec::new(), selected_object: None, object_name: String::new(), object_short: String::new(), object_desc: String::new(), object_extra_json: text_editor::Content::with_text("{}"), object_typed_values: HashMap::new(), object_images: HashMap::new(), project: None, status, editor_dirty_since: None, editor_dirty_started_at: None, editor_saved_html: None, editor_saved_raw: None, page_recovery_needed: false, page_conflict_needed: false, object_dirty_since: None, card_dirty_since: None }, open_main_window.map(Message::MainWindowOpened))
     }
 
     /// Сохраняет только итоговое состояние панелей, а не каждый кадр перетаскивания.
@@ -3275,6 +3293,7 @@ impl App {
             Message::ToggleStartGuide(tab) => self.board_ux.toggle_guide(tab),
             Message::FloatGrab(kind) => {
                 if self.float_kind_open(kind) {
+                    if kind==FloatKind::Ink {self.ink.panel_pos=self.ink_panel_position();}
                     self.float_drag = Some((kind, None));
                 }
             }
@@ -3287,7 +3306,8 @@ impl App {
             }
             Message::FloatMove(point) => {
                 if let Some((kind, grab)) = self.float_drag {
-                    let max = ((self.window_w - 80.0).max(0.0), (self.window_h - 40.0).max(0.0));
+                    let max = if kind==FloatKind::Ink { self.ink_panel_limits() }
+                        else { ((self.window_w - 80.0).max(0.0), (self.window_h - 40.0).max(0.0)) };
                     let pos = match kind {
                         FloatKind::Object => &mut self.object_window_pos,
                         FloatKind::Table => &mut self.table_window_pos,
@@ -3295,6 +3315,7 @@ impl App {
                         FloatKind::Link => &mut self.link_window_pos,
                         FloatKind::Format => &mut self.format_window_pos,
                         FloatKind::Creation => &mut self.creation_window_pos,
+                        FloatKind::Ink => &mut self.ink.panel_pos,
                         FloatKind::BoardCard => &mut self.board_ux.card_pos,
                         FloatKind::BoardEdge => &mut self.board_ux.edge_pos,
                         FloatKind::BoardDialogue => &mut self.board_ux.dialogue_pos,
@@ -3838,7 +3859,10 @@ impl App {
                 self.map_studio.brush_palette_open = false;
             }
             Message::MapBrushPalette => {
-                if self.map_view {
+                if self.map_view && !self.map_drawing_mode {
+                    // The single pencil first selects drawing, keeping the chosen color.
+                    self.apply_tool(Tool::MapDraw);
+                } else if self.map_view {
                     let opening = !self.map_studio.brush_palette_open;
                     self.color_window = opening;
                     self.color_accent = false;
@@ -3988,7 +4012,7 @@ impl App {
         {
             let page_context_after = self.project.as_ref().map(|p| (p.db.path().to_path_buf(), p.page_id));
             if page_context_before.is_some() && page_context_before == page_context_after {
-                self.editor_dirty_since = Some(Instant::now());
+                self.note_editor_edit(Instant::now());
             }
         }
         if let (Some(context_before), Some(values_before)) = (object_context_before, object_values_before) {
@@ -4036,13 +4060,25 @@ impl App {
         collect_image_handles(self.editor.document(), base)
     }
 
+    /// Undo/Redo может вернуть изображение из истории после замены, когда
+    /// текущий набор handles уже содержит только новый источник. Восстанавливаем
+    /// живые handles вместе с документом, не открывая заново неизменные файлы.
+    fn restore_editor_history(&mut self, redo: bool) {
+        let changed = if redo { self.editor.redo() } else { self.editor.undo() };
+        if !changed { return; }
+        let base = self.project.as_ref()
+            .and_then(|project| project.db.path().parent().map(|dir| dir.to_path_buf()));
+        let previous = std::mem::take(&mut self.image_handles);
+        self.image_handles = collect_image_handles_reusing(self.editor.document(), base, previous);
+    }
+
     fn apply_tool(&mut self, tool: Tool) {
         match tool {
             Tool::Undo => {
-                if self.active_tab()==TabKind::Editor && self.ink.mode() {self.ink_action(ink_annotations::Action::Undo);}else{self.editor.undo();}
+                if self.active_tab()==TabKind::Editor && self.ink.mode() {self.ink_action(ink_annotations::Action::Undo);}else{self.restore_editor_history(false);}
             }
             Tool::Redo => {
-                self.editor.redo();
+                self.restore_editor_history(true);
             }
             Tool::Bold => self.editor.toggle_bold(),
             Tool::Italic => self.editor.toggle_italic(),
@@ -4293,8 +4329,21 @@ impl App {
     fn on_key(&mut self, key: Key, modifiers: Modifiers, text: Option<String>) {
         let shift = modifiers.shift();
         let ctrl = modifiers.command() || modifiers.control();
+        // A visible link float is above the editor/ink and map tools. Match
+        // its X button without touching the draft, selection, or document.
+        // Message::Key already handles active float dragging and name dialogs
+        // first; context/menu popups must remain higher priority.
+        if key == Key::Named(Named::Escape) && self.link_open
+            && self.ctx.is_none() && self.menu_open.is_none() && !self.format_window
+        {
+            self.link_open = false;
+            return;
+        }
         if self.active_tab()==TabKind::Editor && self.ink.mode() {
-            if key==Key::Named(Named::Escape) {self.ink_action(ink_annotations::Action::Toggle);return;}
+            if key==Key::Named(Named::Escape) {
+                let action=if self.ink.panel_visible(){ink_annotations::Action::PanelClose}else{ink_annotations::Action::Toggle};
+                self.ink_action(action);return;
+            }
             if ctrl && matches!(&key,Key::Character(c) if c.eq_ignore_ascii_case("z")) {
                 self.ink_action(ink_annotations::Action::Undo);return;
             }
@@ -4463,13 +4512,13 @@ impl App {
                     "u" => self.editor.toggle_underline(),
                     "a" => self.editor.select_all(),
                     "z" if shift => {
-                        self.editor.redo();
+                        self.restore_editor_history(true);
                     }
                     "z" => {
-                        self.editor.undo();
+                        self.restore_editor_history(false);
                     }
                     "y" => {
-                        self.editor.redo();
+                        self.restore_editor_history(true);
                     }
                     _ => {}
                 },
@@ -4615,7 +4664,7 @@ impl App {
             return;
         };
         self.editor = Editor::new(Document::from_html(&page.content));
-        self.editor_dirty_since = None;
+        self.clear_editor_dirty();
         self.status = format!("Открыто: {}", page.title);
         self.board_preview = None;
         let page_id = page.id;
@@ -4718,7 +4767,7 @@ impl App {
             return;
         }
         self.editor = Editor::new(Document::empty());
-        self.editor_dirty_since = None;
+        self.clear_editor_dirty();
         self.image_handles = self.collect_handles();
         self.status = format!("Создан проект: {}", path.display());
         self.board_preview = None;
@@ -4754,7 +4803,7 @@ impl App {
         self.page_rows_version = None;
         self.page_conflict_needed = false;
         self.page_recovery_needed = true;
-        self.editor_dirty_since = Some(Instant::now());
+        self.defer_editor_retry();
         self.status = "Страница удалена. Текст остался в редакторе. Файл → Восстановить страницу.".into();
     }
 
@@ -4762,7 +4811,7 @@ impl App {
         self.page_rows_version = None;
         self.page_recovery_needed = false;
         self.page_conflict_needed = true;
-        self.editor_dirty_since = Some(Instant::now());
+        self.defer_editor_retry();
         self.status = if repurposed {
             "Исходная страница больше не является текстовой. Черновик остался в редакторе. Файл → Сохранить копию черновика.".into()
         } else {
@@ -4789,7 +4838,7 @@ impl App {
             return;
         }
         self.editor=Editor::new(Document::from_html(&page.content));
-        self.editor_dirty_since=None;
+        self.clear_editor_dirty();
         self.goal_x=None;
         self.image_handles=self.collect_handles();
         self.remember_saved_editor_html(self.editor.document().to_html(),Some(page.content.clone()));
@@ -4831,7 +4880,6 @@ impl App {
 
     fn page_save_failed(&mut self, error: writer_world_core::error::Error, automatic: bool) {
         self.page_rows_version = None;
-        if automatic { self.editor_dirty_since = Some(Instant::now()); }
         let exists = self.project.as_ref().and_then(|p| p.db.page_exists(p.page_id).ok());
         if exists == Some(false) {
             self.mark_missing_editor_page();
@@ -4850,7 +4898,7 @@ impl App {
         match project.db.recover_deleted_page(old_id, "Восстановленная страница", &html) {
             Ok(id) => {
                 if let Some(project) = &mut self.project { project.page_id = id; }
-                self.editor_dirty_since = None;
+                self.clear_editor_dirty();
                 self.page_recovery_needed = false;
                 self.reset_project_image_pick();
                 self.remember_saved_editor_html(html,None);
@@ -4867,10 +4915,10 @@ impl App {
                 // In particular, if the original row reappeared, do not redirect
                 // the editor to another page. The user can retry ordinary Save.
                 self.page_rows_version = None;
-                self.editor_dirty_since = Some(Instant::now());
                 if let Ok(exists) = project.db.page_exists(old_id) {
                     self.page_recovery_needed = !exists;
                 }
+                self.defer_editor_retry();
                 self.status = format!("Не удалось восстановить страницу: {error}. Текст остался в редакторе.");
             }
         }
@@ -4885,7 +4933,7 @@ impl App {
         match project.db.recover_conflicted_page(old_id,raw,&html) {
             Ok(id)=>{
                 if let Some(project)=&mut self.project{project.page_id=id;}
-                self.editor_dirty_since=None;
+                self.clear_editor_dirty();
                 self.reset_project_image_pick();
                 self.remember_saved_editor_html(html,None);
                 self.refresh_pages();
@@ -4905,7 +4953,7 @@ impl App {
 
     fn save_project_checked(&mut self, automatic: bool) -> bool {
         let Some(project)=&self.project else {
-            if automatic {self.editor_dirty_since=None;return true;}
+            if automatic {self.clear_editor_dirty();return true;}
             self.status="Сначала откройте или создайте проект".into();return false;
         };
         let html=self.editor.document().to_html();
@@ -4917,14 +4965,14 @@ impl App {
             // including another session's newer content. A clean changed page
             // is reloaded; identical source preserves caret and undo history.
             if !self.check_current_editor_source(automatic){return false;}
-            self.editor_dirty_since=None;
+            self.clear_editor_dirty();
             self.refresh_pages_if_changed();
             return true;
         }
         let before=PageRowsVersion::read(&project.db);
         match project.db.save_text_page_if_unchanged(project.page_id,raw,&html) {
             Ok(TextPageSource::Current)=>{
-                self.editor_dirty_since=None;
+                self.clear_editor_dirty();
                 self.remember_saved_editor_html(html,None);
                 self.refresh_saved_page(before);
                 self.status=if automatic{"Изменения страницы сохранены автоматически"}else{"Сохранено"}.into();
@@ -4976,13 +5024,36 @@ impl App {
         true
     }
 
+    fn note_editor_edit(&mut self, now: Instant) {
+        self.editor_dirty_started_at.get_or_insert(now);
+        self.editor_dirty_since = Some(now);
+    }
+
+    fn clear_editor_dirty(&mut self) {
+        self.editor_dirty_since = None;
+        self.editor_dirty_started_at = None;
+    }
+
+    // Treat a rejected save as a new scheduling window without discarding the
+    // pending draft. An already elapsed maximum must not hammer SQLite on
+    // every 100ms tick. Explicit Save still retries immediately.
+    fn defer_editor_retry(&mut self) {
+        let now = Instant::now();
+        self.editor_dirty_since = Some(now);
+        self.editor_dirty_started_at = Some(now);
+    }
+
     /// Выполняет отложенное сохранение документа, объекта Мира и открытой карточки.
     fn run_autosave(&mut self, now: Instant) {
         if self.detached_position_dirty_since.is_some_and(|t| now.duration_since(t) >= Duration::from_millis(350)) {
             self.settings.save();
             self.detached_position_dirty_since = None;
         }
-        if self.editor_dirty_since.is_some_and(|t| now.duration_since(t) >= Duration::from_millis(700)) {
+        if self.editor_dirty_since.is_some_and(|last|
+            now.saturating_duration_since(last) >= Duration::from_millis(700)
+                || self.editor_dirty_started_at.is_some_and(|first|
+                    now.saturating_duration_since(first) >= Duration::from_secs(180))
+        ) {
             self.save_project_automatic();
         }
         if self.object_dirty_since.is_some_and(|t| now.duration_since(t) >= Duration::from_millis(650)) {
@@ -4993,7 +5064,11 @@ impl App {
         }
     }
 
-    fn save_project_automatic(&mut self) { let _=self.save_project_checked(true); }
+    fn save_project_automatic(&mut self) {
+        if !self.save_project_checked(true) {
+            self.defer_editor_retry();
+        }
+    }
 
     fn save_world_object_now(&mut self, automatic: bool) -> bool {
         let Some(id) = self.selected_object else { self.object_dirty_since = None; return true; };
@@ -5421,7 +5496,7 @@ impl App {
                 Err(_) => return,
             },
         };
-        self.editor.delete_backward();
+        self.editor.delete_backward_unit();
         self.editor.insert_image(&src, width, height);
         self.image_handles = self.collect_handles();
     }
@@ -7011,7 +7086,7 @@ impl App {
                 self.apply_tool(Tool::TableDelCol);
             }
             CtxAction::ImageDelete => {
-                self.editor.delete_backward();
+                self.editor.delete_backward_unit();
             }
             CtxAction::ImageReplace => self.replace_image(),
         }
@@ -7376,7 +7451,7 @@ impl App {
                     // The transaction proved this local deletion removed the active
                     // page and returned the exact surviving page. Do not autosave its old draft.
                     self.editor = Editor::new(Document::from_html(&page.content));
-                    self.editor_dirty_since = None;
+                    self.clear_editor_dirty();
                     if let Some(project) = &mut self.project { project.page_id = page.id; }
                     self.remember_saved_editor_html(self.editor.document().to_html(),Some(page.content));
                     self.image_handles = self.collect_handles();
@@ -7432,7 +7507,7 @@ impl App {
             return;
         }
         self.editor = Editor::new(Document::from_html(&page.content));
-        self.editor_dirty_since = None;
+        self.clear_editor_dirty();
         self.image_handles = self.collect_handles();
         self.status = format!("Открыто: {}", page.title);
         if let Some(project) = &mut self.project {
@@ -7657,16 +7732,13 @@ impl App {
         } else {
             "Проект не открыт"
         };
-        let mut tab_row = row![
+        let tab_row = row![
             tab_button("Редактор", active == TabKind::Editor, TabKind::Editor),
             tab_button("Доска", active == TabKind::Board, TabKind::Board),
             tab_button("Карта", active == TabKind::Map, TabKind::Map),
             self.open_tabs_row(),
             text(status).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::None),
         ].spacing(4).align_y(iced::alignment::Vertical::Center);
-        if active==TabKind::Editor && self.project.is_some() {
-            tab_row=tab_row.push(outlined_icon_button(ICON_MAP_DRAW,"Рисование поверх текста",Message::Ink(ink_annotations::Action::Toggle),self.ink.mode(),TOOL_BTN,TOOL_BTN));
-        }
         let tabs_bar=container(tab_row.padding(6))
         .width(Length::Fill)
         .style(|_theme| container::Style {
@@ -9008,6 +9080,7 @@ impl App {
             horizontal_space(),
             text_btn("+ Категория", Message::WorldAction(WorldAction::NewCategory)),
         ]
+        .align_y(iced::alignment::Vertical::Center)
         .width(Length::Fill);
         // Use the actual object's column width, including in undocked windows
         // and horizontal pane splits. The preference is never changed by a resize.
@@ -9539,10 +9612,11 @@ impl App {
 
     fn toolbar(&self) -> Element<'_, Message> {
         // Строка инструментов: одна строка внутри редактора, над листом.
-        let group_style: Vec<Element<'_, Message>> = vec![
+        let group_history: Vec<Element<'_, Message>> = vec![
             tool_button("", Tool::Undo).into(),
             tool_button("", Tool::Redo).into(),
-            separator(),
+        ];
+        let group_style: Vec<Element<'_, Message>> = vec![
             tip(
                 pick_list(style_options(), Some(style_name(self.editor.cursor_heading())), Message::StylePicked)
                     .width(Length::Fixed(toolbar_slots(4))).style(combo_style).menu_style(combo_menu_style).text_size(FONT_UI).padding([5.5, 8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) }),
@@ -9556,7 +9630,7 @@ impl App {
             ).into(),
         ];
         let cursor_color = self.editor.cursor_color();
-        let swatch = cursor_color.as_deref().map(parse_color).unwrap_or(INK);
+        let swatch = cursor_color.as_deref().map(parse_color).unwrap_or(MANUSCRIPT_TEXT);
         let color_hint = format!("Цвет текста: {}", cursor_color.as_deref().unwrap_or("автоматический"));
         let group_format: Vec<Element<'_, Message>> = vec![
             toggle_button(Tool::Bold, self.editor.is_bold()).into(),
@@ -9576,7 +9650,8 @@ impl App {
                     .height(Length::Fixed(TOOL_BTN)).padding([4, 6]).style(ui_btn_style(self.color_window)).on_press(Message::ColorWindow(true)),
                 color_hint, tooltip::Position::Bottom,
             ).into(),
-            separator(),
+        ];
+        let group_paragraph: Vec<Element<'_, Message>> = vec![
             tip(
                 pick_list(align_options(), Some(align_name(self.editor.cursor_align())), Message::AlignPicked)
                     .width(Length::Fixed(toolbar_slots(4))).style(combo_style).menu_style(combo_menu_style).text_size(FONT_UI).padding([5.5, 8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) }),
@@ -9591,18 +9666,21 @@ impl App {
         let group_insert: Vec<Element<'_, Message>> = vec![
             tool_button("", Tool::Quote).into(),
             tool_button("Ссылка", Tool::InsertLink).into(),
-            separator(),
+        ];
+        let group_media: Vec<Element<'_, Message>> = vec![
             tool_button("", Tool::Image).into(),
             tool_button("", Tool::Table).into(),
+            outlined_icon_button(ICON_MAP_DRAW,"Рисование поверх текста",Message::Ink(ink_annotations::Action::PanelToggle),self.ink.mode(),TOOL_BTN,TOOL_BTN),
         ];
-        // PaneGrid and the native minimum window reserve the full toolbar.
-        // No wrapping, shrinking individual buttons or horizontal scrolling.
-        let mut all = group_style;
-        all.push(separator());
-        all.extend(group_format);
-        all.push(separator());
-        all.extend(group_insert);
-        let format_row: Element<'_, Message> = Row::with_children(all).spacing(TOOL_GAP).align_y(iced::alignment::Vertical::Center).into();
+        // The six groups keep their original control widths. A centered
+        // separator occupies exactly the same gap as two adjacent controls.
+        // This leaves room for the pencil at the existing native minimum.
+        let mut row=Row::new().align_y(iced::alignment::Vertical::Center);
+        for (index, group) in [group_history,group_style,group_format,group_paragraph,group_insert,group_media].into_iter().enumerate() {
+            if index>0 {row=row.push(separator());}
+            row=row.push(Row::with_children(group).spacing(TOOL_GAP).align_y(iced::alignment::Vertical::Center));
+        }
+        let format_row: Element<'_, Message> = row.into();
         let table_row = Row::new()
             .spacing(3)
             .push(tool_button("", Tool::New))
@@ -9612,7 +9690,6 @@ impl App {
         let board_row = self.board_tools();
         // У каждой вкладки своя панель. Сохранение и открытие — только в меню «Файл», как в Python.
         let tab_rows: Element<'_, Message> = match self.active_tab() {
-            TabKind::Editor if self.ink.mode() => column![format_row,self.ink_toolbar()].spacing(4).into(),
             TabKind::Editor => column![format_row].into(),
             TabKind::Board if self.board_preview.is_some() => board_row,
             TabKind::Board => board_row,
@@ -9749,6 +9826,10 @@ impl App {
                 text(row.title.clone()).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None),
             ]
             .spacing(TREE_ICON_GAP)
+            // Closed and empty folders use a raw 18px icon; expanded folders
+            // use a full-row branch stub. Keep their icon and label centered
+            // inside the same 26px body in both states.
+            .height(if row.is_folder { Length::Fixed(TREE_ROW_H) } else { Length::Shrink })
             .align_y(iced::alignment::Vertical::Center);
             let source = (!row.is_folder).then(|| (format!("writerworld-page://{}", row.id), row.title.clone()));
             let page_row = row![guides, button(body)
@@ -9822,6 +9903,7 @@ impl App {
                     self.pages_header_buttons(),
                 ]
                 .spacing(4)
+                .align_y(iced::alignment::Vertical::Center)
                 .width(Length::Fill),
             ).push(hline());
         } else {
@@ -9851,7 +9933,7 @@ impl App {
                 text_btn("Сбросить поиск", Message::SearchInput(String::new())));
         }
         content = content.push(
-            mouse_area(scrollable(list).height(Length::Fill))
+            mouse_area(tree_ui::pages_scrollable(list.into()))
                 .on_right_press(Message::CtxOpen(CtxMenu::PagesEmpty))
                 .on_enter(Message::HoverPages(true))
                 .on_exit(Message::HoverPages(false)),
@@ -9953,7 +10035,14 @@ impl App {
                     PaneKind::Editor => ("Редактор", None, self.editor_column()),
                     PaneKind::World => ("Мир", Some(text_btn("+ Категория", Message::WorldAction(WorldAction::NewCategory)).into()), self.world_panel_inner(false)),
                 };
-                let title_element: Element<'_, Message> = panel_title(title).into();
+                // Iced TitleBar places its title at y=0, independently of
+                // the height of its controls. Center only titles that share
+                // the existing 28px control row; preserve the Editor header.
+                let title_element: Element<'_, Message> = if controls.is_some() {
+                    container(panel_title(title)).center_y(Length::Fixed(PANEL_BTN)).into()
+                } else {
+                    panel_title(title).into()
+                };
                 let mut title_bar = pane_grid::TitleBar::new(title_element)
                     .padding([6, 8])
                     .style(|_theme: &Theme| container::Style {
@@ -10010,6 +10099,7 @@ impl App {
             FloatKind::Link => self.link_open,
             FloatKind::Format => self.format_window,
             FloatKind::Creation => self.creation_draft.is_some(),
+            FloatKind::Ink => self.active_tab()==TabKind::Editor && self.ink.panel_visible(),
             FloatKind::BoardCard => self.graph_view && self.card_edit.is_some(),
             FloatKind::BoardEdge => self.graph_view && self.edge_edit.is_some(),
             FloatKind::BoardDialogue => self.graph_view && self.dialogue_import_open,
@@ -10052,6 +10142,10 @@ impl App {
     fn with_floats<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
         let mut layers = vec![base];
         if self.graph_view { self.push_board_floats(&mut layers); }
+        if self.float_kind_open(FloatKind::Ink) {
+            layers.push(self.float_window(FloatKind::Ink,"Рисование поверх текста",ink_annotations::PANEL_W,
+                self.ink_panel_position(),Message::Ink(ink_annotations::Action::PanelClose),self.ink_panel()));
+        }
         if self.object_window && self.selected_object.is_some() {
             if let Some(draft) = &self.object_rename {
                 let request = draft.request;
@@ -10607,7 +10701,11 @@ impl<'a> canvas::Program<Message> for PageCanvas<'a> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> (event::Status, Option<Message>) {
-        if let Some(result)=self.ink.and_then(|ink|ink_annotations::pointer(ink,state,&event,bounds,cursor,self.layout)) {
+        // The bool supplied by ViewportPageCanvas is the *normal text
+        // selection* grab when ink mode is off. Do not hand it to the ink
+        // state machine, whose inactive path clears its drawing grab.
+        if let Some(result)=self.ink.filter(|ink|ink.mode())
+            .and_then(|ink|ink_annotations::pointer(ink,state,&event,bounds,cursor,self.layout)) {
             return result;
         }
         if let canvas::Event::Mouse(mouse::Event::WheelScrolled { delta }) = &event {
@@ -10739,7 +10837,7 @@ impl PageCanvas<'_> {
                                 frame.fill_text(canvas::Text {
                                     content: marker.clone(),
                                     position: Point::new(left + (line.x - 22.0) * s, y),
-                                    color: INK,
+                                    color: MANUSCRIPT_TEXT,
                                     size: iced::Pixels(12.0 * 4.0 / 3.0 * s),
                                     ..canvas::Text::default()
                                 });
@@ -10776,7 +10874,7 @@ impl PageCanvas<'_> {
                                 match segment {
                                     LineSegment::Text { text, style } => {
                                         let run_height = m.line_height(&style) * s;
-                                        let color = style.color.as_deref().map(parse_color).unwrap_or(INK);
+                                        let color = manuscript_run_color(&style);
                                         let font = doc_font(&style);
                                         let width = m.text_width(&text, &style) * s;
                                         if style.underline {
@@ -10859,7 +10957,7 @@ impl PageCanvas<'_> {
                                         for segment in line_segments(paragraph, line.start, line.end) {
                                             match segment {
                                                 LineSegment::Text { text, style } => {
-                                                    let color = style.color.as_deref().map(parse_color).unwrap_or(INK);
+                                                    let color = manuscript_run_color(&style);
                                                     let font = doc_font(&style);
                                                     let width = m.text_width(&text, &style) * s;
                                                     frame.fill_text(canvas::Text {
@@ -12407,13 +12505,20 @@ impl MapCanvas<'_> {
 }
 
 fn collect_image_handles(document: &Document, base: Option<PathBuf>) -> HashMap<String, ImageHandle> {
-    fn scan_blocks(blocks: &[Block], sources: &mut HashSet<String>) {
+    collect_image_handles_reusing(document, base, HashMap::new())
+}
+
+/// Reuse already-live handles only within the same editor/project. A fresh
+/// page or project still resolves every source against its own base path.
+fn collect_image_handles_reusing(document: &Document, base: Option<PathBuf>,
+                                mut previous: HashMap<String, ImageHandle>) -> HashMap<String, ImageHandle> {
+    fn scan_blocks<'a>(blocks: &'a [Block], sources: &mut HashSet<&'a str>) {
         for block in blocks {
             match block {
                 Block::Paragraph(paragraph) => {
                     for inline in &paragraph.inlines {
                         if let writer_world_core::document::Inline::Image { src, .. } = inline {
-                            sources.insert(src.clone());
+                            sources.insert(src.as_str());
                         }
                     }
                 }
@@ -12432,7 +12537,10 @@ fn collect_image_handles(document: &Document, base: Option<PathBuf>) -> HashMap<
     let mut sources = HashSet::new();
     scan_blocks(&document.blocks, &mut sources);
     sources.into_iter().filter_map(|source| {
-        let path: PathBuf = if let Ok(parsed) = url::Url::parse(&source) {
+        if let Some(entry) = previous.remove_entry(source) {
+            return Some(entry);
+        }
+        let path: PathBuf = if let Ok(parsed) = url::Url::parse(source) {
             if parsed.scheme() == "file" {
                 parsed.to_file_path().ok()?
             } else {
@@ -12445,7 +12553,7 @@ fn collect_image_handles(document: &Document, base: Option<PathBuf>) -> HashMap<
             PathBuf::from(&source)
         };
         if path.is_file() {
-            Some((source, ImageHandle::from_path(path)))
+            Some((source.to_owned(), ImageHandle::from_path(path)))
         } else {
             None
         }
@@ -14806,12 +14914,26 @@ mod beta9_responsive_format_toolbar_tests {
         Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)))
     }
 
+    fn flatten_toolbar(l:iced::advanced::Layout<'_>)->Option<Vec<Rectangle>> {
+        let children=l.children().collect::<Vec<_>>();
+        if children.len()!=11 || [1,3,5,7,9].iter().any(|i|(children[*i].bounds().width-TOOL_GAP).abs()>0.01)
+            || [0,2,4,6,8,10].iter().zip([2,3,4,2,2,3]).any(|(i,n)|children[*i].children().count()!=n) {return None;}
+        let mut controls=Vec::new();
+        for (i,child) in children.into_iter().enumerate(){
+            if i%2==1 {controls.push(child.bounds());}
+            else {controls.extend(child.children().map(|c|c.bounds()));}
+        }
+        Some(controls)
+    }
+    fn find_toolbar_row(l:iced::advanced::Layout<'_>)->Option<Vec<Rectangle>> {
+        flatten_toolbar(l).or_else(||l.children().find_map(find_toolbar_row))
+    }
     fn row_children(node:&layout::Node)->Vec<Rectangle> {
         let root=iced::advanced::Layout::new(node);
         let toolbar_container=root.children().next().unwrap();
         let tab_rows=toolbar_container.children().next().unwrap();
         let format_row=tab_rows.children().next().unwrap();
-        format_row.children().map(|child|child.bounds()).collect()
+        flatten_toolbar(format_row).expect("six toolbar groups")
     }
 
     #[test]
@@ -14824,19 +14946,23 @@ mod beta9_responsive_format_toolbar_tests {
                 let size=Size::new(width,320.);let viewport=Rectangle::with_size(size);
                 let renderer=software_renderer();let element=app.toolbar();let mut tree=Tree::new(element.as_widget());
                 let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(Size::ZERO,size));
-                let rects=row_children(&node);assert_eq!(rects.len(),20);
+                let rects=row_children(&node);assert_eq!(rects.len(),21);
                 for (i,b) in rects.iter().enumerate(){assert!(b.width.is_normal()&&b.width>0.&&b.height.is_normal()&&b.height>0.,"zero toolbar item {i} width {width}: {b:?}");assert!(b.x>=0.&&b.x+b.width<=width+0.01,"clipped toolbar item {i} width {width}: {b:?}");}
                 for (i,b) in rects.iter().enumerate() {
                     assert!((b.center_y()-rects[0].center_y()).abs()<0.01,
                         "toolbar split or misaligned at {width}, item {i}: {b:?}");
                     if i>0 {
-                        assert!((b.x-rects[i-1].x-rects[i-1].width-TOOL_GAP).abs()<0.01,
+                        let separators=[2,6,11,14,17];
+                        let expected=if separators.contains(&i)||separators.contains(&(i-1)){0.}else{TOOL_GAP};
+                        assert!((b.x-rects[i-1].x-rects[i-1].width-expected).abs()<0.01,
                             "toolbar gap at {width}, item {i}");
                     }
                 }
-                assert!((rects[19].x+rects[19].width+6.-FORMAT_TOOLBAR_WIDTH).abs()<0.01);
+                assert!((rects[20].x+rects[20].width+6.-FORMAT_TOOLBAR_WIDTH).abs()<0.01);
+                for i in [2,6,11,14,17] {assert!((rects[i].width-TOOL_GAP).abs()<0.01);}
+                for i in [0,1,7,8,9,15,16,18,19,20] {assert!((rects[i].width-TOOL_BTN).abs()<0.01 || i==16);}
                 // Fresh widget state for each click so an open pick-list cannot mask the next control.
-                for i in [0,1,3,4,5,7,8,9,10,12,13,15,16,18,19] {
+                for i in [0,1,3,4,5,7,8,9,10,12,13,15,16,18,19,20] {
                     let mut element=app.toolbar();let mut tree=Tree::new(element.as_widget());let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(Size::ZERO,size));
                     let b=row_children(&node)[i];let cursor=mouse::Cursor::Available(Point::new(b.x+b.width/2.,b.y+b.height/2.));let mut clipboard=iced::advanced::clipboard::Null;let mut messages=Vec::new();let mut shell=iced::advanced::Shell::new(&mut messages);
                     let press=element.as_widget_mut().on_event(&mut tree,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),iced::advanced::Layout::new(&node),cursor,&renderer,&mut clipboard,&mut shell,&viewport);
@@ -14845,6 +14971,7 @@ mod beta9_responsive_format_toolbar_tests {
                     if let Some((_,name))=tools.iter().find(|(index,_)|*index==i){assert!(messages.iter().any(|message|matches!(message,Message::Tool(tool) if format!("{tool:?}")==*name)),"wrong toolbar message {i} width {width}: {messages:?}");}
                     if i==4 {assert!(messages.iter().any(|m|matches!(m,Message::ToggleFontGrid)));}
                     if i==10 {assert!(messages.iter().any(|m|matches!(m,Message::ColorWindow(true))));}
+                    if i==20 {assert!(messages.iter().any(|m|matches!(m,Message::Ink(ink_annotations::Action::PanelToggle))));}
                     // Pick lists open their own overlays on click; they emit no selection until a choice is selected.
                 }
                 // Exercise real draw with theme catalog; the global palette is not mutated in this parallel-safe test.
@@ -14870,25 +14997,16 @@ mod beta9_responsive_format_toolbar_tests {
         app.settings.recent=vec![path.to_string_lossy().to_string()];
         let _=app.update(Message::OpenRecent(0));
 
-        fn find_row(l:iced::advanced::Layout<'_>)->Option<Vec<Rectangle>> {
-            let children=l.children().collect::<Vec<_>>();
-            if children.len()==20
-                && [2,6,11,14,17].iter().all(|i|(children[*i].bounds().width-1.).abs()<0.01)
-            {
-                return Some(children.iter().map(|c|c.bounds()).collect());
-            }
-            children.into_iter().find_map(find_row)
-        }
         fn check(app:&App,w:f32,h:f32) {
             let size=Size::new(w,h);let viewport=Rectangle::with_size(size);
-            for (index,tool) in [(18,Tool::Image),(19,Tool::Table)] {
+            for index in [18,19,20] {
                 let mut element=app.main_view();let renderer=software_renderer();
                 let mut tree=Tree::new(element.as_widget());
                 let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(size,size));
-                let controls=find_row(iced::advanced::Layout::new(&node)).expect("full original toolbar row");
-                assert_eq!(controls.len(),20);
+                let controls=find_toolbar_row(iced::advanced::Layout::new(&node)).expect("full formatting toolbar row");
+                assert_eq!(controls.len(),21);
                 let first=controls[0];
-                assert!((controls[19].x+controls[19].width-first.x-(FORMAT_TOOLBAR_WIDTH-12.)).abs()<0.01);
+                assert!((controls[20].x+controls[20].width-first.x-(FORMAT_TOOLBAR_WIDTH-12.)).abs()<0.01);
                 for (i,b) in controls.iter().enumerate() {
                     assert!(b.width>0. && b.height>0. && b.x>=0. && b.x+b.width<=w
                         && (b.center_y()-first.center_y()).abs()<0.01,"control {i}: {b:?}");
@@ -14901,8 +15019,8 @@ mod beta9_responsive_format_toolbar_tests {
                         cursor,&renderer,&mut clipboard,&mut shell,&viewport);
                 }
                 drop(shell);
-                assert!(messages.iter().any(|m|matches!((m,tool),(Message::Tool(Tool::Image),Tool::Image)|(Message::Tool(Tool::Table),Tool::Table))),
-                    "actual {tool:?} unreachable: {messages:?}");
+                assert!(messages.iter().any(|m|matches!((index,m),(18,Message::Tool(Tool::Image))|(19,Message::Tool(Tool::Table))|(20,Message::Ink(ink_annotations::Action::PanelToggle)))),
+                    "actual toolbar control {index} unreachable: {messages:?}");
             }
         }
         fn splits(node:&pane_grid::Node,out:&mut Vec<pane_grid::Split>) {
@@ -14948,6 +15066,128 @@ mod beta9_responsive_format_toolbar_tests {
         element.as_widget().draw(&tree,&mut renderer,&Theme::Light,&renderer::Style::default(),iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
         let Renderer::Secondary(mut renderer)=renderer else{panic!()};for layer in renderer.layers(){for(q,_)in &layer.quads{assert!(q.bounds.width.is_normal()&&q.bounds.height.is_normal()&&q.bounds.width>0.&&q.bounds.height>0.,"invalid actual main-view quad {:?}",q.bounds);}}
         let physical=Size::new(w,h);let mut pixmap=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();let physical_viewport=iced::advanced::graphics::Viewport::with_physical_size(physical,1.);renderer.draw::<&str>(&mut pixmap.as_mut(),&mut mask,&physical_viewport,&[viewport],Color::WHITE,&[]);assert!(pixmap.data().chunks_exact(4).any(|p|p!=[255,255,255,255]));pixmap.data().to_vec()
+    }
+
+
+    #[test]
+    fn editor_pencil_floats_and_full_row_renders_at_100_125_200_percent() {
+        use ink_annotations::Action;
+        let td=tempfile::tempdir().unwrap();
+        let path=td.path().join("floating-pencil.nw");
+        let db=ProjectDatabase::open(&path).unwrap();
+        let chapter=db.create_page("Глава",PageKind::Page,None).unwrap();
+        db.update_page(chapter,&PagePatch{content:Some("<p>Текст проекта</p>".into()),..Default::default()}).unwrap();
+        let other=db.create_page("Вторая",PageKind::Page,None).unwrap();
+        drop(db);
+        let (mut app,_)=App::new();app.show_pages=true;app.show_world=true;
+        let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));
+        app.open_path(path);let _=app.update(Message::WindowResized(win,1500.,800.));
+        let size=Size::new(1500.,800.);let viewport=Rectangle::with_size(size);
+        let bounds={
+            let element=app.main_view();let mut renderer=software_renderer();let mut tree=Tree::new(element.as_widget());
+            let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(size,size));
+            let bounds=find_toolbar_row(iced::advanced::Layout::new(&node)).unwrap();assert_eq!(bounds.len(),21);
+            assert_eq!(bounds[20].width,28.);assert_eq!(bounds[19].width,28.);
+            assert!(bounds[20].x+bounds[20].width<=1500.-app.pane_width(PaneKind::World).unwrap()+1.);
+            element.as_widget().draw(&tree,&mut renderer,&Theme::Light,&renderer::Style::default(),iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+            let Renderer::Secondary(mut renderer)=renderer else{panic!()};
+            for scale in [1.0,1.25,2.0] {
+                let w=(size.width*scale) as u32;let h=(size.height*scale) as u32;
+                let mut pixels=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();
+                let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),f64::from(scale));
+                renderer.draw::<&str>(&mut pixels.as_mut(),&mut mask,&physical,&[viewport],Color::WHITE,&[]);
+                if let Some(dir)=std::env::var_os("WW_E_PENCIL_FRAME_DIR") {
+                    pixels.save_png(PathBuf::from(dir).join(format!("editor-toolbar-dpi{:03}.png",(scale*100.) as u32))).unwrap();
+                }
+                for b in [bounds[19],bounds[20]]{
+                    let mut colors=HashSet::new();
+                    for y in (b.y*scale).ceil() as u32..((b.y+b.height)*scale).floor() as u32 {
+                        for x in (b.x*scale).ceil() as u32..((b.x+b.width)*scale).floor() as u32 {
+                            let at=((y*w+x)*4) as usize;colors.insert(&pixels.data()[at..at+4]);
+                        }
+                    }
+                    assert!(colors.len()>2,"empty/cropped rightmost tool at scale {scale}: {b:?}");
+                }
+            }
+            bounds
+        };
+        let renderer=software_renderer();
+        let mut tree=Tree::empty();
+        fn event_at(app:&mut App,tree:&mut Tree,renderer:&Renderer,size:Size,ev:Event,at:Point)->Vec<Message>{
+            let messages={
+                let mut element=app.main_view();tree.diff(element.as_widget());
+                let node=element.as_widget().layout(tree,renderer,&layout::Limits::new(size,size));
+                let mut clipboard=iced::advanced::clipboard::Null;
+                let mut messages=Vec::new();let mut shell=iced::advanced::Shell::new(&mut messages);
+                element.as_widget_mut().on_event(tree,ev,iced::advanced::Layout::new(&node),mouse::Cursor::Available(at),renderer,&mut clipboard,&mut shell,&Rectangle::with_size(size));
+                drop(shell);messages
+            };
+            for message in messages.iter().cloned(){let _=app.update(message);}
+            messages
+        }
+        let snapshot=|app:&App,label:&str| {
+            let Some(dir)=std::env::var_os("WW_E_PENCIL_FRAME_DIR") else{return;};
+            let mut element=app.main_view();let mut renderer=software_renderer();let mut tree=Tree::new(element.as_widget());
+            let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(size,size));
+            element.as_widget().draw(&tree,&mut renderer,&Theme::Light,&renderer::Style::default(),iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+            let Renderer::Secondary(mut renderer)=renderer else{panic!()};
+            let mut pixels=tiny_skia::Pixmap::new(1500,800).unwrap();let mut mask=tiny_skia::Mask::new(1500,800).unwrap();
+            let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(1500,800),1.);
+            renderer.draw::<&str>(&mut pixels.as_mut(),&mut mask,&physical,&[viewport],Color::WHITE,&[]);
+            pixels.save_png(PathBuf::from(dir).join(format!("{label}.png"))).unwrap();
+        };
+        let before=app.editor.document().to_html();
+        let revision=app.editor.document_revision();
+        app.editor.set_cursor(Position{block:0,offset:0},false);
+        app.editor.set_cursor(Position{block:0,offset:4},true);
+        let selection=app.editor.selection_range();
+        let press=|at| (Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),at);
+        let release=|at| (Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),at);
+        let (ev,at)=press(bounds[20].center());let _=event_at(&mut app,&mut tree,&renderer,size,ev,at);
+        let (ev,at)=release(bounds[20].center());let messages=event_at(&mut app,&mut tree,&renderer,size,ev,at);
+        assert!(messages.iter().any(|m|matches!(m,Message::Ink(Action::PanelToggle))));
+        assert!(app.ink.mode() && app.float_kind_open(FloatKind::Ink));
+        assert_eq!(app.editor.selection_range(),selection);
+        snapshot(&app,"editor-pencil-panel-open");
+
+        fn header(l:iced::advanced::Layout<'_>,pos:(f32,f32))->Option<(Point,Point)>{
+            let b=l.bounds();let c=l.children().collect::<Vec<_>>();
+            if c.len()==2 && (b.x-pos.0-10.).abs()<1. && (b.y-pos.1-10.).abs()<1.
+                && b.width>300. && b.width<370. && b.height<50. && c[0].bounds().width>200. && c[1].bounds().width<50.
+            {Some((c[0].bounds().center(),c[1].bounds().center()))}
+            else{c.into_iter().find_map(|child|header(child,pos))}
+        }
+        let targets=|app:&App,tree:&mut Tree|{
+            let element=app.main_view();tree.diff(element.as_widget());
+            let node=element.as_widget().layout(tree,&renderer,&layout::Limits::new(size,size));
+            header(iced::advanced::Layout::new(&node),app.ink_panel_position()).expect("floating ink header")
+        };
+        let (heading,_)=targets(&app,&mut tree);
+        let (ev,at)=press(heading);let messages=event_at(&mut app,&mut tree,&renderer,size,ev,at);
+        assert!(messages.iter().any(|m|matches!(m,Message::FloatGrab(FloatKind::Ink))));
+        let old_pos=app.ink.panel_pos;
+        for offset in [Point::new(15.,10.),Point::new(70.,40.)]{
+            let position=Point::new(heading.x+offset.x,heading.y+offset.y);
+            let _=event_at(&mut app,&mut tree,&renderer,size,Event::Mouse(mouse::Event::CursorMoved{position}),position);
+        }
+        assert_ne!(app.ink.panel_pos,old_pos);
+        let _=app.update(Message::HeaderInputLost(win));assert!(app.float_drag.is_none());
+        snapshot(&app,"editor-pencil-panel-moved");
+        let (_,close)=targets(&app,&mut tree);
+        let (ev,at)=press(close);let _=event_at(&mut app,&mut tree,&renderer,size,ev,at);
+        let (ev,at)=release(close);let messages=event_at(&mut app,&mut tree,&renderer,size,ev,at);
+        assert!(messages.iter().any(|m|matches!(m,Message::Ink(Action::PanelClose))));
+        assert!(app.ink.mode()&&!app.float_kind_open(FloatKind::Ink));
+        assert_eq!(app.editor.document().to_html(),before);
+        assert_eq!(app.editor.document_revision(),revision);
+        assert_eq!(app.editor.selection_range(),selection);
+        let _=app.update(Message::Ink(Action::PanelToggle));assert!(app.float_kind_open(FloatKind::Ink));
+        let _=app.update(Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None));
+        assert!(app.ink.mode()&&!app.float_kind_open(FloatKind::Ink));
+        let _=app.update(Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None));assert!(!app.ink.mode());
+        let _=app.update(Message::Ink(Action::PanelToggle));assert!(app.float_kind_open(FloatKind::Ink));
+        let _=app.update(Message::SelectPage(other));assert!(!app.ink.mode()&&!app.float_kind_open(FloatKind::Ink));
+        assert!(app.float_drag.is_none());
     }
 
     #[test]
@@ -15281,6 +15521,76 @@ mod beta9_page_link_picker_tests {
         assert_eq!(app.editor.selection_range(),selection);
         assert!(app.editor_dirty_since.is_some());
         assert_eq!(db.get_page(b).unwrap().unwrap().content,"ww:map:external");
+    }
+
+    #[test]
+    fn link_float_escape_after_drag_release_preserves_document_selection_and_draft() {
+        use iced::advanced::Widget;
+        let td=tempfile::tempdir().unwrap();
+        let path=td.path().join("link-float-escape.nw");
+        let db=ProjectDatabase::open(&path).unwrap();
+        let page=db.create_page("Источник",PageKind::Page,None).unwrap();
+        db.update_page(page,&PagePatch{content:Some("<p>Черновик автора</p>".into()),..Default::default()}).unwrap();
+        drop(db);
+        let mut app=open(&path);
+        let win=app.main_window_id.unwrap();
+        send(&mut app,Message::WindowResized(win,1500.,800.));
+        app.editor.set_cursor(Position{block:0,offset:1},false);
+        app.editor.set_cursor(Position{block:0,offset:5},true);
+        let selection=app.editor.selection_range();let rev=app.editor.document_revision();
+        let html=app.editor.document().to_html();
+        send(&mut app,Message::Tool(Tool::InsertLink));
+        send(&mut app,Message::LinkInput("https://example.org/draft".into()));
+        let renderer=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+        let size=Size::new(1500.,800.);let mut tree=Tree::empty();
+        fn event_at(app:&mut App,tree:&mut Tree,renderer:&Renderer,size:Size,ev:Event,at:Point)->Vec<Message>{
+            let messages={
+                let mut element=app.main_view();tree.diff(element.as_widget());
+                let node=element.as_widget().layout(tree,renderer,&layout::Limits::new(size,size));
+                let mut clipboard=iced::advanced::clipboard::Null;
+                let mut messages=Vec::new();let mut shell=iced::advanced::Shell::new(&mut messages);
+                element.as_widget_mut().on_event(tree,ev,iced::advanced::Layout::new(&node),mouse::Cursor::Available(at),renderer,&mut clipboard,&mut shell,&Rectangle::with_size(size));
+                drop(shell);messages
+            };
+            for msg in messages.iter().cloned(){send(app,msg);}
+            messages
+        }
+        fn header(l:iced::advanced::Layout<'_>,pos:(f32,f32))->Option<Point>{
+            let b=l.bounds();let c=l.children().collect::<Vec<_>>();
+            if c.len()==2 && (b.x-pos.0-10.).abs()<1. && (b.y-pos.1-10.).abs()<1.
+                && b.width>280. && b.width<330. && b.height<50. && c[0].bounds().width>200. && c[1].bounds().width<50.
+            {Some(c[0].bounds().center())}
+            else {c.into_iter().find_map(|child|header(child,pos))}
+        }
+        let heading={let element=app.main_view();tree.diff(element.as_widget());
+            let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(size,size));
+            header(iced::advanced::Layout::new(&node),app.link_window_pos).expect("floating link title")};
+        let messages=event_at(&mut app,&mut tree,&renderer,size,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),heading);
+        assert!(messages.iter().any(|m|matches!(m,Message::FloatGrab(FloatKind::Link))));
+        let initial=app.link_window_pos;
+        for dx in [10.,70.] {
+            let at=Point::new(heading.x+dx,heading.y+dx*0.5);
+            event_at(&mut app,&mut tree,&renderer,size,Event::Mouse(mouse::Event::CursorMoved{position:at}),at);
+        }
+        assert_ne!(app.link_window_pos,initial);
+        let at=Point::new(heading.x+70.,heading.y+35.);
+        let messages=event_at(&mut app,&mut tree,&renderer,size,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),at);
+        assert!(messages.iter().any(|m|matches!(m,Message::FloatDrop)));
+        assert!(app.float_drag.is_none()&&app.link_open);
+        send(&mut app,Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None));
+        assert!(!app.link_open);
+        assert_eq!(app.link_input,"https://example.org/draft");
+        assert_eq!(app.editor.document().to_html(),html);
+        assert_eq!(app.editor.document_revision(),rev);
+        assert_eq!(app.editor.selection_range(),selection);
+        // Escape during a grab only cancels dragging; another Escape closes.
+        send(&mut app,Message::Tool(Tool::InsertLink));
+        send(&mut app,Message::FloatGrab(FloatKind::Link));
+        send(&mut app,Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None));
+        assert!(app.float_drag.is_none()&&app.link_open);
+        send(&mut app,Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None));
+        assert!(!app.link_open);
+        assert_eq!(app.editor.selection_range(),selection);
     }
 
     #[test]
@@ -15879,23 +16189,145 @@ mod beta9_toolbar_alignment_tests {
         let mut tree=Tree::new(element.as_widget());
         let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(Size::ZERO,size));
         let children:Vec<_>=iced::advanced::Layout::new(&node).children().collect();
-        assert_eq!(children.len(),8);
+        assert_eq!(children.len(),7);
         let bounds:Vec<_>=children.iter().map(|child|child.bounds()).collect();
-        for i in 0..8 {
-            dimensions(bounds[i],if i==3 {48.} else {TOOL_BTN});
+        for i in 0..7 {
+            dimensions(bounds[i],if i==2 {48.} else {TOOL_BTN});
             if i>0 {gap(bounds[i-1],bounds[i]);}
             assert!(bounds[i].x+bounds[i].width<=EDITOR_MIN_W);
             let (msg,_)=click(&mut element,&mut tree,&node,&renderer,Rectangle::with_size(size),bounds[i]);
             assert!(matches!((i,msg),
                 (0,Message::Tool(Tool::AddMarker)) |
                 (1,Message::Tool(Tool::MapLink)) |
-                (2,Message::Tool(Tool::MapDraw)) |
-                (3,Message::MapBrushPalette) |
-                (4,Message::MarkerBrowserToggle) |
-                (5,Message::ToggleMapLabels) |
-                (6,Message::MapFoldInspector) |
-                (7,Message::MapFitAll)));
+                (2,Message::MapBrushPalette) |
+                (3,Message::MarkerBrowserToggle) |
+                (4,Message::ToggleMapLabels) |
+                (5,Message::MapFoldInspector) |
+                (6,Message::MapFitAll)));
         }
+    }
+
+
+    #[test]
+    fn single_map_pencil_first_draws_then_opens_palette_and_keeps_stroke_colors() {
+        let td = tempfile::tempdir().unwrap();
+        let db = ProjectDatabase::open(td.path().join("map-pencil.nw")).unwrap();
+        db.create_page("Глава", PageKind::Page, None).unwrap();
+        let mut map=MapData::default();
+        map.add_marker("А","location",100.,100.);
+        map.add_marker("Б","location",300.,200.);
+        let (mapfile, _) = db.create_map_file_verified(None,Some(map.to_value())).unwrap();
+        let path=db.path().to_path_buf();
+        drop(db);
+        let (mut app,_) = App::new(); app.open_path(path);
+        let _=app.update(Message::SelectTab(mapfile));
+        assert!(app.map_view && !app.map_drawing_mode);
+        let chapter=app.editor.document().to_html();
+        app.show_pages=true;app.show_world=true;
+        let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));
+        let _=app.update(Message::WindowResized(win,1500.,800.));
+        let snapshot=|app:&App,label:&str| {
+            let Some(dir)=std::env::var_os("WW_E_PENCIL_FRAME_DIR") else{return;};
+            let size=Size::new(1500.,800.);let viewport=Rectangle::with_size(size);
+            let mut element=app.main_view();let mut renderer=software();let mut tree=Tree::new(element.as_widget());
+            let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(size,size));
+            element.as_widget().draw(&tree,&mut renderer,&Theme::Light,&renderer::Style::default(),iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+            let Renderer::Secondary(mut renderer)=renderer else{panic!()};
+            let mut pixels=tiny_skia::Pixmap::new(1500,800).unwrap();let mut mask=tiny_skia::Mask::new(1500,800).unwrap();
+            let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(1500,800),1.);
+            renderer.draw::<&str>(&mut pixels.as_mut(),&mut mask,&physical,&[viewport],Color::WHITE,&[]);
+            pixels.save_png(PathBuf::from(dir).join(format!("{label}.png"))).unwrap();
+        };
+        let brush_click = |app: &App, index: usize| {
+            let renderer=software(); let size=Size::new(EDITOR_MIN_W,320.);
+            let mut element=app.map_tools();let mut tree=Tree::new(element.as_widget());
+            let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(Size::ZERO,size));
+            let bounds=iced::advanced::Layout::new(&node).children().nth(index).unwrap().bounds();
+            dimensions(bounds,if index==2 {48.} else {TOOL_BTN});
+            let (msg,extra)=click(&mut element,&mut tree,&node,&renderer,Rectangle::with_size(size),bounds);
+            assert!(extra.is_none());
+            msg
+        };
+        let draw = |app: &mut App, x: f32, y: f32| {
+            let mut state=MapCanvasState::default();
+            let bounds=Rectangle::with_size(Size::new(500.,500.));
+            for (event, at) in [
+                (mouse::Event::ButtonPressed(mouse::Button::Left),Point::new(x,y)),
+                (mouse::Event::CursorMoved{position:Point::new(x+20.,y+10.)},Point::new(x+20.,y+10.)),
+                (mouse::Event::ButtonReleased(mouse::Button::Left),Point::new(x+20.,y+10.)),
+            ] {
+                let (status,msg)=canvas::Program::update(&MapCanvas {
+                    map:&app.map, selected:None, multi:&app.map_multi,
+                    zoom:app.map_zoom, offset:app.map_offset, show_labels:app.map_labels_visible,
+                    name_preview:None, placing:app.map_studio.placing, linking:app.map_link_mode,
+                    link_from:app.map_link_from.as_deref(), selected_route:None, viewport:&app.map_studio.viewport,
+                    drawing_mode:app.map_drawing_mode,drawing_preview:&app.map_drawing_points,
+                    drawing_preview_color:app.map_studio.stroke_color(), image_handles:&app.map_image_handles,
+                    world_object_names:&app.map_world_object_names,
+                }, &mut state, canvas::Event::Mouse(event), bounds, mouse::Cursor::Available(at));
+                assert_eq!(status,event::Status::Captured);
+                let _=app.update(msg.expect("drawing event must reach App"));
+            }
+        };
+        // First click switches from route mode directly to drawing.
+        let msg=brush_click(&app,1); let _=app.update(msg); assert!(app.map_link_mode);
+        app.map_studio.selected_brush_color=Some("#3975B7".into());
+        let msg=brush_click(&app,2); assert!(matches!(msg,Message::MapBrushPalette));
+        let _=app.update(msg);
+        assert!(app.map_drawing_mode && !app.map_link_mode && !app.map_studio.placing);
+        assert!(!app.color_window && !app.map_studio.brush_palette_open);
+        snapshot(&app,"map-pencil-first-click");
+        draw(&mut app,25.,25.);
+        assert_eq!(app.map.drawings.len(),1);
+        assert_eq!(drawing_color(&app.map.drawings[0]),"#3975B7");
+
+        let msg=brush_click(&app,2);let _=app.update(msg);
+        assert!(app.map_drawing_mode && app.color_window && app.map_studio.brush_palette_open);
+        snapshot(&app,"map-pencil-second-click");
+        // Click the actual shared palette's green swatch, not a synthetic ColorSet.
+        let msg={
+            let renderer=software();let size=Size::new(300.,600.);
+            let mut form=app.color_form();let mut tree=Tree::new(form.as_widget());
+            let node=form.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(Size::ZERO,size));
+            let palette=iced::advanced::Layout::new(&node).children().next().unwrap();
+            let green=palette.children().nth(1).unwrap().children().nth(3).unwrap().bounds();
+            let (msg,extra)=click(&mut form,&mut tree,&node,&renderer,Rectangle::with_size(size),green);
+            assert!(extra.is_none());msg
+        };
+        assert!(matches!(&msg,Message::ColorSet(Some(code)) if code=="#2e7d32"));
+        let _=app.update(msg);
+        assert!(app.map_drawing_mode);assert_eq!(app.map_studio.brush_color(),"#2e7d32");
+        // Escape dismisses the palette but keeps drawing selected.
+        app.on_key(Key::Named(Named::Escape),Modifiers::empty(),None);
+        assert!(app.map_drawing_mode && !app.color_window && !app.map_studio.brush_palette_open);
+        draw(&mut app,80.,85.);
+        assert_eq!(app.map.drawings.len(),2);
+        assert_eq!(drawing_color(&app.map.drawings[0]),"#3975B7");
+        assert_eq!(drawing_color(&app.map.drawings[1]),"#2e7d32");
+        let saved=MapData::load(&app.project.as_ref().unwrap().db).unwrap();
+        assert_eq!(saved.drawings,app.map.drawings);
+        assert_eq!(saved.markers,map.markers);
+        assert_eq!(saved.connections,map.connections);
+
+        let msg=brush_click(&app,2);let _=app.update(msg);
+        assert!(app.map_studio.brush_palette_open);
+        let msg=brush_click(&app,2);let _=app.update(msg);
+        assert!(app.map_drawing_mode && !app.color_window);
+        // Another toolbar mode closes only the brush palette and cancels an unfinished gesture.
+        let _=app.update(Message::MapDrawStart{x:150.,y:180.});
+        let msg=brush_click(&app,2);let _=app.update(msg);
+        assert!(app.color_window);
+        let msg=brush_click(&app,0);let _=app.update(msg);
+        assert!(app.map_studio.placing && !app.map_drawing_mode);
+        assert!(!app.map_studio.brush_palette_open && !app.color_window);
+        assert!(app.map_drawing_points.is_empty());
+        let msg=brush_click(&app,2);let _=app.update(msg);
+        assert!(app.map_drawing_mode && !app.map_studio.placing && !app.color_window);
+        assert_eq!(app.map_studio.brush_color(),"#2e7d32");
+        app.on_key(Key::Named(Named::Escape),Modifiers::empty(),None);
+        assert!(!app.map_drawing_mode);
+        assert_eq!(app.map.drawings,saved.drawings);
+        assert_eq!(app.editor.document().to_html(),chapter);
     }
 
     #[test]
@@ -16523,5 +16955,661 @@ mod beta9_pages_divider_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stable_autosave_tests {
+    use super::*;
+
+    fn fixture(html: &str) -> (tempfile::TempDir, PathBuf, App, i64, i64) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("autotest.nw");
+        let db = ProjectDatabase::open(&path).unwrap();
+        let a = db.create_page("Глава", PageKind::Page, None).unwrap();
+        let b = db.create_page("Другая", PageKind::Page, None).unwrap();
+        db.update_page(a, &PagePatch { content: Some(html.into()), ..Default::default() }).unwrap();
+        db.update_page(b, &PagePatch { content: Some("<p>Не изменять</p>".into()), ..Default::default() }).unwrap();
+        drop(db);
+        let mut app = open(&path);
+        app.editor.move_to_document_end(false);
+        (dir, path, app, a, b)
+    }
+
+    fn open(path: &std::path::Path) -> App {
+        let (mut app, _) = App::new();
+        let win = app.main_window_opening.unwrap();
+        let _ = app.update(Message::MainWindowOpened(win));
+        app.settings.recent = vec![path.to_string_lossy().to_string()];
+        let _ = app.update(Message::OpenRecent(0));
+        assert!(app.project.is_some());
+        app
+    }
+
+    fn key(app: &mut App, ch: &str) {
+        let revision = app.editor.document_revision();
+        let win = app.main_window_id.unwrap();
+        let _ = app.update(Message::Key(win, Key::Character(ch.into()), Modifiers::empty(), Some(ch.into())));
+        assert_ne!(app.editor.document_revision(), revision);
+    }
+
+    // Actual keyboard messages and actual subscription tick handling, with a
+    // simulated monotonic schedule. After each real key the production
+    // note_editor_edit helper receives the logical edit time rather than
+    // requiring 6 minutes of sleeps. A key must not reset the first clock.
+    #[test]
+    fn continuous_typing_persists_at_three_minutes_not_before() {
+        let (_dir, path, mut app, a, b) = fixture("<h1>Глава</h1><p><b>Текст</b> <a href=\"https://example.invalid\">ссылка</a></p>");
+        let db = ProjectDatabase::open(&path).unwrap();
+        let other = db.get_page(b).unwrap().unwrap();
+        let mut stored = db.get_page(a).unwrap().unwrap().content;
+
+        // Two independent pending windows. Each simulates a key every
+        // 600ms and a tick every 100ms for 180s. No idle debounce is due.
+        for window in 1..=2 {
+            assert_clean(&app);
+            let writes = app.project.as_ref().unwrap().db.connection().total_changes();
+            key(&mut app, "ы");
+            let first = app.editor_dirty_started_at.unwrap();
+            assert_eq!(app.editor_dirty_since, Some(first));
+            let mut keys = 1;
+            for ms in (100..180_000).step_by(100) {
+                let now = first + Duration::from_millis(ms);
+                if ms % 600 == 0 {
+                    key(&mut app, if keys % 2 == 0 { "ы" } else { "x" });
+                    assert_eq!(app.editor_dirty_started_at, Some(first),
+                        "actual keyboard event reset the maximum timer");
+                    app.note_editor_edit(now);
+                    assert_eq!(app.editor_dirty_since, Some(now));
+                    keys += 1;
+                }
+                tick(&mut app, now);
+                assert_eq!(app.editor_dirty_started_at, Some(first),
+                    "saved prematurely at {ms}ms");
+                assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(), writes,
+                    "database write before 180s at {ms}ms");
+                if ms == 5_000 {
+                    // In particular, the previous five-second policy must
+                    // not save any longer while keys keep arriving.
+                    assert_eq!(db.get_page(a).unwrap().unwrap().content, stored);
+                }
+            }
+            assert_eq!(keys, 300);
+            let early = first + Duration::from_millis(179_999);
+            tick(&mut app, early);
+            assert_eq!(db.get_page(a).unwrap().unwrap().content, stored);
+            assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(), writes);
+            let draft = app.editor.document().to_html();
+            assert_ne!(draft, stored);
+            tick(&mut app, first + Duration::from_secs(180));
+            assert_clean(&app);
+            assert_eq!(db.get_page(a).unwrap().unwrap().content, draft);
+            assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(), writes + 1);
+            let reopened = open(&path);
+            assert_eq!(reopened.editor.document().to_html(), draft);
+            assert_eq!(db.get_page(b).unwrap().unwrap(), other);
+            stored = draft;
+            eprintln!("continuous window {window}: 300 real key messages, virtual ticks 100ms, no save through 179999ms, exact save at 180000ms");
+        }
+        // After the second bounded save, ordinary idle saving still flushes
+        // the next edit, proving the new window does not inherit old times.
+        key(&mut app, "я");
+        let last = app.editor_dirty_since.unwrap();
+        assert_eq!(app.editor_dirty_started_at, Some(last));
+        let final_html = app.editor.document().to_html();
+        tick(&mut app, last + Duration::from_millis(699));
+        assert_eq!(db.get_page(a).unwrap().unwrap().content, stored);
+        tick(&mut app, last + Duration::from_millis(700));
+        assert_eq!(db.get_page(a).unwrap().unwrap().content, final_html);
+        assert_clean(&app);
+    }
+
+    // A logical fresh last edit at 179.4s, followed by the three-minute
+    // maximum tick. This isolates deadline behavior without relying on OS
+    // uptime to subtract 180 seconds from an Instant.
+    fn forced_save_time(app: &mut App) -> Instant {
+        let first = app.editor_dirty_started_at.unwrap();
+        app.note_editor_edit(first + Duration::from_millis(179_400));
+        first + Duration::from_secs(180)
+    }
+
+    fn tick(app: &mut App, now: Instant) {
+        let _ = app.update(Message::AutosaveTick(now));
+    }
+
+    fn assert_clean(app: &App) {
+        assert!(app.editor_dirty_since.is_none());
+        assert!(app.editor_dirty_started_at.is_none());
+    }
+
+    #[test]
+    fn exact_idle_boundary_no_writes_when_clean_and_new_window_after_save() {
+        let (_dir, path, mut app, a, _) = fixture("<p>Начало</p>");
+        let db = ProjectDatabase::open(&path).unwrap();
+        let original = db.get_page(a).unwrap().unwrap();
+        let writes = app.project.as_ref().unwrap().db.connection().total_changes();
+        assert_clean(&app);
+        key(&mut app, "а");
+        let first = app.editor_dirty_started_at.unwrap();
+        assert_eq!(app.editor_dirty_since, Some(first));
+        key(&mut app, "б");
+        let last = app.editor_dirty_since.unwrap();
+        assert_eq!(app.editor_dirty_started_at, Some(first));
+        // A queued subscription tick can predate the edit; never save then.
+        tick(&mut app, first - Duration::from_millis(100));
+        assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(), writes);
+        tick(&mut app, last + Duration::from_millis(699));
+        assert_eq!(db.get_page(a).unwrap().unwrap(), original);
+        let draft = app.editor.document().to_html();
+        tick(&mut app, last + Duration::from_millis(700));
+        assert_clean(&app);
+        assert_eq!(db.get_page(a).unwrap().unwrap().content, draft);
+        assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(), writes + 1);
+        for i in 1..=100 {
+            tick(&mut app, last + Duration::from_secs(i));
+        }
+        assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(), writes + 1);
+        // Undo back to the saved canonical bytes: an autosave is due but must
+        // not rewrite raw HTML or normalize a row that has not changed.
+        // Moving the caret starts a fresh undo group; autosave must not
+        // change the editor's deliberate continuous-typing coalescing.
+        let win = app.main_window_id.unwrap();
+        let _ = app.update(Message::Key(win, Key::Named(Named::ArrowLeft), Modifiers::empty(), None));
+        key(&mut app, "в");
+        assert_eq!(app.editor_dirty_since, app.editor_dirty_started_at);
+        let _ = app.update(Message::Tool(Tool::Undo));
+        assert_eq!(app.editor.document().to_html(), draft);
+        let undo_at = app.editor_dirty_since.unwrap();
+        tick(&mut app, undo_at + Duration::from_millis(700));
+        assert_clean(&app);
+        assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(), writes + 1);
+    }
+
+    #[test]
+    fn sqlite_rejection_restarts_window_without_tick_hammering_and_retries() {
+        let (_dir, path, mut app, a, _) = fixture("<p>Исходный</p>");
+        let db = ProjectDatabase::open(&path).unwrap();
+        let original = db.get_page(a).unwrap().unwrap();
+        key(&mut app, "я");
+        app.project.as_ref().unwrap().db.connection().execute_batch(
+            "CREATE TRIGGER reject_autosave BEFORE UPDATE OF content ON pages BEGIN SELECT RAISE(ABORT,'autosave-window-test'); END;"
+        ).unwrap();
+        // Simulate a due maximum while the last actual keystroke is fresh.
+        let due = forced_save_time(&mut app);
+        tick(&mut app, due);
+        assert!(app.status.contains("autosave-window-test"));
+        let retry = app.editor_dirty_since.unwrap();
+        assert_eq!(app.editor_dirty_started_at, Some(retry));
+        assert_eq!(db.get_page(a).unwrap().unwrap(), original);
+        let draft = app.editor.document().to_html();
+        let writes = app.project.as_ref().unwrap().db.connection().total_changes();
+        // Remove the failure condition immediately, but 100ms ticks must
+        // not retry early merely because the previous pending interval elapsed.
+        app.project.as_ref().unwrap().db.connection().execute_batch("DROP TRIGGER reject_autosave;").unwrap();
+        for ms in [0, 100, 200, 300, 400, 500, 600, 699] {
+            tick(&mut app, retry + Duration::from_millis(ms));
+            assert_eq!(app.editor_dirty_since, Some(retry));
+            assert_eq!(app.editor_dirty_started_at, Some(retry));
+            assert_eq!(db.get_page(a).unwrap().unwrap(), original);
+            assert_eq!(app.editor.document().to_html(), draft);
+            assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(), writes);
+        }
+        tick(&mut app, retry + Duration::from_millis(700));
+        assert_clean(&app);
+        assert_eq!(db.get_page(a).unwrap().unwrap().content, draft);
+        assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(), writes + 1);
+    }
+
+    #[test]
+    fn forced_save_respects_external_conflict_and_manual_retry_is_immediate() {
+        let (_dir, path, mut app, a, b) = fixture("<p>Оригинал &amp; текст</p>");
+        let db = ProjectDatabase::open(&path).unwrap();
+        let original = db.get_page(a).unwrap().unwrap();
+        let other = db.get_page(b).unwrap().unwrap();
+        key(&mut app, "а");
+        let draft = app.editor.document().to_html();
+        db.update_page(a, &PagePatch { content: Some("<p>Чужой текст</p>".into()), ..Default::default() }).unwrap();
+        let conflict = db.get_page(a).unwrap().unwrap();
+        let due = forced_save_time(&mut app);
+        tick(&mut app, due);
+        assert!(app.page_conflict_needed);
+        let retry = app.editor_dirty_since.unwrap();
+        assert_eq!(app.editor_dirty_started_at, Some(retry));
+        assert_eq!(db.get_page(a).unwrap().unwrap(), conflict);
+        assert_eq!(app.editor.document().to_html(), draft);
+        // App switch/close still rejects losing the local draft.
+        let _ = app.update(Message::SelectTab(b));
+        assert_eq!(app.project.as_ref().unwrap().page_id, a);
+        let win = app.main_window_id.unwrap();
+        let _ = app.update(Message::WindowCloseRequested(win));
+        assert_eq!(app.shutdown, ShutdownState::Running);
+        assert_eq!(db.get_page(a).unwrap().unwrap(), conflict);
+        assert_eq!(app.editor.document().to_html(), draft);
+        let retry = app.editor_dirty_since.unwrap();
+        assert_eq!(app.editor_dirty_started_at, Some(retry));
+        db.update_page(a, &PagePatch { content: Some(original.content), ..Default::default() }).unwrap();
+        let restored = db.get_page(a).unwrap().unwrap();
+        tick(&mut app, retry + Duration::from_millis(699));
+        assert_eq!(db.get_page(a).unwrap().unwrap(), restored);
+        assert_eq!(app.editor_dirty_since, Some(retry));
+        let _ = app.update(Message::Tool(Tool::Save));
+        assert_clean(&app);
+        assert!(!app.page_conflict_needed);
+        assert_eq!(db.get_page(a).unwrap().unwrap().content, draft);
+        assert_eq!(db.get_page(b).unwrap().unwrap(), other);
+    }
+
+    #[test]
+    fn pending_page_switch_and_close_flush_without_carrying_old_window() {
+        let (_dir, path, mut app, a, b) = fixture("<p>Начало</p>");
+        let db = ProjectDatabase::open(&path).unwrap();
+        key(&mut app, "а");
+        let draft_a = app.editor.document().to_html();
+        let old_window = app.editor_dirty_started_at.unwrap();
+        let _ = app.update(Message::SelectTab(b));
+        assert_clean(&app);
+        assert_eq!(app.project.as_ref().unwrap().page_id, b);
+        assert_eq!(db.get_page(a).unwrap().unwrap().content, draft_a);
+        key(&mut app, "б");
+        let draft_b = app.editor.document().to_html();
+        assert!(app.editor_dirty_started_at.unwrap() >= old_window);
+        assert_eq!(app.editor_dirty_started_at, app.editor_dirty_since);
+        let win = app.main_window_id.unwrap();
+        let _ = app.update(Message::WindowCloseRequested(win));
+        assert_clean(&app);
+        assert_eq!(app.shutdown, ShutdownState::ExitDispatched);
+        assert_eq!(db.get_page(b).unwrap().unwrap().content, draft_b);
+        drop(app);
+        let mut reopened = open(&path);
+        assert_eq!(reopened.editor.document().to_html(), draft_a);
+        let _ = reopened.update(Message::SelectTab(b));
+        assert_eq!(reopened.editor.document().to_html(), draft_b);
+        assert_clean(&reopened);
+    }
+
+    #[test]
+    fn large_rich_document_forced_save_preserves_layout_cursor_and_html() {
+        let mut html = "<h1>Проверка большой рукописи</h1>".to_string();
+        let phrase = "Большая рукопись: кириллица, punctuation, Latin, цифры 12345. ";
+        let paragraph = format!("<p><b>{}</b> <a href=\"https://example.invalid\">ссылка</a> <i>{}</i></p>", phrase.repeat(10), phrase.repeat(10));
+        for _ in 0..700 { html.push_str(&paragraph); }
+        let chars = html.chars().count();
+        let bytes = html.len();
+        let open_start = Instant::now();
+        let (_dir,path,mut app,a,b) = fixture(&html);
+        let open_elapsed = open_start.elapsed();
+        let db = ProjectDatabase::open(&path).unwrap();
+        let unchanged_b = db.get_page(b).unwrap().unwrap();
+        key(&mut app, "ж");
+        let draft = app.editor.document().to_html();
+        let before = app.layout.pages.as_ptr();
+        let pages = app.layout.pages.len();
+        let rev = app.editor.document_revision();
+        let instance = app.editor.document_instance();
+        let cursor = app.editor.visual_cursor();
+        // Model three-minute continuous input without delaying the test.
+        // Measure the actual forced-save update only, not the input schedule.
+        let due = forced_save_time(&mut app);
+        let save_start = Instant::now();
+        tick(&mut app, due);
+        let elapsed = save_start.elapsed();
+        assert_clean(&app);
+        assert_eq!(app.editor.document().to_html(), draft);
+        assert_eq!(db.get_page(a).unwrap().unwrap().content, draft);
+        assert_eq!(db.get_page(b).unwrap().unwrap(), unchanged_b);
+        assert_eq!(app.editor.document_instance(), instance);
+        assert_eq!(app.editor.document_revision(), rev);
+        assert_eq!(app.editor.visual_cursor(), cursor);
+        assert_eq!(app.layout.pages.as_ptr(), before);
+        assert_eq!(app.layout.pages.len(), pages);
+        let reopened = ProjectDatabase::open(&path).unwrap();
+        assert_eq!(reopened.get_page(a).unwrap().unwrap().content, draft);
+        eprintln!("large rich document: input_html_chars={chars}, bytes={bytes}, pages={pages}, open={open_elapsed:?}, forced_save={elapsed:?}, layout pointer/cursor/revision unchanged");
+    }
+}
+#[cfg(test)]
+mod stable080_image_history {
+    use super::*;
+    use iced::advanced::{layout,renderer,widget::Tree};
+    use writer_world_core::{document::Inline,editor::Position};
+    fn send(app:&mut App,m:Message){let _=app.update(m);}
+    fn open(path:&PathBuf)->App{
+        let(mut app,_)=App::new(); let win=app.main_window_opening.unwrap();
+        send(&mut app,Message::MainWindowOpened(win));
+        send(&mut app,Message::WindowResized(win,1500.,800.));
+        app.show_pages=true; app.show_world=true;
+        app.settings.recent=vec![path.to_string_lossy().to_string()];send(&mut app,Message::OpenRecent(0));
+        app
+    }
+    fn frame(app:&App,label:&str)->(usize,usize){
+        let s=Size::new(1500.,800.);let viewport=Rectangle::with_size(s);let element=app.main_view();
+        let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+        let mut tree=Tree::new(element.as_widget());
+        let node=element.as_widget().layout(&mut tree,&r,&layout::Limits::new(s,s));
+        let theme=app.theme();let palette=theme.extended_palette();
+        element.as_widget().draw(&tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+        let Renderer::Secondary(mut r)=r else{panic!()};let(w,h)=(1500,800);
+        let mut pic=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();
+        let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),1.);
+        r.draw::<&str>(&mut pic.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
+        let magenta=pic.data().chunks_exact(4).filter(|p|p[0]>=220&&p[1]<=30&&p[2]>=220&&p[3]==255).count();
+        let green=pic.data().chunks_exact(4).filter(|p|p[0]<=30&&p[1]>=220&&p[2]<=30&&p[3]==255).count();
+        eprintln!("FRAME {label}: magenta={magenta} green={green}");
+        if let Some(dir)=std::env::var_os("WW_FRAME_DIR"){image::save_buffer(PathBuf::from(dir).join(format!("{label}.png")),pic.data(),w,h,image::ColorType::Rgba8).unwrap();}
+        (magenta,green)
+    }
+    fn first_image(app:&App)->Option<String>{
+        let Block::Paragraph(p)=&app.editor.document().blocks[0]else{panic!()};
+        p.inlines.iter().find_map(|i|if let Inline::Image{src,..}=i{Some(src.clone())}else{None})
+    }
+    fn keyboard(app:&mut App,k:&str,shift:bool){
+        let win=app.main_window_id.unwrap();
+        let mut m=Modifiers::CTRL;
+        if shift{m|=Modifiers::SHIFT;}
+        send(app,Message::Key(win,Key::Character(k.into()),m,None));
+    }
+    #[test]
+    fn actual_image_replacement_history_visible_and_persistent(){
+        let d=tempfile::tempdir().unwrap();let path=d.path().join("rich.nw");
+        let db=ProjectDatabase::open(&path).unwrap();
+        let id=db.create_page("Rich history",PageKind::Page,None).unwrap();
+        let other=db.create_page("Other",PageKind::Page,None).unwrap();
+        db.update_page(other,&PagePatch{content:Some("<p>other</p>".into()),..Default::default()}).unwrap();
+        let mut html=String::new();let mut sources=vec![];
+        for j in 0..64{
+            let file=d.path().join(format!("image-{j}.png"));
+            let c=if j==0{[255,0,255,255]}else{[20,j as u8+50,190,255]};
+            image::RgbaImage::from_pixel(120,72,image::Rgba(c)).save(&file).unwrap();
+            let src=db.add_asset(&file).unwrap();html+=&format!("<p><img src=\"{src}\" width=\"120\" height=\"72\" /></p>");
+            sources.push(src);
+            for k in 0..8{html+=&format!("<p><a href=\"https://example.invalid/{j}/{k}\"><b>Link {j}-{k}</b></a></p>");}
+        }
+        let old=sources[0].clone();
+        let old_bytes=std::fs::read(db.resolve_asset_path(&old)).unwrap();
+        db.update_page(id,&PagePatch{content:Some(html.clone()),..Default::default()}).unwrap();drop(db);
+        let mut app=open(&path);
+        let original=app.editor.document().to_html();
+        assert_eq!(first_image(&app).as_deref(),Some(old.as_str()));
+        assert_eq!(app.image_handles.len(),64);
+        let pt=app.layout.visual_caret(app.editor.document(),&measurer(),VisualCaret::downstream(Position{block:0,offset:1})).unwrap();
+        send(&mut app,Message::Click{page:pt.page,x:pt.x,y:pt.y+pt.height*0.5});
+        assert_eq!(app.editor.image_before_cursor().unwrap().0,old);
+        let baseline=frame(&app,"before");
+        assert!(baseline.0>100);
+        let newfile=d.path().join("replacement.png");image::RgbaImage::from_pixel(120,72,image::Rgba([0,255,0,255])).save(&newfile).unwrap();
+        let action=Message::CtxAction(CtxAction::ImageReplace,0);
+        let req=app.begin_image_pick(&action).unwrap();
+        send(&mut app,Message::ImagePicked(req,Box::new(action),Some(newfile)));
+        let new=first_image(&app).unwrap();let replaced=app.editor.document().to_html();
+        assert_ne!(new,old);assert!(app.image_handles.contains_key(&new));assert!(!app.image_handles.contains_key(&old));
+        let after=frame(&app,"replaced");assert!(after.1>100);assert_eq!(after.0,0);
+        let t=Instant::now();
+        send(&mut app,Message::Tool(Tool::Undo));
+        assert!(first_image(&app).is_none());
+        assert_eq!(app.image_handles.len(),63);
+        send(&mut app,Message::Tool(Tool::Undo));
+        assert_eq!(app.editor.document().to_html(),original);
+        assert_eq!(app.image_handles.len(),64);
+        assert!(!app.image_handles.contains_key(&new));
+        let elapsed=t.elapsed();
+        assert_eq!(first_image(&app).as_deref(),Some(old.as_str()));
+        let handle_present=app.image_handles.contains_key(&old);
+        let restored=frame(&app,"restored-toolbar");
+        eprintln!("TOOLBAR restored old_handle={handle_present} two undo elapsed_ms={:.3}",elapsed.as_secs_f64()*1000.);
+        // Save/reopen confirms underlying document and asset intact; defect exclusively live rendering.
+        send(&mut app,Message::Tool(Tool::Save));
+        let db=ProjectDatabase::open(&path).unwrap();assert!(db.get_page(id).unwrap().unwrap().content==html,"raw restored document must remain exact on no-op save");
+        assert_eq!(std::fs::read(db.resolve_asset_path(&old)).unwrap(),old_bytes);
+        let reopened=open(&path);assert_eq!(reopened.editor.document().to_html(),original);assert!(reopened.image_handles.contains_key(&old));
+        assert_eq!(frame(&reopened,"reopened").0,baseline.0);drop(reopened);
+            assert!(handle_present);assert_eq!(restored.0,baseline.0);
+            keyboard(&mut app,"y",false);keyboard(&mut app,"z",true); // two redo shortcuts
+            assert_eq!(app.editor.document().to_html(),replaced);
+            assert!(app.image_handles.contains_key(&new));
+            assert_eq!(app.image_handles.len(),64);
+            assert!(!app.image_handles.contains_key(&old));
+            assert_eq!(frame(&app,"redo-keyboard").1,after.1);
+            keyboard(&mut app,"z",false);keyboard(&mut app,"z",false);
+            assert_eq!(app.editor.document().to_html(),original);
+            assert!(app.image_handles.contains_key(&old));
+            assert_eq!(app.image_handles.len(),64);
+            assert!(!app.image_handles.contains_key(&new));
+            assert_eq!(frame(&app,"undo-keyboard").0,baseline.0);
+            // No cross-page state or stale handles; source bytes unchanged.
+            send(&mut app,Message::Tool(Tool::Save));send(&mut app,Message::TreeSelect(other));
+            assert!(app.image_handles.is_empty());send(&mut app,Message::TreeSelect(id));
+            assert!(app.image_handles.contains_key(&old));
+            assert_eq!(app.image_handles.len(),64);
+            assert!(!app.image_handles.contains_key(&new));assert_eq!(app.editor.document().to_html(),original);
+    }
+}
+
+#[cfg(test)]
+mod stable_folder_anchor_tests {
+    use super::*;
+    use iced::advanced::{layout, renderer, widget::Tree};
+    use iced_tiny_skia::graphics::{Image, text::Text as RenderedText};
+    const SIZE: Size = Size::new(1500., 800.);
+    const EPS: f32 = 0.06;
+    fn near(a:f32,b:f32)->bool {(a-b).abs()<EPS}
+    fn same(a:Rectangle,b:Rectangle,description:&str) {
+        assert!(near(a.x,b.x)&&near(a.y,b.y)&&near(a.width,b.width)&&near(a.height,b.height),
+            "{description}: {a:?} -> {b:?}");
+    }
+    fn update(app:&mut App,m:Message){let _=app.update(m);}
+    fn software()->Renderer{Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)))}
+    fn fixture()->(tempfile::TempDir,App,i64,i64,i64,i64) {
+        let td=tempfile::tempdir().unwrap();
+        let path=td.path().join("folder-anchor.nw");
+        let db=ProjectDatabase::open(&path).unwrap();
+        db.create_page("Начало",PageKind::Page,None).unwrap();
+        let root=db.create_page("Закреплённая папка",PageKind::Folder,None).unwrap();
+        let child=db.create_page("Вложенный лист",PageKind::Page,Some(root)).unwrap();
+        let nested=db.create_page("Вложенная папка",PageKind::Folder,Some(root)).unwrap();
+        for j in 0..3{db.create_page(&format!("Глубокий лист {j}"),PageKind::Page,Some(nested)).unwrap();}
+        db.create_page("Следующий лист",PageKind::Page,None).unwrap();
+        for j in 0..31{db.create_page(&format!("Строка {j:02}"),PageKind::Page,None).unwrap();}
+        let bottom=db.create_page("Нижняя папка",PageKind::Folder,None).unwrap();
+        for j in 0..6{db.create_page(&format!("Нижний лист {j}"),PageKind::Page,Some(bottom)).unwrap();}
+        for j in 0..3{db.create_page(&format!("Конец {j}"),PageKind::Page,None).unwrap();}
+        drop(db);
+        let(mut app,_)=App::new();app.show_pages=true;app.show_world=true;
+        let win=app.main_window_opening.unwrap();update(&mut app,Message::MainWindowOpened(win));
+        app.settings.recent=vec![path.to_string_lossy().to_string()];update(&mut app,Message::OpenRecent(0));
+        update(&mut app,Message::WindowResized(win,SIZE.width,SIZE.height));
+        app.expanded.clear();app.tree_motion=None;app.tree_selected=Some(root);
+        app.settings.dark=false;set_dark_mode(false);
+        (td,app,root,child,nested,bottom)
+    }
+    struct Rendered {
+        rects: Vec<(Rectangle,Background)>,
+        icons: Vec<Rectangle>,
+        labels: Vec<(String,Rectangle)>,
+    }
+    impl Rendered {
+        fn label(&self,name:&str)->Rectangle {
+            let v=self.labels.iter().filter(|(s,_)|s==name).map(|(_,b)|*b).collect::<Vec<_>>();
+            assert_eq!(v.len(),1,"label {name:?}: {v:?}");v[0]
+        }
+        fn anchor(&self,name:&str)->[Rectangle;3]{
+            let label=self.label(name);
+            let rows=self.rects.iter().filter_map(|(b,bg)|{
+                (near(b.height,TREE_ROW_H)&&b.x<500.&&b.contains(label.center())
+                    &&matches!(bg,Background::Color(c) if *c==pal_accent())).then_some(*b)
+            }).collect::<Vec<_>>();
+            assert_eq!(rows.len(),1,"selected folder {name:?}: {rows:?}, label={label:?}");let row=rows[0];
+            let svgs=self.icons.iter().filter(|b|{
+                near(b.width,ICON_PX)&&near(b.height,ICON_PX)&&row.contains(b.center())&&b.x<label.x
+            }).copied().collect::<Vec<_>>();
+            assert_eq!(svgs.len(),1,"folder icon {name:?}: {svgs:?}");
+            [row,svgs[0],label]
+        }
+    }
+    fn render(app:&App,tree:&mut Tree,stage:&str)->Rendered {
+        let element=app.main_view();tree.diff(element.as_widget());
+        let mut r=software();let node=element.as_widget().layout(tree,&r,&layout::Limits::new(SIZE,SIZE));
+        let viewport=Rectangle::with_size(SIZE);let theme=app.theme();let palette=theme.extended_palette();
+        element.as_widget().draw(tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},
+            iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+        let Renderer::Secondary(mut skia)=r else{panic!()};
+        let mut result=Rendered{rects:Vec::new(),icons:Vec::new(),labels:Vec::new()};
+        for layer in skia.layers(){
+            result.rects.extend(layer.quads.iter().map(|(q,b)|(q.bounds,*b)));
+            result.icons.extend(layer.images.iter().filter_map(|image|match image{Image::Vector(_,b)=>Some(*b),_=>None}));
+            for item in &layer.text{for text in item.as_slice(){
+                let name=match text{
+                    RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|line|line.text()).collect::<Vec<_>>().join("\n")),
+                    RenderedText::Cached{content,..}=>Some(content.clone()),
+                    _=>None,
+                };
+                if let(Some(name),Some(bounds))=(name,text.visible_bounds()){
+                    result.labels.push((name,bounds*item.transformation()));
+                }
+            }}
+        }
+        if let Some(dir)=std::env::var_os("WW_FOLDER_FRAME_DIR"){
+            for scale in [1.,1.25] {
+                let(w,h)=((SIZE.width as f64*scale)as u32,(SIZE.height as f64*scale)as u32);
+                let mut pic=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();
+                let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),scale);
+                skia.draw::<&str>(&mut pic.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
+                pic.save_png(std::path::Path::new(&dir).join(format!("{stage}-dpi{:03}.png",(scale*100.)as u32))).unwrap();
+            }
+        }
+        result
+    }
+    fn initial_tree(app:&App)->Tree{Tree::new(app.main_view().as_widget())}
+    fn events(app:&App,tree:&mut Tree,pos:Point,events:Vec<Event>)->Vec<Message>{
+        let mut element=app.main_view();tree.diff(element.as_widget());let r=software();
+        let node=element.as_widget().layout(tree,&r,&layout::Limits::new(SIZE,SIZE));let viewport=Rectangle::with_size(SIZE);
+        let mut out=Vec::new();let mut clipboard=iced::advanced::clipboard::Null;
+        let mut shell=iced::advanced::Shell::new(&mut out);
+        for event in events{element.as_widget_mut().on_event(tree,event,iced::advanced::Layout::new(&node),
+            mouse::Cursor::Available(pos),&r,&mut clipboard,&mut shell,&viewport);}
+        drop(shell);out
+    }
+    fn click(app:&mut App,tree:&mut Tree,id:i64,pos:Point)->Instant{
+        let messages=events(app,tree,pos,vec![
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ]);
+        assert_eq!(messages.iter().filter(|m|matches!(m,Message::TreeSelect(x) if *x==id)).count(),1);
+        assert!(messages.iter().any(|m|matches!(m,Message::TreePress(x,_) if *x==id)));
+        // Use the real click's message, rather than inventing a coordinate.
+        for m in messages{if matches!(m,Message::TreeSelect(x) if x==id){update(app,m);}}
+        Instant::now()
+    }
+    fn anchor_match(a:[Rectangle;3],b:[Rectangle;3],stage:&str){
+        for (i,name) in ["row","icon","label"].iter().enumerate(){same(a[i],b[i],&format!("{stage} {name}"));}
+        assert!(near(b[0].center_y(),b[1].center_y()),"icon not centered: {b:?}");
+    }
+    #[test]
+    fn actual_folder_icon_label_and_hitbox_stay_anchored() {
+        let(_td,mut app,root,child,nested,_bottom)=fixture();let mut tree=initial_tree(&app);
+        let closed=render(&app,&mut tree,"root-closed");let anchor=closed.anchor("Закреплённая папка");
+        let start=click(&mut app,&mut tree,root,anchor[0].center());
+        let first=render(&app,&mut tree,"root-open-start").anchor("Закреплённая папка");
+        eprintln!("ROOT_START {anchor:?} -> {first:?}");
+        anchor_match(anchor,first,"opening start");
+        update(&mut app,Message::TreeMotionTick(start+Duration::from_millis(85)));
+        let half=render(&app,&mut tree,"root-open-middle");
+        anchor_match(anchor,half.anchor("Закреплённая папка"),"opening middle");
+        assert!(app.tree_motion.is_some() && app.tree_motion.as_ref().unwrap().fraction()>0.);
+        let child_box=half.label("Вложенный лист");
+        assert!(events(&app,&mut tree,child_box.center(),vec![
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ]).iter().any(|m|matches!(m,Message::TreePress(id,_) if *id==child)));
+        update(&mut app,Message::TreeMotionTick(start+Duration::from_millis(220)));
+        let fully=render(&app,&mut tree,"root-open-end");
+        anchor_match(anchor,fully.anchor("Закреплённая папка"),"opening end");
+        let start=click(&mut app,&mut tree,root,anchor[0].center());
+        anchor_match(anchor,render(&app,&mut tree,"root-close-start").anchor("Закреплённая папка"),"closing start");
+        update(&mut app,Message::TreeMotionTick(start+Duration::from_millis(85)));
+        anchor_match(anchor,render(&app,&mut tree,"root-close-middle").anchor("Закреплённая папка"),"closing middle");
+        let fraction=app.tree_motion.as_ref().unwrap().fraction();
+        let start=click(&mut app,&mut tree,root,anchor[0].center());
+        assert!(near(app.tree_motion.as_ref().unwrap().fraction(),fraction));
+        anchor_match(anchor,render(&app,&mut tree,"root-reverse").anchor("Закреплённая папка"),"rapid toggle");
+        update(&mut app,Message::TreeMotionTick(start+Duration::from_millis(220)));
+        // Nested folder uses the exact same row geometry as top-level folder.
+        app.tree_selected=Some(nested);
+        let nested_anchor=render(&app,&mut tree,"nested-closed").anchor("Вложенная папка");
+        let start=click(&mut app,&mut tree,nested,nested_anchor[0].center());
+        anchor_match(nested_anchor,render(&app,&mut tree,"nested-start").anchor("Вложенная папка"),"nested opening");
+        update(&mut app,Message::TreeMotionTick(start+Duration::from_millis(85)));
+        anchor_match(nested_anchor,render(&app,&mut tree,"nested-middle").anchor("Вложенная папка"),"nested middle");
+        update(&mut app,Message::TreeMotionTick(start+Duration::from_millis(220)));
+        anchor_match(nested_anchor,render(&app,&mut tree,"nested-end").anchor("Вложенная папка"),"nested end");
+    }
+    #[test]
+    fn actual_page_headers_align_title_and_existing_buttons() {
+        let(_td,mut app,..)=fixture();
+        for compact in [false,true] {
+            app.show_world=!compact;
+            let mut tree=initial_tree(&app);
+            let rendered=render(&app,&mut tree,if compact{"header-compact"}else{"header-grid"});
+            let title=rendered.label("Страницы");
+            let mut buttons=rendered.rects.iter().filter_map(|(b,_)|{
+                (near(b.height,PANEL_BTN)&&near(b.width,PANEL_BTN)&&b.x<500.&&
+                    (b.center_y()-title.center_y()).abs()<20.).then_some(*b)
+            }).collect::<Vec<_>>();
+            buttons.sort_by(|a,b|a.x.total_cmp(&b.x));
+            buttons.dedup();
+            assert_eq!(buttons.len(),2,"expected existing search and plus: {buttons:?}");
+            eprintln!("HEADER compact={compact} title={title:?} buttons={buttons:?}");
+            assert!(near(title.center_y(),buttons[0].center_y()),"title not centered: {title:?} vs {buttons:?}");
+            assert!(near(buttons[0].y,buttons[1].y));
+            assert!(near(buttons[1].x-buttons[0].x-buttons[0].width,TOOL_GAP));
+            let rule=rendered.rects.iter().filter_map(|(b,bg)|{
+                (near(b.height,1.)&&b.x<25.&&b.width>150.&&b.y>buttons[0].y+PANEL_BTN
+                    && b.y<buttons[0].y+PANEL_BTN+25.&&matches!(bg,Background::Color(c) if *c==pal_border())).then_some(*b)
+            }).collect::<Vec<_>>();
+            assert_eq!(rule.len(),1,"existing Pages divider: {rule:?}");
+        }
+    }
+    #[test]
+    fn actual_bottom_scroll_reopen_does_not_restore_stale_offset(){
+        let(_td,mut app,_root,_child,_nested,bottom)=fixture();
+        let name="Нижняя папка";app.tree_selected=Some(bottom);let mut tree=initial_tree(&app);
+        let scroll=|app:&App,tree:&mut Tree|{events(app,tree,Point::new(110.,500.),vec![
+            Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Pixels{x:0.,y:-10000.}}),
+        ]);};
+        scroll(&app,&mut tree);
+        let before=render(&app,&mut tree,"bottom-collapsed-scroll").anchor(name);
+        let start=click(&mut app,&mut tree,bottom,before[0].center());
+        update(&mut app,Message::TreeMotionTick(start+Duration::from_millis(220)));
+        scroll(&app,&mut tree);
+        let bottom_open=render(&app,&mut tree,"bottom-open-scroll").anchor(name);
+        let start=click(&mut app,&mut tree,bottom,bottom_open[0].center());
+        update(&mut app,Message::TreeMotionTick(start+Duration::from_millis(220)));
+        let closed=render(&app,&mut tree,"bottom-after-collapse").anchor(name);
+        let start=click(&mut app,&mut tree,bottom,closed[0].center());
+        update(&mut app,Message::TreeMotionTick(start+Duration::from_millis(85)));
+        let middle=render(&app,&mut tree,"bottom-reopen-middle").anchor(name);
+        update(&mut app,Message::TreeMotionTick(start+Duration::from_millis(220)));
+        let end=render(&app,&mut tree,"bottom-reopen-end").anchor(name);
+        eprintln!("BOTTOM row before={:?} open={:?} closed={:?} middle={:?} end={:?}",before[0],bottom_open[0],closed[0],middle[0],end[0]);
+        // Collapse may necessarily constrain scroll offset as content shrinks.
+        // On reopen, however, the effective position must not resurrect stale scroll.
+        same(closed[0],middle[0],"bottom reopen middle");
+        same(closed[0],end[0],"bottom reopen end");
+        // Wheel and scrollbar drag still move the entire tree normally.
+        scroll(&app,&mut tree);
+        let at_end=render(&app,&mut tree,"bottom-after-normal-wheel");
+        let at_end_row=at_end.anchor(name)[0];
+        assert!(near(at_end_row.y,bottom_open[0].y),"ordinary wheel no longer scrolls");
+        let thumbs=at_end.rects.iter().filter_map(|(b,_)|{
+            (near(b.width,10.)&&b.height>30.&&b.height<SIZE.height-105.&&
+                b.x>at_end_row.x+at_end_row.width-11.&&b.x<at_end_row.x+at_end_row.width).then_some(*b)
+        }).collect::<Vec<_>>();
+        let thumb=thumbs.into_iter().min_by(|a,b|a.height.total_cmp(&b.height)).expect("Pages scroll thumb");
+        let drag_start=thumb.center();let drag_end=Point::new(drag_start.x,drag_start.y-20.);
+        let press=events(&app,&mut tree,drag_start,vec![Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))]);
+        assert!(!press.iter().any(|m|matches!(m,Message::TreePress(..)|Message::TreeSelect(_))));
+        events(&app,&mut tree,drag_end,vec![Event::Mouse(mouse::Event::CursorMoved{position:drag_end})]);
+        events(&app,&mut tree,drag_end,vec![Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))]);
+        let dragged=render(&app,&mut tree,"bottom-after-normal-drag").anchor(name)[0];
+        assert!(dragged.y>at_end_row.y+1.,"ordinary scrollbar drag no longer moves: {at_end_row:?} -> {dragged:?}");
     }
 }

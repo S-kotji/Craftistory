@@ -282,6 +282,29 @@ impl CardPaint {
         });
     }
 
+    // A zoomed-out card keeps one meaningful title, not a stack of text whose
+    // minimum readable pixel sizes exceed its scaled vertical space. Reserve
+    // the existing icon column, then fit a single title within the head area.
+    fn compact_title_layout(&self, value: &str, x: f32, width: f32, head: f32) -> Option<(String, f32, f32)> {
+        let room = head * self.zoom;
+        let px = ((room - 2.) / 1.2).min(11.);
+        if px < 9. || width <= 0. { return None; }
+        let source: String = value.chars().take(360).collect();
+        let clipped = clipped_label(&source.split_whitespace().collect::<Vec<_>>().join(" "), width * self.zoom, px, true);
+        if clipped.is_empty() || clipped == "…" { return None; }
+        let y = (room - px * 1.2) / (2. * self.zoom);
+        debug_assert!(x >= 0. && y >= 0.);
+        Some((clipped, y, px))
+    }
+
+    fn compact_title(&self, frame: &mut Frame, value: &str, x: f32, width: f32, head: f32) {
+        let Some((content,y,px)) = self.compact_title_layout(value,x,width,head) else { return; };
+        frame.fill_text(canvas::Text {
+            content, position: self.point(x,y), color: self.ink, size: iced::Pixels(px),
+            font: board_font(true), shaping: Shaping::Basic, ..canvas::Text::default()
+        });
+    }
+
     fn passage(&self, frame: &mut Frame, value: &str, x: f32, y: f32, width: f32, max_lines: usize) {
         for (i,line) in pixel_lines(value,width*self.zoom,self.font_px(13.,9.),false,max_lines).iter().enumerate() {
             self.text(frame,line,x,y+18.*i as f32,width,13.,9.,self.muted,false);
@@ -425,29 +448,33 @@ pub(super) fn draw_card(
             let x=14.;
             p.stripe(frame,&[(14.,9.),(26.,9.),(26.,21.),(14.,21.),(14.,9.)],type_ink);
             p.stripe(frame,&[(14.,15.),(26.,15.)],type_ink);
-            p.text(frame,"СЦЕНА",35.,11.,w-49.,10.,8.,type_ink,true);
-            let extra=p.heading(frame,title(card,"Новая сцена"),x,31.,w-2.*x,19.,if detailed {2} else {1},p.ink);
-            let preview=if !field("scene_summary").is_empty() {field("scene_summary")}
-                else if !content.is_empty(){content}else{field("scene_goal")};
-            let y=61.+extra;
-            let reserved=if detailed {42.} else {12.};
-            let n=(((h-reserved-y)/18.).floor() as usize).min(if detailed {3} else {1});
-            if n>0 {
-                let mut start=x;
-                if detailed {
-                    if let Some((image,(iw,ih)))=thumbnail {
-                        if h-reserved-y>30. {
-                            let fit=aspect_fit(31.,*iw,*ih);
-                            frame.draw_image(Rectangle::new(p.point(x,y+3.),p.scale(fit.width,fit.height)),image);
-                            start+=40.;
+            if !detailed {
+                p.compact_title(frame,title(card,"Новая сцена"),35.,w-49.,64.);
+            } else {
+                p.text(frame,"СЦЕНА",35.,11.,w-49.,10.,8.,type_ink,true);
+                let extra=p.heading(frame,title(card,"Новая сцена"),x,31.,w-2.*x,19.,if detailed {2} else {1},p.ink);
+                let preview=if !field("scene_summary").is_empty() {field("scene_summary")}
+                    else if !content.is_empty(){content}else{field("scene_goal")};
+                let y=61.+extra;
+                let reserved=if detailed {42.} else {12.};
+                let n=(((h-reserved-y)/18.).floor() as usize).min(if detailed {3} else {1});
+                if n>0 {
+                    let mut start=x;
+                    if detailed {
+                        if let Some((image,(iw,ih)))=thumbnail {
+                            if h-reserved-y>30. {
+                                let fit=aspect_fit(31.,*iw,*ih);
+                                frame.draw_image(Rectangle::new(p.point(x,y+3.),p.scale(fit.width,fit.height)),image);
+                                start+=40.;
+                            }
                         }
                     }
+                    p.passage(frame,preview,start,y,w-start-x,n);
                 }
-                p.passage(frame,preview,start,y,w-start-x,n);
-            }
-            if detailed {
-                p.rect(frame,x,h-40.,w-2.*x,1./z.max(0.58),p.row);
-                local_action(frame,"Текст сцены");
+                if detailed {
+                    p.rect(frame,x,h-40.,w-2.*x,1./z.max(0.58),p.row);
+                    local_action(frame,"Текст сцены");
+                }
             }
         }
         CardKind::Choice => {
@@ -461,12 +488,16 @@ pub(super) fn draw_card(
             let icon=&[(14.,16.),(22.,16.),(29.,10.)];
             p.stripe(frame,icon,type_ink);
             p.stripe(frame,&[(22.,16.),(29.,22.)],type_ink);
-            p.text(frame,if card.card_type=="jump" {"ПЕРЕХОД / ВЫБОР"} else {"РАЗВИЛКА"},37.,8.,w-51.,10.,8.,type_ink,true);
-            let name=title(card,"Что выбрать?");
-            let prompt=field("choice_prompt");
-            let second=detailed&&!prompt.is_empty()&&prompt!=name;
-            let _=p.heading(frame,name,13.,26.,w-26.,17.,if detailed&&!second {2} else {1},p.ink);
-            if second {p.text(frame,prompt,13.,48.,w-26.,11.,9.,p.muted,false);}
+            if !detailed {
+                p.compact_title(frame,title(card,"Что выбрать?"),37.,w-51.,64.);
+            } else {
+                p.text(frame,if card.card_type=="jump" {"ПЕРЕХОД / ВЫБОР"} else {"РАЗВИЛКА"},37.,8.,w-51.,10.,8.,type_ink,true);
+                let name=title(card,"Что выбрать?");
+                let prompt=field("choice_prompt");
+                let second=detailed&&!prompt.is_empty()&&prompt!=name;
+                let _=p.heading(frame,name,13.,26.,w-26.,17.,if detailed&&!second {2} else {1},p.ink);
+                if second {p.text(frame,prompt,13.,48.,w-26.,11.,9.,p.muted,false);}
+            }
             let list=choice_rows(card,outgoing,cards);
             for (i,row) in list.rows.iter().enumerate() {
                 let top=row_top(i);
@@ -529,13 +560,17 @@ pub(super) fn draw_card(
             p.circle(frame,cx,cy,14.,surface);
             p.stripe(frame,&[(cx-5.,cy),(cx-1.6,cy+3.3),(cx+5.4,cy-4.)],type_ink);
             let x=49.;
-            p.text(frame,"ФИНАЛ",x,12.,w-x-16.,10.,8.,type_ink,true);
-            let extra=p.heading(frame,title(card,"Финал"),x,29.,w-x-16.,18.,if detailed{2}else{1},p.ink);
-            let result=if field("ending_result").is_empty(){content}else{field("ending_result")};
-            let y=58.+extra;
-            let n=(((h-37.-y)/18.).floor() as usize).min(2);
-            if detailed && !result.is_empty() && n>0 {p.passage(frame,result,x,y,w-x-16.,n);}
-            local_action(frame,"Смотреть финал");
+            if !detailed {
+                p.compact_title(frame,title(card,"Финал"),x,w-x-16.,64.);
+            } else {
+                p.text(frame,"ФИНАЛ",x,12.,w-x-16.,10.,8.,type_ink,true);
+                let extra=p.heading(frame,title(card,"Финал"),x,29.,w-x-16.,18.,if detailed{2}else{1},p.ink);
+                let result=if field("ending_result").is_empty(){content}else{field("ending_result")};
+                let y=58.+extra;
+                let n=(((h-37.-y)/18.).floor() as usize).min(2);
+                if detailed && !result.is_empty() && n>0 {p.passage(frame,result,x,y,w-x-16.,n);}
+                local_action(frame,"Смотреть финал");
+            }
         }
         CardKind::Note => {
             // A square-cornered annotation with a quiet chat cue; it isn't a manuscript page.
@@ -545,21 +580,25 @@ pub(super) fn draw_card(
                 b.line_to(p.point(14.,19.));b.close();
             });
             frame.stroke(&icon,canvas::Stroke::default().with_color(p.muted).with_width(z.max(1.)));
-            p.text(frame,caption,35.,9.,w-50.,10.,8.,p.muted,true);
-            let x0=14.;
-            let extra=p.heading(frame,title(card,"Заметка"),x0,31.,w-2.*x0,17.,if detailed{2}else{1},p.ink);
-            if detailed {
-                let y=56.+extra;
-                let x=if let Some((image,(iw,ih)))=thumbnail {
-                    let fit=aspect_fit(47.,*iw,*ih);
-                    frame.draw_image(Rectangle::new(p.point(x0,y+3.),p.scale(fit.width,fit.height)),image);
-                    x0+54.
-                } else {x0};
-                let note=card.card_type=="note";
-                let reserved=if note {39.} else {11.};
-                let max=(((h-y-reserved)/18.).floor() as usize).min(4);
-                if max>0 {p.passage(frame,content,x,y,w-x-14.,max);}
-                if note {local_action(frame,"Править заметку");}
+            if !detailed {
+                p.compact_title(frame,title(card,"Заметка"),35.,w-50.,64.);
+            } else {
+                p.text(frame,caption,35.,9.,w-50.,10.,8.,p.muted,true);
+                let x0=14.;
+                let extra=p.heading(frame,title(card,"Заметка"),x0,31.,w-2.*x0,17.,if detailed{2}else{1},p.ink);
+                if detailed {
+                    let y=56.+extra;
+                    let x=if let Some((image,(iw,ih)))=thumbnail {
+                        let fit=aspect_fit(47.,*iw,*ih);
+                        frame.draw_image(Rectangle::new(p.point(x0,y+3.),p.scale(fit.width,fit.height)),image);
+                        x0+54.
+                    } else {x0};
+                    let note=card.card_type=="note";
+                    let reserved=if note {39.} else {11.};
+                    let max=(((h-y-reserved)/18.).floor() as usize).min(4);
+                    if max>0 {p.passage(frame,content,x,y,w-x-14.,max);}
+                    if note {local_action(frame,"Править заметку");}
+                }
             }
         }
         CardKind::Speech|CardKind::Logic => {
@@ -579,19 +618,23 @@ pub(super) fn draw_card(
                     _ => {p.stripe(frame,&[(14.,15.),(21.,8.),(28.,15.),(21.,22.),(14.,15.)],type_ink);}
                 }
             }
-            p.text(frame,caption,35.,9.,w-48.,10.,8.,type_ink,true);
-            let x=14.;
-            let extra=p.heading(frame,title(card,caption),x,31.,w-x-12.,18.,if detailed{2}else{1},p.ink);
-            if detailed {
-                let fields=visible_card_fields(card);
-                let preview=fields.iter().find(|(key,_)|key!="Говорящий").map_or(content,|(_,v)|v.as_str());
-                let speaker=field("speaker");
-                let y=61.+extra;
-                if !speaker.is_empty(){
-                    p.text(frame,speaker,x,y,w-x-12.,11.,9.,p.muted,true);
-                    p.passage(frame,preview,x,y+18.,w-x-14.,2);
-                } else {p.passage(frame,preview,x,y,w-x-14.,if card.card_type=="jump"{2}else{3});}
-                if card.card_type=="jump" {local_action(frame,"Добавить выбор");}
+            if !detailed {
+                p.compact_title(frame,title(card,caption),35.,w-48.,64.);
+            } else {
+                p.text(frame,caption,35.,9.,w-48.,10.,8.,type_ink,true);
+                let x=14.;
+                let extra=p.heading(frame,title(card,caption),x,31.,w-x-12.,18.,if detailed{2}else{1},p.ink);
+                if detailed {
+                    let fields=visible_card_fields(card);
+                    let preview=fields.iter().find(|(key,_)|key!="Говорящий").map_or(content,|(_,v)|v.as_str());
+                    let speaker=field("speaker");
+                    let y=61.+extra;
+                    if !speaker.is_empty(){
+                        p.text(frame,speaker,x,y,w-x-12.,11.,9.,p.muted,true);
+                        p.passage(frame,preview,x,y+18.,w-x-14.,2);
+                    } else {p.passage(frame,preview,x,y,w-x-14.,if card.card_type=="jump"{2}else{3});}
+                    if card.card_type=="jump" {local_action(frame,"Добавить выбор");}
+                }
             }
         }
     }
@@ -707,6 +750,23 @@ mod tests {
         assert_eq!(compact.len(),1);
         assert!(label_width(&compact[0],11.,true)<=220.*0.46);
         assert!(compact[0].ends_with('…'));
+    }
+
+    #[test]
+    fn compact_card_title_fits_header_without_body_or_badge_overlap() {
+        for (typ,x) in [("scene",35.),("choice",37.),("ending",49.),("dialogue",35.),("condition",35.),("note",35.)] {
+            let c=card(1,typ,"Сирена над рекой и переправа");
+            for z in [0.21,0.3,0.44,0.57] {
+                let p=CardPaint::new(&c,z);
+                let width=p.size.width-x-16.;
+                let (title,y,px)=p.compact_title_layout(&c.title,x,width,64.).expect("readable title at overview zoom");
+                assert!(title.starts_with('С') && px>=9. && px<=11.);
+                assert!(label_width(&title,px,true)<=width*z);
+                assert!(y*z>=0.99 && y*z+1.2*px<=64.*z-0.99);
+            }
+            let p=CardPaint::new(&c,0.12);
+            assert!(p.compact_title_layout(&c.title,x,p.size.width-x-16.,64.).is_none());
+        }
     }
 
     #[test]

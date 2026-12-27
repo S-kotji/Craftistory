@@ -502,3 +502,91 @@ fn rich_move_refuses_an_ambiguous_paragraph_format_merge_without_losing_any_data
     assert_eq!(ed.document_revision(),revision);
     assert!(!ed.undo());
 }
+
+#[test]
+fn collapsed_link_deletion_is_directional_atomic_and_preserves_surrounding_format() {
+    let html = "<p><b>А </b><a href='writerworld-world://4'><b>Ми</b><i>р 🐾</i></a><span style='color:#334455;'> Б</span></p>";
+    let original = Document::from_html(html);
+    let removed = Document::from_html("<p><b>А </b><span style='color:#334455;'> Б</span></p>");
+    // Link occupies Unicode scalar offsets [2,7). Both keys target the
+    // adjacent atom, including when a caret is in a differently styled run.
+    for (offset, backward) in [(7,true),(3,true),(5,true),(2,false),(4,false),(6,false)] {
+        let mut ed = editor(html);
+        ed.set_cursor(pos(0,offset),false);
+        if backward { ed.delete_backward(); } else { ed.delete_forward(); }
+        assert_eq!(ed.document(), &removed);
+        assert_eq!(ed.cursor(),pos(0,2));
+        assert!(ed.selection_range().is_none());
+        assert!(ed.undo()); assert_eq!(ed.document(),&original); assert_eq!(ed.cursor(),pos(0,offset));
+        assert!(!ed.undo()); // exactly one undo step
+        assert!(ed.redo()); assert_eq!(ed.document(),&removed);
+    }
+    let mut before = editor(html);
+    before.set_cursor(pos(0,2),false);before.delete_backward();
+    assert_eq!(before.document(),&Document::from_html("<p><b>А</b><a href='writerworld-world://4'><b>Ми</b><i>р 🐾</i></a><span style='color:#334455;'> Б</span></p>"));
+    let mut after = editor(html);
+    after.set_cursor(pos(0,7),false);after.delete_forward();
+    assert_eq!(after.document(),&Document::from_html("<p><b>А </b><a href='writerworld-world://4'><b>Ми</b><i>р 🐾</i></a><span style='color:#334455;'>Б</span></p>"));
+}
+
+#[test]
+fn adjacent_distinct_links_same_url_separated_runs_and_explicit_selection() {
+    let html = "<p><a href='writerworld-page://7'>AB</a><a href='https://example.invalid'>CD</a> <a href='writerworld-page://7'><b>EF</b><i>G</i></a>!</p>";
+    let mut ed = editor(html);
+    ed.set_cursor(pos(0,2),false);ed.delete_backward();
+    assert_eq!(text(&ed),"CD EFG!");
+    assert_eq!(paragraph(&ed,0).inlines[0],paragraph(&editor(html),0).inlines[1]);
+    assert!(ed.undo());ed.delete_forward();
+    assert_eq!(text(&ed),"AB EFG!");
+    assert!(ed.undo());ed.set_cursor(pos(0,6),false);ed.delete_forward();
+    assert_eq!(text(&ed),"ABCD !");
+    assert!(ed.undo());
+    // An intentional partial selection follows the established ordinary
+    // selection rule; it does not delete the unselected part of a hyperlink.
+    select(&mut ed,pos(0,0),pos(0,1));ed.delete_backward();
+    assert_eq!(text(&ed),"BCD EFG!");
+    assert!(matches!(&paragraph(&ed,0).inlines[0],Inline::Text{text,style}
+        if text=="B" && style.link.as_deref()==Some("writerworld-page://7")));
+}
+
+#[test]
+fn link_deletions_do_not_coalesce_with_ordinary_deletions_or_cross_inline_objects() {
+    let mut ed = editor("<p>abc<a href='writerworld-page://2'>LINK</a>def</p>");
+    ed.set_cursor(pos(0,8),false);ed.delete_backward();
+    assert_eq!(text(&ed),"abcLINKef");
+    ed.delete_backward();assert_eq!(text(&ed),"abcef");
+    ed.delete_backward();assert_eq!(text(&ed),"abef");
+    assert!(ed.undo());assert_eq!(text(&ed),"abcef");
+    assert!(ed.undo());assert_eq!(text(&ed),"abcLINKef");
+    assert!(ed.undo());assert_eq!(text(&ed),"abcLINKdef");
+    let html="<p><a href='https://a.invalid'>A</a><br /><a href='https://a.invalid'>B</a><img src='safe.png' width='10' height='10' /><a href='https://a.invalid'>C</a></p>";
+    let mut ed=editor(html);
+    ed.set_cursor(pos(0,2),false);ed.delete_forward();
+    assert_eq!(ed.document(),&Document::from_html("<p><a href='https://a.invalid'>A</a><br /><img src='safe.png' width='10' height='10' /><a href='https://a.invalid'>C</a></p>"));
+    assert!(ed.undo());
+    ed.set_cursor(pos(0,4),false);
+    ed.delete_backward_unit(); // image-specific operation retains scalar/inline semantics
+    assert_eq!(ed.document(),&Document::from_html("<p><a href='https://a.invalid'>A</a><br /><a href='https://a.invalid'>BC</a></p>"));
+}
+
+#[test]
+fn cell_link_deletion_keeps_table_structure_siblings_and_undo_caret() {
+    use writer_world_core::editor::CellPos;
+    let html="<p>top</p><table border='1'><tr><td><p><b>L </b><a href='writerworld-page://8'><i>Ж</i>猫🙂</a> R</p></td><td><p><a href='writerworld-page://8'>sibling</a></p></td></tr></table><p>bottom</p>";
+    let mut ed=editor(html);
+    let original=ed.document().clone();
+    let block=ed.document().blocks.iter().position(|b|matches!(b,Block::Table(_))).unwrap();
+    let col=0;let row=0;
+    for (offset,backward) in [(5,true),(3,true),(2,false),(4,false)] {
+        let caret=CellPos{block,row,col,offset};
+        ed.enter_cell(caret);
+        if backward {ed.delete_backward();}else{ed.delete_forward();}
+        let mut expected=original.clone();
+        let Block::Table(table)=&mut expected.blocks[block]else{panic!()};
+        let Block::Paragraph(p)=&mut table.rows[row][col].blocks[0]else{panic!()};
+        p.inlines.retain(|i|!matches!(i,Inline::Text{style,..} if style.link.is_some()));
+        assert_eq!(ed.document(),&expected);
+        assert_eq!(ed.cell(),Some(CellPos{block,row,col,offset:2}));
+        assert!(ed.undo());assert_eq!(ed.document(),&original);assert_eq!(ed.cell(),Some(caret));
+    }
+}

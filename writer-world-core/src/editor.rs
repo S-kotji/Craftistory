@@ -89,6 +89,36 @@ fn boundary_index(inlines: &[Inline], offset: usize) -> usize {
     inlines.len()
 }
 
+/// A hyperlink is the maximal contiguous text range with one URL, even
+/// when formatting splits its label into multiple inline runs. Image atoms,
+/// line breaks, unlinked characters and a different URL end the range.
+fn hyperlink_range_at(paragraph: &Paragraph, target: usize) -> Option<(usize, usize)> {
+    let mut pos = 0;
+    let mut run_start = 0;
+    let mut run_url = None;
+    let mut found = false;
+    for inline in &paragraph.inlines {
+        let len = inline_len(inline);
+        if len == 0 { continue; }
+        let url = match inline {
+            Inline::Text { style, .. } => style.link.as_deref(),
+            _ => None,
+        };
+        if url != run_url {
+            if found { return Some((run_start, pos)); }
+            run_start = pos;
+            run_url = url;
+        }
+        let end = pos + len;
+        if target >= pos && target < end {
+            if url.is_none() { return None; }
+            found = true;
+        }
+        pos = end;
+    }
+    found.then_some((run_start, pos))
+}
+
 fn delete_in_paragraph(paragraph: &mut Paragraph, start: usize, end: usize) {
     if start >= end {
         return;
@@ -1034,7 +1064,42 @@ impl Editor {
         self.cursor = Position { block: block - 1, offset: previous_len };
     }
 
+    /// Delete one adjacent hyperlink as a distinct undo step for a collapsed
+    /// caret. Direction chooses the atom to inspect; a deliberate selection
+    /// is handled by the existing range deletion and is never expanded.
+    fn delete_adjacent_hyperlink(&mut self, backward: bool) -> bool {
+        if self.selection_range().is_some() { return false; }
+        if let Some(cell) = self.cell {
+            let Some(target) = (if backward { cell.offset.checked_sub(1) } else { Some(cell.offset) }) else { return false; };
+            let Some((start, end)) = self.cell_paragraph()
+                .and_then(|paragraph| hyperlink_range_at(paragraph, target)) else { return false; };
+            self.begin_edit(EditKind::Other);
+            if let Some(paragraph) = self.cell_paragraph_mut() {
+                delete_in_paragraph(paragraph, start, end);
+            }
+            if let Some(cell) = self.cell.as_mut() { cell.offset = start; }
+            self.typing_style = None;
+            self.anchor = None;
+            return true;
+        }
+        let cursor = self.cursor;
+        let Some(target) = (if backward { cursor.offset.checked_sub(1) } else { Some(cursor.offset) }) else { return false; };
+        let Some((start, end)) = self.paragraph(cursor.block)
+            .and_then(|paragraph| hyperlink_range_at(paragraph, target)) else { return false; };
+        self.begin_edit(EditKind::Other);
+        self.delete_range(Position { block: cursor.block, offset: start },
+            Position { block: cursor.block, offset: end });
+        true
+    }
+
     pub fn delete_backward(&mut self) {
+        if self.delete_adjacent_hyperlink(true) { return; }
+        self.delete_backward_unit();
+    }
+
+    /// The original scalar/inline deletion semantics, for explicit image
+    /// operations (not the ordinary Backspace key).
+    pub fn delete_backward_unit(&mut self) {
         if self.cell.is_some() {
             self.cell_delete(true);
             return;
@@ -1087,6 +1152,7 @@ impl Editor {
     }
 
     pub fn delete_forward(&mut self) {
+        if self.delete_adjacent_hyperlink(false) { return; }
         if self.cell.is_some() {
             self.cell_delete(false);
             return;

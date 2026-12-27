@@ -7,6 +7,7 @@ description = "Ядро Writer World: хранилище проекта (SQLite)
 
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }
+serde = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 sha1 = "0.10"
 fontdue = "0.9"

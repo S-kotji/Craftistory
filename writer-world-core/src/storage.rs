@@ -17,6 +17,32 @@ use crate::models::*;
 use crate::story_graph::Utterance;
 
 pub const DEFAULT_CATEGORIES: [&str; 5] = ["Персонажи", "Локации", "Предметы", "Организации", "Крафты"];
+const SPACE_FILE_PREFIX: &str = "ww:space:";
+const OWNED_SPACE_BOARD_PREFIX: &str = "ww_owned_space_board:";
+
+fn owned_space_board_key(board_id: i64) -> String {
+    format!("{OWNED_SPACE_BOARD_PREFIX}{board_id}")
+}
+
+fn owned_space_board_record(board: &Board, origin_page: i64) -> serde_json::Value {
+    serde_json::json!({"page_id": origin_page, "board_id": board.id,
+        "title": board.title, "created_at": board.created_at})
+}
+
+fn space_file_board(content: &str) -> Option<i64> {
+    content.strip_prefix(SPACE_FILE_PREFIX)?.parse::<i64>().ok().filter(|id| *id > 0)
+}
+
+
+/// Result of comparing the exact loaded manuscript source inside SQLite.
+/// `Current` means the source matched (and, for a checked write, was committed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextPageSource {
+    Current,
+    Changed,
+    Missing,
+    Repurposed,
+}
 
 /// Ошибка имени категории должна быть понятна пользователю; прочие ошибки SQLite не скрываем.
 fn category_write_error(error: rusqlite::Error) -> Error {
@@ -43,6 +69,18 @@ CREATE TABLE IF NOT EXISTS pages (
     sort_order INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Separate compatible extension: older readers keep the original pages columns.
+CREATE TABLE IF NOT EXISTS page_formats (
+    page_id INTEGER PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE,
+    format_index INTEGER NOT NULL CHECK(format_index BETWEEN 0 AND 6)
+);
+
+-- Separate vector layer; page deletion cascades without touching manuscript HTML.
+CREATE TABLE IF NOT EXISTS manuscript_ink (
+    page_id INTEGER PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE,
+    layer TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS world_categories (
@@ -375,9 +413,48 @@ impl ProjectDatabase {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// New ordinary page with an optional individual paper format. The parent's
+    /// identity and both writes are checked in the same transaction.
+    pub fn create_page_with_format(&self, title: &str, kind: PageKind, parent_id: Option<i64>, format: Option<usize>) -> Result<i64> {
+        let title = title.trim();
+        if title.is_empty() || format.is_some_and(|f| f > 6) || (kind == PageKind::Folder && format.is_some()) {
+            return Err(Error::validation("Укажите допустимое название и формат листа"));
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some(parent) = parent_id {
+            let folder: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pages WHERE id=?1 AND node_type='folder')", [parent], |r| r.get(0))?;
+            if !folder { return Err(Error::validation("Выбранная папка больше недоступна")); }
+        }
+        let next: i64 = tx.query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM pages WHERE parent_id IS ?1", [parent_id], |r| r.get(0))?;
+        let before = tx.total_changes();
+        if tx.execute("INSERT INTO pages(parent_id,node_type,title,sort_order) VALUES(?1,?2,?3,?4)", params![parent_id,kind.as_str(),title,next])? != 1 {
+            return Err(Error::validation("Создание страницы отклонено"));
+        }
+        let id = tx.last_insert_rowid();
+        if let Some(format) = format {
+            if tx.execute("INSERT INTO page_formats(page_id,format_index) VALUES(?1,?2)", params![id,format as i64])? != 1 {
+                return Err(Error::validation("Формат листа не сохранён"));
+            }
+        }
+        let actual: Option<Page> = tx.query_row("SELECT * FROM pages WHERE id=?1", [id], page_from_row).optional()?;
+        let stored: Option<i64> = tx.query_row("SELECT format_index FROM page_formats WHERE page_id=?1", [id], |r| r.get(0)).optional()?;
+        if !actual.is_some_and(|p| p.title == title && p.node_type == kind.as_str() && p.parent_id == parent_id && p.content.is_empty() && p.sort_order == next)
+            || stored != format.map(|f| f as i64) || tx.total_changes().checked_sub(before) != Some(1 + u64::from(format.is_some())) {
+            return Err(Error::validation("Создание страницы не подтверждено"));
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn page_format_override(&self, page_id: i64) -> Result<Option<usize>> {
+        let value: Option<i64> = self.conn.query_row("SELECT format_index FROM page_formats WHERE page_id=?1", [page_id], |r| r.get(0)).optional()?;
+        Ok(value.filter(|v| (0..=6).contains(v)).map(|v| v as usize))
+    }
+
     /// Inserts the copy and its content atomically. Folders are copied without children.
     pub fn duplicate_page(&self, source_id: i64, title: &str) -> Result<i64> {
-        let inserted = self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let inserted = tx.execute(
             "INSERT INTO pages(parent_id, node_type, title, content, sort_order)
              SELECT source.parent_id, source.node_type, ?2,
                     CASE WHEN source.node_type = 'folder' THEN '' ELSE source.content END,
@@ -389,7 +466,29 @@ impl ProjectDatabase {
         if inserted == 0 {
             return Err(Error::validation("Страница для копирования больше не существует."));
         }
-        Ok(self.conn.last_insert_rowid())
+        let id = tx.last_insert_rowid();
+        let original: Option<i64> = tx.query_row(
+            "SELECT f.format_index FROM page_formats f JOIN pages p ON p.id=f.page_id WHERE f.page_id=?1 AND p.node_type='page' AND substr(p.content,1,3)<>'ww:'",
+            [source_id], |r| r.get(0)).optional()?;
+        if let Some(format) = original {
+            if tx.execute("INSERT INTO page_formats(page_id,format_index) VALUES(?1,?2)", params![id, format])? != 1
+                || tx.query_row("SELECT format_index FROM page_formats WHERE page_id=?1", [id], |r| r.get::<_,i64>(0)).optional()? != original {
+                return Err(Error::validation("Формат копии страницы не сохранён"));
+            }
+        }
+        let original_ink:Option<String>=tx.query_row(
+            "SELECT i.layer FROM manuscript_ink i JOIN pages p ON p.id=i.page_id WHERE i.page_id=?1 AND p.node_type='page' AND substr(p.content,1,3)<>'ww:'",
+            [source_id],|r|r.get(0)).optional()?;
+        if let Some(layer)=original_ink.as_ref(){
+            let before=tx.total_changes();
+            if tx.execute("INSERT INTO manuscript_ink(page_id,layer) VALUES(?1,?2)",params![id,layer])?!=1
+                || tx.query_row("SELECT layer FROM manuscript_ink WHERE page_id=?1",[id],|r|r.get::<_,String>(0)).optional()?.as_ref()!=Some(layer)
+                || tx.total_changes().checked_sub(before)!=Some(1) {
+                return Err(Error::validation("Рукописные пометки копии страницы не сохранены"));
+            }
+        }
+        tx.commit()?;
+        Ok(id)
     }
 
     pub fn update_page(&self, page_id: i64, patch: &PagePatch) -> Result<()> {
@@ -414,6 +513,70 @@ impl ProjectDatabase {
         Ok(())
     }
 
+    /// Persist the manuscript buffer only after the exact text row is verified.
+    /// A successful UPDATE count alone does not prove a trigger retained the
+    /// submitted bytes. Reject retargeted files and roll back all side effects.
+    /// General page metadata updates keep their existing API and semantics.
+    pub fn save_text_page_verified(&self, page_id: i64, content: &str) -> Result<()> {
+        match self.write_text_page_checked(page_id, None, content)? {
+            TextPageSource::Current => Ok(()),
+            TextPageSource::Missing => Err(Error::validation("Исходная страница отсутствует")),
+            TextPageSource::Repurposed => Err(Error::validation("Исходная страница больше не является текстовой. Текст остался в редакторе.")),
+            TextPageSource::Changed => Err(Error::validation("Исходная страница изменилась")),
+        }
+    }
+
+    /// Compare the exact bytes loaded by the editor and commit only if its source
+    /// still matches. Neither timestamps nor a canonicalized HTML reconstruction
+    /// can distinguish independent same-second edits to the same textual row.
+    pub fn save_text_page_if_unchanged(&self, page_id: i64, expected: &str, content: &str) -> Result<TextPageSource> {
+        self.write_text_page_checked(page_id, Some(expected), content)
+    }
+
+    /// Non-writing source check for clean saves and same-page reselects.
+    pub fn text_page_source(&self, page_id: i64, expected: &str) -> Result<TextPageSource> {
+        Self::text_page_source_on(&self.conn, page_id, expected)
+    }
+
+    fn text_page_source_on(conn: &Connection, page_id: i64, expected: &str) -> Result<TextPageSource> {
+        let actual: Option<(bool,bool)> = conn.query_row(
+            "SELECT node_type='page' AND typeof(content)='text' AND substr(content,1,3)<>'ww:', CAST(content AS BLOB)=CAST(?2 AS BLOB) FROM pages WHERE id=?1",
+            params![page_id,expected], |r| Ok((r.get(0)?,r.get(1)?)),
+        ).optional()?;
+        Ok(match actual {
+            None => TextPageSource::Missing,
+            Some((false,_)) => TextPageSource::Repurposed,
+            Some((true,false)) => TextPageSource::Changed,
+            Some((true,true)) => TextPageSource::Current,
+        })
+    }
+
+    fn write_text_page_checked(&self, page_id: i64, expected: Option<&str>, content: &str) -> Result<TextPageSource> {
+        let tx = self.conn.unchecked_transaction()?;
+        let target: Option<(String, Option<i64>, String, i64, String, bool, bool)> = tx.query_row(
+            "SELECT node_type,parent_id,title,sort_order,created_at,typeof(content)='text' AND substr(content,1,3)<>'ww:', ?2 IS NULL OR CAST(content AS BLOB)=CAST(?2 AS BLOB) FROM pages WHERE id=?1",
+            params![page_id,expected], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)),
+        ).optional()?;
+        let Some((kind,parent,title,order,created,is_text,matches)) = target else { return Ok(TextPageSource::Missing); };
+        if kind != "page" || !is_text { return Ok(TextPageSource::Repurposed); }
+        if !matches { return Ok(TextPageSource::Changed); }
+        let target = (kind,parent,title,order,created,true);
+        // Match the existing PagePatch timestamp semantics; the schema defines
+        // no production triggers which need additional writes on manuscript saves.
+        let before = tx.total_changes();
+        let affected = tx.execute("UPDATE pages SET content=?2, updated_at=CURRENT_TIMESTAMP WHERE id=?1",
+            params![page_id,content])?;
+        let actual: Option<(String, Option<i64>, String, i64, String, bool)> = tx.query_row(
+            "SELECT node_type,parent_id,title,sort_order,created_at,typeof(content)='text' AND substr(content,1,3)<>'ww:' AND CAST(content AS BLOB)=CAST(?2 AS BLOB) FROM pages WHERE id=?1",
+            params![page_id,content], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
+        ).optional()?;
+        if affected != 1 || actual.as_ref() != Some(&target) || tx.total_changes().checked_sub(before) != Some(1) {
+            return Err(Error::validation("Текст страницы не сохранён: запись изменена или отклонена. Текст остался в редакторе."));
+        }
+        tx.commit()?;
+        Ok(TextPageSource::Current)
+    }
+
     pub fn page_exists(&self, page_id: i64) -> Result<bool> {
         Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM pages WHERE id = ?1)", [page_id], |r| r.get(0))?)
     }
@@ -423,24 +586,38 @@ impl ProjectDatabase {
     pub fn recover_deleted_page(&self, missing_id: i64, title: &str, content: &str) -> Result<i64> {
         let tx = self.conn.unchecked_transaction()?;
         let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pages WHERE id = ?1)", [missing_id], |r| r.get(0))?;
-        if exists {
-            return Err(Error::validation("Исходная страница существует. Сохраните её обычным способом."));
-        }
-        let next: i64 = tx.query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM pages WHERE parent_id IS NULL", [], |r| r.get(0))?;
+        if exists { return Err(Error::validation("Исходная страница существует. Сохраните её обычным способом.")); }
         let title = title.trim();
         let title = if title.is_empty() { "Восстановленная страница" } else { title };
-        let affected = tx.execute("INSERT INTO pages(parent_id, node_type, title, content, sort_order) VALUES(NULL, 'page', ?1, ?2, ?3)",
-            params![title, content, next])?;
-        if affected != 1 {
-            return Err(Error::validation("Не удалось создать восстановленную страницу"));
+        let id = Self::insert_recovered_text(&tx, missing_id, title, content)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Explicit local draft copy after a text-source conflict; same root-level
+    /// recovery policy as a deleted page. Never update the original source row.
+    pub fn recover_conflicted_page(&self, source_id: i64, expected: &str, content: &str) -> Result<i64> {
+        let tx = self.conn.unchecked_transaction()?;
+        if Self::text_page_source_on(&tx,source_id,expected)? == TextPageSource::Current {
+            return Err(Error::validation("Исходная версия восстановлена. Сохраните черновик обычным способом."));
         }
-        let id = tx.last_insert_rowid();
-        let actual: Option<Page> = tx.query_row("SELECT * FROM pages WHERE id = ?1", [id], page_from_row).optional()?;
-        if id == missing_id || !actual.is_some_and(|p| p.content == content && p.node_type == "page" && p.title == title
+        let id = Self::insert_recovered_text(&tx,source_id,"Копия черновика",content)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    fn insert_recovered_text(conn: &Connection, source_id: i64, title: &str, content: &str) -> Result<i64> {
+        let next: i64 = conn.query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM pages WHERE parent_id IS NULL", [], |r| r.get(0))?;
+        let before=conn.total_changes();
+        let affected = conn.execute("INSERT INTO pages(parent_id, node_type, title, content, sort_order) VALUES(NULL, 'page', ?1, ?2, ?3)",
+            params![title, content, next])?;
+        if affected != 1 { return Err(Error::validation("Не удалось создать восстановленную страницу")); }
+        let id = conn.last_insert_rowid();
+        let actual: Option<Page> = conn.query_row("SELECT * FROM pages WHERE id = ?1", [id], page_from_row).optional()?;
+        if id == source_id || conn.total_changes().checked_sub(before) != Some(1) || !actual.is_some_and(|p| p.content == content && p.node_type == "page" && p.title == title
             && p.parent_id.is_none() && p.sort_order == next) {
             return Err(Error::validation("Не удалось проверить содержимое восстановленной страницы"));
         }
-        tx.commit()?;
         Ok(id)
     }
 
@@ -452,6 +629,23 @@ impl ProjectDatabase {
         let active_exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pages WHERE id = ?1)", [active_id], |r| r.get(0))?;
         if !active_exists {
             return Err(Error::validation("Текущая страница отсутствует"));
+        }
+        // Capture the exact user-requested subtree before removing anything.
+        // Leave manuscript bodies in SQLite; only space markers are needed.
+        let removed = {
+            let mut stmt = tx.prepare(
+                "WITH RECURSIVE removed(id) AS (
+                    SELECT id FROM pages WHERE id = ?1
+                    UNION SELECT p.id FROM pages p JOIN removed r ON p.parent_id = r.id
+                 )
+                 SELECT p.id, CASE WHEN substr(p.content, 1, 9) = 'ww:space:' THEN p.content END
+                 FROM pages p JOIN removed r ON p.id = r.id ORDER BY p.id")?;
+            let rows = stmt.query_map([page_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        if removed.is_empty() {
+            return Err(Error::validation("Элемент не найден или удаление отклонено"));
         }
         let (active_removed, replacement): (bool, Option<i64>) = tx.query_row(
             "WITH RECURSIVE removed(id) AS (
@@ -466,8 +660,30 @@ impl ProjectDatabase {
         let Some(replacement_id) = replacement else {
             return Err(Error::validation("Нельзя удалить последнюю текстовую страницу проекта"));
         };
-        if tx.execute("DELETE FROM pages WHERE id = ?1", [page_id])? != 1 {
+        let format_count: u64 = tx.query_row(
+            "WITH RECURSIVE removed(id) AS (
+                SELECT id FROM pages WHERE id=?1 UNION SELECT p.id FROM pages p JOIN removed r ON p.parent_id=r.id
+             ) SELECT COUNT(*) FROM page_formats WHERE page_id IN (SELECT id FROM removed)",
+            [page_id], |r| r.get(0))?;
+        let before = tx.total_changes();
+        // Explicitly address the whole subtree, including imported databases
+        // without working cascades. The CTE and deltas are checked together.
+        let affected = tx.execute(
+            "WITH RECURSIVE removed(id) AS (
+                SELECT id FROM pages WHERE id = ?1
+                UNION SELECT p.id FROM pages p JOIN removed r ON p.parent_id = r.id
+             ) DELETE FROM pages WHERE id IN (SELECT id FROM removed)",
+            [page_id])?;
+        if affected == 0 || tx.total_changes().checked_sub(before) != Some(removed.len() as u64 + format_count) {
             return Err(Error::validation("Элемент не найден или удаление отклонено"));
+        }
+        {
+            let mut check = tx.prepare("SELECT EXISTS(SELECT 1 FROM pages WHERE id = ?1 UNION ALL SELECT 1 FROM page_formats WHERE page_id=?1)")?;
+            for (id, _) in &removed {
+                if check.query_row([id], |r| r.get::<_, bool>(0))? {
+                    return Err(Error::validation("Не удалось проверить удаление вложенных страниц"));
+                }
+            }
         }
         let (target_exists, active_exists): (bool, bool) = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pages WHERE id = ?1), EXISTS(SELECT 1 FROM pages WHERE id = ?2)",
@@ -486,8 +702,104 @@ impl ProjectDatabase {
             if !remains { return Err(Error::validation("Не удалось проверить оставшуюся текстовую страницу")); }
             None
         };
+        // Only boards explicitly registered when newly created are eligible.
+        // Legacy/default/ambiguous/shared boards are never collected globally.
+        let mut candidates: Vec<_> = removed.iter().filter_map(|(_, marker)|
+            marker.as_deref().and_then(space_file_board)).collect();
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut deleted_boards = Vec::new();
+        if !candidates.is_empty() {
+            let surviving = {
+                let mut stmt = tx.prepare("SELECT content FROM pages WHERE substr(content, 1, 9) = 'ww:space:'")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            // A malformed alias cannot safely be assigned to any board.
+            // Retain every uncertain candidate rather than guess ownership.
+            if surviving.iter().all(|raw| space_file_board(raw).is_some()) {
+                let referenced: HashSet<_> = surviving.iter().filter_map(|raw| space_file_board(raw)).collect();
+                for board_id in candidates {
+                    if !referenced.contains(&board_id) && Self::delete_owned_space_board(&tx, board_id)? {
+                        deleted_boards.push(board_id);
+                    }
+                }
+            }
+        }
         tx.commit()?;
+        if self.active_board.get().is_some_and(|id| deleted_boards.contains(&id)) {
+            self.active_board.set(None);
+        }
         Ok(replacement)
+    }
+
+    /// The caller holds the tree-deletion transaction and has checked surviving
+    /// page aliases. Never guess which pre-existing board belongs to a page.
+    fn delete_owned_space_board(tx: &Connection, board_id: i64) -> Result<bool> {
+        let default: Option<i64> = tx.query_row("SELECT MIN(id) FROM boards", [], |r| r.get(0))?;
+        if default == Some(board_id) { return Ok(false); }
+        let key = owned_space_board_key(board_id);
+        let raw: Option<String> = tx.query_row("SELECT value FROM project_meta WHERE key = ?1", [&key], |r| r.get(0)).optional()?;
+        let Some(raw) = raw else { return Ok(false); };
+        let Some(board) = tx.query_row("SELECT * FROM boards WHERE id = ?1", [board_id], board_from_row).optional()? else {
+            return Ok(false);
+        };
+        let Ok(owner) = serde_json::from_str::<serde_json::Value>(&raw) else { return Ok(false); };
+        let Some(origin) = owner.get("page_id").and_then(|v| v.as_i64()).filter(|id| *id > 0) else {
+            return Ok(false);
+        };
+        if owner != owned_space_board_record(&board, origin) { return Ok(false); }
+        // If the original owner still exists, but no longer points here, an
+        // externally repurposed row makes this alias's ownership uncertain.
+        // A genuine last alias after the original page was deleted is fine.
+        let origin_remains: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pages WHERE id = ?1)",
+            [origin], |r| r.get(0))?;
+        if origin_remains { return Ok(false); }
+        // The current UI disallows cross-board edges, but old/imported records
+        // and direct storage clients may have them. Never cascade into another
+        // board or remove a graph that has an uncertain externally linked row.
+        let cross_board: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM board_connections e
+                LEFT JOIN board_cards s ON s.id = e.source_card_id
+                LEFT JOIN board_cards t ON t.id = e.target_card_id
+                WHERE (e.board_id = ?1 AND (s.board_id IS NOT ?1 OR t.board_id IS NOT ?1))
+                   OR (e.board_id <> ?1 AND (s.board_id = ?1 OR t.board_id = ?1)))
+             OR EXISTS(SELECT 1 FROM board_cards c WHERE c.board_id <> ?1
+                   AND c.linked_object_type NOT IN ('', 'world')
+                   AND (c.linked_object_id = ?1 OR c.linked_object_id IN
+                       (SELECT id FROM board_cards WHERE board_id = ?1)))",
+            [board_id], |r| r.get(0))?;
+        if cross_board { return Ok(false); }
+
+        let before = tx.total_changes();
+        let mut expected = 0u64;
+        // Explicitly delete owned graph rows for old schemas with FK cascades
+        // disabled or missing. All external/world assets are left untouched.
+        for table in ["board_connections", "story_variables", "board_cards"] {
+            let count: u64 = tx.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE board_id = ?1"),
+                [board_id], |r| r.get(0))?;
+            if tx.execute(&format!("DELETE FROM {table} WHERE board_id = ?1"), [board_id])? as u64 != count {
+                return Err(Error::validation("Удаление данных пространства отклонено"));
+            }
+            expected += count;
+        }
+        if tx.execute("DELETE FROM boards WHERE id = ?1", [board_id])? != 1
+            || tx.execute("DELETE FROM project_meta WHERE key = ?1 AND value = ?2", params![key, raw])? != 1
+        {
+            return Err(Error::validation("Удаление пространства отклонено"));
+        }
+        expected += 2;
+        let remains: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM boards WHERE id = ?1)
+                OR EXISTS(SELECT 1 FROM board_connections WHERE board_id = ?1)
+                OR EXISTS(SELECT 1 FROM board_cards WHERE board_id = ?1)
+                OR EXISTS(SELECT 1 FROM story_variables WHERE board_id = ?1)
+                OR EXISTS(SELECT 1 FROM project_meta WHERE key = ?2)",
+            params![board_id, key], |r| r.get(0))?;
+        if remains || tx.total_changes().checked_sub(before) != Some(expected) {
+            return Err(Error::validation("Не удалось проверить удаление пространства"));
+        }
+        Ok(true)
     }
 
     fn sibling_ids(&self, parent: Option<i64>) -> Result<Vec<i64>> {
@@ -672,6 +984,47 @@ impl ProjectDatabase {
         set.run(&self.conn, "world_objects", object_id, true)
     }
 
+    /// Commit only the deliberately edited name. A stale rename prompt must
+    /// never overwrite a newer name or report success for a deleted object.
+    /// The remaining world-object fields, including raw JSON, stay untouched.
+    pub fn rename_world_object_verified(&self, object_id: i64, expected_name: &str, proposed_name: &str) -> Result<(WorldObject, bool)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let original = tx.query_row("SELECT * FROM world_objects WHERE id = ?1", [object_id], world_object_from_row)
+            .optional()?.ok_or_else(|| Error::validation("Объект больше не существует"))?;
+        if original.name != expected_name {
+            return Err(Error::validation("Название объекта уже изменилось. Откройте переименование заново."));
+        }
+        // The untouched imported spelling is not rewritten just by pressing Save.
+        if proposed_name == expected_name {
+            tx.commit()?;
+            return Ok((original, false));
+        }
+        let name = proposed_name.trim();
+        if name.is_empty() {
+            return Err(Error::validation("Введите название объекта"));
+        }
+        if name == original.name {
+            tx.commit()?;
+            return Ok((original, false));
+        }
+        let before = tx.total_changes();
+        if tx.execute("UPDATE world_objects SET name = ?2, updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
+            params![object_id, name])? != 1
+        {
+            return Err(Error::validation("Переименование объекта отклонено"));
+        }
+        let updated = tx.query_row("SELECT * FROM world_objects WHERE id = ?1", [object_id], world_object_from_row)
+            .optional()?.ok_or_else(|| Error::validation("Объект исчез во время переименования"))?;
+        let mut expected = original;
+        expected.name = name.to_string();
+        expected.updated_at = updated.updated_at.clone();
+        if updated != expected || tx.total_changes().checked_sub(before) != Some(1) {
+            return Err(Error::validation("Не удалось проверить сохранение названия объекта"));
+        }
+        tx.commit()?;
+        Ok((updated, true))
+    }
+
     pub fn delete_world_object(&self, object_id: i64) -> Result<()> {
         self.conn.execute("DELETE FROM world_objects WHERE id = ?1", params![object_id])?;
         Ok(())
@@ -737,6 +1090,33 @@ impl ProjectDatabase {
         }
     }
 
+    /// Optional vector layer, never part of manuscript HTML.
+    pub fn get_page_ink_raw(&self, page_id: i64) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT layer FROM manuscript_ink WHERE page_id=?1", [page_id], |r| r.get(0)).optional()?)
+    }
+
+    /// Compare exact raw bytes and verify only the intended layer changes.
+    /// A concurrent editor, repurposed/deleted page or rewriting trigger cannot
+    /// overwrite someone else's notes or claim a false successful save.
+    pub fn save_page_ink_verified(&self, page_id: i64, expected: Option<&str>, layer: &str) -> Result<()> {
+        let tx=self.conn.unchecked_transaction()?;
+        let source:Option<Page>=tx.query_row("SELECT * FROM pages WHERE id=?1",[page_id],page_from_row).optional()?;
+        let Some(source)=source else {return Err(Error::validation("Исходная страница отсутствует"));};
+        if source.node_type!="page" || source.content.starts_with("ww:") {
+            return Err(Error::validation("Исходный файл больше не является текстовой страницей"));
+        }
+        let old:Option<String>=tx.query_row("SELECT layer FROM manuscript_ink WHERE page_id=?1",[page_id],|r|r.get(0)).optional()?;
+        if old.as_deref()!=expected {return Err(Error::validation("Пометки уже изменены в другой копии редактора"));}
+        let before=tx.total_changes();
+        let affected=tx.execute("INSERT INTO manuscript_ink(page_id,layer) VALUES(?1,?2) ON CONFLICT(page_id) DO UPDATE SET layer=excluded.layer",params![page_id,layer])?;
+        let actual:Option<String>=tx.query_row("SELECT layer FROM manuscript_ink WHERE page_id=?1",[page_id],|r|r.get(0)).optional()?;
+        let now:Option<Page>=tx.query_row("SELECT * FROM pages WHERE id=?1",[page_id],page_from_row).optional()?;
+        if affected!=1 || actual.as_deref()!=Some(layer) || now.as_ref()!=Some(&source) || tx.total_changes().checked_sub(before)!=Some(1) {
+            return Err(Error::validation("Не удалось проверить сохранение пометок. Черновик остался в редакторе."));
+        }
+        tx.commit()?;Ok(())
+    }
+
     // ---- Настройки проекта (JSON в project_meta) ----------------------------------
 
     pub fn get_project_setting(&self, key: &str) -> Result<Option<serde_json::Value>> {
@@ -774,6 +1154,17 @@ impl ProjectDatabase {
         &self, file_id: Option<i64>, legacy: bool, value: serde_json::Value,
         merge: impl FnOnce(serde_json::Value, Option<&serde_json::Value>) -> Result<serde_json::Value>,
     ) -> Result<()> {
+        self.write_bound_map_workspace_encoded(file_id, legacy, |previous| {
+            Ok(serde_json::to_string(&merge(value, previous)?)?)
+        })
+    }
+
+    /// Internal encoder boundary: both map representations use the same verified
+    /// transaction, previous-value parser, file identity, and exact SQL check.
+    pub(crate) fn write_bound_map_workspace_encoded(
+        &self, file_id: Option<i64>, legacy: bool,
+        encode: impl FnOnce(Option<&serde_json::Value>) -> Result<String>,
+    ) -> Result<()> {
         let suffix = self.map_suffix();
         let key = format!("{}{}", crate::map_model::SETTING_KEY, suffix);
         let tx = self.conn.unchecked_transaction()?;
@@ -804,7 +1195,7 @@ impl ProjectDatabase {
             return Err(Error::validation("Исходный атлас удалён. Откройте карту снова."));
         }
         let previous = previous_raw.map(|raw| serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::Value::String(raw)));
-        let encoded = serde_json::to_string(&merge(value, previous.as_ref())?)?;
+        let encoded = encode(previous.as_ref())?;
         let before = tx.total_changes();
         let affected = tx.execute(
             "INSERT INTO project_meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -817,6 +1208,77 @@ impl ProjectDatabase {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Atomically create a tree space, its standalone board (if needed) and
+    /// ownership metadata. The first legacy/default board is borrowed, never
+    /// registered as owned; existing project boards are not retroactively marked.
+    pub fn create_space_file_verified(&self, parent_id: Option<i64>) -> Result<i64> {
+        let tx = self.conn.unchecked_transaction()?;
+        let flag: Option<String> = tx.query_row("SELECT value FROM project_meta WHERE key = 'ww_first_space'", [], |r| r.get(0)).optional()?;
+        let retired = match flag.as_deref() {
+            None => false,
+            Some(raw) => serde_json::from_str::<bool>(raw).map_err(|_| Error::validation("Неизвестный формат признака первого пространства"))?,
+        };
+        let existing: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pages WHERE substr(content, 1, 9) = 'ww:space:')",
+            [], |r| r.get(0))?;
+        let sort_order: i64 = tx.query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM pages WHERE parent_id IS ?1",
+            [parent_id], |r| r.get(0))?;
+        let legacy = if !retired && !existing {
+            tx.query_row("SELECT * FROM boards ORDER BY id LIMIT 1", [], board_from_row).optional()?
+        } else { None };
+        let before = tx.total_changes();
+        let (board, owned) = if let Some(board) = legacy {
+            (board, false)
+        } else {
+            if tx.execute("INSERT INTO boards(title) VALUES('Пространство')", [])? != 1 {
+                return Err(Error::validation("Доска пространства не создана"));
+            }
+            let board_id = tx.last_insert_rowid();
+            let board = tx.query_row("SELECT * FROM boards WHERE id = ?1", [board_id], board_from_row).optional()?
+                .filter(|b| b.title == "Пространство")
+                .ok_or_else(|| Error::validation("Не удалось проверить новую доску"))?;
+            (board, true)
+        };
+        let marker = format!("{SPACE_FILE_PREFIX}{}", board.id);
+        if tx.execute("INSERT INTO pages(parent_id, node_type, title, content, sort_order) VALUES(?1, 'page', 'Пространство', ?2, ?3)",
+            params![parent_id, marker, sort_order])? != 1
+        {
+            return Err(Error::validation("Файл пространства не создан"));
+        }
+        let id = tx.last_insert_rowid();
+        if tx.execute("INSERT INTO project_meta(key, value) VALUES('ww_first_space', 'true') ON CONFLICT(key) DO UPDATE SET value = excluded.value", [])? != 1 {
+            return Err(Error::validation("Файл пространства не сохранён"));
+        }
+        let mut expected = 2;
+        let mut owner = None;
+        if owned {
+            let key = owned_space_board_key(board.id);
+            let value = owned_space_board_record(&board, id).to_string();
+            if tx.execute("INSERT INTO project_meta(key, value) VALUES(?1, ?2)", params![key, value])? != 1 {
+                return Err(Error::validation("Не удалось зарегистрировать новую доску"));
+            }
+            expected += 2; // board row and ownership entry
+            owner = Some((key, value));
+        }
+        let page = tx.query_row("SELECT * FROM pages WHERE id = ?1", [id], page_from_row).optional()?;
+        let exact_board = tx.query_row("SELECT * FROM boards WHERE id = ?1", [board.id], board_from_row).optional()? == Some(board);
+        let flag: Option<String> = tx.query_row("SELECT value FROM project_meta WHERE key = 'ww_first_space'", [], |r| r.get(0)).optional()?;
+        let exact_owner = match owner {
+            Some((key, value)) => tx.query_row("SELECT value FROM project_meta WHERE key = ?1", [&key],
+                |r| r.get::<_, String>(0)).optional()? == Some(value),
+            None => true,
+        };
+        if !page.is_some_and(|p| p.node_type == "page" && p.title == "Пространство"
+            && p.parent_id == parent_id && p.sort_order == sort_order && p.content == marker)
+            || !exact_board || flag.as_deref() != Some("true") || !exact_owner
+            || tx.total_changes().checked_sub(before) != Some(expected)
+        {
+            return Err(Error::validation("Не удалось проверить создание пространства"));
+        }
+        tx.commit()?;
+        Ok(id)
     }
 
     /// Create a map file and retirement flag atomically. An optional initial
@@ -1017,6 +1479,85 @@ impl ProjectDatabase {
         }
         set.text("extra_json", &patch.extra_json);
         set.run(&self.conn, "board_cards", card_id, false)
+    }
+
+    /// Re-read only the requested cards' positions in a consistent snapshot,
+    /// used after rollback; absent IDs were removed or reassigned.
+    pub fn board_card_positions(&self, board_id: i64, ids: impl IntoIterator<Item = i64>) -> Result<Vec<(i64, f64, f64)>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut positions = Vec::new();
+        {
+            let mut select = tx.prepare("SELECT id,x,y FROM board_cards WHERE board_id=?1 AND id=?2")?;
+            for id in ids {
+                if let Some(position) = select.query_row(params![board_id, id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?
+                {
+                    positions.push(position);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(positions)
+    }
+
+    /// Persist the complete drag in one transaction. The original space must
+    /// still name this board and every participating card still have the same
+    /// starting position. A rejected or altered update rolls back the group.
+    pub fn move_board_cards_verified(&self, space_id: i64, board_id: i64, changes: &[BoardPositionChange]) -> Result<()> {
+        if changes.is_empty() { return Ok(()); }
+        let mut ids = HashSet::new();
+        if changes.iter().any(|change| !ids.insert(change.id)
+            || ![change.original.0, change.original.1, change.proposed.0, change.proposed.1].iter().all(|v| v.is_finite()))
+        {
+            return Err(Error::validation("Некорректные координаты карточек"));
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let binding = tx.query_row("SELECT node_type,content FROM pages WHERE id=?1", [space_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()?;
+        let board_exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM boards WHERE id=?1)", [board_id], |r| r.get(0))?;
+        if !board_exists || !binding.is_some_and(|(kind, content)| kind == "page" && space_file_board(&content) == Some(board_id)) {
+            return Err(Error::validation("Пространство изменилось или больше не существует. Откройте его заново."));
+        }
+        let mut expected = Vec::with_capacity(changes.len());
+        {
+            let mut select = tx.prepare("SELECT * FROM board_cards WHERE id=?1 AND board_id=?2")?;
+            for change in changes {
+                let mut row = select.query_row(params![change.id, board_id], card_from_row).optional()?
+                    .ok_or_else(|| Error::validation("Карточка больше не находится на этой доске"))?;
+                if (row.x, row.y) != change.original {
+                    return Err(Error::validation("Положение карточки уже изменилось. Повторите перемещение."));
+                }
+                (row.x, row.y) = change.proposed;
+                expected.push(row);
+            }
+        }
+        let before = tx.total_changes();
+        let mut writes = 0u64;
+        for change in changes.iter().filter(|change| change.original != change.proposed) {
+            if tx.execute("UPDATE board_cards SET x=?3,y=?4 WHERE id=?1 AND board_id=?2",
+                params![change.id, board_id, change.proposed.0, change.proposed.1])? != 1
+            {
+                return Err(Error::validation("Перемещение карточки отклонено"));
+            }
+            writes += 1;
+        }
+        {
+            let mut select = tx.prepare("SELECT * FROM board_cards WHERE id=?1 AND board_id=?2")?;
+            for row in &expected {
+                let actual = select.query_row(params![row.id, board_id], card_from_row).optional()?;
+                if actual.as_ref() != Some(row) {
+                    return Err(Error::validation("Не удалось проверить сохранённые позиции карточек"));
+                }
+            }
+        }
+        // The project schema has no production triggers that require extra
+        // changes for position updates; fail closed if an external trigger
+        // modifies any row/metadata/relationship during this drag.
+        if tx.total_changes().checked_sub(before) != Some(writes) {
+            return Err(Error::validation("Перемещение изменило посторонние данные"));
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Сначала явно удаляет входящие и исходящие стрелки (это же чинит проекты ранних схем без каскадов).

@@ -6,7 +6,7 @@
 
 **Редактор историй и миров для писателей, сценаристов и разработчиков игр.** Пишите сцены, связывайте развилки на доске и отмечайте места на карте. Текст, персонажи, локации и сюжет остаются в одном проекте.
 
-**[Скачать для Windows x64 (beta.9)](https://github.com/S-kotji/World-Writer/releases/download/v0.80-beta.9/WorldWriter-Windows-x64-v0.80-beta.9.zip)** · [Что изменилось](https://github.com/S-kotji/World-Writer/releases/tag/v0.80-beta.9) · [Все выпуски](https://github.com/S-kotji/World-Writer/releases)
+**[Скачать для Windows x64 (beta.10)](https://github.com/S-kotji/World-Writer/releases/download/v0.80-beta.10/WorldWriter-Windows-x64-v0.80-beta.10.zip)** · [Что изменилось](https://github.com/S-kotji/World-Writer/releases/tag/v0.80-beta.10) · [Все выпуски](https://github.com/S-kotji/World-Writer/releases)
 
 ## WorldWriter в работе: «Последний маяк»
 
@@ -49,7 +49,7 @@ cd writer-world-app
 cargo build --release
 ```
 
-Сборка по тегу `v0.80-beta.9` соответствует исходникам девятой беты; ветка `main` может отличаться. Подробнее: [инструкция запуска](README-run.txt).
+Сборка по тегу `v0.80-beta.10` соответствует исходникам десятой беты; ветка `main` может отличаться. Подробнее: [инструкция запуска](README-run.txt).
 
 Интерфейс: [`writer-world-app/`](writer-world-app/). Модели и логика: [`writer-world-core/`](writer-world-core/). Стек: Rust, iced, SQLite.
 

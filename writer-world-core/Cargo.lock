@@ -583,6 +583,7 @@ version = "0.1.0"
 dependencies = [
  "fontdue",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha1",
  "tempfile",

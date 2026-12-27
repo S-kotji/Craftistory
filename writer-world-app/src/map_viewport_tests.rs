@@ -16,6 +16,7 @@ fn canvas_click(app: &App, bounds: Rectangle, screen: Point, key: mouse::Button)
         viewport: &app.map_studio.viewport,
         drawing_mode: false,
         drawing_preview: &[],
+        drawing_preview_color: writer_world_core::map_model::DRAWING_COLOR,
         image_handles: &app.map_image_handles,
         world_object_names: &app.map_world_object_names,
     };

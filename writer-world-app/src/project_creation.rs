@@ -96,7 +96,12 @@ fn existing_file(path: &Path) -> String {
     format!("Файл «{}» уже существует. Выберите другое имя или откройте существующий проект.", path.display())
 }
 
+#[cfg(test)]
 pub(super) fn create_at(path: PathBuf) -> Result<Created, String> {
+    create_at_with_format(path, 0)
+}
+pub(super) fn create_at_with_format(path: PathBuf, format: usize) -> Result<Created, String> {
+    if format >= super::PAGE_FORMATS.len() { return Err("Недопустимый формат листа".into()); }
     let path = normalized_path(path);
     // symlink_metadata also treats a dangling symlink as an occupied filename.
     match std::fs::symlink_metadata(&path) {
@@ -115,6 +120,8 @@ pub(super) fn create_at(path: PathBuf) -> Result<Created, String> {
         .into_temp_path();
     let db = ProjectDatabase::open(&working)
         .map_err(|error| format!("Не удалось создать базу проекта «{}»: {error}", path.display()))?;
+    db.set_project_setting("page_format", &serde_json::json!(format))
+        .map_err(|error| format!("Не удалось сохранить формат проекта: {error}"))?;
     let page_id = db.create_page("Новая страница", PageKind::Page, None)
         .map_err(|error| format!("Не удалось создать первую страницу: {error}"))?;
     db.close().map_err(|error| format!("Не удалось завершить создание базы: {error}"))?;
@@ -131,10 +138,10 @@ pub(super) fn create_at(path: PathBuf) -> Result<Created, String> {
     Ok(Created { db, page_id })
 }
 
-pub(super) async fn create_on_worker(path: PathBuf) -> Reply {
+pub(super) async fn create_on_worker(path: PathBuf, format: usize) -> Reply {
     let (send, receive) = iced::futures::channel::oneshot::channel();
     let worker = std::thread::Builder::new().name("ww-create-project".into()).spawn(move || {
-        let _ = send.send(create_at(path));
+        let _ = send.send(create_at_with_format(path, format));
     });
     let result = match worker {
         Ok(_) => receive.await.unwrap_or_else(|_| Err("Создание проекта прервалось. Попробуйте ещё раз.".into())),

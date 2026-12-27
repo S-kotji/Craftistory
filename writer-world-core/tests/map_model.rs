@@ -398,3 +398,36 @@ fn verified_workspace_merge_sees_legacy_json_inside_transaction() {
     assert_eq!(saved["markers"][0]["extension"], raw["markers"][0]["extension"]);
     assert_eq!(MapData::load(&db).unwrap(), changed);
 }
+
+#[test]
+fn borrowed_existing_file_and_legacy_save_preserve_exact_raw_binding_and_reject_retired_atlas() {
+    use writer_world_core::{storage::ProjectDatabase, map_model::SETTING_KEY, models::PageKind};
+    let tmp=tempfile::tempdir().unwrap();let path=tmp.path().join("borrowed-legacy.nw");
+    let db=ProjectDatabase::open(&path).unwrap();db.create_page("Text",PageKind::Page,None).unwrap();
+    let raw_string=|db:&ProjectDatabase,k:&str| -> String { db.connection().query_row("SELECT value FROM project_meta WHERE key=?1",[k],|r|r.get(0)).unwrap() };
+    let mut map=MapData::default();let id=map.add_marker("До","location",-0.,2.);
+    assert!(map.save_preserving_legacy(&db,None).is_err()); // no atlas exists
+    let mut original=map.to_value();original["markers"][0]["z_extension"]=json!({"b":true,"a":null});original["root_extension"]=json!({"z":2,"a":1});
+    db.set_project_setting(SETTING_KEY,&original).unwrap();
+    let external=ProjectDatabase::open(&path).unwrap();
+    let previous=raw_string(&external,SETTING_KEY);
+    map.rename_marker(&id,"После");
+    db.connection().execute_batch("CREATE TRIGGER reject_atlas BEFORE UPDATE ON project_meta WHEN NEW.key='map_workspace' BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    assert!(map.save_preserving_legacy(&db,None).is_err());assert_eq!(raw_string(&external,SETTING_KEY),previous);
+    db.connection().execute_batch("DROP TRIGGER reject_atlas;").unwrap();
+    map.save_preserving_legacy(&db,None).unwrap();
+    let mut expected=map.to_value();expected["markers"][0]["z_extension"]=original["markers"][0]["z_extension"].clone();expected["root_extension"]=original["root_extension"].clone();
+    assert_eq!(raw_string(&external,SETTING_KEY),serde_json::to_string(&expected).unwrap());
+    let (file,suffix)=external.create_map_file_verified(None,None).unwrap();assert_eq!(suffix,"");
+    let old=raw_string(&external,SETTING_KEY);map.rename_marker(&id,"Не атлас");
+    assert!(map.save_preserving_legacy(&db,None).is_err());assert_eq!(raw_string(&external,SETTING_KEY),old);
+    db.set_active_map(&suffix);map.save_preserving_legacy(&db,Some(file)).unwrap();
+    assert_eq!(MapData::load(&external).unwrap(),map);
+    let (empty_file,empty_suffix)=external.create_map_file_verified(None,None).unwrap();
+    db.set_active_map(&empty_suffix);let empty_key=format!("{SETTING_KEY}{empty_suffix}");
+    assert!(external.get_project_setting(&empty_key).unwrap().is_none());
+    MapData::default().save_preserving_legacy(&db,Some(empty_file)).unwrap();
+    assert_eq!(raw_string(&external,&empty_key),serde_json::to_string(&MapData::default().to_value()).unwrap());
+    external.delete_page(empty_file).unwrap();assert!(map.save_preserving_legacy(&db,Some(empty_file)).is_err());
+    assert_eq!(raw_string(&external,&empty_key),serde_json::to_string(&MapData::default().to_value()).unwrap());
+}

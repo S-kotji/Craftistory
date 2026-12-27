@@ -150,6 +150,19 @@ pub struct Paragraph {
 }
 
 impl Paragraph {
+    /// Full text of the outline heading, before the UI's display-length limit.
+    /// A heading is the text before its first inline line break; images are not text.
+    pub fn outline_heading(&self) -> Option<(u8, String)> {
+        let level = self.heading?;
+        if !(1..=4).contains(&level) { return None; }
+        let title: String = self.inlines.iter()
+            .take_while(|inline| !matches!(inline, Inline::LineBreak))
+            .filter_map(|inline| match inline { Inline::Text { text, .. } => Some(text.as_str()), _ => None })
+            .collect();
+        let title = title.trim();
+        (!title.is_empty()).then(|| (level,title.to_string()))
+    }
+
     /// Новый абзац со стилем по умолчанию, как у редактора.
     pub fn with_defaults() -> Paragraph {
         Paragraph {
@@ -239,19 +252,30 @@ impl Document {
 
     pub fn from_html(source: &str) -> Document {
         let mut parser = Parser::new(source.contains("qrichtext"));
-        for token in html::tokenize(source) {
-            match token {
-                Token::Text(text) => parser.text(&text),
-                Token::Start { name, attrs, self_closing } => {
-                    parser.start(&name, attrs);
-                    if self_closing {
-                        parser.end(&name);
-                    }
-                }
-                Token::End(name) => parser.end(&name),
-            }
-        }
+        for token in html::tokenize(source) { parser.consume(token); }
         parser.finish()
+    }
+
+    /// Project the top-level outline without constructing ordinary body text.
+    /// Only heading titles are returned; this cannot be used as an editing document
+    /// or as a source of block indices. Structural parsing is the same state machine.
+    pub fn outline_headings_from_html(source: &str) -> Vec<(u8, String)> {
+        let mut parser = Parser::new(source.contains("qrichtext"));
+        parser.heading_projection = true;
+        html::scan_tokens(source, |token| match token {
+            html::ScannedToken::Text(raw) => {
+                // Outside an explicit paragraph retain the exact implicit-paragraph
+                // transition. For an ordinary/current nested paragraph, text contents
+                // cannot affect structure or the outline and need not be decoded.
+                if !parser.in_head && (parser.current.is_none() || parser.collect_current_heading()) {
+                    parser.text(&html::decode_entities(raw));
+                }
+            }
+            html::ScannedToken::Tag(tag) => parser.consume(tag),
+        });
+        parser.finish().blocks.iter().filter_map(|block| match block {
+            Block::Paragraph(p) => p.outline_heading(), _ => None,
+        }).collect()
     }
 
     /// Текст всех блоков, абзацы разделены переводом строки (картинки пропускаются).
@@ -555,6 +579,7 @@ struct TableBuilder {
 
 struct Parser {
     is_qt: bool,
+    heading_projection: bool,
     containers: Vec<Vec<Block>>,
     tables: Vec<TableBuilder>,
     current: Option<Paragraph>,
@@ -569,6 +594,7 @@ impl Parser {
     fn new(is_qt: bool) -> Parser {
         Parser {
             is_qt,
+            heading_projection: false,
             containers: vec![Vec::new()],
             tables: Vec::new(),
             current: None,
@@ -580,7 +606,24 @@ impl Parser {
         }
     }
 
+    fn consume(&mut self, token: Token) {
+        match token {
+            Token::Text(text) => self.text(&text),
+            Token::Start { name, attrs, self_closing } => {
+                self.start(&name, attrs);
+                if self_closing { self.end(&name); }
+            }
+            Token::End(name) => self.end(&name),
+        }
+    }
+
+    fn collect_current_heading(&self) -> bool {
+        self.containers.len() == 1 && self.current.as_ref().and_then(|p| p.heading)
+            .is_some_and(|level| (1..=4).contains(&level))
+    }
+
     fn push_block(&mut self, block: Block) {
+        if self.heading_projection && (self.containers.len() != 1 || !matches!(&block, Block::Paragraph(_))) { return; }
         if let Some(container) = self.containers.last_mut() {
             container.push(block);
         }
@@ -597,6 +640,10 @@ impl Parser {
     }
 
     fn flush_paragraph(&mut self) {
+        if self.heading_projection && !self.collect_current_heading() {
+            self.current = None;
+            return;
+        }
         let Some(mut paragraph) = self.current.take() else {
             return;
         };
@@ -666,6 +713,7 @@ impl Parser {
             }
             self.current = Some(Paragraph::default());
         }
+        if self.heading_projection && !self.collect_current_heading() { return; }
         let style = self.current_style();
         if let Some(paragraph) = self.current.as_mut() {
             paragraph.inlines.push(Inline::Text { text: data, style });

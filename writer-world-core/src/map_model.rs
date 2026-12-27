@@ -3,9 +3,11 @@
 //! Хранится в проекте одной записью `map_workspace` (JSON), как у Python-версии.
 //! Неизвестные поля не сохраняются: при записи пишутся только те ключи, что пишет Python.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::{json, Map, Value};
 
 use crate::error::Result;
@@ -118,7 +120,68 @@ fn marker_to_value(marker: &MapMarker) -> Value {
     })
 }
 
+const WORKSPACE_KEYS: [&str; 4] = ["background_asset", "markers", "connections", "drawings"];
+
+/// The editor rejects unsupported representations rather than overwriting them.
+/// Keep this predicate shared between opening and the transactional save.
+pub fn workspace_readable(raw: Option<&Value>) -> bool {
+    let Some(raw) = raw else { return true; };
+    raw.is_object() && ["markers", "connections", "drawings"].iter().all(|key|
+        raw.get(key).is_none_or(|v| v.as_array().is_some_and(|arr| arr.iter().all(Value::is_object))))
+}
+
+/// Serializes exactly the historical map Value, but directly borrows the raw
+/// connection/stroke arrays and root extensions. Only editable marker fields
+/// and their retained legacy extensions need a temporary Value.
+struct WorkspaceView<'a> {
+    map: &'a MapData,
+    previous: Option<&'a Map<String, Value>>,
+}
+
+impl Serialize for WorkspaceView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let old_markers: HashMap<_, _> = self.previous
+            .and_then(|old| old.get("markers")).and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|m| Some((m.get("id")?.as_str()?, m.as_object()?))).collect();
+        let mut markers = Vec::with_capacity(self.map.markers.len());
+        for marker in &self.map.markers {
+            let mut value = marker_to_value(marker);
+            let fields = value.as_object_mut().expect("marker_to_value produces an object");
+            if let Some(old) = old_markers.get(marker.id.as_str()) {
+                for (key, value) in *old {
+                    if !fields.contains_key(key) { fields.insert(key.clone(),value.clone()); }
+                }
+            }
+            markers.push(value);
+        }
+        // Preserve the original json! insertion order and extension order.
+        let extra = self.previous.map_or(0, |old| old.keys().filter(|key| !WORKSPACE_KEYS.contains(&key.as_str())).count());
+        let mut output = serializer.serialize_map(Some(WORKSPACE_KEYS.len() + extra))?;
+        output.serialize_entry("background_asset", &self.map.background_asset)?;
+        output.serialize_entry("markers", &markers)?;
+        output.serialize_entry("connections", &self.map.connections)?;
+        output.serialize_entry("drawings", &self.map.drawings)?;
+        if let Some(old) = self.previous {
+            for (key, value) in old {
+                if !WORKSPACE_KEYS.contains(&key.as_str()) { output.serialize_entry(key, value)?; }
+            }
+        }
+        output.end()
+    }
+}
+
 impl MapData {
+    /// Existing editor workspaces retain unknown legacy fields atomically.
+    /// File-less atlases keep the existing legacy identity checks.
+    pub fn save_preserving_legacy(&self, db: &ProjectDatabase, file_id: Option<i64>) -> Result<()> {
+        db.write_bound_map_workspace_encoded(file_id, file_id.is_none(), |previous| {
+            if !workspace_readable(previous) {
+                return Err(crate::error::Error::validation("Данные карты имеют неизвестный формат"));
+            }
+            Ok(serde_json::to_string(&WorkspaceView { map: self, previous: previous.and_then(Value::as_object) })?)
+        })
+    }
+
     /// Разбор записи проекта; при отсутствии или неверном типе — пустая карта.
     pub fn from_value(value: Option<Value>) -> MapData {
         let Some(Value::Object(object)) = value else {
@@ -418,4 +481,63 @@ pub fn connection_ends(connection: &Value) -> Option<(String, String)> {
         connection.get("source_id")?.as_str()?.to_string(),
         connection.get("target_id")?.as_str()?.to_string(),
     ))
+}
+
+#[cfg(test)]
+mod borrowed_workspace_tests {
+    use super::*;
+
+    // Historical editor algorithm, kept as an independent byte-level oracle.
+    fn original(mut current: Value, previous: Option<&Value>) -> Value {
+        let Some((new, old)) = current.as_object_mut().zip(previous.and_then(Value::as_object)) else { return current; };
+        let old_markers: HashMap<_,_> = old.get("markers").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|m| Some((m.get("id")?.as_str()?,m.as_object()?))).collect();
+        if let Some(markers) = new.get_mut("markers").and_then(Value::as_array_mut) {
+            for marker in markers {
+                let Some(fields) = marker.as_object_mut() else { continue; };
+                let Some(old_fields) = fields.get("id").and_then(Value::as_str).and_then(|id|old_markers.get(id)) else { continue; };
+                for (key,value) in *old_fields { if !fields.contains_key(key) { fields.insert(key.clone(),value.clone()); } }
+            }
+        }
+        for (key,value) in old { if !new.contains_key(key) { new.insert(key.clone(),value.clone()); } }
+        current
+    }
+
+    #[test]
+    fn borrowed_serialization_has_identical_bytes_for_legacy_order_and_pathological_values() {
+        let mut map=MapData::default();
+        map.background_asset="世界\\assets\n👩‍💻.png".into();
+        let duplicate=map.add_marker("Метка \"один\"\nالعربية", "location", -0.0, f64::MAX);
+        let removed=map.add_marker("Удалить", "event", 0., 1.);
+        map.add_marker("Край", "character", f64::NAN, f64::NEG_INFINITY);
+        map.add_connection(&duplicate,&removed,"Маршрут");
+        map.add_drawing(&[(-0.,1.0),(f64::MIN_POSITIVE,2.0)]);
+        map.connections[0]["z_extension"]=json!({"nested":[null,true,18446744073709551615u64,"\u{0000}\\\""],"a":-0.0});
+        map.drawings[0]["other"]=json!({"z":1,"a":{"y":2,"b":3}});
+        let mut old=map.to_value();
+        old["markers"][0]["obsolete_extension"]=json!(true);
+        let mut last_duplicate=old["markers"][0].clone();
+        last_duplicate["obsolete_extension"]=json!(null);
+        last_duplicate["second_extension"]=json!({"z":0,"x":[1,2.0]});
+        last_duplicate["title"]=json!("must not overwrite new title");
+        last_duplicate["coordinate_anchor"]=json!("legacy");
+        old["markers"].as_array_mut().unwrap().push(last_duplicate);
+        old["z_root_extension"]=json!({"b":1,"a":2,"z":null});
+        old["a_root_extension"]=json!(["line\n\t",-0.0,18446744073709551615u64]);
+        map.remove_marker(&removed);
+        map.markers.push(map.markers[0].clone()); // historical duplicate current IDs receive same retained fields
+        let raw=r#"{"future":{"z":1,"a":2,"z":3},"markers":[],"drawings":[],"connections":[],"future_2":[null,0,-0.0,1e-200]}"#;
+        let parsed:Value=serde_json::from_str(raw).unwrap();
+        for model in [&map,&MapData::default()] {
+            for previous in [None,Some(&old),Some(&parsed),Some(&json!({})),Some(&json!({"markers":[],"background_asset":17,"top":true}))] {
+                assert!(workspace_readable(previous));
+                let expected=serde_json::to_string(&original(model.to_value(),previous)).unwrap();
+                let actual=serde_json::to_string(&WorkspaceView{map:model,previous:previous.and_then(Value::as_object)}).unwrap();
+                assert_eq!(actual,expected);
+            }
+        }
+        for unsupported in [json!(null),json!("broken"),json!([]),json!({"markers":42}),json!({"drawings":[null]}),json!({"connections":[[]]})] {
+            assert!(!workspace_readable(Some(&unsupported)));
+        }
+    }
 }

@@ -286,22 +286,21 @@ impl App {
         let ib = |bytes,hint,message,active| outlined_icon_button(bytes,hint,message,active,TOOL_BTN,TOOL_BTN);
         let mut bar = row![
             ib(include_bytes!("../assets/icons/board-play.svg"),"Пройти историю",Message::BoardPlayOpen,false),
-            ib(include_bytes!("../assets/icons/072-plot-check.svg"),"Проверить связи",Message::Tool(Tool::FlowValidate),false),
-            ib(ICON_LINK_CARDS,"Связать существующие карточки",Message::Tool(Tool::Link),self.link_mode),
+            ib(include_bytes!("../assets/icons/board-validate.svg"),"Проверить ветки и связи: найти тупики и пропущенные переходы",Message::Tool(Tool::FlowValidate),false),
+            ib(ICON_LINK,"Соединить две карточки: выберите начало и конец",Message::Tool(Tool::Link),self.link_mode),
             ib(ICON_VIEW_GRID,"Показать всю доску",Message::BoardFit,false),
-            ib(include_bytes!("../assets/icons/074-plot-auto-layout.svg"),"Расставить узлы",Message::Tool(Tool::FlowLayout),false),
-            board_tool_button(Tool::BoardZoomOut,false),
-            tip(text_btn(format!("{}%",(self.board_zoom*100.).round() as i32),Message::Tool(Tool::BoardZoomReset)), "Сбросить масштаб",tooltip::Position::Bottom),
-            board_tool_button(Tool::BoardZoomIn,false),
+            ib(include_bytes!("../assets/icons/074-plot-auto-layout.svg"),"Расставить карточки автоматически по связям",Message::Tool(Tool::FlowLayout),false),
             ib(ICON_CARD_NEW,"Добавить отдельную карточку",Message::BoardMore,self.board_author.more)
-        ].spacing(5).align_y(iced::alignment::Vertical::Center);
+        ].spacing(TOOL_GAP).align_y(iced::alignment::Vertical::Center);
         if self.board_author.more {
             bar=bar.push(pick_list(STORY_NODE_TYPES.iter().map(|i|i.title).collect::<Vec<_>>(),None::<&str>,|label|{
                 let k=STORY_NODE_TYPES.iter().find(|i|i.title==label).map_or("scene",|i|i.key);
                 Message::BoardAddCard(k.into())
-            }).placeholder("Тип карточки…").padding([5,8]).style(combo_style).menu_style(combo_menu_style));
+            }).placeholder("Тип карточки…").width(Length::Fixed(toolbar_slots(5)))
+                .text_size(FONT_UI).padding([5.5,8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) })
+                .style(combo_style).menu_style(combo_menu_style));
         }
-        bar.wrap().into()
+        bar.into() // Same fixed-size single row as the manuscript toolbar.
     }
     fn board_cable_popup<'a>(&self, graph: Element<'a,Message>, menu: BoardCableMenu) -> Element<'a,Message> {
         use iced::widget::vertical_space;
@@ -329,12 +328,24 @@ impl App {
     pub(super) fn board_body(&self) -> Element<'_,Message> {
         if let Some(preview) = &self.board_preview { return self.board_reader(preview); }
         if self.graph_cards.is_empty() {
-            return mouse_area(container(column![
+            let mut guide=column![
                 text("Начните историю").size(26),
-                text("Создайте сцену, а потом продолжите её или добавьте выбор.").size(FONT_UI).color(pal_muted()),
                 text_btn("Создать первую сцену",Message::BoardQuickAdd { from: None, kind: "scene" }).style(ui_btn_style(true)),
-            ].spacing(12).align_x(iced::alignment::Horizontal::Center))
-                .padding(12).center_x(Length::Fill).center_y(Length::Fill))
+            ].spacing(10).align_x(iced::alignment::Horizontal::Center);
+            if self.board_ux.board_guide_hidden {
+                guide=guide.push(text_btn("Как начать",Message::ToggleStartGuide(TabKind::Board)));
+            } else {
+                guide=guide.push(container(column![
+                    row![panel_heading("Первая история"),horizontal_space(),
+                        outlined_icon_button(ICON_CLOSE,"Скрыть подсказку",Message::ToggleStartGuide(TabKind::Board),false,TOOL_BTN,TOOL_BTN)]
+                        .align_y(iced::Alignment::Center),
+                    text("1. Создайте сцену: придумайте название и коротко опишите событие.").size(FONT_UI).color(pal_muted()),
+                    text("2. Перетяните связь из края карточки к другой карточке или на пустую доску.").size(FONT_UI).color(pal_muted()),
+                    text("3. Для развилки добавьте «Выбор» и соедините его варианты со сценами.").size(FONT_UI).color(pal_muted()),
+                    text("4. «Пройти историю» позволяет проверить маршрут читателя без изменения проекта.").size(FONT_UI).color(pal_muted()),
+                ].spacing(7)).max_width(440.).padding(10).style(popup_box_style));
+            }
+            return mouse_area(container(guide).padding(12).center_x(Length::Fill).center_y(Length::Fill))
                 .on_right_press(Message::CtxOpen(CtxMenu::BoardEmpty)).into();
         }
         let graph = crate::clipped_canvas::ordered_clipped_canvas_with_viewport(GraphCanvas {

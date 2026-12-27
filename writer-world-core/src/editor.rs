@@ -326,6 +326,42 @@ fn next_document_revision() -> u64 {
     NEXT_DOCUMENT_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether a paragraph selection and target can be moved without losing
+/// paragraph-level formatting. Inline-only moves retain their styles even in a
+/// differently styled paragraph. For a structural move, two nonempty fragments
+/// with different list/heading/paragraph formats cannot share one paragraph;
+/// reject that ambiguous merge rather than silently restyle either fragment.
+pub fn rich_selection_move_supported(doc: &Document, start: Position, end: Position, target: Position) -> bool {
+    if start >= end || (start..=end).contains(&target) { return false; }
+    let paragraph = |position: Position| -> Option<&Paragraph> {
+        let Block::Paragraph(p) = doc.blocks.get(position.block)? else { return None };
+        (position.offset <= paragraph_len(p)).then_some(p)
+    };
+    let (Some(first), Some(last), Some(destination)) =
+        (paragraph(start), paragraph(end), paragraph(target)) else { return false };
+    if start.block == end.block { return true; }
+    let compatible = |a: &Paragraph, b: &Paragraph| {
+        let mut a_style = a.style.clone();
+        let mut b_style = b.style.clone();
+        // These are boundary attributes, not incompatible text formatting.
+        // They are transferred separately with the corresponding separators.
+        a_style.page_break_before = false;
+        b_style.page_break_before = false;
+        a.heading == b.heading && a.list == b.list
+            && same_history_paragraph_style(&a_style, &b_style)
+    };
+    if start.offset > 0 && end.offset < paragraph_len(last) && !compatible(first, last) {
+        return false;
+    }
+    if target.offset > 0 && start.offset < paragraph_len(first) && !compatible(destination, first) {
+        return false;
+    }
+    if end.offset > 0 && target.offset < paragraph_len(destination) && !compatible(last, destination) {
+        return false;
+    }
+    true
+}
+
 pub struct Editor {
     /// Если не `None`, ввод и стрелки относятся к ячейке, а не к абзацу документа.
     cell: Option<CellPos>,
@@ -714,6 +750,134 @@ impl Editor {
         };
         self.begin_edit(EditKind::Other);
         self.delete_range(start, end);
+        true
+    }
+
+    /// Move the rich selection inside this document as one undoable transaction.
+    ///
+    /// Offsets are document atoms (Unicode scalar, inline object, soft break).
+    /// Paragraph separators and complete intervening blocks, including tables,
+    /// move structurally; the two boundary paragraphs are joined/split just as
+    /// with rich-text cut and insertion. No clipboard or HTML round trip.
+    /// Invalid positions, table-cell destinations and drops on either selection
+    /// boundary or anywhere inside it are a strict no-op (including history).
+    pub fn move_selection_to(&mut self, target: Position) -> bool {
+        if self.cell.is_some() {
+            return false;
+        }
+        let Some((start, end)) = self.selection_range() else { return false };
+        if !rich_selection_move_supported(&self.doc, start, end, target) {
+            return false;
+        }
+
+        // Translate the target from the old document to the document after
+        // removal, without ever clamping a stale/out-of-range coordinate.
+        let mut dest = target;
+        if target > end {
+            if start.block == end.block && target.block == end.block {
+                dest.offset -= end.offset - start.offset;
+            } else if start.block != end.block {
+                if target.block == end.block {
+                    dest.block = start.block;
+                    dest.offset = start.offset + target.offset - end.offset;
+                } else {
+                    dest.block -= end.block - start.block;
+                }
+            }
+        }
+
+        self.begin_edit(EditKind::Other);
+        let moved_end;
+        if start.block == end.block {
+            let paragraph = self.paragraph_mut(start.block).expect("validated selection");
+            let suffix = take_tail(paragraph, end.offset);
+            let mut selected = take_tail(paragraph, start.offset);
+            paragraph.inlines.extend(suffix);
+            normalize_inlines(&mut paragraph.inlines);
+
+            let destination = self.paragraph_mut(dest.block).expect("translated destination");
+            let suffix = take_tail(destination, dest.offset);
+            destination.inlines.append(&mut selected);
+            destination.inlines.extend(suffix);
+            normalize_inlines(&mut destination.inlines);
+            moved_end = Position { block: dest.block, offset: dest.offset + end.offset - start.offset };
+        } else {
+            // Transfer complete interior blocks by ownership, not via a
+            // lossy text representation. Only split boundary inline runs.
+            let first = self.paragraph_mut(start.block).expect("validated selection start");
+            let mut leading = Paragraph {
+                style: first.style.clone(),
+                heading: first.heading,
+                list: first.list,
+                inlines: take_tail(first, start.offset),
+            };
+            // The break *before* the first selected paragraph lies outside
+            // the selected range. It stays at the source, not a second copy.
+            leading.style.page_break_before = false;
+            let mut remaining: Vec<Block> = self.doc.blocks.drain(start.block + 1..=end.block).collect();
+            let Block::Paragraph(mut trailing) = remaining.pop().expect("validated selection end") else {
+                unreachable!("selection end was validated as a paragraph")
+            };
+            let source_suffix = take_tail(&mut trailing, end.offset);
+            let first = self.paragraph_mut(start.block).expect("selection start remains");
+            if start.offset == 0 {
+                // Source paragraph prefix was entirely moved; what stays is
+                // the trailing paragraph's suffix, with its own paragraph style.
+                let source_break = first.style.page_break_before;
+                first.style = trailing.style.clone();
+                // The separator preceding trailing is part of the selection.
+                first.style.page_break_before = source_break;
+                first.heading = trailing.heading;
+                first.list = trailing.list;
+            }
+            first.inlines.extend(source_suffix);
+            normalize_inlines(&mut first.inlines);
+
+            let destination = self.paragraph_mut(dest.block).expect("translated destination");
+            let mut destination_tail = Paragraph {
+                style: destination.style.clone(),
+                heading: destination.heading,
+                list: destination.list,
+                inlines: take_tail(destination, dest.offset),
+            };
+            // The destination's preceding break stays before its prefix,
+            // regardless of the insertion position.
+            destination_tail.style.page_break_before = false;
+            if dest.offset > 0 {
+                destination_tail.heading = None;
+            }
+            if dest.offset == 0 {
+                // The leading fragment owns the now-empty destination prefix.
+                let destination_break = destination.style.page_break_before;
+                destination.style = leading.style;
+                destination.style.page_break_before = destination_break;
+                destination.heading = leading.heading;
+                destination.list = leading.list;
+            }
+            destination.inlines.append(&mut leading.inlines);
+            normalize_inlines(&mut destination.inlines);
+
+            if end.offset == 0 {
+                // Selection ends *before* any text in its final paragraph.
+                // Keep the destination suffix's own paragraph style here.
+                destination_tail.style.page_break_before = trailing.style.page_break_before;
+                trailing = destination_tail;
+            } else {
+                trailing.inlines.append(&mut destination_tail.inlines);
+                normalize_inlines(&mut trailing.inlines);
+            }
+            let additional = remaining.len() + 1;
+            remaining.push(Block::Paragraph(trailing));
+            self.doc.blocks.splice(dest.block + 1..dest.block + 1, remaining);
+            moved_end = Position { block: dest.block + additional, offset: end.offset };
+        }
+
+        // Keep the moved content selected. Undo restores the original
+        // selection (direction as well as range) and exact original blocks.
+        self.cursor = moved_end;
+        self.anchor = Some(dest);
+        self.affinity = CaretAffinity::Upstream;
+        self.typing_style = None;
         true
     }
 

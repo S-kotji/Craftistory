@@ -252,3 +252,47 @@ fn plain_text_preview_and_counts() {
     let sample = Document::from_html(QT_SAMPLE);
     assert_eq!(sample.plain_text().lines().next(), Some("Обычный жирный и курсив & <тег>."));
 }
+
+#[test]
+fn outline_projection_matches_full_document_on_messy_imported_html() {
+    use writer_world_core::document::{Document, Block, Inline};
+    // Historical app extraction before the projection/shared title helper.
+    fn original(source:&str)->Vec<(u8,String)> {
+        Document::from_html(source).blocks.iter().filter_map(|block| {
+            let Block::Paragraph(p)=block else {return None};let level=p.heading?;
+            if !(1..=4).contains(&level){return None;}
+            let title:String=p.inlines.iter().take_while(|inline| !matches!(inline,Inline::LineBreak)).filter_map(|inline| match inline {Inline::Text{text,..}=>Some(text.as_str()),_=>None}).collect();
+            (!title.trim().is_empty()).then(||(level,title.trim().to_string()))
+        }).collect()
+    }
+    let fixtures=[
+        "", "  \r\n &nbsp; &amp; text", "<h1></h1><h2><br></h2><h3>   </h3><h4><img src='x'></h4>",
+        "<h1>  Привет &amp; <strong>мир</strong>&nbsp; </h1><h2>first<br />second</h2><h5>Ignored</h5><h6>Ignored too</h6>",
+        "<!DOCTYPE HTML><html><head><meta name='qrichtext' content='1'><title><h1>not text</h1></title></head><body><h1>  Qt\t   heading &#x1F469; &#8205; 💻  </h1><h2><span style='font-family:Arial; font-size:11pt'>A</span>  B</h2></body></html>",
+        "before<h1><b>Heading </b><img src='x'> and <i>tail</i></h1><p>body</p><h2>&#x2063;</h2><h2><b>&#8291;</b></h2><h3>real</h3>",
+        "<ol><li data-ww-heading='2'>First &quot;list&quot;</li><ul><li data-ww-heading='4'><b>Nested</b></li></ul></ol><li data-ww-heading='1'>no list context ignored</li>",
+        "<p data-ww-heading='2'>ignored</p><ol><li data-ww-heading='5'>ignored</li><li data-ww-heading='x'>ignored</li></ol><H3>CAPS</H3>",
+        "<table><tr><td><h1>inside cell</h1><table><tr><td><h2>nested</h2></td></tr></table><h3>still cell</h3></td></tr></table><h4>outside</h4>",
+        "<table><h1>before cell</h1><tr><td><h2>inside</h2></td><h3>after cell</h3></tr></table><h4>outside</h4>",
+        "<table><tr><td><h1>unclosed cell</h1><table><tr><td><h2>nested unclosed</h2>",
+        "<td><h1>orphan cell tag</h1></td><tr><h2>orphan row</h2></tr><table><td><h3>inside</h3></table><h4>outside</h4>",
+        "<div data-ww-manual-page-break='1'></div><h1>Heading&nbsp;</h1><div data-ww-page-break-after-manual='1'></div><h2>Second</h2>",
+        "<b>body<span style='color:red'>style<h1>heading</h1>body</b><h2>new</h2></span><h3>A&amp;B &#128512; &unknown; &lt; &#0;</h3>",
+        "<!-- <h1>ignored</h1> --><script>window.x='<h2>fake</h2>';</SCRIPT><STYLE>h1{color:red}</style><h1>actual</h1>",
+        "<h1>A<p>B</h1>C</p><h2>second<div>not heading</h2></div><h3>third<h4>fourth</h3>tail</h4>",
+        "<h1>foo<head>ignored</head> bar<title>ignored</title> baz</h1><h2>after</h2><b>text<h3>inside malformed inline</h3>",
+        "<h1>A<BR/>B</h1><h2>A<br>B</h2><h3>&#8239;空白  العربية 👩‍💻</h3><h4>  &nbsp; </h4>",
+    ];
+    for source in fixtures { assert_eq!(Document::outline_headings_from_html(source),original(source),"fixture {source:?}"); }
+    // Thousands of deterministic malformed but tokenizable streams exercise the
+    // exact same structural/list/inline parser transitions, not a second scanner.
+    let tokens=["<p>","</p>","<h1>","</h1>","<H2>","</H2>","<h3>","</h4>","<h4>","<h5>","<br/>","<img src=\"a&amp;b\" />","<table>","</table>","<tr>","</tr>","<td>","</th>","<th>","</td>","<ul>","</ol>","<li data-ww-heading='3'>","</li>","<ol>","</ul>","<span style='font-size:15pt; color:#123456'>","</span>","<b>","</b>","<i>","</i>","<head>","</head>","<title>","</title>","<div>","</div>","<hr>","  ","\n\t", "&nbsp;&amp;", "&#x2063;", "A &lt; B", "  Русский 👩‍💻 العربية  ","<!--heading -->","<script>fake <h1>x</h1></script>","<STYLE>p{color:red}</STYLE>","<blockquote>","</blockquote>"];
+    let mut random=0x9e3779b97f4a7c15u64;
+    for case in 0..2500 {
+        let mut source=if case%3==0{"<meta name='qrichtext' content='1'>".to_string()}else{String::new()};
+        for _ in 0..(12+case%91) {random=random.wrapping_mul(6364136223846793005).wrapping_add(1);source.push_str(tokens[((random>>32)as usize)%tokens.len()]);}
+        assert_eq!(Document::outline_headings_from_html(&source),original(&source),"case {case}: {source}");
+    }
+    let huge=format!("<h1>Начало</h1>{}<h2>Конец &amp; текст</h2>","<p>Тело романа <b>текст</b> &#128512; &nbsp;</p>".repeat(15_000));
+    assert_eq!(Document::outline_headings_from_html(&huge),original(&huge));
+}

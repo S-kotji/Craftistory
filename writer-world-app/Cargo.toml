@@ -12,10 +12,13 @@ rfd = "0.15"
 image = { version = "0.24", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 url = "2.5"
 tempfile = "3"
+hashlink = "=0.9.1"
+unicode-properties = "=0.1.5" # Already in lockfile; exact Unicode punctuation categories.
+
+tiny-skia = "=0.11.4" # Filled ink stroke outlines, shared by GPU and software rendering.
 
 [dev-dependencies]
 iced_tiny_skia = "=0.13.0"
-tiny-skia = "=0.11.4"
 
 [build-dependencies]
 embed-resource = "=3.0.12"
@@ -30,3 +33,5 @@ incremental = true
 # Preserve software-rendering fallback while avoiding Iced 0.13 damage-sort panics.
 [patch.crates-io]
 iced_graphics = { path = "vendor/iced_graphics" }
+# SVG physical-pixel correction for the software renderer only.
+iced_tiny_skia = { path = "vendor/iced_tiny_skia" }

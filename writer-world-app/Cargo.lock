@@ -1698,8 +1698,6 @@ dependencies = [
 [[package]]
 name = "iced_tiny_skia"
 version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c625d368284fcc43b0b36b176f76eff1abebe7959dd58bd8ce6897d641962a50"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -4890,6 +4888,7 @@ name = "writer-world-app"
 version = "0.1.0"
 dependencies = [
  "embed-resource",
+ "hashlink",
  "iced",
  "iced_tiny_skia",
  "image",
@@ -4897,6 +4896,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tiny-skia",
+ "unicode-properties",
  "url",
  "writer-world-core",
 ]
@@ -4907,6 +4907,7 @@ version = "0.1.0"
 dependencies = [
  "fontdue",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha1",
  "unicode-segmentation",

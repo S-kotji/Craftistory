@@ -248,26 +248,29 @@ pub fn image_dims(width: Option<f32>, height: Option<f32>, max_width: f32) -> (f
     (w, h)
 }
 
-fn split_tokens(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
+/// Split at the first non-whitespace grapheme following a run of spaces,
+/// preserving the old trailing-space and Unicode-grapheme semantics. All
+/// tokens borrow the inline's original text instead of allocating Strings.
+fn split_tokens(text: &str) -> impl Iterator<Item = &str> {
+    let mut clusters = text.grapheme_indices(true);
+    let mut start = 0;
     let mut in_spaces = false;
-    for cluster in text.graphemes(true) {
-        if cluster.chars().all(char::is_whitespace) {
-            current.push_str(cluster);
-            in_spaces = true;
-        } else {
-            if in_spaces {
-                tokens.push(std::mem::take(&mut current));
+    let mut finished = false;
+    std::iter::from_fn(move || {
+        if finished { return None; }
+        for (offset, cluster) in clusters.by_ref() {
+            if cluster.chars().all(char::is_whitespace) {
+                in_spaces = true;
+            } else if in_spaces {
+                let token = &text[start..offset];
+                start = offset;
                 in_spaces = false;
+                return Some(token);
             }
-            current.push_str(cluster);
         }
-    }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
+        finished = true;
+        (start < text.len()).then(|| &text[start..])
+    })
 }
 
 fn split_long_word(word: &str, style: &CharStyle, avail: f32, m: &dyn TextMeasurer) -> Vec<String> {
@@ -297,12 +300,12 @@ fn build_items(paragraph: &Paragraph, avail: f32, m: &dyn TextMeasurer) -> Vec<I
                     let trimmed = token.trim_end();
                     let fit = m.text_width(trimmed, style);
                     if avail > 0.0 && fit > avail {
-                        let spaces = token[trimmed.len()..].to_string();
+                        let spaces = &token[trimmed.len()..];
                         let chunks = split_long_word(trimmed, style, avail, m);
                         let count = chunks.len();
                         for (i, mut piece) in chunks.into_iter().enumerate() {
                             if i + 1 == count {
-                                piece.push_str(&spaces);
+                                piece.push_str(spaces);
                             }
                             items.push(Item {
                                 kind: ItemKind::Word,
@@ -318,7 +321,7 @@ fn build_items(paragraph: &Paragraph, avail: f32, m: &dyn TextMeasurer) -> Vec<I
                             kind: ItemKind::Word,
                             len: token.chars().count(),
                             visible_len: trimmed.chars().count(),
-                            full: m.text_width(&token, style),
+                            full: m.text_width(token, style),
                             fit,
                             height,
                         });
@@ -945,6 +948,24 @@ impl DocumentLayout {
         Some(caret_on_line(Position { block, offset }, line, offset))
     }
 
+    /// Pointer hit and caret geometry together, scanning only the visible page.
+    /// Used for rich-selection drag previews; avoids rebuilding a document-wide
+    /// paragraph-lines vector on every mouse move and keeps the exact hit line
+    /// (including the upstream side of a soft wrap).
+    pub fn visual_position_with_rect_at(&self, doc: &Document, m: &dyn TextMeasurer,
+                                        page: usize, x: f32, y: f32)
+        -> Option<(VisualCaret<Position>, CaretRect)>
+    {
+        let (block, line) = self.pages.get(page)?.items.iter().filter_map(|item| {
+            match item { PlacedItem::Lines { block, lines } => Some((*block, lines)), _ => None }
+        }).flat_map(|(block, lines)| lines.iter().map(move |line| (block, line)))
+            .min_by(|a,b| distance_to_line(a.1,y).total_cmp(&distance_to_line(b.1,y)))?;
+        let Block::Paragraph(paragraph) = doc.blocks.get(block)? else { return None };
+        let offset = line_offset_at(paragraph,line,m,x);
+        let hit = caret_on_line(Position { block, offset },line,offset);
+        Some((hit, caret_rect(paragraph,line,m,page,offset)))
+    }
+
     /// Начало и конец визуальной строки без привязки к предыдущей строке на мягком переносе.
     pub fn line_bounds(&self, position: Position) -> Option<(Position, Position)> {
         self.visual_line_bounds(VisualCaret::downstream(position)).map(|(start, end)| (start.position, end.position))
@@ -1280,5 +1301,52 @@ fn cell_paragraph_of(doc: &Document, block: usize, row: usize, col: usize) -> Op
             _ => None,
         },
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod borrowed_token_tests {
+    use super::*;
+
+    fn original_split(text: &str) -> Vec<String> {
+        let mut tokens = Vec::new();
+        let mut current = String::new();
+        let mut in_spaces = false;
+        for cluster in text.graphemes(true) {
+            if cluster.chars().all(char::is_whitespace) {
+                current.push_str(cluster);
+                in_spaces = true;
+            } else {
+                if in_spaces {
+                    tokens.push(std::mem::take(&mut current));
+                    in_spaces = false;
+                }
+                current.push_str(cluster);
+            }
+        }
+        if !current.is_empty() { tokens.push(current); }
+        tokens
+    }
+
+    #[test]
+    fn borrowed_tokens_match_owned_reference_for_unicode_and_all_whitespace_boundaries() {
+        for text in ["", " ", "  мир  ", "таб\tтекст\nещё", "\r\n a\r\n", "日本語\u{00a0}日本語", "e\u{301}  z", " \u{301}b", "👩‍💻  العربية", "\u{2003}\u{2009}\t", "\u{2028}x", "word\u{200d} word"] {
+            let got=split_tokens(text).collect::<Vec<_>>();
+            assert_eq!(got,original_split(text),"{text:?}");
+            assert_eq!(got.concat(),text);
+        }
+        let fragments=["a","Ж"," ","\t","\r\n","\u{00a0}","\u{2003}","e\u{301}","\u{301}","👩‍💻","日","ع","\u{200d}"];
+        for i in 0..fragments.len() {
+            for j in 0..fragments.len() {
+                for k in 0..fragments.len() {
+                    for l in 0..fragments.len() {
+                        let text=[fragments[i],fragments[j],fragments[k],fragments[l]].concat();
+                        let got=split_tokens(&text).collect::<Vec<_>>();
+                        assert_eq!(got,original_split(&text),"{text:?}");
+                        assert_eq!(got.concat(),text);
+                    }
+                }
+            }
+        }
     }
 }

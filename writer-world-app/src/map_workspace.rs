@@ -22,10 +22,10 @@ impl canvas::Program<Message> for MapBackground<'_> {
 
     fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<canvas::Geometry> {
         let mut frame = clipped_frame(renderer, bounds);
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), if is_dark() { Color::from_rgb8(0x20,0x24,0x2A) } else { Color::from_rgb8(0xF7,0xF8,0xFA) });
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), if is_dark() { Color::from_rgb8(0x20,0x24,0x2A) } else { Color::from_rgb8(0xF8,0xF8,0xF8) });
         frame.translate(iced::Vector::new(self.offset.0, self.offset.1));
         let step = 40. * self.zoom.max(0.5);
-        let color = if is_dark() { Color::from_rgb8(0x30,0x36,0x3E) } else { Color::from_rgb8(0xE7,0xEA,0xEE) };
+        let color = if is_dark() { Color::from_rgb8(0x30,0x36,0x3E) } else { Color::from_rgb8(0xEA,0xEA,0xEA) };
         let (x0,y0) = (-self.offset.0,-self.offset.1);
         let mut x = graph_grid_origin(self.offset.0,step);
         while x < x0 + bounds.width { frame.fill_rectangle(Point::new(x,y0),Size::new(1.,bounds.height),color); x += step; }
@@ -73,9 +73,81 @@ fn route_problem(route: &Value, ids: &HashSet<&str>) -> Option<&'static str> {
     }
 }
 
+/// Conservatively enclose all points in their unpanned screen coordinates.
+/// Invalid geometry must fall back to the original drawing/hit test.
+pub(super) fn map_point_bounds(points: &[Point]) -> Option<Rectangle> {
+    let first = *points.first()?;
+    if points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) { return None; }
+    let (xmin,xmax,ymin,ymax)=points.iter().fold((first.x,first.x,first.y,first.y),|(xmin,xmax,ymin,ymax),p|
+        (xmin.min(p.x),xmax.max(p.x),ymin.min(p.y),ymax.max(p.y)));
+    let (width,height)=(xmax-xmin,ymax-ymin);
+    (width.is_finite() && height.is_finite()).then(||Rectangle::new(Point::new(xmin,ymin),Size::new(width,height)))
+}
+
+fn map_roundoff(bounds: &Rectangle) -> f32 {
+    [bounds.x,bounds.y,bounds.x+bounds.width,bounds.y+bounds.height]
+        .into_iter().map(f32::abs).fold(0.01,f32::max)*f32::EPSILON*8.+0.01
+}
+
+/// Miter joins may extend beyond the half stroke. Keep the whole stroke,
+/// including its joins and AA, whenever the conservative hull touches the clip.
+pub(super) fn map_shape_visible(hull: Option<Rectangle>, visible: &Rectangle, stroke: f32) -> bool {
+    if !stroke.is_finite() { return true; }
+    hull.is_none_or(|h|h.expand(stroke*4.+2.+map_roundoff(&h)).intersects(visible))
+}
+
+/// Canonical route lane with the exact existing points, sampled only when
+/// drawing or hit-testing may need them. Labels use the same midpoint sample.
+pub(super) struct RouteGeometry<'a> {
+    pub data: &'a Value,
+    a: Point,
+    b: Point,
+    controls: Option<(Point,Point)>,
+    pub hull: Option<Rectangle>,
+}
+
+impl<'a> RouteGeometry<'a> {
+    fn new(data: &'a Value,a:Point,b:Point,mut lane:f32)->Self {
+        let (dx,dy)=(b.x-a.x,b.y-a.y);
+        let distance=dx.hypot(dy);
+        let controls=if lane==0. && distance>=25. { None } else {
+            if distance<25. {lane+=if lane<0.{-24.}else{24.};}
+            let (tx,ty)=if distance>0.001 {(dx/distance,dy/distance)}else{(1.,0.)};
+            let arm=(distance/3.).max(17.);
+            let bend=lane*(4./3.);
+            let c1=Point::new(a.x+tx*arm-ty*bend,a.y+ty*arm+tx*bend);
+            let c2=Point::new(b.x-tx*arm-ty*bend,b.y-ty*arm+tx*bend);
+            Some((c1,c2))
+        };
+        let hull=match controls { Some((c1,c2))=>map_point_bounds(&[a,c1,c2,b]), None=>map_point_bounds(&[a,b]) };
+        Self{data,a,b,controls,hull}
+    }
+    fn sample(&self,i:usize)->Point {
+        let Some((c1,c2))=self.controls else {return if i==0{self.a}else{self.b};};
+        let t=i as f32/20.; let u=1.-t;
+        let (a0,a1,a2,a3)=(u*u*u,3.*u*u*t,3.*u*t*t,t*t*t);
+        Point::new(a0*self.a.x+a1*c1.x+a2*c2.x+a3*self.b.x,a0*self.a.y+a1*c1.y+a2*c2.y+a3*self.b.y)
+    }
+    pub(super) fn points(&self)->Vec<Point> {
+        if self.controls.is_none(){vec![self.a,self.b]}else{(0..=20).map(|i|self.sample(i)).collect()}
+    }
+    pub(super) fn midpoint(&self)->Point {
+        if self.controls.is_none(){Point::new((self.a.x+self.b.x)*0.5,(self.a.y+self.b.y)*0.5)}
+        else{self.sample(10)}
+    }
+    fn distance(&self,at:Point)->f32 {
+        if self.hull.is_some_and(|h|!h.expand(8.+map_roundoff(&h)).contains(at)){return f32::INFINITY;}
+        let last=if self.controls.is_none(){1}else{20};
+        let mut previous=self.sample(0);
+        let mut best=f32::INFINITY;
+        for i in 1..=last {let next=self.sample(i);best=best.min(point_segment_distance(at,previous,next));previous=next;}
+        best
+    }
+}
+
 /// Keep old route records intact. Lay out both A→B and B→A on separate screen-space
 /// lanes from one canonical pair so a reversed route cannot pick the same curve.
-pub(super) fn route_paths(map: &MapData, zoom: f32) -> Vec<RoutePath<'_>> {
+pub(super) fn route_geometries(map: &MapData, zoom: f32) -> Vec<RouteGeometry<'_>> {
     let markers: HashMap<_,_> = map.markers.iter().map(|m|(m.id.as_str(),m)).collect();
     let mut groups: HashMap<(&str,&str),Vec<usize>> = HashMap::new();
     let mut ready = Vec::new();
@@ -92,9 +164,20 @@ pub(super) fn route_paths(map: &MapData, zoom: f32) -> Vec<RoutePath<'_>> {
         let center = (group.len() - 1) as f32 * 0.5;
         for (i,&j) in group.iter().enumerate() { lanes[j] = (i as f32 - center) * 24.; }
     }
-    ready.into_iter().zip(lanes).map(|((data,a,b),lane)|RoutePath {data,points:route_curve(a,b,lane)}).collect()
+    ready.into_iter().zip(lanes).map(|((data,a,b),lane)|RouteGeometry::new(data,a,b,lane)).collect()
 }
 
+pub(super) fn nearest_route_geometry<'a>(routes:&[RouteGeometry<'a>],at:Point)->Option<&'a Value> {
+    routes.iter().rev().map(|r|(r.distance(at),r.data)).filter(|(distance,_)|*distance<=8.)
+        .min_by(|(a,_),(b,_)|a.total_cmp(b)).map(|(_,data)|data)
+}
+
+/// Reference materialization retained for existing geometry tests and the pixel oracle.
+pub(super) fn route_paths(map:&MapData,zoom:f32)->Vec<RoutePath<'_>> {
+    route_geometries(map,zoom).into_iter().map(|g|RoutePath{data:g.data,points:g.points()}).collect()
+}
+
+#[cfg(test)]
 fn route_curve(a: Point, b: Point, mut lane: f32) -> Vec<Point> {
     let (dx,dy) = (b.x-a.x,b.y-a.y);
     let distance = dx.hypot(dy);
@@ -121,6 +204,48 @@ pub(super) fn nearest_route<'a>(paths: &[RoutePath<'a>], at: Point) -> Option<&'
         .min_by(|(a,_),(b,_)|a.total_cmp(b)).map(|(_,data)|data)
 }
 
+/// Exact dynamic occupancy of all route captions, including offscreen ones.
+/// The grid only supplies intersection candidates. Both modes use the same
+/// original strict rectangle predicate, and callers insert in route order.
+pub(super) struct RouteLabelOccupancy {
+    rects:Vec<Rectangle>,
+    indexed:bool,
+    cells:HashMap<(i64,i64),Vec<usize>>,
+    overflow:Vec<usize>,
+}
+impl RouteLabelOccupancy {
+    const CELL:f32=128.;
+    const MAX_CELLS:i128=64;
+    fn grid_cells(rect:Rectangle)->Option<(i64,i64,i64,i64)> {
+        if ![rect.x,rect.y,rect.width,rect.height,rect.x+rect.width,rect.y+rect.height].iter().all(|v|v.is_finite())
+            || rect.width<0. || rect.height<0. {return None;}
+        let cell=|v:f32|(v/Self::CELL).floor() as i64;
+        let (x0,x1,y0,y1)=(cell(rect.x),cell(rect.x+rect.width),cell(rect.y),cell(rect.y+rect.height));
+        let nx=i128::from(x1)-i128::from(x0)+1;
+        let ny=i128::from(y1)-i128::from(y0)+1;
+        if nx<=0||ny<=0||nx>Self::MAX_CELLS||ny>Self::MAX_CELLS||nx*ny>Self::MAX_CELLS{return None;}
+        Some((x0,x1,y0,y1))
+    }
+    pub(super) fn new(indexed:bool)->Self{Self{rects:Vec::new(),indexed,cells:HashMap::new(),overflow:Vec::new()}}
+    pub(super) fn intersects(&self,candidate:Rectangle)->bool {
+        let hit=|i:usize|candidate.intersection(&self.rects[i]).is_some();
+        if !self.indexed{return self.rects.iter().any(|other|candidate.intersection(other).is_some());}
+        let Some((x0,x1,y0,y1))=Self::grid_cells(candidate)else{return self.rects.iter().any(|other|candidate.intersection(other).is_some());};
+        if self.overflow.iter().copied().any(hit){return true;}
+        for x in x0..=x1{for y in y0..=y1{
+            if self.cells.get(&(x,y)).is_some_and(|ids|ids.iter().copied().any(hit)){return true;}
+        }}
+        false
+    }
+    pub(super) fn push(&mut self,rect:Rectangle){
+        let index=self.rects.len();self.rects.push(rect);
+        if !self.indexed{return;}
+        if let Some((x0,x1,y0,y1))=Self::grid_cells(rect){
+            for x in x0..=x1{for y in y0..=y1{self.cells.entry((x,y)).or_default().push(index);}}
+        }else{self.overflow.push(index);}
+    }
+}
+
 
 #[derive(Default, Debug)]
 pub(super) struct MapStudio {
@@ -134,6 +259,18 @@ pub(super) struct MapStudio {
     pub details: bool,
     pub viewport: std::cell::Cell<Option<Size>>,
     pub confirm: Option<MapRemoval>,
+    pub selected_brush_color: Option<String>,
+    pub stroke_color: Option<String>,
+    pub brush_palette_open: bool,
+    pub brush_hsv: Option<(f32,f32,f32)>,
+}
+impl MapStudio {
+    pub(super) fn brush_color(&self)->&str {
+        self.selected_brush_color.as_deref().unwrap_or(writer_world_core::map_model::DRAWING_COLOR)
+    }
+    pub(super) fn stroke_color(&self)->&str {
+        self.stroke_color.as_deref().unwrap_or(writer_world_core::map_model::DRAWING_COLOR)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -147,6 +284,7 @@ pub(super) enum MapRemoval {
 
 /// Preserve extension keys on the saved map and its markers (routes/brush strokes stay raw JSON).
 /// Never resurrect a deliberately removed marker or old coordinate fields from a known key.
+#[cfg(test)]
 pub(super) fn keep_legacy_fields(mut current: Value, previous: Option<&Value>) -> Value {
     let Some((new, old)) = current.as_object_mut().zip(previous.and_then(Value::as_object)) else { return current; };
     let old_markers: HashMap<_,_> = old.get("markers").and_then(Value::as_array).into_iter().flatten()
@@ -163,9 +301,7 @@ pub(super) fn keep_legacy_fields(mut current: Value, previous: Option<&Value>) -
 }
 
 pub(super) fn readable(raw: Option<&Value>) -> bool {
-    let Some(raw) = raw else { return true; };
-    raw.is_object() && ["markers","connections","drawings"].iter().all(|key|
-        raw.get(key).is_none_or(|v|v.as_array().is_some_and(|arr| arr.iter().all(Value::is_object))))
+    writer_world_core::map_model::workspace_readable(raw)
 }
 
 fn map_button<'a>(label: impl ToString, message: Message) -> button::Button<'a, Message> {
@@ -441,26 +577,38 @@ impl App {
         }
         let active = self.map_studio.placing || self.map_drawing_mode || self.map_link_mode;
         let icon = |bytes, label, action, selected| outlined_icon_button(bytes, label, action, selected, TOOL_BTN, TOOL_BTN);
-        let tools = row![
-            icon(ICON_SELECT, "Обзор: выбирать и двигать метки", Message::Tool(Tool::MapSelect), !active),
+        // Selection is the default mode. Each active tool can be toggled off;
+        // Escape also returns to selection without adding an Overview tool.
+        let swatch = parse_color(self.map_studio.brush_color());
+        let brush_color = tip(button(row![
+            toolbar_icon(include_bytes!("../assets/icons/map-pencil.svg"), self.map_studio.brush_palette_open),
+            container(text("")).width(Length::Fixed(13.)).height(Length::Fixed(13.))
+                .style(move |_| container::Style {
+                    background:Some(Background::Color(swatch)),
+                    border:Border{color:pal_muted(),width:1.,radius:2.0.into()}, ..Default::default()
+                }),
+        ].spacing(5).align_y(iced::Alignment::Center))
+            .width(Length::Fixed(48.)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
+            .style(ui_btn_style(self.map_studio.brush_palette_open)).on_press(Message::MapBrushPalette),
+            format!("Цвет карандаша: {}",self.map_studio.brush_color()),tooltip::Position::Bottom);
+        let mut tools = row![
             icon(ICON_MARKER_NEW, "Добавить место", Message::Tool(Tool::AddMarker), self.map_studio.placing),
-            icon(ICON_MARKER_LINK, "Соединить места маршрутом", Message::Tool(Tool::MapLink), self.map_link_mode),
+            icon(ICON_LINK_CARDS, "Соединить места маршрутом", Message::Tool(Tool::MapLink), self.map_link_mode),
             icon(ICON_MAP_DRAW, "Кисть: рисовать на карте", Message::Tool(Tool::MapDraw), self.map_drawing_mode),
+            brush_color,
             icon(ICON_SEARCH, "Поиск мест (Ctrl+F)", Message::MarkerBrowserToggle, self.browser_open),
             icon(if self.map_labels_visible { ICON_LABELS_ON } else { ICON_LABELS_OFF },
                 if self.map_labels_visible { "Скрыть подписи" } else { "Показать подписи" },
                 Message::ToggleMapLabels, self.map_labels_visible),
             icon(ICON_MAP_INSPECTOR, if self.map_studio.folded { "Показать свойства" } else { "Скрыть свойства" },
                 Message::MapFoldInspector, !self.map_studio.folded),
-        ].spacing(3).wrap();
-        let zoom = row![
-            icon(ICON_ZOOM_OUT, "Отдалить", Message::Tool(Tool::MapZoomOut), false),
-            tip(map_button(format!("{}%",(self.map_zoom * 100.).round()), Message::Tool(Tool::MapZoomReset)),
-                "Сбросить масштаб до 100%", tooltip::Position::Bottom),
-            icon(ICON_ZOOM_IN, "Приблизить", Message::Tool(Tool::MapZoomIn), false),
             icon(ICON_MAP_FIT, "Показать всю карту", Message::MapFitAll, false),
-        ].spacing(3);
-        let mut info = Row::new().spacing(6).align_y(iced::Alignment::Center);
+        ].spacing(TOOL_GAP).align_y(iced::Alignment::Center);
+        // Keep a single tool row. The mode directions are available in the
+        // bottom status/tooltip; safety confirmations and retries appear only
+        // on demand in this same row, sharing the remaining width.
+        let flexible = |message:String| container(text(message).size(FONT_SMALL).color(pal_muted())
+            .wrapping(iced::widget::text::Wrapping::None)).width(Length::Fill).clip(true);
         if let Some(pending) = &self.map_studio.confirm {
             let question = match pending {
                 MapRemoval::Markers(ids) => format!("Удалить метки ({}) и их маршруты?", ids.len()),
@@ -469,24 +617,20 @@ impl App {
                 MapRemoval::Drawings => format!("Удалить все штрихи ({})?", self.map.drawings.len()),
                 MapRemoval::PendingStroke => "Отменить несохранённый штрих?".into(),
             };
-            info = info.push(text(question).size(FONT_UI)).push(map_button("Удалить", Message::MapRemovalConfirm))
+            tools=tools.push(flexible(question)).push(map_button("Удалить", Message::MapRemovalConfirm))
                 .push(map_button("Отмена", Message::Tool(Tool::MapSelect)));
-        } else {
-            info = info.push(zoom).push(hint(self.map_tool_hint()).width(Length::Fill));
-            if active { info = info.push(map_button("Отмена", Message::Tool(Tool::MapSelect))); }
-        }
-        let mut bar = column![tools, info].spacing(4);
-        if let Some(error) = &self.map_studio.rename_error {
-            bar = bar.push(row![hint(error), map_button("Повторить", Message::MapTrySave)].spacing(6));
-        }
-        if self.pending_map_stroke.is_some() {
+        } else if self.pending_map_stroke.is_some() {
             let error = self.map_studio.save_error.as_deref().unwrap_or("Исходная карта недоступна");
-            bar = bar.push(row![hint(format!("Штрих не сохранён: {error}")),
-                map_button("Повторить", Message::MapTrySave), map_button("Отменить штрих", Message::MapDiscardStroke)].spacing(6));
+            tools=tools.push(flexible(format!("Штрих не сохранён: {error}")))
+                .push(map_button("Повторить", Message::MapTrySave)).push(map_button("Отменить штрих", Message::MapDiscardStroke));
+        } else if let Some(error) = &self.map_studio.rename_error {
+            tools=tools.push(flexible(error.clone())).push(map_button("Повторить", Message::MapTrySave));
         } else if let Some(error) = &self.map_studio.save_error {
-            bar = bar.push(hint(format!("Изменение не сохранено: {error}. Повторите действие.")));
+            tools=tools.push(flexible(format!("Изменение не сохранено: {error}. Повторите действие.")));
+        } else if active {
+            tools=tools.push(flexible(self.map_tool_hint())).push(map_button("Отмена", Message::Tool(Tool::MapSelect)));
         }
-        bar.into()
+        tools.into()
     }
 
     pub(super) fn map_workspace(&self) -> Element<'_, Message> {
@@ -497,16 +641,17 @@ impl App {
     }
 
     fn map_canvas(&self, size: Size) -> Element<'_, Message> {
-        let canvas = clipped_canvas(MapCanvas {
+        let canvas = crate::clipped_canvas::ordered_clipped_canvas_with_viewport(MapCanvas {
             map: &self.map, offset: self.map_offset, selected: self.map_selected.as_deref(),
             multi: &self.map_multi, zoom: self.map_zoom, show_labels: self.map_labels_visible,
             name_preview: self.marker_name_preview(),
             drawing_mode: self.map_drawing_mode, drawing_preview: &self.map_drawing_points,
+            drawing_preview_color: self.map_studio.stroke_color(),
             placing: self.map_studio.placing, linking: self.map_link_mode, link_from: self.map_link_from.as_deref(),
             selected_route: self.map_connection_selected.as_deref(), viewport: &self.map_studio.viewport,
             image_handles: &self.map_image_handles,
             world_object_names: &self.map_world_object_names,
-        });
+        }, MapCanvas::draw_clipped);
         let background = clipped_canvas(MapBackground {
             zoom: self.map_zoom, offset: self.map_offset,
             image: self.map_image_handles.get(&self.map.background_asset)
@@ -606,7 +751,9 @@ impl App {
             fields = fields.push(map_button("Удалить маршрут…", Message::MapConnectionDelete));
         } else {
             let broken = self.map.connections.iter().filter(|r|route_problem(r,&marker_ids).is_some()).count();
-            fields = fields.push(hint("КАРТА МИРА")).push(text("Атлас истории").size(20))
+            fields = fields.push(row![hint("КАРТА МИРА"),horizontal_space(),
+                outlined_icon_button(ICON_CLOSE,"Скрыть подсказку и свойства",Message::MapFoldInspector,false,TOOL_BTN,TOOL_BTN)]
+                .align_y(iced::Alignment::Center)).push(text("Атлас истории").size(20))
                 .push(hint(format!("Меток: {}   ·   Маршрутов: {}", self.map.markers.len(), self.map.connections.len()-broken)))
                 .push(text(if self.map.markers.is_empty() {"Начните с двух мест"} else {"Как работать с картой"}).size(15))
                 .push(hint("1. Выберите значок «Добавить место» и укажите точку."))
@@ -921,6 +1068,35 @@ mod tests {
     }
 
     #[test]
+    fn brush_palette_uses_selected_color_only_for_new_strokes() {
+        let (_dir,mut app)=project();
+        let chapter_before=app.editor.document().to_html();
+        app.apply_tool(Tool::MapDraw);
+        let _=app.update(Message::MapBrushPalette);
+        assert!(app.color_window && app.map_studio.brush_palette_open);
+        let _=app.update(Message::ColorSet(Some("#3975B7".into())));
+        let _=app.update(Message::MapDrawStart{x:10.,y:10.});
+        // Changing the next color during a stroke may not rewrite the capture.
+        let _=app.update(Message::ColorSet(Some("#2E7D32".into())));
+        let _=app.update(Message::MapDrawMove{x:20.,y:20.});
+        let _=app.update(Message::MapDrawFinish);
+        assert_eq!(drawing_color(&app.map.drawings[0]),"#3975B7");
+        let _=app.update(Message::MapDrawStart{x:40.,y:40.});
+        let _=app.update(Message::MapDrawFinish);
+        assert_eq!(drawing_color(&app.map.drawings[0]),"#3975B7");
+        assert_eq!(drawing_color(&app.map.drawings[1]),"#2E7D32");
+        let reopened=MapData::load(&app.project.as_ref().unwrap().db).unwrap();
+        assert_eq!(reopened.drawings,app.map.drawings);
+        assert_eq!(app.editor.document().to_html(),chapter_before);
+        let _=app.update(Message::ColorSet(Some("#wrong!".into())));
+        assert_eq!(app.map_studio.brush_color(),"#2E7D32");
+        let _=app.update(Message::ColorSet(None));
+        assert_eq!(app.map_studio.brush_color(),writer_world_core::map_model::DRAWING_COLOR);
+        let _=app.update(Message::ColorWindow(false));
+        assert!(!app.map_studio.brush_palette_open);
+    }
+
+    #[test]
     fn opening_an_empty_atlas_is_read_only_until_first_edit() {
         let (_dir,mut app)=project();
         app.refresh_pages(); let pages=app.pages.len(); app.load_map();
@@ -947,3 +1123,155 @@ mod tests {
 #[cfg(test)]
 #[path = "map_viewport_tests.rs"]
 mod viewport_tests;
+
+#[cfg(test)]
+mod beta9_map_perf_tests {
+    use super::*;
+    use iced::advanced::{layout,renderer,widget::Tree,Widget};
+
+    fn fixture()->(MapData,String,String,String,HashMap<String,ImageHandle>,HashMap<i64,String>) {
+        let mut map=MapData::default();
+        let west=map.add_marker("Запад WWWWW\nдлинная строка","location",-600.,125.);
+        let east=map.add_marker("Восток العربية 👩‍💻","location",1200.,160.);
+        let a=map.add_marker("Причал","character",100.,100.);
+        let b=map.add_marker("Маяк","event",420.,145.);
+        let c=map.add_marker("Холм","item",325.,355.);
+        let d=map.add_marker("Кластер","organization",340.,360.);
+        let e=map.add_marker("Совпадение","location",340.,360.);
+        let far=map.add_marker("Дальняя метка","location",3000.,3200.);
+        let far2=map.add_marker("Дальняя метка 2","event",3400.,3500.);
+        let cross=map.add_connection(&west,&east,"Пересечение WWWWW\nМаршрут العربية").unwrap();
+        let selected=map.add_connection_with_metadata(&a,&b,"Маршрут к маяку","#FF8800",Some(42)).unwrap();
+        map.add_connection(&b,&a,"Обратная дорога");
+        map.add_connection(&a,&b,"Параллельная дорога");
+        map.add_connection(&c,&d,"Короткая");
+        map.add_connection(&d,&e,"На месте");
+        map.add_connection(&far,&far2,"Далеко за видимой частью");
+        map.add_drawing(&[(-900.,270.),(1200.,290.)]);
+        map.add_drawing(&[(5.,8.)]);
+        map.add_drawing(&[(250.,250.),(260.,340.),(270.,250.)]);
+        map.add_drawing(&[(5000.,5000.),(5100.,5150.)]);
+        map.drawings.push(json!({"points":[[12.,18.],"bad",[25.,36.]],"width":40.,"color":"#EF3344","extension":17}));
+        map.set_background_asset("bg");
+        map.set_marker_image(&a,"portrait");
+        let mut handles=HashMap::new();
+        let rgba=(0..280*160).flat_map(|i|[(i%251)as u8,((i/280)%251)as u8,100,255]).collect::<Vec<_>>();
+        handles.insert("bg".into(),ImageHandle::from_rgba(280,160,rgba));
+        let rgba=(0..32*32).flat_map(|i|[(i%255)as u8,200,60,220]).collect::<Vec<_>>();
+        handles.insert("portrait".into(),ImageHandle::from_rgba(32,32,rgba));
+        let names=HashMap::from([(42,"Предмет мира: очень длинное имя WWWWW — العربية 👩‍💻".into())]);
+        (map,a,selected,cross,handles,names)
+    }
+
+    fn program<'a>(map:&'a MapData,selected:Option<&'a str>,selected_route:Option<&'a str>,
+        viewport:&'a std::cell::Cell<Option<Size>>,images:&'a HashMap<String,ImageHandle>,multi:&'a HashSet<String>,
+        names:&'a HashMap<i64,String>,preview:&'a [(f64,f64)],zoom:f32,offset:(f32,f32),show_labels:bool)->MapCanvas<'a>{
+        MapCanvas{map,selected,multi,zoom,offset,show_labels,name_preview:None,placing:false,linking:false,
+            link_from:None,selected_route,viewport,drawing_mode:false,drawing_preview:preview,drawing_preview_color:writer_world_core::map_model::DRAWING_COLOR,image_handles:images,world_object_names:names}
+    }
+
+    fn actual_pixels(c:MapCanvas<'_>,background:bool,optimize:bool,bounds:Rectangle,clip:Rectangle,cursor:mouse::Cursor)->Vec<u8> {
+        let physical=Size::new(1040u32,820u32);
+        let background=clipped_canvas(MapBackground {
+            zoom:c.zoom,offset:c.offset,
+            image:background.then(||(c.image_handles.get("bg").unwrap(),(280,160))),
+        });
+        let foreground=if optimize{crate::clipped_canvas::ordered_clipped_canvas_with_viewport(c,MapCanvas::draw_clipped)}
+        else{crate::clipped_canvas::ordered_clipped_canvas_with_viewport(c,|p,_state,r,_theme,b,cur,v|p.draw_map(r,b,cur,v,false))};
+        let element:Element<'_,Message>=iced::widget::stack(vec![background,foreground]).into();
+        let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+        let mut tree=Tree::new(element.as_widget());
+        let node=element.as_widget().layout(&mut tree,&r,&layout::Limits::new(bounds.size(),bounds.size())).move_to(bounds.position());
+        element.as_widget().draw(&tree,&mut r,&Theme::Light,&renderer::Style::default(),Layout::new(&node),cursor,&clip);
+        let Renderer::Secondary(mut r)=r else{panic!()};
+        let mut pixmap=tiny_skia::Pixmap::new(physical.width,physical.height).unwrap();
+        let mut mask=tiny_skia::Mask::new(physical.width,physical.height).unwrap();
+        let viewport=iced::advanced::graphics::Viewport::with_physical_size(physical,1.);
+        let screen=Rectangle::with_size(Size::new(physical.width as f32,physical.height as f32));
+        r.draw::<&str>(&mut pixmap.as_mut(),&mut mask,&viewport,&[screen],Color::WHITE,&[]);
+        pixmap.data().to_vec()
+    }
+
+    #[test]
+    fn exact_map_pixels_for_crossing_routes_label_order_clusters_pan_zoom_and_real_rgba(){
+        let(map,selected,route,cross,images,names)=fixture();
+        let viewport=std::cell::Cell::new(None);let multi=HashSet::from([selected.clone()]);
+        let bounds=Rectangle::new(Point::new(31.,37.),Size::new(900.,720.));
+        let partial=Rectangle::new(Point::new(120.,92.),Size::new(650.,510.));
+        let preview=[(-120.,260.),(120.,240.),(900.,275.)];
+        let cases = [
+            (0.15,(0.,0.),bounds,false,true,0),(0.3,(0.,0.),bounds,true,true,0),(0.65,(0.,0.),bounds,false,true,0),
+            (1.,(0.,0.),bounds,true,true,0),(1.5,(-110.,-80.),bounds,false,true,0),(3.,(-320.,-280.),partial,true,true,0),
+            (1.,(420.,80.),bounds,false,true,0),(1.,(-220.,-290.),bounds,true,true,0),(1.,(-2800.,-3100.),bounds,true,true,0),
+            (0.65,(-20.,80.),partial,false,true,0),(1.,(0.,0.),partial,true,false,0),(1.5,(-120.,-120.),partial,true,true,1),
+            (1.,(0.,0.),bounds,true,true,2),(1.,(0.,0.),bounds,false,true,3),(1.,(0.,155.),partial,false,true,0),
+            (1.,(-1400.,0.),partial,true,true,0),
+        ];
+        for (i,(zoom,offset,clip,bg,labels,interaction)) in cases.into_iter().enumerate(){
+            let mut canvas=program(&map,Some(&selected),Some(&route),&viewport,&images,&multi,&names,&preview,zoom,offset,labels);
+            if interaction==1 {canvas.linking=true;canvas.link_from=Some(&selected);}
+            if interaction==2 {canvas.name_preview=Some((&selected,"Черновик имени — WWWWW 👩‍💻"));}
+            if interaction==3 {canvas.drawing_mode=true;canvas.selected_route=Some(&cross);}
+            let cursor=mouse::Cursor::Available(Point::new(231.,157.));
+            eprintln!("pixel case {i}");
+            let original=actual_pixels(canvas,bg,false,bounds,clip,cursor);
+            let optimized=actual_pixels(canvas,bg,true,bounds,clip,cursor);
+            assert_eq!(optimized,original,"map pixel mismatch case {i}, zoom={zoom}, offset={offset:?}");
+            assert!(optimized.chunks_exact(4).any(|p|p!=[255,255,255,255]));
+        }
+    }
+
+    #[test]
+    fn canonical_curve_samples_and_nearest_route_match_original_for_all_lanes(){
+        let data=json!({"id":"route"});
+        for n in 0..2000 {
+            let a=Point::new(-2000.+((n*7919)%5000)as f32,-1500.+((n*3571)%4000)as f32);
+            let b=if n%9==0{a}else{Point::new(-2000.+((n*5311)%5000)as f32,-1500.+((n*1277)%4000)as f32)};
+            let lane=((n%15)as f32-7.)*24.;
+            let current=RouteGeometry::new(&data,a,b,lane);
+            let original=route_curve(a,b,lane);
+            assert_eq!(current.points(),original);
+            assert_eq!(current.midpoint(),RoutePath{data:&data,points:original}.midpoint());
+        }
+        let(map,_,_,_,_,_)=fixture();
+        for zoom in [0.15,0.3,0.65,1.,1.5,3.] {
+            let original=route_paths(&map,zoom);let fast=route_geometries(&map,zoom);
+            for i in 0..2000 {
+                let p=Point::new(-650.+((i*127)%1950)as f32*zoom,-350.+((i*103)%1400)as f32*zoom);
+                assert_eq!(nearest_route_geometry(&fast,p),nearest_route(&original,p),"zoom={zoom} point={p:?}");
+            }
+            for route in &original {
+                for &p in &route.points {assert_eq!(nearest_route_geometry(&fast,p),nearest_route(&original,p));}
+            }
+        }
+        let visible=Rectangle::new(Point::ORIGIN,Size::new(900.,720.));
+        let crossing=RouteGeometry::new(&data,Point::new(-500.,200.),Point::new(1500.,200.),0.);
+        assert!(map_shape_visible(crossing.hull,&visible,9.));
+        let offscreen=RouteGeometry::new(&data,Point::new(3000.,2000.),Point::new(3200.,2200.),0.);
+        assert!(!map_shape_visible(offscreen.hull,&visible,9.));
+    }
+
+    #[test]
+    fn dynamic_caption_occupancy_index_preserves_every_original_candidate_in_global_order(){
+        let mut original=RouteLabelOccupancy::new(false);
+        let mut optimized=RouteLabelOccupancy::new(true);
+        for n in 0..4000 {
+            let mid=Point::new(((n*397)%3000)as f32-1500.,((n*599)%2200)as f32-1100.);
+            let scale=0.65+(n%13)as f32*0.05;
+            let w=(n%250+5)as f32*scale;let h=19.*scale;
+            let candidates=[(5.*scale,-9.*scale),(-w-5.*scale,-9.*scale),(5.*scale,9.*scale),(-w-5.*scale,9.*scale),(5.*scale,-28.*scale),(-w-5.*scale,-28.*scale)]
+                .map(|(x,y)|Rectangle::new(Point::new(mid.x+x,mid.y+y),Size::new(w,h)));
+            let want=candidates.iter().copied().find(|r|!original.intersects(*r)).or_else(||(n%17==0).then_some(candidates[0]));
+            let got=candidates.iter().copied().find(|r|!optimized.intersects(*r)).or_else(||(n%17==0).then_some(candidates[0]));
+            assert_eq!(got,want,"caption {n}");
+            if let Some(r)=want {original.push(r);optimized.push(r);}
+        }
+        let large=Rectangle::new(Point::new(-100000.,-100000.),Size::new(300000.,3000.));
+        original.push(large);optimized.push(large);
+        for p in [Point::new(-99800.,-99800.),Point::new(128.,256.),Point::new(4000.,4000.)] {
+            let r=Rectangle::new(p,Size::new(40.,20.));
+            assert_eq!(optimized.intersects(r),original.intersects(r));
+        }
+        assert_eq!(optimized.rects,original.rects);
+    }
+}

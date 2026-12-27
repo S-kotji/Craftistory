@@ -74,6 +74,14 @@ pub struct BoardCard {
     pub extra_json: String,
 }
 
+/// A preview move bound to a concrete card and its stored starting position.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoardPositionChange {
+    pub id: i64,
+    pub original: (f64, f64),
+    pub proposed: (f64, f64),
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BoardConnection {
     pub id: i64,

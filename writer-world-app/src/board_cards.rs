@@ -170,7 +170,7 @@ fn board_font(bold: bool) -> iced::Font {
     iced::Font { weight: if bold { iced::font::Weight::Bold } else { iced::font::Weight::Normal }, ..iced::Font::DEFAULT }
 }
 
-fn label_width(value: &str, size: f32, bold: bool) -> f32 {
+pub(super) fn label_width(value: &str, size: f32, bold: bool) -> f32 {
     // Measured with the exact on-screen font. Cache repeats, e.g. every pan frame.
     type Widths = std::cell::RefCell<HashMap<(String,u32,bool),f32>>;
     thread_local! { static WIDTHS: Widths = Widths::default(); }
@@ -189,7 +189,7 @@ fn label_width(value: &str, size: f32, bold: bool) -> f32 {
     width
 }
 
-fn clipped_label(value: &str, available: f32, size: f32, bold: bool) -> String {
+pub(super) fn clipped_label(value: &str, available: f32, size: f32, bold: bool) -> String {
     if label_width(value,size,bold) <= available { return value.to_owned(); }
     if label_width("…",size,bold) > available { return String::new(); }
     let ends: Vec<_> = value.char_indices().map(|(offset,_)|offset).chain([value.len()]).collect();
@@ -233,10 +233,10 @@ struct CardPaint {
     muted: Color,
 }
 
-pub(super) fn board_ink() -> Color { board_tone(0x171C26, 0xEEF1F7) }
-pub(super) fn board_soft_ink() -> Color { board_tone(0x536074, 0xA8B3C4) }
-pub(super) fn board_line() -> Color { board_tone(0xC5CCD8, 0x424B5B) }
-pub(super) fn board_accent() -> Color { board_tone(0x285AC6, 0x90AEFD) }
+pub(super) fn board_ink() -> Color { board_tone(0x1C1C1C, 0xEEF1F7) }
+pub(super) fn board_soft_ink() -> Color { board_tone(0x606060, 0xA8B3C4) }
+pub(super) fn board_line() -> Color { board_tone(0xCCCCCC, 0x424B5B) }
+pub(super) fn board_accent() -> Color { if is_dark() { hex(0x90AEFD) } else { super::pal_accent_outline() } }
 pub(super) fn board_tone(light: u32, dark: u32) -> Color {
     hex(if is_dark() { dark } else { light })
 }
@@ -246,9 +246,9 @@ impl CardPaint {
         Self {
             origin: Point::new(card.x as f32 * z, card.y as f32 * z), size: card_size(card), zoom: z,
             surface: board_tone(0xFFFFFF, 0x232933),
-            quiet: board_tone(0xE9EDF3, 0x202630),
-            row: board_tone(0xEDF1F6, 0x303846),
-            hover: board_tone(0xDEE7F5, 0x39475C),
+            quiet: board_tone(0xEDEDED, 0x202630),
+            row: board_tone(0xF1F1F1, 0x303846),
+            hover: board_tone(0xE7E7E7, 0x39475C),
             line: board_line(),
             ink: board_ink(),
             muted: board_soft_ink(),
@@ -388,7 +388,20 @@ pub(super) fn draw_card(
         "character"=>"ПЕРСОНАЖ", "location"=>"ЛОКАЦИЯ", "event"=>"СОБЫТИЕ", "item"=>"ПРЕДМЕТ",
         "organization"=>"ОРГАНИЗАЦИЯ", "craft"=>"КРАФТ", _=>"ЗАМЕТКА",
     },|typ|typ.badge);
-    let surface=if k==CardKind::Note {p.quiet} else {p.surface};
+    // Low-saturation type surfaces plus readable pictograms/prefixes: distinct
+    // even in either theme, without changing physical/application hit geometry.
+    let (surface, type_ink) = match card.card_type.as_str() {
+        "scene" => (board_tone(0xEEF4FB,0x243144),board_tone(0x3B628D,0xA6C3EE)),
+        "dialogue" => (board_tone(0xEDF7F3,0x243A36),board_tone(0x38766A,0x96D6C1)),
+        "line" => (board_tone(0xF5FAF6,0x293832),board_tone(0x46685B,0xA6C8AE)),
+        "choice" => (board_tone(0xFBF4E7,0x3A3225),board_tone(0x8B631B,0xE3C38E)),
+        "condition" => (board_tone(0xF2EFF8,0x30293E),board_tone(0x705D96,0xC6B4E5)),
+        "instruction" => (board_tone(0xEEF5E8,0x2B3826),board_tone(0x54783B,0xAFCF99)),
+        "jump" => (board_tone(0xF5F2E9,0x38352A),board_tone(0x7C6A40,0xD6C39B)),
+        "hub" => (board_tone(0xEAF6F7,0x24383D),board_tone(0x387884,0x9BD1DE)),
+        "ending" => (board_tone(0xEDEFF3,0x29303A),board_tone(0x586579,0xB6C5DA)),
+        _ => (p.quiet,p.muted),
+    };
     let body=p.shape(k);
     let emphasized=outline!=p.line;
     let hover=hover.filter(|at|board_workspace::near_card(card,*at,z));
@@ -410,7 +423,9 @@ pub(super) fn draw_card(
     match k {
         CardKind::Scene => {
             let x=14.;
-            p.text(frame,"СЦЕНА",x,11.,w-2.*x,10.,8.,p.muted,true);
+            p.stripe(frame,&[(14.,9.),(26.,9.),(26.,21.),(14.,21.),(14.,9.)],type_ink);
+            p.stripe(frame,&[(14.,15.),(26.,15.)],type_ink);
+            p.text(frame,"СЦЕНА",35.,11.,w-49.,10.,8.,type_ink,true);
             let extra=p.heading(frame,title(card,"Новая сцена"),x,31.,w-2.*x,19.,if detailed {2} else {1},p.ink);
             let preview=if !field("scene_summary").is_empty() {field("scene_summary")}
                 else if !content.is_empty(){content}else{field("scene_goal")};
@@ -438,15 +453,15 @@ pub(super) fn draw_card(
         CardKind::Choice => {
             // Real disconnected surfaces in idle. The full hitbox becomes visible
             // only on selection or snap/rejection so the gesture can be confirmed.
-            p.round(frame,0.,0.,w,64.,8.,p.surface);
+            p.round(frame,0.,0.,w,64.,8.,surface);
             if !emphasized {
                 frame.stroke(&rounded_rect(p.origin,p.scale(w,64.),8.*z),
                     canvas::Stroke::default().with_color(p.line).with_width(outline_width));
             }
             let icon=&[(14.,16.),(22.,16.),(29.,10.)];
-            p.stripe(frame,icon,p.muted);
-            p.stripe(frame,&[(22.,16.),(29.,22.)],p.muted);
-            p.text(frame,if card.card_type=="jump" {"ПЕРЕХОД / ВЫБОР"} else {"РАЗВИЛКА"},37.,8.,w-51.,10.,8.,p.muted,true);
+            p.stripe(frame,icon,type_ink);
+            p.stripe(frame,&[(22.,16.),(29.,22.)],type_ink);
+            p.text(frame,if card.card_type=="jump" {"ПЕРЕХОД / ВЫБОР"} else {"РАЗВИЛКА"},37.,8.,w-51.,10.,8.,type_ink,true);
             let name=title(card,"Что выбрать?");
             let prompt=field("choice_prompt");
             let second=detailed&&!prompt.is_empty()&&prompt!=name;
@@ -511,10 +526,10 @@ pub(super) fn draw_card(
         CardKind::Ending => {
             // The check is content, never a button or a misleading output port.
             let (cx,cy)=(28.,34.);
-            p.circle(frame,cx,cy,14.,p.row);
-            p.stripe(frame,&[(cx-5.,cy),(cx-1.6,cy+3.3),(cx+5.4,cy-4.)],p.ink);
+            p.circle(frame,cx,cy,14.,surface);
+            p.stripe(frame,&[(cx-5.,cy),(cx-1.6,cy+3.3),(cx+5.4,cy-4.)],type_ink);
             let x=49.;
-            p.text(frame,"ФИНАЛ",x,12.,w-x-16.,10.,8.,p.muted,true);
+            p.text(frame,"ФИНАЛ",x,12.,w-x-16.,10.,8.,type_ink,true);
             let extra=p.heading(frame,title(card,"Финал"),x,29.,w-x-16.,18.,if detailed{2}else{1},p.ink);
             let result=if field("ending_result").is_empty(){content}else{field("ending_result")};
             let y=58.+extra;
@@ -549,17 +564,22 @@ pub(super) fn draw_card(
         }
         CardKind::Speech|CardKind::Logic => {
             if k==CardKind::Speech {
-                p.stripe(frame,&[(15.,17.),(19.,11.),(19.,17.)],p.muted);
-                p.stripe(frame,&[(22.,17.),(26.,11.),(26.,17.)],p.muted);
+                if card.card_type=="line" {
+                    p.stripe(frame,&[(15.,17.),(19.,11.),(19.,17.)],type_ink);
+                    p.stripe(frame,&[(22.,17.),(26.,11.),(26.,17.)],type_ink);
+                } else {
+                    p.stripe(frame,&[(14.,9.),(29.,9.),(29.,18.),(23.,18.),(19.,22.),(19.,18.),(14.,18.),(14.,9.)],type_ink);
+                    p.stripe(frame,&[(17.,13.),(26.,13.)],type_ink);
+                }
             } else {
                 match card.card_type.as_str() {
-                    "jump" => {p.stripe(frame,&[(14.,20.),(18.,20.),(18.,12.),(28.,12.)],p.ink);p.stripe(frame,&[(24.,8.),(28.,12.),(24.,16.)],p.ink);}
-                    "instruction" => {for (n,l) in [13.,8.,11.].into_iter().enumerate(){let y=10.+5.*n as f32;p.stripe(frame,&[(14.,y),(14.+l,y)],p.ink);}}
-                    "hub" => {for y in [8.,15.,22.] {p.stripe(frame,&[(14.,15.),(21.,15.),(27.,y)],p.ink);}}
-                    _ => {p.stripe(frame,&[(14.,15.),(21.,8.),(28.,15.),(21.,22.),(14.,15.)],p.ink);}
+                    "jump" => {p.stripe(frame,&[(14.,20.),(18.,20.),(18.,12.),(28.,12.)],type_ink);p.stripe(frame,&[(24.,8.),(28.,12.),(24.,16.)],type_ink);}
+                    "instruction" => {for (n,l) in [13.,8.,11.].into_iter().enumerate(){let y=10.+5.*n as f32;p.stripe(frame,&[(14.,y),(14.+l,y)],type_ink);}}
+                    "hub" => {for y in [8.,15.,22.] {p.stripe(frame,&[(14.,15.),(21.,15.),(27.,y)],type_ink);}}
+                    _ => {p.stripe(frame,&[(14.,15.),(21.,8.),(28.,15.),(21.,22.),(14.,15.)],type_ink);}
                 }
             }
-            p.text(frame,caption,35.,9.,w-48.,10.,8.,p.muted,true);
+            p.text(frame,caption,35.,9.,w-48.,10.,8.,type_ink,true);
             let x=14.;
             let extra=p.heading(frame,title(card,caption),x,31.,w-x-12.,18.,if detailed{2}else{1},p.ink);
             if detailed {

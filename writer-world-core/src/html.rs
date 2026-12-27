@@ -25,11 +25,17 @@ pub fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
     attrs.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
 }
 
-pub fn tokenize(src: &str) -> Vec<Token> {
+/// The same tolerant scanner serves both document parsing and outline projection.
+/// Raw text can be left undecoded when a consumer has no use for its contents.
+pub(crate) enum ScannedToken<'a> {
+    Text(&'a str),
+    Tag(Token),
+}
+
+pub(crate) fn scan_tokens<'a>(src: &'a str, mut emit: impl FnMut(ScannedToken<'a>)) {
     let bytes = src.as_bytes();
     let lower = src.to_ascii_lowercase(); // длина и смещения байтов не меняются
     let len = bytes.len();
-    let mut tokens = Vec::new();
     let mut i = 0;
     while i < len {
         if bytes[i] == b'<' {
@@ -54,7 +60,7 @@ pub fn tokenize(src: &str) -> Vec<Token> {
                 };
                 let name = src[i + 2..end].trim().to_ascii_lowercase();
                 if !name.is_empty() {
-                    tokens.push(Token::End(name));
+                    emit(ScannedToken::Tag(Token::End(name)));
                 }
                 i = (end + 1).min(len);
                 continue;
@@ -65,7 +71,7 @@ pub fn tokenize(src: &str) -> Vec<Token> {
                 let self_closing = explicit_self_closing || is_void(&name);
                 let raw_text = !self_closing && (name == "style" || name == "script");
                 let closing = format!("</{name}");
-                tokens.push(Token::Start { name, attrs, self_closing });
+                emit(ScannedToken::Tag(Token::Start { name, attrs, self_closing }));
                 if raw_text {
                     // Содержимое style/script не нужно: пропускаем до закрывающего тега.
                     i = match lower[i..].find(&closing) {
@@ -82,9 +88,17 @@ pub fn tokenize(src: &str) -> Vec<Token> {
             Some(p) => from + p,
             None => len,
         };
-        tokens.push(Token::Text(decode_entities(&src[i..end])));
+        emit(ScannedToken::Text(&src[i..end]));
         i = end;
     }
+}
+
+pub fn tokenize(src: &str) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    scan_tokens(src, |token| tokens.push(match token {
+        ScannedToken::Text(raw) => Token::Text(decode_entities(raw)),
+        ScannedToken::Tag(tag) => tag,
+    }));
     tokens
 }
 

@@ -360,3 +360,145 @@ fn document_revision_tracks_mutations_and_replacement_but_not_cursor_or_pending_
     assert_ne!(ed.document_revision(), replacement.document_revision());
     assert_ne!(instance, replacement.document_instance());
 }
+
+/// Linear reference model including the paragraph separators in the range.
+#[test]
+fn rich_move_matches_linear_oracle_for_every_valid_source_and_target_position() {
+    let source = "<p>Aаб</p><p>Б😊в</p><p>Вгд</p>";
+    let original = editor(source).document().clone();
+    let mut positions = Vec::new();
+    for (block, item) in original.blocks.iter().enumerate() {
+        let Block::Paragraph(p) = item else { panic!("paragraph fixture"); };
+        for offset in 0..=paragraph_len(p) {
+            positions.push(pos(block, offset));
+        }
+    }
+    let atoms: Vec<_> = original.plain_text().chars().collect();
+    assert_eq!(atoms.len() + 1, positions.len());
+    for (from_i, from) in positions.iter().copied().enumerate() {
+        for (to_i, to) in positions.iter().copied().enumerate().skip(from_i + 1) {
+            for (dest_i, dest) in positions.iter().copied().enumerate() {
+                let mut ed = Editor::new(original.clone());
+                // Reverse half the selections to check restored direction.
+                if (from_i + to_i + dest_i) % 2 == 0 { select(&mut ed, from, to); }
+                else { select(&mut ed, to, from); }
+                let active_end = ed.cursor();
+                let revision = ed.document_revision();
+                let mut expected = atoms.clone();
+                if (from_i..=to_i).contains(&dest_i) {
+                    assert!(!ed.move_selection_to(dest));
+                    assert_eq!(ed.document_revision(), revision);
+                    assert_eq!(ed.document(), &original);
+                    assert_eq!(ed.cursor(), active_end);
+                    assert_eq!(ed.selection_range(), Some((from, to)));
+                    assert!(!ed.can_undo());
+                } else {
+                    let fragment: Vec<_> = expected.drain(from_i..to_i).collect();
+                    let insertion = if dest_i > to_i { dest_i - (to_i - from_i) } else { dest_i };
+                    expected.splice(insertion..insertion, fragment.iter().copied());
+                    assert!(ed.move_selection_to(dest), "{from:?}..{to:?} -> {dest:?}");
+                    assert_eq!(ed.document().plain_text(), expected.iter().collect::<String>(),
+                        "{from:?}..{to:?} -> {dest:?}");
+                    assert_eq!(ed.selected_text(), fragment.iter().collect::<String>());
+                    let moved = ed.document().clone();
+                    assert!(ed.undo());
+                    assert_eq!(ed.document(), &original);
+                    assert_eq!(ed.selection_range(), Some((from, to)));
+                    assert_eq!(ed.cursor(), active_end);
+                    assert!(!ed.undo());
+                    assert!(ed.redo());
+                    assert_eq!(ed.document(), &moved);
+                }
+            }
+        }
+    }
+}
+
+fn character_atoms(p: &Paragraph) -> Vec<Inline> {
+    p.inlines.iter().flat_map(|i| match i {
+        Inline::Text { text, style } => text.chars().map(|c| Inline::Text {
+            text: c.to_string(), style: style.clone(),
+        }).collect::<Vec<_>>(),
+        other => vec![other.clone()],
+    }).collect()
+}
+
+#[test]
+fn moved_link_selection_keeps_three_urls_styles_unicode_image_and_soft_break() {
+    let mut ed = editor(r#"<p>0<a href="writerworld-page://7"><b>Ж😊</b></a><a href="writerworld-object://8"><i>А</i></a><a href="https://example.com"><span style="color:#334455;">Б</span></a><img src="local.png" width="13" height="27" /><br/>9</p><p>xy</p>"#);
+    let original = ed.document().clone();
+    let rich = character_atoms(paragraph(&ed, 0));
+    // Four styled codepoints, an inline image and a soft line break.
+    let first = 1;
+    let last = 7;
+    let fragment = rich[first..last].to_vec();
+    assert_eq!(fragment.iter().filter(|i| matches!(i, Inline::Image { .. })).count(), 1);
+    assert_eq!(fragment.iter().filter(|i| matches!(i, Inline::LineBreak)).count(), 1);
+    select(&mut ed, pos(0, first), pos(0, last));
+    assert!(ed.move_selection_to(pos(1,1)));
+    assert_eq!(character_atoms(paragraph(&ed,1))[1..7], fragment);
+    assert_eq!(paragraph(&ed,0).plain_text(), "09");
+    assert_eq!(ed.selection_range(), Some((pos(1,1),pos(1,7))));
+    assert!(ed.undo());
+    assert_eq!(ed.document(),&original);
+    assert!(!ed.undo());
+    assert!(ed.redo());
+    assert_eq!(character_atoms(paragraph(&ed,1))[1..7], fragment);
+}
+
+#[test]
+fn rich_multiblock_move_keeps_interior_table_list_and_manual_page_breaks() {
+    let mut ed = editor(r#"<p>AB</p><table border="1"><tr><td><p><a href="writerworld-page://7">Т</a></p></td></tr></table><ol><li><b>Список</b></li></ol><p>CD</p><p>ZX</p>"#);
+    // Construct manual breaks directly so the test is independent of parsing.
+    let mut doc = ed.document().clone();
+    assert_eq!(doc.blocks.len(),5);
+    for index in [0,2,3,4] {
+        let Block::Paragraph(p) = &mut doc.blocks[index] else { panic!("paragraph"); };
+        p.style.page_break_before = true;
+    }
+    ed = Editor::new(doc.clone());
+    select(&mut ed,pos(0,0),pos(3,1));
+    assert!(ed.move_selection_to(pos(4,1)));
+    let blocks = &ed.document().blocks;
+    assert_eq!(blocks.len(), 5);
+    assert_eq!(blocks[2],doc.blocks[1]);
+    assert_eq!(blocks[3],doc.blocks[2]);
+    assert_eq!(paragraph(&ed,0).plain_text(),"D");
+    assert_eq!(paragraph(&ed,1).plain_text(),"ZAB");
+    assert_eq!(paragraph(&ed,4).plain_text(),"CX");
+    let breaks = blocks.iter().filter(|b| matches!(b, Block::Paragraph(p) if p.style.page_break_before)).count();
+    assert_eq!(breaks,4,"manual breaks must not disappear or duplicate");
+    let moved = ed.document().clone();
+    assert!(ed.undo());
+    assert_eq!(ed.document(), &doc);
+    assert!(!ed.undo());
+    assert!(ed.redo());
+    assert_eq!(ed.document(), &moved);
+}
+
+#[test]
+fn rich_move_rejects_stale_positions_or_nonparagraph_targets_without_history() {
+    let mut ed = editor("<p>ABC</p><table><tr><td><p>Q</p></td></tr></table><p>DEF</p>");
+    let original=ed.document().clone();
+    select(&mut ed,pos(0,0),pos(0,2));
+    let revision=ed.document_revision();
+    for target in [pos(0,0),pos(0,2),pos(1,0),pos(2,100),pos(9,0)] {
+        assert!(!ed.move_selection_to(target));
+        assert_eq!(ed.document(),&original);
+        assert_eq!(ed.document_revision(),revision);
+        assert_eq!(ed.selection_range(),Some((pos(0,0),pos(0,2))));
+        assert!(!ed.undo());
+    }
+}
+
+#[test]
+fn rich_move_refuses_an_ambiguous_paragraph_format_merge_without_losing_any_data() {
+    let mut ed = editor("<p>source</p><p style='text-align:right'>right-aligned</p><p>destination</p>");
+    let original = ed.document().clone();
+    select(&mut ed,pos(0,2),pos(1,2));
+    let revision=ed.document_revision();
+    assert!(!ed.move_selection_to(pos(2,3)),"would merge differently aligned nonempty paragraphs");
+    assert_eq!(ed.document(),&original);
+    assert_eq!(ed.document_revision(),revision);
+    assert!(!ed.undo());
+}

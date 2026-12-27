@@ -1,0 +1,148 @@
+//! Onboarding, named story-node groups and floating board forms.
+use super::*;
+
+pub(super) struct BoardUx {
+    editor_guide_hidden: bool,
+    pub board_guide_hidden: bool,
+    pub card_pos: (f32,f32),
+    pub edge_pos: (f32,f32),
+    pub dialogue_pos: (f32,f32),
+    pub vars_pos: (f32,f32),
+    pub report_pos: (f32,f32),
+}
+impl Default for BoardUx {
+    fn default() -> Self {
+        Self { editor_guide_hidden:false, board_guide_hidden:false,
+            card_pos:(320.,110.), edge_pos:(375.,135.), dialogue_pos:(360.,125.),
+            vars_pos:(390.,150.), report_pos:(340.,115.) }
+    }
+}
+impl BoardUx {
+    pub(super) fn toggle_guide(&mut self, tab:TabKind) {
+        match tab {
+            TabKind::Editor => self.editor_guide_hidden=!self.editor_guide_hidden,
+            TabKind::Board => self.board_guide_hidden=!self.board_guide_hidden,
+            TabKind::Map => {},
+        }
+    }
+}
+
+pub(super) fn empty_manuscript(doc:&Document)->bool {
+    use writer_world_core::document::Inline;
+    // Stop at the first non-empty run; never build a copy of the manuscript.
+    // Tables, images, manual breaks and even explicit line breaks are authored.
+    doc.blocks.iter().all(|block| match block {
+        Block::Paragraph(p) => p.inlines.iter().all(|inline| match inline {
+            Inline::Text{text,..} => text.is_empty(),
+            Inline::Image{..}|Inline::LineBreak => false,
+        }),
+        _ => false,
+    })
+}
+
+pub(super) fn grouped_board_create_entries()->Vec<(String,Message)> {
+    let groups: &[(&str,&[&str])]=&[
+        ("История", &["scene","dialogue","line"]),
+        ("Логика и выбор", &["choice","condition","instruction"]),
+        ("Переходы и завершение", &["jump","hub","ending"]),
+    ];
+    let mut entries=Vec::new();
+    for (heading,keys) in groups {
+        entries.push((format!("~{heading}"),Message::Noop));
+        for key in *keys {
+            let info=story_node_type(key).expect("known story type");
+            entries.push((format!("    {}",info.title),Message::BoardAddCard(info.key.to_owned())));
+        }
+    }
+    entries
+}
+
+pub(super) fn valid_hex(color:&str)->bool {
+    color.as_bytes().len()==7 && color.as_bytes()[0]==b'#' &&
+        color.as_bytes()[1..].iter().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(super) fn rgb_to_hsv(c:Color)->(f32,f32,f32) {
+    let max=c.r.max(c.g).max(c.b);
+    let min=c.r.min(c.g).min(c.b);
+    let delta=max-min;
+    let h=if delta<=f32::EPSILON { 0. } else if max==c.r {
+        ((c.g-c.b)/delta).rem_euclid(6.)/6.
+    } else if max==c.g { ((c.b-c.r)/delta+2.)/6. }
+    else { ((c.r-c.g)/delta+4.)/6. };
+    (h,if max<=f32::EPSILON {0.} else {delta/max},max)
+}
+
+impl App {
+    pub(super) fn editor_start_guide(&self)->Element<'_,Message> {
+        if self.board_ux.editor_guide_hidden {
+            return container(row![horizontal_space(), text_btn("Как начать",Message::ToggleStartGuide(TabKind::Editor))])
+                .padding([3,8]).width(Length::Fill).into();
+        }
+        let close=outlined_icon_button(ICON_CLOSE,"Скрыть подсказку",Message::ToggleStartGuide(TabKind::Editor),false,TOOL_BTN,TOOL_BTN);
+        container(iced::widget::column![
+            row![panel_heading("Первая страница"),horizontal_space(),close].align_y(iced::Alignment::Center),
+            text("Щёлкните на белом листе и начните писать. Выделите текст, чтобы применить оформление; вставляйте ссылки и изображения из верхней панели. Ctrl+S сохраняет проект.")
+                .size(FONT_SMALL).color(pal_muted()),
+        ].spacing(3)).padding([6,10]).width(Length::Fill).style(popup_box_style).into()
+    }
+
+    pub(super) fn push_board_floats<'a>(&'a self,layers:&mut Vec<Element<'a,Message>>) {
+        // Keep the title bar reachable even after the host window shrinks.
+        let pos=|p:(f32,f32),w:f32| ((p.0).clamp(0.,(self.window_w-w).max(0.)),p.1.clamp(0.,(self.window_h-220.).max(0.)));
+        if self.card_edit.is_some() {
+            layers.push(self.float_window(FloatKind::BoardCard,"Редактировать карточку",500.,pos(self.board_ux.card_pos,500.),Message::CardEditCancel,self.card_edit_panel()));
+        }
+        if self.edge_edit.is_some() {
+            layers.push(self.float_window(FloatKind::BoardEdge,"Подпись связи",360.,pos(self.board_ux.edge_pos,360.),Message::EdgeLabelCancel,self.edge_label_panel()));
+        }
+        if self.dialogue_import_open {
+            layers.push(self.float_window(FloatKind::BoardDialogue,"Вставить диалог из текста",490.,pos(self.board_ux.dialogue_pos,490.),Message::DialogueImportCancel,self.dialogue_import_panel()));
+        }
+        if self.vars_open {
+            layers.push(self.float_window(FloatKind::BoardVars,"Переменные истории",520.,pos(self.board_ux.vars_pos,520.),Message::VarsToggle,self.variables_panel()));
+        }
+        if let Some(report)=&self.flow_report {
+            layers.push(self.float_window(FloatKind::BoardReport,"Проверить ветки и связи",600.,pos(self.board_ux.report_pos,600.),Message::FlowReportClose,self.flow_report_panel(report)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn grouped_creation_exhaustively_preserves_all_nine_types() {
+        let entries=grouped_board_create_entries();
+        let types:Vec<_>=entries.iter().filter_map(|(_,m)|match m {Message::BoardAddCard(k)=>Some(k.as_str()),_=>None}).collect();
+        assert_eq!(types,vec!["scene","dialogue","line","choice","condition","instruction","jump","hub","ending"]);
+        assert_eq!(entries.iter().filter(|(l,m)|l.starts_with('~') && matches!(m,Message::Noop)).count(),3);
+        assert!(STORY_NODE_TYPES.iter().all(|info|types.contains(&info.key)));
+    }
+
+    #[test]
+    fn empty_guide_never_hides_authored_content_and_can_be_reopened() {
+        assert!(empty_manuscript(&Document::empty()));
+        assert!(!empty_manuscript(&Document::from_html("<p>Здравствуйте</p>")));
+        assert!(!empty_manuscript(&Document::from_html("<p><img src=\"x.png\"></p>")));
+        let mut ux=BoardUx::default();
+        assert!(!ux.board_guide_hidden && !ux.editor_guide_hidden);
+        ux.toggle_guide(TabKind::Editor);
+        assert!(ux.editor_guide_hidden && !ux.board_guide_hidden);
+        ux.toggle_guide(TabKind::Editor);
+        ux.toggle_guide(TabKind::Board);
+        assert!(!ux.editor_guide_hidden && ux.board_guide_hidden);
+    }
+
+    #[test]
+    fn color_picker_hsv_roundtrip_and_hex_guard() {
+        for color in [0xE53935,0x000000,0xFFFFFF,0x3975B7,0x00897B] {
+            let rgb=hex(color);
+            let (h,s,v)=rgb_to_hsv(rgb);
+            let back=hsv_color(h,s,v);
+            assert!((rgb.r-back.r).abs()<0.0001 && (rgb.g-back.g).abs()<0.0001 && (rgb.b-back.b).abs()<0.0001);
+        }
+        assert!(valid_hex("#0012Ff"));
+        for bad in ["","aabbcc","#f","#xxxxxx","#00😺","💬"] { assert!(!valid_hex(bad)); }
+    }
+}

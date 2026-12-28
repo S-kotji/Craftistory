@@ -1,0 +1,1 @@
+krilla 0.8.2 — Laurenz Stampfl and contributors. Cargo.toml and packaged README declare MIT OR Apache-2.0. Repository: https://github.com/LaurenzV/krilla ; crate VCS revision 3ffdf0588cf98050aad6edba51ca70162e1fb5b5. Apache-2.0 license selected; accompanying standard text is copied verbatim from licensed pdf-writer package. ICC license included verbatim from crate.

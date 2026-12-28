@@ -399,6 +399,14 @@ impl ProjectDatabase {
         Ok(db)
     }
 
+    /// Open an existing project without creation, migration, or schema writes.
+    /// Used by the isolated publication integration harness.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        let path = absolute_path(path.as_ref())?;
+        let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(ProjectDatabase { path, conn, active_board: Default::default(), active_map: Default::default() })
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -1519,6 +1527,43 @@ impl ProjectDatabase {
             params![board_id, card_type, title, x, y, 360.0_f64, 230.0_f64],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Insert a World-linked card in the exact open space. A failed
+    /// verification/trigger rolls back the whole insertion, not just its link.
+    pub fn create_world_linked_card_verified(&self, space: i64, board: i64,
+        object: &WorldObject, category: &str, kind: &str, x: f64, y: f64,
+        content: &str, extra_json: &str) -> Result<i64> {
+        if !x.is_finite() || !y.is_finite() || object.id <= 0 {
+            return Err(Error::validation("Некорректное положение карточки"));
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let binding = tx.query_row("SELECT node_type,content FROM pages WHERE id=?1", [space],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()?;
+        let board_exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM boards WHERE id=?1)", [board], |r| r.get(0))?;
+        if !board_exists || !binding.is_some_and(|(k,c)| k == "page" && space_file_board(&c) == Some(board)) {
+            return Err(Error::validation("Пространство изменилось. Откройте его заново."));
+        }
+        let current = tx.query_row("SELECT * FROM world_objects WHERE id=?1", [object.id], world_object_from_row).optional()?;
+        let current_category: Option<String> = tx.query_row("SELECT name FROM world_categories WHERE id=?1", [object.category_id], |r| r.get(0)).optional()?;
+        if current.as_ref() != Some(object) || current_category.as_deref() != Some(category) {
+            return Err(Error::validation("Объект изменился. Повторите перетаскивание."));
+        }
+        let before = tx.total_changes();
+        if tx.execute("INSERT INTO board_cards(board_id,card_type,title,content,x,y,width,height,linked_object_type,linked_object_id,extra_json) VALUES(?1,?2,?3,?4,?5,?6,360,230,'world',?7,?8)",
+            params![board,kind,object.name,content,x,y,object.id,extra_json])? != 1 {
+            return Err(Error::validation("Создание карточки отклонено"));
+        }
+        let id = tx.last_insert_rowid();
+        let actual = tx.query_row("SELECT * FROM board_cards WHERE id=?1", [id], card_from_row).optional()?;
+        if !actual.is_some_and(|c| c.board_id==board && c.card_type==kind && c.title==object.name
+            && c.content==content && c.x==x && c.y==y && c.width==360.0 && c.height==230.0
+            && c.linked_object_type=="world" && c.linked_object_id==Some(object.id) && c.extra_json==extra_json)
+            || tx.total_changes().checked_sub(before) != Some(1) {
+            return Err(Error::validation("Не удалось проверить создание связанной карточки"));
+        }
+        tx.commit()?;
+        Ok(id)
     }
 
     /// Создаёт карточку диалога, карточки реплик и связи `next` одной транзакцией.

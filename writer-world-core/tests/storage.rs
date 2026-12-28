@@ -1229,3 +1229,35 @@ fn recovery_delete_pages_with_ink_preserves_unrelated_layers_and_checks_failures
         assert!(db.delete_page_preserving_editor(keep,keep).is_err());assert!(db.get_page_ink_raw(keep).unwrap().is_some());
     }
 }
+
+#[test]
+fn world_card_drop_atomic_exact_space_and_source_preserved(){
+    let (_dir,db)=setup();
+    let space=db.create_space_file_verified(None).unwrap();
+    let board=db.get_page(space).unwrap().unwrap().content.strip_prefix("ww:space:").unwrap().parse::<i64>().unwrap();
+    let other=db.create_space_file_verified(None).unwrap();
+    let other_board=db.get_page(other).unwrap().unwrap().content.strip_prefix("ww:space:").unwrap().parse::<i64>().unwrap();
+    let category=db.list_categories().unwrap()[0].clone();
+    let id=db.create_world_object(category.id,"Original source").unwrap();
+    let obj=db.get_world_object(id).unwrap().unwrap();
+    let drop=|x,y|db.create_world_linked_card_verified(space,board,&obj,&category.name,"character",x,y,"A sample","{}");
+    let card=drop(35.,80.).unwrap();
+    let before=db.list_board_cards(board).unwrap();
+    assert_eq!(before[0].id,card);
+    assert_eq!(before[0].linked_object_id,Some(id));
+    for trigger in [
+        "CREATE TRIGGER reject_drop BEFORE INSERT ON board_cards BEGIN SELECT RAISE(IGNORE); END;",
+        "CREATE TRIGGER reject_drop AFTER INSERT ON board_cards BEGIN UPDATE board_cards SET x=999 WHERE id=NEW.id; END;",
+    ] {
+        db.connection().execute_batch(trigger).unwrap();
+        assert!(drop(400.,160.).is_err(),"{trigger}");
+        assert_eq!(db.list_board_cards(board).unwrap(),before);
+        db.connection().execute_batch("DROP TRIGGER reject_drop;").unwrap();
+    }
+    assert!(db.create_world_linked_card_verified(other,board,&obj,&category.name,"character",1.,2.,"A sample","{}").is_err());
+    assert!(db.list_board_cards(other_board).unwrap().is_empty());
+    assert_eq!(db.get_world_object(id).unwrap().unwrap(),obj);
+    let next=drop(400.,160.).unwrap();
+    assert_ne!(card,next);assert_eq!(db.list_board_cards(board).unwrap().len(),2);
+    assert_eq!(db.list_world_objects(category.id).unwrap(),vec![obj]);
+}

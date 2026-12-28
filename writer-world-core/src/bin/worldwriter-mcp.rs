@@ -172,9 +172,15 @@ fn short_text(value:&Value,key:&str,max:usize)->String {
 fn map_items(data:&Value,key:&str,offset:i64,limit:i64)->Vec<Value> {
     data[key].as_array().into_iter().flatten().skip(offset as usize).take((limit+1) as usize).map(|v|{
         if key=="markers" {
-            json!({"id":short_text(v,"id",128),"title":short_text(v,"title",256),"kind":short_text(v,"kind",64),
+            let mut item=json!({"id":short_text(v,"id",128),"title":short_text(v,"title",256),"kind":short_text(v,"kind",64),
                 "x":v.get("x").and_then(Value::as_f64),"y":v.get("y").and_then(Value::as_f64),
-                "coordinate_anchor":short_text(v,"coordinate_anchor",32)})
+                "coordinate_anchor":short_text(v,"coordinate_anchor",32)});
+            // Optional exact string reference: JavaScript clients cannot
+            // safely represent the full range of SQLite integer IDs.
+            if let Some(id)=v.get("world_object_id").and_then(writer_world_core::map_model::marker_world_object_id) {
+                item["world_object_id"]=Value::String(id.to_string());
+            }
+            item
         } else {
             json!({"id":short_text(v,"id",128),"title":short_text(v,"title",256),"source_id":short_text(v,"source_id",128),
                 "target_id":short_text(v,"target_id",128),"world_object_id":v.get("world_object_id").and_then(Value::as_i64)})
@@ -392,6 +398,14 @@ fn main(){
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn linked_map_marker_read_only_reference_uses_exact_string(){
+        let data=json!({"markers":[{"id":"linked","world_object_id":9007199254740995_i64},{"id":"unlinked"},{"id":"invalid","world_object_id":1.5}]});
+        let items=map_items(&data,"markers",0,10);
+        assert_eq!(items[0]["world_object_id"],"9007199254740995");
+        assert!(items[1].get("world_object_id").is_none());
+        assert!(items[2].get("world_object_id").is_none());
+    }
     #[test]
     fn underlying_connection_cannot_mutate() {
         let d=tempfile::tempdir().unwrap();

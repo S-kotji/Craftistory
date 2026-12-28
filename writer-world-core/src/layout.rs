@@ -18,6 +18,9 @@ pub trait TextMeasurer {
     }
     /// Высота строки в px.
     fn line_height(&self, style: &CharStyle) -> f32;
+    /// Distance from a line box top to its text baseline. Ordinary editor
+    /// layout never uses this hook; the print-only path aligns font runs.
+    fn baseline_offset(&self, style: &CharStyle) -> f32 { self.line_height(style) * 0.8 }
 }
 
 /// Измеритель с одинаковой шириной всех символов: для тестов и как запасной вариант.
@@ -201,14 +204,72 @@ pub fn list_marker(blocks: &[Block], index: usize) -> Option<String> {
             _ => break,
         }
     }
-    let label = match info.kind {
+    Some(ordered_label(info.kind, number))
+}
+
+fn ordered_label(kind: ListKind, number: usize) -> String {
+    let label = match kind {
         ListKind::LowerAlpha => alpha_label(number, false),
         ListKind::UpperAlpha => alpha_label(number, true),
         ListKind::LowerRoman => roman_label(number, false),
         ListKind::UpperRoman => roman_label(number, true),
         _ => number.to_string(),
     };
-    Some(format!("{label}."))
+    format!("{label}.")
+}
+
+/// Print-only list geometry. Reserve one measured marker column for each
+/// level in a contiguous list group, including multi-digit labels; all wrapped
+/// lines share the same hanging indent. Existing editor indents are unchanged.
+#[derive(Clone)]
+struct PrintListEntry { marker:String, style:CharStyle, indent:f32 }
+
+pub(crate) fn publication_marker_style(p:&Paragraph)->CharStyle {
+    let mut style=p.inlines.iter().find_map(|inline| match inline {
+        Inline::Text{text,style} if !text.is_empty()=>Some(style.clone()),
+        _=>None,
+    }).unwrap_or_default();
+    // List numbering is not part of an authored hyperlink.
+    style.link=None; style.underline=false;
+    style
+}
+
+pub(crate) fn publication_marker_gap(m:&dyn TextMeasurer, style:&CharStyle)->f32 {
+    (m.line_height(style)*0.12).max(6.0)
+}
+
+fn publication_list_plan(blocks:&[Block], config:&LayoutConfig,m:&dyn TextMeasurer)->Vec<Option<PrintListEntry>> {
+    let mut result=vec![None;blocks.len()];
+    let mut index=0;
+    while index<blocks.len(){
+        if !matches!(blocks.get(index),Some(Block::Paragraph(p)) if p.list.is_some()) {index+=1;continue;}
+        let start=index;
+        let mut widths=[0.0_f32;256];
+        let mut counts:Vec<Option<(ListKind,usize)>>=Vec::new();
+        let mut group=Vec::new();
+        while let Some(Block::Paragraph(p))=blocks.get(index){
+            let Some(info)=p.list else {break;};
+            let level=info.level.max(1) as usize;
+            counts.truncate(level+1);
+            counts.resize(level+1,None);
+            let number=counts[level].filter(|(kind,_)|*kind==info.kind).map_or(1,|(_,n)|n.saturating_add(1));
+            counts[level]=Some((info.kind,number));
+            let marker=if info.kind.is_ordered(){ordered_label(info.kind,number)} else {
+                match info.kind{ListKind::Circle=>"◦",ListKind::Square=>"▪",_=>"•"}.to_owned()
+            };
+            let style=publication_marker_style(p);
+            let required=m.text_width(&marker,&style)+publication_marker_gap(m,&style);
+            widths[level]=widths[level].max(required);
+            group.push((index,level,marker,style));
+            index+=1;
+        }
+        if start==index {index+=1;continue;}
+        let max_level=group.iter().map(|(_,level,_,_)|*level).max().unwrap_or(1);
+        let mut indent=0.0;
+        for width in widths.iter_mut().take(max_level+1).skip(1){indent+=width.max(config.list_indent);*width=indent;}
+        for (i,level,marker,style) in group{result[i]=Some(PrintListEntry{marker,style,indent:widths[level]});}
+    }
+    result
 }
 
 // ---- Строки абзаца ----------------------------------------------------------------------------
@@ -426,9 +487,16 @@ fn paragraph_geometry(
     config: &LayoutConfig,
     m: &dyn TextMeasurer,
 ) -> ParaGeometry {
+    paragraph_geometry_inner(paragraph,container_x,container_width,config,m,None)
+}
+
+fn paragraph_geometry_inner(
+    paragraph:&Paragraph,container_x:f32,container_width:f32,config:&LayoutConfig,m:&dyn TextMeasurer,
+    print_list:Option<&PrintListEntry>,
+)->ParaGeometry {
     let margin_left = paragraph.style.margin_left.unwrap_or(0.0);
     let margin_right = paragraph.style.margin_right.unwrap_or(0.0);
-    let list_indent = paragraph.list.map_or(0.0, |l| l.level.max(1) as f32 * config.list_indent);
+    let list_indent = print_list.map_or_else(|| paragraph.list.map_or(0.0, |l| l.level.max(1) as f32 * config.list_indent), |entry|entry.indent);
     let left_x = container_x + margin_left + list_indent;
     let avail = (container_width - margin_left - margin_right - list_indent).max(1.0);
     // Красная строка отключена: сохранённый в странице text-indent не сдвигает первую строку абзаца.
@@ -457,6 +525,45 @@ fn paragraph_geometry(
         bottom: paragraph.style.margin_bottom.unwrap_or(0.0),
         avail,
     }
+}
+
+/// Recompute vertical extents only for publication: common baseline,
+/// sufficient room for the largest descent, unchanged image alignment.
+fn publication_paragraph_geometry(p:&Paragraph,x:f32,w:f32,c:&LayoutConfig,m:&dyn TextMeasurer,entry:Option<&PrintListEntry>)->ParaGeometry {
+    let mut out=paragraph_geometry_inner(p,x,w,c,m,entry);
+    let mut spans=Vec::new();
+    let mut offset=0usize;
+    for inline in &p.inlines {
+        match inline {
+            Inline::Text{text,style}=>{
+                let len=text.chars().count();
+                if len>0 {
+                    let ascent=m.baseline_offset(style);
+                    let descent=(m.line_height(style)-ascent).max(0.0);
+                    spans.push((offset,offset+len,ascent,descent));
+                }
+                offset+=len;
+            },
+            _=>offset+=1,
+        }
+    }
+    let mut cursor=0;
+    for (i,(line,_)) in out.lines.iter_mut().enumerate() {
+        let (mut ascent,mut descent)=(0.0_f32,0.0_f32);
+        while cursor<spans.len() && spans[cursor].1<=line.start {cursor+=1;}
+        for &(start,_,a,d) in &spans[cursor..] {
+            if start>=line.end {break;}
+            ascent=ascent.max(a);descent=descent.max(d);
+        }
+        if i==0 {
+            if let Some(entry)=entry {
+                let a=m.baseline_offset(&entry.style);ascent=ascent.max(a);
+                descent=descent.max((m.line_height(&entry.style)-a).max(0.0));
+            }
+        }
+        line.height=line.height.max(ascent+descent);
+    }
+    out
 }
 
 // ---- Cache of paragraph line geometry (not absolute pagination) ------------------------------
@@ -663,7 +770,7 @@ impl<M: TextMeasurer> ParagraphLayoutCache<M> {
             self.config = Some(config);
         }
         self.storage.prepare(&doc.blocks);
-        DocumentLayout::compute_impl(doc, config, &self.measurer, Some(&mut self.storage))
+        DocumentLayout::compute_impl(doc, config, &self.measurer, Some(&mut self.storage), false)
     }
 }
 
@@ -688,6 +795,7 @@ fn table_row_templates(
     inner_width: f32,
     config: &LayoutConfig,
     m: &dyn TextMeasurer,
+    publication: bool,
 ) -> Vec<RowTemplate> {
     let columns = table
         .rows
@@ -715,11 +823,15 @@ fn table_row_templates(
             let mut blocks = Vec::new();
             let mut y = padding;
             let mut previous_bottom = 0.0f32;
+            let plan=publication.then(||publication_list_plan(&cell.blocks,config,m));
             for (block_index, block) in cell.blocks.iter().enumerate() {
                 let Block::Paragraph(paragraph) = block else {
                     continue;
                 };
-                let geometry = paragraph_geometry(paragraph, x + padding, width - 2.0 * padding, config, m);
+                let entry=plan.as_ref().and_then(|v|v.get(block_index)).and_then(Option::as_ref);
+                let geometry = if publication {publication_paragraph_geometry(paragraph,x+padding,width-2.0*padding,config,m,entry)} else {
+                    paragraph_geometry(paragraph, x + padding, width - 2.0 * padding, config, m)
+                };
                 let count = geometry.lines.len();
                 let mut lines = Vec::new();
                 for (i, (raw, line_x)) in geometry.lines.into_iter().enumerate() {
@@ -737,7 +849,7 @@ fn table_row_templates(
                         width: raw.text_width,
                         height: raw.height,
                         avail: geometry.avail,
-                        marker: None,
+                        marker: if i==0 {entry.map(|e|e.marker.clone())} else {None},
                         last_in_paragraph: i + 1 == count,
                     });
                     y += gap + raw.height;
@@ -818,16 +930,22 @@ fn start_page(pages: &mut Vec<PageLayout>, y: &mut f32, previous_bottom: &mut f3
 
 impl DocumentLayout {
     pub fn compute(doc: &Document, config: LayoutConfig, m: &dyn TextMeasurer) -> DocumentLayout {
-        Self::compute_impl(doc, config, m, None)
+        Self::compute_impl(doc, config, m, None, false)
+    }
+
+    /// Separate layout mode: editor cache/key/geometry semantics remain unchanged.
+    pub(crate) fn compute_publication(doc:&Document,config:LayoutConfig,m:&dyn TextMeasurer)->DocumentLayout {
+        Self::compute_impl(doc,config,m,None,true)
     }
 
     fn compute_impl(doc: &Document, config: LayoutConfig, m: &dyn TextMeasurer,
-        mut cache: Option<&mut ParagraphCacheStorage>) -> DocumentLayout {
+        mut cache: Option<&mut ParagraphCacheStorage>, publication:bool) -> DocumentLayout {
         let content_height = config.page_height - 2.0 * config.margin;
         let content_width = config.page_width - 2.0 * config.margin;
         let mut pages = vec![PageLayout::default()];
         let mut y = 0.0f32;
         let mut previous_bottom = 0.0f32;
+        let plan=publication.then(||publication_list_plan(&doc.blocks,&config,m));
 
         for (index, block) in doc.blocks.iter().enumerate() {
             let page_has_content = pages.last().map_or(false, |p| !p.items.is_empty());
@@ -841,11 +959,14 @@ impl DocumentLayout {
                     if paragraph.style.page_break_before && page_has_content {
                         start_page(&mut pages, &mut y, &mut previous_bottom);
                     }
-                    let geometry = match cache.as_deref_mut() {
+                    let entry=plan.as_ref().and_then(|v|v.get(index)).and_then(Option::as_ref);
+                    let geometry = if publication {
+                        Geometry::Owned(publication_paragraph_geometry(paragraph,config.margin,content_width,&config,m,entry))
+                    } else {match cache.as_deref_mut() {
                         Some(cache) => cache.geometry(index, paragraph, &config, m),
                         None => Geometry::Owned(paragraph_geometry(paragraph, config.margin, content_width, &config, m)),
-                    };
-                    let marker = list_marker(&doc.blocks, index);
+                    }};
+                    let marker = if publication {entry.map(|e|e.marker.clone())} else {list_marker(&doc.blocks, index)};
                     let count = geometry.lines.len();
                     let mut placed: Vec<LineLayout> = Vec::new();
                     for (i, (raw, line_x)) in geometry.lines.iter().enumerate() {
@@ -874,7 +995,7 @@ impl DocumentLayout {
                     previous_bottom = geometry.bottom;
                 }
                 Block::Table(table) => {
-                    let templates = table_row_templates(table, config.margin, content_width, &config, m);
+                    let templates = table_row_templates(table, config.margin, content_width, &config, m,publication);
                     let mut rows: Vec<RowLayout> = Vec::new();
                     let mut gap = if y > 0.0 { previous_bottom.max(TABLE_MARGIN) } else { TABLE_MARGIN };
                     for template in &templates {

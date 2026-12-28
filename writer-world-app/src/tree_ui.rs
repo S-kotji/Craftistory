@@ -144,11 +144,14 @@ pub(super) fn node_icon(icon: Element<'static,Message>,branch_below:bool)->Eleme
 /// Resolve the real row press before its button captures the event. One
 /// wrapper replaces the previous two nested MouseAreas. This keeps DnD
 /// correct when an animation moves a row under a stationary cursor.
-struct PageRowWidget<'a>{child:Element<'a,Message>,id:i64,source:Option<(String,String)>}
+struct PageRowWidget<'a>{child:Element<'a,Message>,id:i64,source:Option<(String,String)>,workspace:bool}
 #[derive(Default)]
 struct RowState{hovered:bool}
 pub(super) fn page_row<'a>(child:Element<'a,Message>,id:i64,source:Option<(String,String)>)->Element<'a,Message>{
-    Element::new(PageRowWidget{child,id,source})
+    Element::new(PageRowWidget{child,id,source,workspace:false})
+}
+pub(super) fn workspace_row<'a>(child:Element<'a,Message>)->Element<'a,Message>{
+    Element::new(PageRowWidget{child,id:0,source:None,workspace:true})
 }
 impl Widget<Message,Theme,Renderer> for PageRowWidget<'_>{
     fn tag(&self)->tree::Tag{tree::Tag::of::<RowState>()}
@@ -171,6 +174,12 @@ impl Widget<Message,Theme,Renderer> for PageRowWidget<'_>{
     }
     fn on_event(&mut self,tree:&mut Tree,event:Event,layout:Layout<'_>,cursor:mouse::Cursor,renderer:&Renderer,clipboard:&mut dyn Clipboard,shell:&mut Shell<'_,Message>,viewport:&Rectangle)->event::Status{
         let over=layout.bounds().intersection(viewport).is_some_and(|bounds|cursor.is_over(bounds));
+        if self.workspace{
+            if over && matches!(&event,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))){
+                shell.publish(Message::TreeMotionPause);
+            }
+            return self.child.as_widget_mut().on_event(&mut tree.children[0],event,layout,if over{cursor}else{mouse::Cursor::Unavailable},renderer,clipboard,shell,viewport);
+        }
         let state=tree.state.downcast_mut::<RowState>();
         if over && !state.hovered {
             shell.publish(Message::HoverPage(self.id));

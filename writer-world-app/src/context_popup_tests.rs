@@ -172,3 +172,22 @@ fn board_edge_label_switches_from_popup_to_the_exact_edge_editor_and_saves() {
     assert_eq!(got[0].id,edge);
     assert_eq!(got[0].label,"Открыть архив");
 }
+
+#[test]
+fn actual_board_empty_context_keeps_creation_checks_layout_but_removes_three_redundant_commands(){
+    let (_dir,mut app,_board,_cards,_edge)=fixture();
+    let bounds=Rectangle{x:130.,y:94.,width:1100.,height:660.};
+    board_right_press(&mut app,bounds,Point::new(bounds.x+bounds.width-3.,bounds.y+bounds.height-3.));
+    assert_eq!(app.ctx,Some(CtxMenu::BoardEmpty));
+    let entries=app.context_entries().unwrap();
+    let labels=entries.iter().map(|(s,_)|s.as_str()).collect::<Vec<_>>();
+    for label in ["Вставить диалог из текста…","Переменные истории…","Соединить две карточки"]{assert!(!labels.contains(&label));}
+    assert!(labels.contains(&"Проверить ветки и связи…"));assert!(labels.contains(&"Авторасположить узлы"));
+    let grouped=board_ux::grouped_board_create_entries();
+    assert_eq!(&labels[..grouped.len()],grouped.iter().map(|(s,_)|s.as_str()).collect::<Vec<_>>().as_slice());
+    assert!(app.popup_motion.active());
+    send(&mut app,Message::PopupMotionTick(Instant::now()+Duration::from_millis(200)));
+    assert_eq!(app.ctx,Some(CtxMenu::BoardEmpty));assert!(!app.popup_motion.active());
+    app.link_mode=true;
+    assert!(app.context_entries().unwrap().iter().any(|(s,_)|s=="Отменить соединение карточек"));
+}

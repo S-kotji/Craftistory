@@ -264,6 +264,8 @@ pub(super) struct MapStudio {
     next_removal:u64,
     pub selected_brush_color: Option<String>,
     pub stroke_color: Option<String>,
+    pub erasing: bool,
+    pub ink_history: map_ink::History,
     pub brush_palette_open: bool,
     pub brush_hsv: Option<(f32,f32,f32)>,
 }
@@ -406,7 +408,7 @@ pub(super) fn leaves_name_edit(message: &Message) -> bool {
         Message::MapContextStartLink(_) | Message::MapContextSelectAndImage(_) |
         Message::MapContextSelectAndClearImage(_) | Message::MapContextSetKind { .. } |
         Message::MapRemovalPropose{..} | Message::MapOpenWorldObject(_) |
-        Message::MarkerBrowserToggle | Message::MapReload | Message::MapRemovalAccept(_) | Message::MapBrushPalette |
+        Message::MarkerBrowserToggle | Message::MapReload | Message::MapRemovalAccept(_) | Message::MapBrushPalette | Message::MapEraserToggle |
         Message::Tool(Tool::MapView | Tool::MapSelect | Tool::AddMarker | Tool::MapLink | Tool::MapDraw |
             Tool::CloseProject | Tool::Open | Tool::New | Tool::Quit) |
         Message::TreeAction(_) | Message::WindowCloseRequested(_) |
@@ -493,7 +495,7 @@ impl App {
         self.map_studio.placing = false;
         self.map_link_mode = false;
         self.map_link_from = None;
-        self.map_drawing_mode = false;
+        self.map_drawing_mode = false;self.map_studio.erasing=false;
         if self.map_studio.brush_palette_open {
             self.map_studio.brush_palette_open = false;
             self.color_window = false;
@@ -544,6 +546,7 @@ impl App {
             return "Введите имя. Enter или щелчок вне поля сохраняет, Esc отменяет.".into();
         }
         if self.map_studio.placing { return "Новое место: щёлкните там, где оно должно появиться.".into(); }
+        if self.map_studio.erasing {return "Ластик: удаляет целые штрихи. Ctrl+Z — отмена; Ctrl+Y — повтор.".into();}
         if self.map_drawing_mode { return "Кисть: рисуйте левой кнопкой. Штрих не соединяет места.".into(); }
         if self.map_link_mode {
             return match self.map_link_from.as_deref().and_then(|id| self.map.marker(id)) {
@@ -594,6 +597,7 @@ impl App {
     }
     pub(super) fn propose_map_removal(&mut self,removal:MapRemoval){
         if !self.map_view||self.project.is_none(){return;}
+        if matches!(removal,MapRemoval::Drawings)&&self.map.drawings.is_empty(){self.status="Нет штрихов для очистки".into();return;}
         if matches!(removal,MapRemoval::PendingStroke)&&self.pending_map_stroke.is_none(){return;}
         if self.pending_map_stroke.is_some()&&!matches!(removal,MapRemoval::PendingStroke){
             self.status="Сначала сохраните или отмените несохранённый штрих".into();return;
@@ -626,17 +630,7 @@ impl App {
             MapRemoval::Markers(ids) => self.delete_map_ids(ids.iter().cloned().collect()),
             MapRemoval::Route(id) => self.delete_map_connection_id(id),
             MapRemoval::Background => self.clear_map_background(),
-            MapRemoval::Drawings => {
-                if !self.map_mutation_allowed() { false }
-                else {
-                    let drawings = std::mem::take(&mut self.map.drawings);
-                    if self.save_map() {
-                        self.map_drawing_points.clear();
-                        self.status = "Штрихи удалены".into();
-                        true
-                    } else { self.map.drawings = drawings; false }
-                }
-            }
+            MapRemoval::Drawings => self.clear_map_ink(),
             MapRemoval::PendingStroke => {
                 self.pending_map_stroke = None;
                 self.map_drawing_points.clear();
@@ -674,7 +668,7 @@ impl App {
                 ("Подтвердить удаление","Удалить выбранный маршрут?".into(),"Удалить")
             },
             MapRemoval::Background=>("Подтвердить удаление","Убрать фон с карты?".into(),"Удалить"),
-            MapRemoval::Drawings=>("Подтвердить удаление",format!("Удалить все штрихи ({})?",self.map.drawings.len()),"Удалить"),
+            MapRemoval::Drawings=>("Очистить рисунок",format!("Удалить все штрихи ({})? Метки, маршруты и фон останутся. Ctrl+Z — отмена.",self.map.drawings.len()),"Очистить"),
             MapRemoval::PendingStroke=>("Отменить штрих","Отменить несохранённый штрих?".into(),"Отменить штрих"),
         };
         let cancel=Message::MapRemovalCancel(request);
@@ -692,8 +686,9 @@ impl App {
         // Selection is the default mode. The pencil first selects drawing and
         // then opens its color palette; Escape/Cancel returns to selection.
         let swatch = parse_color(&self.map_studio.brush_color());
-        let brush_color = toolbar_dropdown::select(tip(button(row![
-            toolbar_icon(include_bytes!("../assets/icons/map-pencil.svg"), self.map_drawing_mode),
+        let pencil_active=self.map_drawing_mode&&!self.map_studio.erasing;
+        let brush_color = self.motion_dropdown(popup_motion::Quick::MapColor,self.color_window&&self.map_studio.brush_palette_open,tip(button(row![
+            toolbar_icon(include_bytes!("../assets/icons/map-pencil.svg"), pencil_active),
             container(text("")).width(Length::Fixed(13.)).height(Length::Fixed(13.))
                 .style(move |_| container::Style {
                     background:Some(Background::Color(swatch)),
@@ -701,20 +696,20 @@ impl App {
                 }),
         ].spacing(5).align_y(iced::Alignment::Center))
             .width(Length::Fixed(48.)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
-            .style(ui_btn_style(self.map_drawing_mode)).on_press(Message::MapBrushPalette),
-            format!("{}: {}",if self.map_drawing_mode { "Цвет карандаша" } else { "Рисовать карандашом" },self.map_studio.brush_color()),tooltip::Position::Bottom).into(),
-            (self.color_window&&self.map_studio.brush_palette_open).then(||self.color_form()),240.,Message::ColorWindow(false));
+            .style(ui_btn_style(pencil_active)).on_press(Message::MapBrushPalette),
+            format!("{}: {}",if pencil_active { "Цвет карандаша" } else { "Рисовать карандашом" },self.map_studio.brush_color()),tooltip::Position::Bottom).into(),
+            ||self.color_form(),240.,Message::ColorWindow(false));
         let mut tools = row![
             icon(ICON_MARKER_NEW, "Добавить место", Message::Tool(Tool::AddMarker), self.map_studio.placing),
             icon(ICON_LINK_CARDS, "Соединить места маршрутом", Message::Tool(Tool::MapLink), self.map_link_mode),
             brush_color,
+            icon(ICON_ERASER,"Ластик — удалить пометки целыми штрихами (Ctrl+Z / Ctrl+Y)",Message::MapEraserToggle,self.map_studio.erasing),
+            icon(include_bytes!("../assets/icons/map-clear-drawings.svg"),"Очистить штрихи…",self.map_removal_message(MapRemoval::Drawings),false),
             icon(ICON_SEARCH, "Поиск мест (Ctrl+F)", Message::MarkerBrowserToggle, self.browser_open),
             icon(if self.map_labels_visible { ICON_LABELS_ON } else { ICON_LABELS_OFF },
                 if self.map_labels_visible { "Скрыть подписи" } else { "Показать подписи" },
                 Message::ToggleMapLabels, self.map_labels_visible),
-            icon(ICON_MAP_INSPECTOR, if self.map_studio.folded { "Показать свойства" } else { "Скрыть свойства" },
-                Message::MapFoldInspector, !self.map_studio.folded),
-            icon(ICON_MAP_FIT, "Показать всю карту", Message::MapFitAll, false),
+            icon(ICON_MAP_FIT, "Обзор всей карты", Message::MapFitAll, false),
         ].spacing(TOOL_GAP).align_y(iced::Alignment::Center);
         // Keep a single tool row. The mode directions are available in the
         // bottom status/tooltip; retry notices appear on demand. Destructive
@@ -732,7 +727,8 @@ impl App {
         } else if active {
             tools=tools.push(flexible(self.map_tool_hint())).push(map_button("Отмена", Message::Tool(Tool::MapSelect)));
         }
-        tools.into()
+        else { tools=tools.push(horizontal_space()); }
+        tools.push(icon(ICON_MAP_INSPECTOR, if self.map_studio.folded {"Показать свойства и руководство"} else {"Скрыть свойства и руководство"}, Message::MapFoldInspector,!self.map_studio.folded)).into()
     }
 
     pub(super) fn map_workspace(&self) -> Element<'_, Message> {
@@ -747,7 +743,7 @@ impl App {
             map: &self.map, offset: self.map_offset, selected: self.map_selected.as_deref(),
             multi: &self.map_multi, zoom: self.map_zoom, show_labels: self.map_labels_visible,
             name_preview: self.marker_name_preview(),
-            drawing_mode: self.map_drawing_mode, drawing_preview: &self.map_drawing_points,
+            drawing_mode: self.map_drawing_mode, erasing:self.map_studio.erasing, drawing_preview: &self.map_drawing_points,
             drawing_preview_color: self.map_studio.stroke_color(),
             placing: self.map_studio.placing, linking: self.map_link_mode, link_from: self.map_link_from.as_deref(),
             selected_route: self.map_connection_selected.as_deref(), viewport: &self.map_studio.viewport,
@@ -758,6 +754,9 @@ impl App {
             zoom: self.map_zoom, offset: self.map_offset,
             image: self.map_image_handles.get(&self.map.background_asset)
                 .zip(self.map_image_sizes.get(&self.map.background_asset).copied()),
+        });
+        let canvas=world_drag::target(canvas,self.world_drag.as_ref(),world_drag::Target::Map {
+            zoom:self.map_zoom,offset:self.map_offset,
         });
         let mut layers = vec![background, canvas];
         if let Some(marker) = self.map_studio.renaming.as_deref().and_then(|id| self.map.marker(id)) {
@@ -818,6 +817,11 @@ impl App {
                     .push(row![map_button("Применить",Message::MapMarkerColorApply), map_button("По типу",Message::MapMarkerColorReset)].spacing(3).wrap())
                     .push(self.map_swatches(true));
             }
+            if let Some(id)=m.world_object_id {
+                let name=self.map_world_object_names.get(&id);
+                fields=fields.push(hint(format!("Объект мира: {}",name.map(String::as_str).unwrap_or("не найден"))));
+                if name.is_some() { fields=fields.push(map_button("Открыть объект",Message::MapOpenWorldObject(id))); }
+            }
             fields = fields.push(map_button("Удалить метку…", self.map_removal_message(MapRemoval::Markers(vec![m.id.clone()]))));
         } else if let Some(route) = self.map_connection_selected.as_deref().and_then(|id| self.map.connection(id)) {
             fields = fields.push(hint("ВЫБРАННЫЙ МАРШРУТ")).push(text("Свойства пути").size(18));
@@ -857,10 +861,7 @@ impl App {
                 outlined_icon_button(ICON_CLOSE,"Скрыть подсказку и свойства",Message::MapFoldInspector,false,TOOL_BTN,TOOL_BTN)]
                 .align_y(iced::Alignment::Center)).push(text("Атлас истории").size(20))
                 .push(hint(format!("Меток: {}   ·   Маршрутов: {}", self.map.markers.len(), self.map.connections.len()-broken)))
-                .push(text(if self.map.markers.is_empty() {"Начните с двух мест"} else {"Как работать с картой"}).size(15))
-                .push(hint("1. Выберите значок «Добавить место» и укажите точку."))
-                .push(hint("2. Напечатайте имя рядом с новой меткой."))
-                .push(hint("3. Для маршрута выберите две метки. Маршрут можно открыть щелчком по линии."));
+                .push(hint("Выберите инструмент или метку на карте."));
         }
         if !self.browser_open && !self.map_link_mode {
             let problems: Vec<_> = self.map.connections.iter()
@@ -881,13 +882,8 @@ impl App {
                 }
             }
         }
-        fields = fields.push(iced::widget::horizontal_rule(1)).push(hint("ФОН И ЗАМЕТКИ"))
-            .push(map_button(if self.map.background_asset.is_empty() {"Добавить фон…"} else {"Заменить фон…"}, Message::MapChooseBackground));
-        if !self.map.background_asset.is_empty() { fields = fields.push(map_button("Убрать фон…", self.map_removal_message(MapRemoval::Background))); }
-        if !self.map.drawings.is_empty() {
-            fields = fields.push(hint(format!("Штрихов: {}", self.map.drawings.len())))
-                .push(map_button("Отменить штрих", Message::Tool(Tool::MapUndoDrawing)))
-                .push(map_button("Очистить штрихи…", self.map_removal_message(MapRemoval::Drawings)));
+        if !self.browser_open && !self.map_link_mode {
+            fields=fields.push(hline()).push(tool_guide::guide_body(TabKind::Map));
         }
         let panel = container(scrollable(fields)).style(|_| container::Style {
             background: Some(Background::Color(pal_panel())),
@@ -1051,6 +1047,46 @@ mod tests {
         assert_eq!(saved.connection(&route).unwrap()["title"],"Восточная тропа");
         let raw=db.get_project_setting(&key).unwrap().unwrap();
         assert_eq!(raw["future"],old["future"]); assert_eq!(raw["markers"][0]["oldKey"],17);
+    }
+
+    #[test]
+    fn clear_strokes_confirmation_is_atomic_and_undoable_in_normal_map_mode(){
+        let (_dir,mut app)=project();
+        let db=&app.project.as_ref().unwrap().db;
+        let key=format!("{}{}",writer_world_core::map_model::SETTING_KEY,db.map_suffix());
+        let before=json!({
+            "future":{"weather":"rain"},
+            "markers":[{"id":"a","title":"Башня","kind":"location","x":10.,"y":12.,"oldKey":17},
+                       {"id":"b","title":"Архив","kind":"location","x":20.,"y":22.}],
+            "connections":[{"id":"route","source_id":"a","target_id":"b","title":"Тропа","custom":"kept"}],
+            "drawings":[{"points":[[12.,10.]],"color":"#010203","custom":7},{"points":[[3.,5.],[4.,5.]],"color":"#abcdef"}],
+            "background_asset":"фон.png"
+        });
+        db.set_project_setting(&key,&before).unwrap();app.load_map();
+        let original=app.map.clone();
+        let raw=|app:&App|app.project.as_ref().unwrap().db.get_project_setting(&key).unwrap().unwrap();
+        let msg=app.map_removal_message(MapRemoval::Drawings);
+        let _=app.update(msg);
+        assert!(matches!(app.map_studio.confirm,Some(MapRemoval::Drawings)));assert_eq!(raw(&app),before);
+        let request=app.map_studio.removal_guard.as_ref().unwrap().request;
+        let _=app.update(Message::MapRemovalCancel(request));assert_eq!(raw(&app),before);
+        let msg=app.map_removal_message(MapRemoval::Drawings);let _=app.update(msg);
+        let request=app.map_studio.removal_guard.as_ref().unwrap().request;
+        let _=app.update(Message::MapRemovalAccept(request));
+        let mut cleared=before.clone();cleared["drawings"]=json!([]);
+        assert_eq!(raw(&app),cleared);
+        assert!(app.map.drawings.is_empty());assert_eq!(app.map.markers,original.markers);
+        assert_eq!(app.map.connections,original.connections);assert_eq!(app.map.background_asset,original.background_asset);
+        assert!(!app.map_drawing_mode);
+        app.on_key(Key::Character("z".into()),Modifiers::CTRL,None);
+        assert_eq!(raw(&app),before);assert_eq!(app.map.drawings,original.drawings);
+        app.on_key(Key::Character("y".into()),Modifiers::CTRL,None);
+        assert_eq!(raw(&app),cleared);assert!(app.map.drawings.is_empty());
+        let msg=app.map_removal_message(MapRemoval::Drawings);let _=app.update(msg);
+        assert!(app.map_studio.confirm.is_none());assert_eq!(raw(&app),cleared);
+        app.on_key(Key::Character("z".into()),Modifiers::CTRL,None);
+        assert_eq!(raw(&app),before);
+        app.load_map();assert_eq!(app.map.drawings,original.drawings);assert_eq!(raw(&app),before);
     }
 
     #[test]
@@ -1270,7 +1306,7 @@ mod beta9_map_perf_tests {
         viewport:&'a std::cell::Cell<Option<Size>>,images:&'a HashMap<String,ImageHandle>,multi:&'a HashSet<String>,
         names:&'a HashMap<i64,String>,preview:&'a [(f64,f64)],zoom:f32,offset:(f32,f32),show_labels:bool)->MapCanvas<'a>{
         MapCanvas{map,selected,multi,zoom,offset,show_labels,name_preview:None,placing:false,linking:false,
-            link_from:None,selected_route,viewport,drawing_mode:false,drawing_preview:preview,drawing_preview_color:writer_world_core::map_model::DRAWING_COLOR,image_handles:images,world_object_names:names}
+            link_from:None,selected_route,viewport,drawing_mode:false,erasing:false,drawing_preview:preview,drawing_preview_color:writer_world_core::map_model::DRAWING_COLOR,image_handles:images,world_object_names:names}
     }
 
     fn actual_pixels(c:MapCanvas<'_>,background:bool,optimize:bool,bounds:Rectangle,clip:Rectangle,cursor:mouse::Cursor)->Vec<u8> {

@@ -1,4 +1,4 @@
-WorldWriter 0.81 Beta 1 — Windows x64
+WorldWriter 0.81 Beta 2 — Windows x64
 
 1. Распакуйте весь ZIP в отдельную папку (не запускайте EXE из архиватора).
 2. Откройте WriterWorld.exe. Для готовой сборки Rust и Visual Studio не нужны.
@@ -15,3 +15,6 @@ MCP (необязательно)
 Build Tools, затем запустите run.bat. Батник соберёт оба исполняемых файла.
 
 Используйте CHANGELOG-RU.md для списка изменений.
+
+Вёрстка и PDF: Экспорт → Вёрстка и PDF…; ограничения изложены в docs/publication-core.md.
+Игровые данные: Экспорт → Игровые данные (JSON)…; инструкция и импортёры в docs/engine-adapters/.

@@ -7,6 +7,7 @@ description = "Интерфейс Writer World на iced (этап 5, граф �
 [dependencies]
 iced = { version = "0.13", features = ["advanced", "canvas", "image", "svg", "tokio", "lazy"] }
 writer-world-core = { path = "../writer-world-core" }
+writer-world-pdf = { path = "../writer-world-pdf" }
 serde_json = "1"
 rfd = "0.15"
 image = { version = "0.24", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
@@ -19,6 +20,7 @@ tiny-skia = "=0.11.4" # Filled ink stroke outlines, shared by GPU and software r
 
 [dev-dependencies]
 iced_tiny_skia = "=0.13.0"
+iced_runtime = "=0.13.2" # Test-only: drive actual Task outputs without a native window.
 
 [build-dependencies]
 embed-resource = "=3.0.12"

@@ -13,7 +13,7 @@ if not exist "%~dp0writer-world-core\Cargo.toml" goto project_dir_failed
 if not exist "%~dp0writer-world-app\Cargo.lock" goto lock_missing
 if not exist "%~dp0writer-world-core\Cargo.lock" goto lock_missing
 
-echo Building Writer World - v0.81-beta.1...
+echo Building Writer World - v0.81-beta.2...
 rem Remove the old EXE so a failed build cannot launch a stale version.
 if exist "%~dp0WriterWorld.exe" del /q "%~dp0WriterWorld.exe"
 if errorlevel 1 goto build_failed
@@ -35,10 +35,10 @@ if errorlevel 1 goto copy_failed
 copy /y "%~dp0writer-world-core\target\release\worldwriter-mcp.exe" "%~dp0worldwriter-mcp.exe" >nul
 if errorlevel 1 goto copy_failed
 
-echo v0.81-beta.1>"%~dp0BUILD_VERSION.txt"
+echo v0.81-beta.2>"%~dp0BUILD_VERSION.txt"
 if errorlevel 1 goto version_failed
 echo.
-echo Done: WriterWorld.exe and worldwriter-mcp.exe (v0.81-beta.1)
+echo Done: WriterWorld.exe and worldwriter-mcp.exe (v0.81-beta.2)
 echo MCP is read-only and opt-in; see docs\MCP-RU.md for configuration.
 echo Starting Writer World...
 start "" "%~dp0WriterWorld.exe"

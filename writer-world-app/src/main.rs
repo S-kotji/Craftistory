@@ -12,6 +12,7 @@ mod float_bounds;
 mod inline_forms;
 mod toolbar_dropdown;
 mod project_creation;
+mod publication_ui;
 mod board_workspace;
 mod board_ux;
 mod board_journey;
@@ -23,11 +24,17 @@ use board_journey::{BoardAuthor,BoardInlineAction};
 mod clipped_canvas;
 mod divider_drag;
 mod tree_ui;
+mod tree_workspace;
+mod popup_motion;
+mod overlay_guard;
 mod ink_annotations;
 mod navigation;
 mod rich_text_drag;
+mod world_drag;
 mod manuscript_stats;
 mod world_cards;
+mod world_form;
+mod world_crafting;
 #[cfg(test)]
 mod software_dpi_tests;
 #[cfg(test)]
@@ -37,6 +44,8 @@ mod hyperlink_atomic_delete_tests;
 use clipped_canvas::{clipped_canvas, clipped_frame};
 use board_workspace::{BoardCableMenu, BoardPreview, board_port_at, cable_target};
 mod map_workspace;
+mod map_ink;
+mod tool_guide;
 use map_workspace::{MapRemoval, MapStudio};
 
 use settings::{ProjectContext, Settings};
@@ -61,7 +70,7 @@ use writer_world_core::layout::{image_dims, line_atom_offsets, line_segments, Ca
 
 const SCREEN_PAD: f32 = 20.0;
 /// Предпочтительная ширина одной из двух портретных плиток «Мира».
-const WORLD_TILE_W: f32 = 143.0;
+const WORLD_TILE_W: f32 = 132.0;
 /// Высота строки меню над панелями (для расчёта доступной высоты).
 const MENU_BAR_H: f32 = 34.0;
 /// Ширина колонки дерева в широкой панели «Страницы».
@@ -74,21 +83,23 @@ const RADIUS_POPUP: f32 = 6.0;
 /// Элемент в n ячеек занимает n*28 + (n-1)*4, поэтому ряды совпадают по сетке.
 /// Кнопка выбора шрифта: текущее имя и стрелка; нажатие открывает сетку шрифтов.
 fn font_button(current: String, open: bool) -> Element<'static, Message> {
+    let full_name=current.clone();
+    let shown=board_cards::clipped_label(&current,60.,FONT_UI,false);
     let btn = button(
         row![
-            text(current).size(FONT_UI),
+            text(shown).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None),
             horizontal_space(),
             // Та же стрелка из иконочного шрифта iced и того же размера, что у выпадающих списков.
             text("\u{e800}").size(FONT_SMALL).font(iced::Font::with_name("Iced-Icons")),
         ]
         .align_y(iced::alignment::Vertical::Center),
     )
-    .width(Length::Fixed(toolbar_slots(4)))
+    .width(Length::Fixed(toolbar_slots(4)-32.))
     .height(Length::Fixed(TOOL_BTN))
     .padding([4, 8])
     .style(ui_btn_style(open))
     .on_press(Message::ToggleFontGrid);
-    tip(btn, "Выбрать шрифт", tooltip::Position::Bottom).into()
+    tip(btn, format!("Выбрать шрифт · {full_name}"), tooltip::Position::Bottom).into()
 }
 
 fn toolbar_slots(n: usize) -> f32 {
@@ -106,6 +117,7 @@ const PAGE_FORMATS: [(&str, f32, f32, f32); 7] = [
     ("Executive (184×267 мм)", 696.0, 1008.0, 96.0),
 ];
 const WORLD_MIN_W: f32 = 360.0;
+const WORLD_START_W: f32 = 480.0;
 // Full formatting row including the new pencil: 880 px of controls/gaps,
 // 12 px padding. Separator lines occupy a regular 4px gap (not 9px).
 const FORMAT_TOOLBAR_WIDTH: f32 = 892.0;
@@ -191,6 +203,7 @@ const ICON_PLOT_NODE: &[u8] = include_bytes!("../assets/icons/058-plot-node.svg"
 #[allow(dead_code)]
 const ICON_DIALOGUE: &[u8] = include_bytes!("../assets/icons/060-dialog.svg");
 const ICON_MAP_DRAW: &[u8] = include_bytes!("../assets/icons/145-map-draw.svg");
+const ICON_ERASER: &[u8] = include_bytes!("../assets/icons/eraser.svg");
 const ICON_MAP: &[u8] = include_bytes!("../assets/icons/090-map.svg");
 const ICON_MARKER_NEW: &[u8] = include_bytes!("../assets/icons/091-marker-new.svg");
 #[allow(dead_code)]
@@ -982,12 +995,18 @@ fn combo_style(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
 }
 
 /// Подсказка с фоном и обводкой, чтобы не сливалась с тем, что под ней.
-fn tip<'a>(content: impl Into<Element<'a, Message>>, hint: impl ToString, position: tooltip::Position) -> tooltip::Tooltip<'a, Message> {
+fn tooltip_body<'a>(content: impl Into<Element<'a, Message>>, hint: impl ToString, position: tooltip::Position) -> tooltip::Tooltip<'a, Message> {
     let label = hint.to_string();
     let boxed = |value: String| container(text(value).size(FONT_SMALL)).padding(7).style(popup_box_style);
     // Второй слой Stack рисуется отдельным слоем рендера: текст из-под подсказки не просвечивает.
     let body = Stack::new().push(boxed(label.clone())).push(boxed(label));
     tooltip(content, body, position).gap(4)
+}
+
+// The guarded variant is for passive tooltips around buttons/cards. Native
+// pick lists have their own interactive Iced overlay, so preserve that overlay.
+fn tip<'a>(content: impl Into<Element<'a, Message>>, hint: impl ToString, position: tooltip::Position) -> overlay_guard::Guard<'a> {
+    overlay_guard::Guard::tooltip(tooltip_body(content,hint,position))
 }
 
 /// Варианты выпадающих списков панели форматирования.
@@ -1328,10 +1347,11 @@ struct WorldDeleteDraft {
 const DELETE_DIALOG_W: f32 = 420.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum FloatKind { MapRemoval, Shortcuts, InlineName, BoardRename, Object, Table, Link, Format, Creation, TreeDelete, BoardCard, BoardEdge, BoardDialogue, BoardVars, BoardReport }
+enum FloatKind { Publication, MapRemoval, ToolGuide, Shortcuts, InlineName, BoardRename, Object, Table, Link, Format, Creation, TreeDelete, BoardCard, BoardEdge, BoardDialogue, BoardVars, BoardReport }
 
 #[derive(Debug, Clone)]
 enum Message {
+    Publication(publication_ui::Action),
     Ink(ink_annotations::Action),
     ObjectWindowClose,
     ObjectRenameInput { request: u64, value: String },
@@ -1345,6 +1365,8 @@ enum Message {
     FloatGrab(FloatKind),
     ToggleStartGuide(TabKind),
     MapBrushPalette,
+    MapEraserToggle,
+    MapDrawCancel,
     FloatMove(Point),
     FloatDrop,
     HeaderInputLost(iced::window::Id),
@@ -1457,12 +1479,17 @@ enum Message {
     MapRemovalAccept(u64),
     MapRemovalCancel(u64),
     ShortcutsClose,
+    ToolGuideToggle,
+    ToolGuideClose,
     MapReload,
     MapTrySave,
     MapDiscardStroke,
     AutosaveTick(Instant),
     TreeMotionTick(Instant),
     TreeMotionCancel,
+    TreeMotionPause,
+    PopupMotionTick(Instant),
+    TreeWorkspaceChild(u64,i64,tree_workspace::ChildId),
     TreePress(i64, Option<(String, String)>),
     MapDrawStart { x: f64, y: f64 },
     MapDrawMove { x: f64, y: f64 },
@@ -1492,8 +1519,14 @@ enum Message {
     ObjectShortInput(String),
     ObjectDescInput(String),
     ObjectExtraEdit(text_editor::Action),
+    WorldFormEdit{epoch:u64,id:i64,field:world_form::Field,action:text_editor::Action},
+    WorldFormTab(bool),
+    CraftWanted{epoch:u64,id:i64,value:String},
+    CraftBatch{epoch:u64,id:i64,value:String},
     ObjectTypedFieldInput { key: String, value: String },
     ToggleMenu(Menu),
+    ExportGame,
+    ExportGamePicked(u64, Option<PathBuf>),
     AccentPicked(u32),
     MenuItem(Tool),
     Tab(TabKind),
@@ -1528,6 +1561,9 @@ enum Message {
     LeavePage(i64),
     HoverPages(bool),
     PointerDown,
+    WorldDragStart { object_id: i64, epoch: u64, origin: Point },
+    WorldDragDrop { request: u64, at: world_drag::DropPoint },
+    WorldDragCancel(u64),
     DropLink { page: usize, x: f32, y: f32 },
     LinkHover(Option<String>),
     LinkInput(String),
@@ -2197,6 +2233,7 @@ enum CtxAction {
 /// Пункты строки меню.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Menu {
+    Export,
     File,
     View,
     Window,
@@ -2218,6 +2255,7 @@ struct DetachedWindow {
 }
 
 struct App {
+    publication: publication_ui::State,
     editor: Editor,
     ink: ink_annotations::State,
     /// Открытое выпадающее меню (Файл, Вид, Справка).
@@ -2352,6 +2390,8 @@ struct App {
     next_tree_delete_request: u64,
     picked_image: Option<std::path::PathBuf>,
     image_project_epoch: u64,
+    next_export_request: u64,
+    pending_export: Option<(u64,u64)>,
     next_image_pick: u64,
     pending_image_pick: Option<(u64, ImagePickContext)>,
     pending_paste_pick: Option<(u64, EditorPickContext)>,
@@ -2366,6 +2406,8 @@ struct App {
     hover_item: Option<(String, String)>,
     /// Начатое перетаскивание: адрес, название, точка начала.
     drag_link: Option<(String, String, (f32, f32))>,
+    world_drag: Option<world_drag::Gesture>,
+    next_world_drag: u64,
     /// Карточка ссылки: адрес, название, сведения, место.
     link_hover: Option<(String, String, String, (f32, f32))>,
     color_hsv: (f32, f32, f32),
@@ -2381,6 +2423,8 @@ struct App {
     map_removal_pos:(f32,f32),
     shortcuts_pos:(f32,f32),
     shortcuts_open:bool,
+    tool_guide_open:bool,
+    tool_guide_pos:(f32,f32),
     font_pos: (f32, f32),
     selected_edge: Option<i64>,
     card_edit: Option<CardEdit>,
@@ -2403,6 +2447,8 @@ struct App {
     /// Раскрытые папки дерева.
     expanded: HashSet<i64>,
     tree_motion: Option<tree_ui::Motion>,
+    tree_workspace: tree_workspace::State,
+    popup_motion:popup_motion::State,
     tree_selected: Option<i64>,
     rename_target: Option<i64>,
     rename_text: String,
@@ -2417,6 +2463,8 @@ struct App {
     object_desc: String,
     /// Дополнительные поля объекта в JSON; неизвестные ключи сохраняются без потерь.
     object_extra_json: text_editor::Content,
+    world_form: world_form::State,
+    world_crafting: world_crafting::State,
     object_typed_values: HashMap<String, String>,
     /// Картинки объектов мира (по id объекта), загруженные из проекта.
     object_images: HashMap<i64, ImageHandle>,
@@ -2482,7 +2530,7 @@ impl App {
         let show_world = initial_settings.world_visible;
         let pages_w = initial_settings.pages_width.clamp(240.0, 300.0);
         // Стартовая ширина «Мира»: плитки помещаются в две колонки.
-        let world_w: f32 = 480.0;
+        let world_w: f32 = WORLD_START_W;
         let status = "Откройте или создайте проект".to_string();
         // Базовая раскладка PaneGrid соответствует сохранённым ширинам боковых панелей.
         // Она остаётся отдельным состоянием от fallback-компоновки для скрытых панелей.
@@ -2508,7 +2556,7 @@ impl App {
         let panes = pane_grid::State::with_configuration(pane_configuration);
         let (main_window_id, open_main_window) = iced::window::open(main_window_settings());
         let world_gallery = initial_settings.world_gallery;
-        (App { ink: ink_annotations::State::default(), board_preview: None, board_cable_menu: None, choice_cable_label: None, board_author: BoardAuthor::default(), board_viewport: std::cell::Cell::new(None), board_port_anchor: None, editor, graph_view: false, graph_cards: Vec::new(), graph_edges: Vec::new(), graph_image_handles: HashMap::new(), drag: None, port_from: None, port_pointer: None, font_grid_open: false, object_window: false, object_rename: None, next_object_rename: 0, object_window_pos: (360.0, 90.0), table_window: false, color_window: false, color_accent: false, dialog_task: None, project_creation: None, project_creation_format: 0, creation_draft: None, creation_window_pos: (480.0, 90.0), next_creation_request: 0, pending_tree_delete: None, pending_world_delete: None, next_world_delete_request: 0, tree_delete_pos: (480.0, 90.0), next_tree_delete_request: 0, picked_image: None, image_project_epoch: 0, next_image_pick: 0, pending_image_pick: None, pending_paste_pick: None, font_preview: None, format_window: false, format_window_pos: (480.0, 140.0), hover_page: None, over_pages: false, drag_page: None, link_window_pos: (380.0, 160.0), hover_item: None, drag_link: None, link_hover: None, color_hsv: (0.0, 0.8, 0.9), table_window_pos: (420.0, 140.0), table_size: (3, 3), float_drag: None, float_metrics: std::cell::RefCell::new(HashMap::new()), inline_name:None, next_inline_name:0, inline_name_pos:(480.,90.), board_rename_pos:(480.,90.), map_removal_pos:(480.,90.), shortcuts_pos:(480.,90.), shortcuts_open:false, font_pos: (0.0, 0.0), selected_edge: None, card_edit: None, edge_edit: None, flow_report: None, board_ux: board_ux::BoardUx::default(), modifiers: iced::keyboard::Modifiers::default(), board_multi: HashSet::new(), board_band: None, map_multi: HashSet::new(), cursor_pos: (0.0, 0.0), ctx_pos: (0.0, 0.0), selected: None, link_mode: false, link_from: None, layout, layout_revision, layout_instance, layout_is_placeholder: true, paragraph_layout_cache, goal_x: None, image_handles, map_view: false, map: MapData::default(), map_drag: None, map_selected: None, map_connection_selected: None, map_connection_title: String::new(), map_connection_source: String::new(), map_connection_target: String::new(), map_connection_world_object: String::new(), map_connection_color_input: String::new(), map_world_object_names: HashMap::new(), map_marker_color_input: String::new(), map_offset: (0.0, 0.0), map_link_mode: false, map_link_from: None, map_studio: MapStudio::default(), map_drawing_mode: false, map_drawing_points: Vec::new(), pending_map_stroke: None, map_rename_text: String::new(), map_image_handles: HashMap::new(), map_image_sizes: HashMap::new(), pages: Vec::new(), page_rows_version: None, expanded: HashSet::new(), tree_motion: None, tree_selected: None, rename_target: None, rename_text: String::new(), menu_open: None, settings: initial_settings, show_pages, show_world, ctx: None, board_zoom: 1.0, graph_offset: (0.0, 0.0), graph_pan_last: None, map_zoom: 1.0, link_input: String::new(), link_open: false, open_tabs: Vec::new(), tab_overflow: None, active_space: None, active_map_file: None, page_search_open: false, world_search_open: false, world_category_prompt: false, world_category_name: String::new(), world_category_edit_id: None, world_object_prompt: false, world_create_object_origin: None, world_create_object_name: String::new(), world_list_view: world_gallery, pages_w, world_w, window_w: MAIN_WINDOW_MIN_W, window_h: 900.0, drag_split: None, panes, main_window_id: None, main_window_opening: Some(main_window_id), shutdown: ShutdownState::Running, detached_windows: HashMap::new(), detached_kinds: HashSet::new(), saved_panel_layout: None, pending_detach: None, pending_detach_queue: VecDeque::new(), detached_position_dirty_since: None, vars_open: false, dialogue_import_open: false, dialogue_import_title: String::from("Новый диалог"), dialogue_import_purpose: String::new(), dialogue_import_script: text_editor::Content::new(), browser_open: false, map_marker_search: String::new(), map_labels_visible: true, variables: Vec::new(), var_name: String::new(), var_type: String::from("boolean"), var_initial: String::new(), var_description: String::new(), var_edit_id: None, search: String::new(), object_search: String::new(), world_mode: false, categories: Vec::new(), selected_category: None, objects: Vec::new(), selected_object: None, object_name: String::new(), object_short: String::new(), object_desc: String::new(), object_extra_json: text_editor::Content::with_text("{}"), object_typed_values: HashMap::new(), object_images: HashMap::new(), project: None, status, editor_dirty_since: None, editor_dirty_started_at: None, editor_saved_html: None, editor_saved_raw: None, page_recovery_needed: false, page_conflict_needed: false, object_dirty_since: None, card_dirty_since: None }, open_main_window.map(Message::MainWindowOpened))
+        (App { publication: publication_ui::State::default(), ink: ink_annotations::State::default(), board_preview: None, board_cable_menu: None, choice_cable_label: None, board_author: BoardAuthor::default(), board_viewport: std::cell::Cell::new(None), board_port_anchor: None, editor, graph_view: false, graph_cards: Vec::new(), graph_edges: Vec::new(), graph_image_handles: HashMap::new(), drag: None, port_from: None, port_pointer: None, font_grid_open: false, object_window: false, object_rename: None, next_object_rename: 0, object_window_pos: (360.0, 90.0), table_window: false, color_window: false, color_accent: false, dialog_task: None, project_creation: None, project_creation_format: 0, creation_draft: None, creation_window_pos: (480.0, 90.0), next_creation_request: 0, pending_tree_delete: None, pending_world_delete: None, next_world_delete_request: 0, tree_delete_pos: (480.0, 90.0), next_tree_delete_request: 0, picked_image: None, image_project_epoch: 0, next_export_request: 0, pending_export: None, next_image_pick: 0, pending_image_pick: None, pending_paste_pick: None, font_preview: None, format_window: false, format_window_pos: (480.0, 140.0), hover_page: None, over_pages: false, drag_page: None, link_window_pos: (380.0, 160.0), hover_item: None, drag_link: None, world_drag: None, next_world_drag: 0, link_hover: None, color_hsv: (0.0, 0.8, 0.9), table_window_pos: (420.0, 140.0), table_size: (3, 3), float_drag: None, float_metrics: std::cell::RefCell::new(HashMap::new()), inline_name:None, next_inline_name:0, inline_name_pos:(480.,90.), board_rename_pos:(480.,90.), map_removal_pos:(480.,90.), shortcuts_pos:(480.,90.), shortcuts_open:false, tool_guide_open:false, tool_guide_pos:(480.,90.), font_pos: (0.0, 0.0), selected_edge: None, card_edit: None, edge_edit: None, flow_report: None, board_ux: board_ux::BoardUx::default(), modifiers: iced::keyboard::Modifiers::default(), board_multi: HashSet::new(), board_band: None, map_multi: HashSet::new(), cursor_pos: (0.0, 0.0), ctx_pos: (0.0, 0.0), selected: None, link_mode: false, link_from: None, layout, layout_revision, layout_instance, layout_is_placeholder: true, paragraph_layout_cache, goal_x: None, image_handles, map_view: false, map: MapData::default(), map_drag: None, map_selected: None, map_connection_selected: None, map_connection_title: String::new(), map_connection_source: String::new(), map_connection_target: String::new(), map_connection_world_object: String::new(), map_connection_color_input: String::new(), map_world_object_names: HashMap::new(), map_marker_color_input: String::new(), map_offset: (0.0, 0.0), map_link_mode: false, map_link_from: None, map_studio: MapStudio::default(), map_drawing_mode: false, map_drawing_points: Vec::new(), pending_map_stroke: None, map_rename_text: String::new(), map_image_handles: HashMap::new(), map_image_sizes: HashMap::new(), pages: Vec::new(), page_rows_version: None, expanded: HashSet::new(), tree_motion: None, tree_workspace:tree_workspace::State::default(), popup_motion:popup_motion::State::default(), tree_selected: None, rename_target: None, rename_text: String::new(), menu_open: None, settings: initial_settings, show_pages, show_world, ctx: None, board_zoom: 1.0, graph_offset: (0.0, 0.0), graph_pan_last: None, map_zoom: 1.0, link_input: String::new(), link_open: false, open_tabs: Vec::new(), tab_overflow: None, active_space: None, active_map_file: None, page_search_open: false, world_search_open: false, world_category_prompt: false, world_category_name: String::new(), world_category_edit_id: None, world_object_prompt: false, world_create_object_origin: None, world_create_object_name: String::new(), world_list_view: world_gallery, pages_w, world_w, window_w: MAIN_WINDOW_MIN_W, window_h: 900.0, drag_split: None, panes, main_window_id: None, main_window_opening: Some(main_window_id), shutdown: ShutdownState::Running, detached_windows: HashMap::new(), detached_kinds: HashSet::new(), saved_panel_layout: None, pending_detach: None, pending_detach_queue: VecDeque::new(), detached_position_dirty_since: None, vars_open: false, dialogue_import_open: false, dialogue_import_title: String::from("Новый диалог"), dialogue_import_purpose: String::new(), dialogue_import_script: text_editor::Content::new(), browser_open: false, map_marker_search: String::new(), map_labels_visible: true, variables: Vec::new(), var_name: String::new(), var_type: String::from("boolean"), var_initial: String::new(), var_description: String::new(), var_edit_id: None, search: String::new(), object_search: String::new(), world_mode: false, categories: Vec::new(), selected_category: None, objects: Vec::new(), selected_object: None, object_name: String::new(), object_short: String::new(), object_desc: String::new(), object_extra_json: text_editor::Content::with_text("{}"), world_form:world_form::State::default(), world_crafting:world_crafting::State::new(), object_typed_values: HashMap::new(), object_images: HashMap::new(), project: None, status, editor_dirty_since: None, editor_dirty_started_at: None, editor_saved_html: None, editor_saved_raw: None, page_recovery_needed: false, page_conflict_needed: false, object_dirty_since: None, card_dirty_since: None }, open_main_window.map(Message::MainWindowOpened))
     }
 
     /// Сохраняет только итоговое состояние панелей, а не каждый кадр перетаскивания.
@@ -2516,7 +2564,7 @@ impl App {
         self.settings.pages_visible = self.show_pages;
         self.settings.world_visible = self.show_world;
         self.settings.pages_width = self.pages_w.clamp(240.0, 300.0);
-        self.settings.world_width = self.world_w.clamp(WORLD_MIN_W, 480.0);
+        self.settings.world_width = self.world_w.clamp(WORLD_MIN_W, WORLD_START_W);
         if self.detached_kinds.is_empty() {
             self.settings.panel_layout = pane_layout_to_json(&self.panes);
         }
@@ -2584,7 +2632,7 @@ impl App {
     fn side_widths(&self) -> (f32, f32) {
         let pages = if self.pages_visible() { self.pages_w.clamp(240.0, 300.0) } else { 0.0 };
         let world = if self.world_visible() {
-            self.world_w.clamp(WORLD_MIN_W, 480.0)
+            self.world_w.clamp(WORLD_MIN_W, WORLD_START_W)
         } else {
             0.0
         };
@@ -2629,14 +2677,13 @@ impl App {
         // Full-width, single-line manuscript toolbar, plus PaneGrid separators.
         let toolbar = EDITOR_MIN_W;
         // Мир: колонка категорий (самое длинное имя) плюс минимальная колонка объектов.
-        let widest_category = self.categories.iter().map(|c| Self::ui_text_w(&c.name, FONT_UI) + 46.0).fold(186.0_f32, f32::max);
-        let world = (widest_category + 160.0 + 8.0).max(Self::ui_text_w("+ Категория", FONT_UI) + 20.0 + 60.0 + 16.0);
+        // Categories are rendered in a fixed 160px column. Long names must
+        // not force the entire World panel wider than its 360px compact mode.
+        let world = WORLD_MIN_W.max(Self::ui_text_w("+ Категория", FONT_UI) + 20.0 + 60.0 + 16.0);
         // Консервативная высота по выбранному режиму. Фактический режим
         // определяется по доступной ширине колонки объектов при раскладке.
-        let gallery = self.world_list_view;
-        // Высоты: заголовок панели, строка кнопок и хотя бы одна карточка/строка содержимого.
-        let image_h: f32 = 112.0 * 1.36;
-        let world_h: f32 = if gallery { 36.0 + 24.0 + 36.0 + 8.0 + image_h + 49.0 + 16.0 } else { 36.0 + 24.0 + 36.0 + 8.0 + 90.0 + 16.0 };
+        // The fixed portrait and visible label are identical in both modes.
+        let world_h = 36.0 + 24.0 + 36.0 + 8.0 + world_cards::LIST_TILE_H + 16.0;
         let pages_h: f32 = 36.0 + 16.0 + 40.0 + 2.0 * 28.0;
         let editor_h: f32 = 36.0 + 44.0 + 44.0 + 30.0 + 160.0;
         PaneMins {
@@ -2654,7 +2701,7 @@ impl App {
         let pages_min = 240.0;
         let world_min = WORLD_MIN_W;
         mins.pages.w = mins.pages.w.max(pages_min);
-        mins.world.w = mins.world.w.max(world_min);
+        mins.world.w = mins.world.w.clamp(world_min,WORLD_START_W);
         if mins.pages.w + mins.world.w > side_budget {
             let base = pages_min + world_min;
             if side_budget >= base {
@@ -2674,6 +2721,14 @@ impl App {
         // Высота области панелей: окно без строки меню.
         let height = (self.window_h - MENU_BAR_H).max(1.0);
         sanitize_panes(&mut self.panes, width, height, mins);
+        // The native PaneGrid split had no maximum: its actual width could
+        // exceed the 480px startup width although persisted world_w was capped.
+        // Cap the dedicated vertical World pane, leaving shared horizontal
+        // layouts and their editor width untouched.
+        if self.pane_width(PaneKind::World).is_some_and(|w| w > WORLD_START_W + 0.01) {
+            set_world_width(&mut self.panes, width, WORLD_START_W);
+            sanitize_panes(&mut self.panes, width, height, mins);
+        }
     }
 
     /// Ширина области редактора (ширина холста листа).
@@ -2720,9 +2775,10 @@ impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
         if self.ink.has_pending() && !matches!(&message,
             Message::Ink(ink_annotations::Action::Retry | ink_annotations::Action::Discard)
+            | Message::Publication(publication_ui::Action::Close | publication_ui::Action::CancelWork | publication_ui::Action::Completed(..))
             | Message::WindowResized(..) | Message::WindowMoved(..) | Message::AutosaveTick(..)
             | Message::HeaderInputLost(..) | Message::SplitEnd(..)
-            | Message::TreeMotionTick(..) | Message::TreeMotionCancel) {
+            | Message::TreeMotionTick(..) | Message::TreeMotionCancel | Message::PopupMotionTick(..)) {
             return Task::none();
         }
         // Once the successful flush is approved, no queued input or second close
@@ -2737,12 +2793,19 @@ impl App {
         } else {
             None
         };
+        let epoch=self.image_project_epoch;
+        let old_ctx=self.ctx.clone();let old_pos=self.ctx_pos;
+        let old_entries=if old_ctx.is_some() && !matches!(&message,Message::PopupMotionTick(..)|Message::TreeMotionTick(..)|Message::AutosaveTick(..)|Message::PointerMoved{..}){self.context_entries()}else{None};
+        let old_menu=self.menu_open;let old_quick=self.quick_kind();let old_cable=self.board_cable_menu;let old_tabs=self.tab_overflow;
+        let old_surface=self.active_tab();let old_file=self.active_file();
         let task = if self.shutdown == ShutdownState::Running {
             self.update_message(message)
         } else {
             Task::none()
         };
         self.refresh_ink();
+        if self.world_drag.as_ref().is_some_and(|g| !g.same_view(self)) { self.world_drag = None; }
+        self.sync_popup_motion(epoch,old_ctx,old_pos,old_entries,old_menu,old_quick,old_cable,old_tabs,old_surface,old_file);
         if let Some((id, instance)) = return_to_editor {
             // A successful same-document surface switch is navigation too.
             // Never replace a new error, conflict/recovery/reload notice or
@@ -2876,8 +2939,9 @@ impl App {
     }
 
     fn reset_project_image_pick(&mut self) {
+        self.publication.reset();
         self.cancel_inline_name();
-        self.invalidate_map_removal();self.shortcuts_open=false;
+        self.invalidate_map_removal();self.shortcuts_open=false;self.close_tool_guide();
         self.clear_tree_delete();
         self.clear_world_delete();
         self.image_project_epoch = self.image_project_epoch.wrapping_add(1);
@@ -2924,14 +2988,37 @@ impl App {
     }
 
     fn update_message(&mut self, message: Message) -> Task<Message> {
+        let message=match message{
+            Message::Publication(action)=>return self.publication_action(action),
+            other=>other,
+        };
+        if self.publication.open(){
+            if let Message::Key(_,key,_,_)=&message{
+                if *key==Key::Named(Named::Escape){
+                    if self.float_drag.take().is_none(){return self.publication_action(publication_ui::Action::Close);}
+                }
+                return Task::none();
+            }
+            // Prevent hidden edits/navigation through this modal, including
+            // detached panes. Native close and explicit project-reset paths
+            // still work. Do not rely on an incomplete list of editing tools.
+            if matches!(&message,Message::OpenRecent(_) | Message::NewProjectPath(_) | Message::NewProjectPrepared(_)){
+                self.publication.reset();
+            } else if !matches!(&message,Message::FloatGrab(FloatKind::Publication) | Message::FloatMove(_) | Message::FloatDrop
+                | Message::HeaderInputLost(_) | Message::WindowResized(..) | Message::WindowMoved(..)
+                | Message::WindowCloseRequested(_) | Message::WindowClosed(_) | Message::AutosaveTick(_)
+                | Message::TreeMotionTick(_) | Message::TreeMotionCancel | Message::PopupMotionTick(_) | Message::SplitEnd(..) | Message::Noop){
+                return Task::none();
+            }
+        }
         if matches!(&message,Message::MapRemovalPropose{token,..} if !self.map_view||*token!=self.map_context_token()) {return Task::none();}
         if matches!(&message,Message::MapRemovalAccept(request)|Message::MapRemovalCancel(request) if !self.map_studio.removal_guard.as_ref().is_some_and(|g|g.request==*request)){return Task::none();}
 
-        if self.shortcuts_open || (self.map_view && self.map_studio.confirm.is_some()) {
+        if self.tool_guide_open || self.shortcuts_open || (self.map_view && self.map_studio.confirm.is_some()) {
             if let Message::Key(_,key,_,_)=&message {
                 if *key==Key::Named(Named::Escape){
                     if self.float_drag.take().is_none(){
-                        if self.shortcuts_open {self.shortcuts_open=false;}else if let Some(request)=self.map_studio.removal_guard.as_ref().map(|g|g.request){self.cancel_map_removal(request);}
+                        if self.tool_guide_open {self.close_tool_guide();}else if self.shortcuts_open {self.shortcuts_open=false;}else if let Some(request)=self.map_studio.removal_guard.as_ref().map(|g|g.request){self.cancel_map_removal(request);}
                     }
                 }
                 return Task::none();
@@ -2939,14 +3026,14 @@ impl App {
             // No underlying pane receives a stale press/menu action while the
             // modal is open. Programmatic project open/close can still reset it.
             if matches!(&message,Message::CtxOpen(_) | Message::MapContextAt{..} | Message::CtxAction(..)
-                | Message::TreePress(..) | Message::ToggleMenu(_) | Message::MenuHover(_) | Message::Click{..}
+                | Message::TreePress(..) | Message::TreeWorkspaceChild(..) | Message::ToggleMenu(_) | Message::MenuHover(_) | Message::Click{..}
                 | Message::MapPress{..} | Message::MapClusterPress{..} | Message::MapDrawStart{..}
                 | Message::MapAddMarkerAt{..} | Message::MapRemovalPropose{..} | Message::CategorySelect(_) | Message::ObjectSelect(_)) {
                 return Task::none();
             }
         }
         if self.inline_name_open() && matches!(&message,Message::CtxOpen(_) | Message::CtxAction(..)
-            | Message::TreeSelect(_) | Message::TreePress(..) | Message::CategorySelect(_) | Message::ObjectSelect(_)
+            | Message::TreeSelect(_) | Message::TreeWorkspaceChild(..) | Message::TreePress(..) | Message::CategorySelect(_) | Message::ObjectSelect(_)
             | Message::ToggleMenu(_) | Message::MenuHover(_) | Message::SelectTab(_) | Message::CloseTab(_) | Message::Tab(_)
             | Message::Click{..} | Message::WorldAction(_)) {return Task::none();}
 
@@ -2958,7 +3045,7 @@ impl App {
             // Menus and tree navigation in another detached panel must not
             // open additional popups over the confirmation.
             if matches!(&message, Message::CtxOpen(_) | Message::CtxAction(..)
-                | Message::TreeSelect(_) | Message::TreeAction(_) | Message::ToggleMenu(_)
+                | Message::TreeSelect(_) | Message::TreeWorkspaceChild(..) | Message::TreeAction(_) | Message::ToggleMenu(_)
                 | Message::MenuHover(_) | Message::SelectTab(_) | Message::CloseTab(_)
                 | Message::TreePress(..) | Message::Tab(_)) {
                 return Task::none();
@@ -2970,12 +3057,12 @@ impl App {
                 return Task::none();
             }
             if matches!(&message, Message::CtxOpen(_) | Message::CtxAction(..)
-                | Message::TreeSelect(_) | Message::TreeAction(_) | Message::ToggleMenu(_)
+                | Message::TreeSelect(_) | Message::TreeWorkspaceChild(..) | Message::TreeAction(_) | Message::ToggleMenu(_)
                 | Message::MenuHover(_) | Message::SelectTab(_) | Message::CloseTab(_)
                 | Message::TreePress(..) | Message::Tab(_) | Message::CategorySelect(_)
                 | Message::ObjectSelect(_) | Message::WorldAction(_)
                 | Message::ObjectNameInput(_) | Message::ObjectShortInput(_) | Message::ObjectDescInput(_)
-                | Message::ObjectExtraEdit(_) | Message::ObjectTypedFieldInput{..}) {
+                | Message::ObjectExtraEdit(_) | Message::ObjectTypedFieldInput{..} | Message::WorldFormEdit{..}|Message::WorldFormTab(_)) {
                 return Task::none();
             }
         }
@@ -2997,7 +3084,7 @@ impl App {
         }
         let editor_before = (self.editor.document_instance(), self.editor.document_revision());
         let page_context_before = self.project.as_ref().map(|p| (p.db.path().to_path_buf(), p.page_id));
-        let track_object = matches!(&message, Message::ObjectNameInput(_) | Message::ObjectShortInput(_) | Message::ObjectDescInput(_) | Message::ObjectExtraEdit(_) | Message::ObjectTypedFieldInput { .. });
+        let track_object = matches!(&message, Message::ObjectNameInput(_) | Message::ObjectShortInput(_) | Message::ObjectDescInput(_) | Message::ObjectExtraEdit(_) | Message::ObjectTypedFieldInput { .. } | Message::WorldFormEdit{..});
         if track_object && self.object_rename.is_some() {
             return Task::none();
         }
@@ -3020,6 +3107,7 @@ impl App {
         }
         let mut clip_task: Task<Message> = Task::none();
         match message {
+            Message::Publication(_)=>unreachable!("publication intercepted above"),
             Message::Ink(action)=>self.ink_action(action),
             Message::InlineName(request,action)=>self.inline_name_action(request,action),
             Message::BoardRename(request,action)=>self.board_rename_action(request,action),
@@ -3034,6 +3122,7 @@ impl App {
                 self.goal_x = None;
             }
             Message::Key(window_id, key, modifiers, text) => {
+                if key == Key::Named(Named::Escape) && self.world_drag.take().is_some() { return Task::none(); }
                 if self.main_window_id==Some(window_id) && self.tab_overflow.is_some(){
                     if key==Key::Named(Named::Escape){self.tab_overflow=None;}
                     return Task::none();
@@ -3058,6 +3147,14 @@ impl App {
                     // Focused field receives its own events; no hidden manuscript,
                     // board or map keyboard edits while naming an object.
                     return Task::none();
+                }
+                if self.object_window && self.object_rename.is_none() && self.main_window_id==Some(window_id)
+                    && self.menu_open.is_none()&&self.ctx.is_none()&&!self.color_window&&!self.link_open&&!self.format_window {
+                    if key==Key::Named(Named::Tab)&&!modifiers.command()&&!modifiers.control()&&!modifiers.alt(){return world_form::tab(modifiers.shift());}
+                    if key==Key::Named(Named::Escape){
+                        if self.object_dirty_since.is_none()||self.save_world_object_now(true){self.object_window=false;}
+                        return Task::none();
+                    }
                 }
                 // «Добавить и связать» is a separate overlay, not a CtxMenu.
                 // Keep keyboard shortcuts from acting on the selected source beneath it.
@@ -3291,6 +3388,9 @@ impl App {
                 }
             }
             Message::TreeMotionCancel => self.tree_motion = None,
+            Message::PopupMotionTick(now)=>self.popup_motion.tick(now),
+            Message::TreeMotionPause => {if let Some(motion)=&mut self.tree_motion{motion.pause();}},
+            Message::TreeWorkspaceChild(epoch,file,id)=>self.tree_open_workspace_child(epoch,file,id),
             Message::TreePress(id, source) => {
                 // Animation can move a row beneath a stationary cursor. Resolve
                 // the press against the real row hitbox, not the previous hover.
@@ -3405,8 +3505,12 @@ impl App {
             Message::MapDiscardStroke => self.propose_map_removal(MapRemoval::PendingStroke),
             Message::MapRemovalAccept(request)=>self.accept_map_removal(request),
             Message::MapRemovalCancel(request)=>self.cancel_map_removal(request),
+            Message::ToolGuideToggle=>{if self.tool_guide_open {self.close_tool_guide();}else if !self.map_view && self.project.is_some(){self.tool_guide_open=true;self.tool_guide_pos=(480.,90.);self.ctx=None;self.menu_open=None;self.font_grid_open=false;self.color_window=false;}},
+            Message::ToolGuideClose=>self.close_tool_guide(),
             Message::ShortcutsClose=>{self.shortcuts_open=false;if self.float_drag.is_some_and(|(k,_)|k==FloatKind::Shortcuts){self.float_drag=None;}},
             Message::MapFitAll => { self.ctx = None; self.fit_map_content(); },
+            Message::MapEraserToggle => self.map_eraser_toggle(),
+            Message::MapDrawCancel => self.cancel_map_drawing_gesture(),
             Message::MapDrawStart { x, y } => {
                 if self.map_view && self.map_drawing_mode && self.map_mutation_allowed() && x.is_finite() && y.is_finite() {
                     self.map_studio.stroke_color = Some(self.map_studio.brush_color().into_owned());
@@ -3415,14 +3519,19 @@ impl App {
             },
             Message::MapDrawMove { x, y } => {
                 if self.map_view && self.map_drawing_mode && self.pending_map_stroke.is_none() && x.is_finite() && y.is_finite() {
-                    if let Some((px, py)) = self.map_drawing_points.last().copied() {
-                    let dx = x - px; let dy = y - py;
-                    if dx * dx + dy * dy >= 1.0 { self.map_drawing_points.push((x, y)); }
+                    if !self.map_drawing_points.is_empty() {
+                        if self.map_studio.erasing{map_ink::capped_point(&mut self.map_drawing_points,(x,y));}
+                        else if let Some((px, py)) = self.map_drawing_points.last().copied() {
+                            let dx = x - px; let dy = y - py;
+                            if dx * dx + dy * dy >= 1.0 { self.map_drawing_points.push((x, y)); }
+                        }
                     }
                 }
             },
             Message::MapDrawFinish => {
-                if self.map_view && self.map_drawing_mode && self.pending_map_stroke.is_none() { self.finish_map_drawing(); }
+                if self.map_view && self.map_drawing_mode && self.pending_map_stroke.is_none() {
+                    if self.map_studio.erasing{self.finish_map_eraser();}else{self.finish_map_drawing();}
+                }
             },
             Message::MapBeginRename(id) => {
                 self.ctx = None;
@@ -3438,7 +3547,7 @@ impl App {
             Message::MapMarkerColorPreset(color) => { self.map_marker_color_input = color; self.apply_selected_marker_color(); },
             Message::MapMarkerColorReset => self.reset_selected_marker_color(),
             Message::MapSetKind(kind) => self.set_selected_marker_kind(&kind),
-            Message::MapChooseBackground => self.choose_map_background(),
+            Message::MapChooseBackground => {self.ctx=None;self.choose_map_background();},
             Message::MapClearBackground => self.propose_map_removal(MapRemoval::Background),
             Message::MapChooseMarkerImage => self.choose_selected_marker_image(),
             Message::MapClearMarkerImage => self.clear_selected_marker_image(),
@@ -3481,9 +3590,10 @@ impl App {
             }
             Message::FloatDrop => self.float_drag = None,
             Message::HeaderInputLost(window_id) => {
+                self.world_drag = None;
                 if self.main_window_id == Some(window_id) {
                     self.float_drag = None;
-                    self.ink.cancel();
+                    self.ink.cancel();self.cancel_map_drawing_gesture();
                 }
             }
             Message::FloatMove(point) => {
@@ -3493,8 +3603,10 @@ impl App {
                     let max=measured.map(|m|((m.host.width-m.rect.width).max(0.),(m.host.height-m.rect.height).max(0.)))
                         .unwrap_or_else(|| ((self.window_w-80.).max(0.),(self.window_h-40.).max(0.)));
                     let pos = match kind {
+                        FloatKind::Publication => &mut self.publication.pos,
                         FloatKind::MapRemoval => &mut self.map_removal_pos,
                         FloatKind::Shortcuts => &mut self.shortcuts_pos,
+                        FloatKind::ToolGuide => &mut self.tool_guide_pos,
                         FloatKind::InlineName => &mut self.inline_name_pos,
                         FloatKind::BoardRename => &mut self.board_rename_pos,
                         FloatKind::Object => &mut self.object_window_pos,
@@ -3520,7 +3632,36 @@ impl App {
             Message::WorldAction(action) => self.world_action(action),
             Message::ObjectNameInput(value) => self.object_name = value,
             Message::ObjectShortInput(value) => self.object_short = value,
-            Message::ObjectDescInput(value) => self.object_desc = value,
+            Message::ObjectDescInput(value) => {
+                self.world_form.set_description(&value);
+                self.object_desc=value;
+            }
+            Message::CraftWanted{epoch,id,value}=>{
+                if epoch==self.image_project_epoch&&self.selected_object==Some(id)&&self.object_window{self.world_crafting.wanted=value;}
+            }
+            Message::CraftBatch{epoch,id,value}=>{
+                if epoch==self.image_project_epoch&&self.selected_object==Some(id)&&self.object_window{self.world_crafting.per_batch=value;}
+            }
+            Message::WorldFormTab(backward)=>{
+                if self.object_window && self.object_rename.is_none(){return world_form::tab(backward);}
+            }
+            Message::WorldFormEdit{epoch,id,field,action}=>{
+                if epoch!=self.image_project_epoch||self.selected_object!=Some(id)||!self.object_window||self.object_rename.is_some(){return Task::none();}
+                match field {
+                    world_form::Field::Description=>if let Some(value)=self.world_form.edit_description(action){self.object_desc=value;},
+                    world_form::Field::Typed(key)=>{
+                        // The live custom JSON editor must remain authoritative.
+                        // Invalid JSON cannot be overwritten by a typed-field action.
+                        if let Err(error)=normalize_world_extra_json(&self.object_extra_json.text()) {self.status=error;return Task::none();}
+                        if let Some(value)=self.world_form.edit_typed(&key,action){
+                            match update_world_extra_field(&self.object_extra_json.text(),&key,&value){
+                                Ok(updated)=>{self.object_typed_values.insert(key,value);self.object_extra_json=text_editor::Content::with_text(&updated);self.object_dirty_since=Some(Instant::now());},
+                                Err(error)=>{self.world_form.sync_typed(&self.object_typed_values);self.status=error;}
+                            }
+                        }
+                    }
+                }
+            }
             Message::ObjectExtraEdit(action) => {
                 self.object_extra_json.perform(action);
                 let raw = self.object_extra_json.text();
@@ -3528,16 +3669,41 @@ impl App {
                     if value.is_object() {
                         let category = self.categories.iter().find(|c| Some(c.id) == self.selected_category).map(|c| c.name.as_str()).unwrap_or("");
                         for (key, _) in world_typed_field_schema(category) { self.object_typed_values.insert((*key).to_string(), world_extra_field_value(&raw, key)); }
+                        self.world_form.sync_typed(&self.object_typed_values);
                     }
                 }
                 self.object_dirty_since = Some(Instant::now());
             },
             Message::ObjectTypedFieldInput { key, value } => {
                 match update_world_extra_field(&self.object_extra_json.text(), &key, &value) {
-                    Ok(updated) => { self.object_typed_values.insert(key, value); self.object_extra_json = text_editor::Content::with_text(&updated); self.object_dirty_since = Some(Instant::now()); },
+                    Ok(updated) => { self.object_typed_values.insert(key, value); self.world_form.sync_typed(&self.object_typed_values); self.object_extra_json = text_editor::Content::with_text(&updated); self.object_dirty_since = Some(Instant::now()); },
                     Err(error) => self.status = error,
                 }
             },
+            Message::ExportGame => {
+                self.menu_open=None;
+                if self.project.is_none() || self.pending_export.is_some() { return Task::none(); }
+                self.next_export_request=self.next_export_request.wrapping_add(1);
+                let request=self.next_export_request;
+                self.pending_export=Some((request,self.image_project_epoch));
+                self.dialog_task=Some(project_creation::pick_save_dialog(self.main_window_id, || {
+                    rfd::AsyncFileDialog::new().set_title("Экспорт проекта в JSON")
+                        .add_filter("Игровые данные JSON",&["json"]).set_file_name("WorldWriter.json")
+                }).map(move |path|Message::ExportGamePicked(request,path)));
+            }
+            Message::ExportGamePicked(request,path) => {
+                if !self.pending_export.is_some_and(|(r,_)|r==request) {return Task::none();}
+                let (_,epoch)=self.pending_export.take().unwrap();
+                if let Some(path)=path {
+                    if epoch!=self.image_project_epoch || self.project.is_none() {
+                        self.status="Экспорт отменён: проект изменился".into();
+                    } else if let Err(e)=self.export_game(&path) {
+                        self.status=format!("Экспорт не выполнен: {e}");
+                    } else {
+                        self.status="Экспорт JSON завершён".into();
+                    }
+                }
+            }
             Message::ToggleMenu(menu) => {
                 self.menu_open = if self.menu_open == Some(menu) { None } else { Some(menu) };
             }
@@ -3696,7 +3862,22 @@ impl App {
             Message::SetWorldView(list) => {
                 self.world_list_view = list;
                 self.settings.world_gallery = list;
-                self.settings.save();
+                // Explicit mode selection restores its normal docked width.
+                // Keep the preferred list if the host cannot fit 480px yet;
+                // the responsive layout will honestly remain in cards until
+                // the user expands enough space, without changing the saved
+                // preference or overlapping the editor's one-row toolbar.
+                if !self.detached_kinds.contains(&PaneKind::World) {
+                    self.world_w = if list {WORLD_START_W} else {WORLD_MIN_W};
+                    set_world_width(&mut self.panes,self.window_w,self.world_w);
+                    self.fix_pane_sizes(self.window_w);
+                    if list && self.pages_visible() && self.world_visible()
+                        && self.pane_width(PaneKind::World).is_some_and(|width|
+                            world_cards::portrait_tile_width(true,width-(16.+160.+16.+1.)).is_none()) {
+                        self.status="Для двух колонок увеличьте ширину окна".into();
+                    }
+                }
+                self.persist_panel_layout();
             }
             Message::SetToolPosition(position) => {
                 if matches!(position.as_str(), "top" | "bottom") {
@@ -3852,7 +4033,7 @@ impl App {
                 self.panes.resize(event.split, event.ratio);
                 self.fix_pane_sizes(self.window_w);
                 if let Some(width) = self.pane_width(PaneKind::World) {
-                    self.world_w = width.clamp(WORLD_MIN_W, 480.0);
+                    self.world_w = width.clamp(WORLD_MIN_W, WORLD_START_W);
                 }
                 if self.detached_kinds.is_empty() {
                     self.settings.panel_layout = pane_layout_to_json(&self.panes);
@@ -3861,6 +4042,11 @@ impl App {
             }
             Message::SplitStart(which) => {self.tab_overflow=None;self.drag_split = Some(which);},
             Message::SplitEnd(window_id) => {
+                // Global release may be delivered in either order with a
+                // canvas's release. Cancel only this request after widget messages.
+                if let Some(request)=self.world_drag.as_ref().map(|g|g.request) {
+                    clip_task=Task::done(Message::WorldDragCancel(request));
+                }
                 if let Some(motion) = &mut self.tree_motion { motion.resume(Instant::now()); }
                 self.drag_link = None;
                 self.drop_page();
@@ -3893,7 +4079,7 @@ impl App {
                 if self.main_window_id == Some(window_id) {
                     // Боковые панели сохраняют заданную ширину; свободное место получает редактор.
                     self.pages_w = self.pages_w.clamp(220.0, 300.0);
-                    self.world_w = self.world_w.clamp(WORLD_MIN_W, 480.0);
+                    self.world_w = self.world_w.clamp(WORLD_MIN_W, WORLD_START_W);
                     self.window_w = width;
                     self.window_h = height;
                     set_world_width(&mut self.panes, width, self.world_w);
@@ -3909,7 +4095,7 @@ impl App {
             Message::SplitMove(x) => match self.drag_split {
                 Some(Split::Pages) => self.pages_w = x.clamp(240.0, 300.0),
                 Some(Split::World) => {
-                    let max = (self.window_w - self.pages_w - EDITOR_MIN_W - 12.0).max(WORLD_MIN_W).min(480.0);
+                    let max = (self.window_w - self.pages_w - EDITOR_MIN_W - 12.0).max(WORLD_MIN_W).min(WORLD_START_W);
                     self.world_w = (self.window_w - x - 6.0).clamp(WORLD_MIN_W, max);
                 }
                 None => {}
@@ -4054,7 +4240,7 @@ impl App {
                 self.map_studio.brush_palette_open = false;
             }
             Message::MapBrushPalette => {
-                if self.map_view && !self.map_drawing_mode {
+                if self.map_view && (!self.map_drawing_mode || self.map_studio.erasing) {
                     // The single pencil first selects drawing, keeping the chosen color.
                     self.apply_tool(Tool::MapDraw);
                 } else if self.map_view {
@@ -4146,7 +4332,13 @@ impl App {
                 }
             }
             Message::HoverPages(over) => self.over_pages = over,
+            Message::WorldDragStart { object_id, epoch, origin } => self.start_world_drag(object_id,epoch,origin),
+            Message::WorldDragDrop { request, at } => self.finish_world_drop(request,at),
+            Message::WorldDragCancel(request) => {
+                if self.world_drag.as_ref().is_some_and(|g|g.request==request) { self.world_drag=None; }
+            }
             Message::PointerDown => {
+                if self.world_drag.is_some() { return Task::none(); }
                 if let Some(motion) = &mut self.tree_motion { motion.pause(); }
                 self.drag_page = self.hover_page.map(|id| (id, self.cursor_pos));
                 self.link_hover = None;
@@ -4274,10 +4466,12 @@ impl App {
     fn apply_tool(&mut self, tool: Tool) {
         match tool {
             Tool::Undo => {
-                if self.active_tab()==TabKind::Editor && self.ink.mode() {self.ink_action(ink_annotations::Action::Undo);}else{self.restore_editor_history(false);}
+                if self.active_tab()==TabKind::Editor && self.ink.mode() {self.ink_action(ink_annotations::Action::Undo);}
+                else if self.active_tab()==TabKind::Editor{self.restore_editor_history(false);}
             }
             Tool::Redo => {
-                self.restore_editor_history(true);
+                if self.active_tab()==TabKind::Editor && self.ink.mode(){self.ink_action(ink_annotations::Action::Redo);}
+                else if self.active_tab()==TabKind::Editor{self.restore_editor_history(true);}
             }
             Tool::Bold => self.editor.toggle_bold(),
             Tool::Italic => self.editor.toggle_italic(),
@@ -4434,21 +4628,12 @@ impl App {
             }
             Tool::MapDraw => {
                 self.ctx = None;
-                let enable = !self.map_drawing_mode;
+                let enable = !self.map_drawing_mode || self.map_studio.erasing;
                 self.cancel_map_tool();
                 self.map_drawing_mode = enable;
                 self.status = if enable { "Кисть: рисуйте левой кнопкой. Esc — закончить." } else { "Рисование выключено" }.into();
             }
-            Tool::MapUndoDrawing => {
-                if self.map_mutation_allowed() {
-                    if let Some(drawing) = self.map.drawings.pop() {
-                        if self.save_map() {
-                            self.map_drawing_points.clear();
-                            self.status = "Последний штрих отменён".into();
-                        } else { self.map.drawings.push(drawing); }
-                    } else { self.status = "На карте нет штрихов для отмены".into(); }
-                }
-            },
+            Tool::MapUndoDrawing => self.map_ink_history_step(false,true),
             Tool::MapClearDrawings => self.propose_map_removal(MapRemoval::Drawings),
             Tool::FlowValidate => self.open_flow_report(),
             Tool::FlowLayout => self.flow_layout(),
@@ -4531,6 +4716,7 @@ impl App {
     }
 
     fn on_key(&mut self, key: Key, modifiers: Modifiers, text: Option<String>) {
+        if self.tool_guide_open {if key==Key::Named(Named::Escape){self.close_tool_guide();}return;}
         if self.shortcuts_open {if key==Key::Named(Named::Escape){self.shortcuts_open=false;}return;}
         if self.tab_overflow.is_some(){if key==Key::Named(Named::Escape){self.tab_overflow=None;}return;}
         let shift = modifiers.shift();
@@ -4551,11 +4737,12 @@ impl App {
         }
         if self.active_tab()==TabKind::Editor && self.ink.mode() {
             if key==Key::Named(Named::Escape) {
-                let action=if self.ink.panel_visible(){ink_annotations::Action::PanelClose}else{ink_annotations::Action::Toggle};
+                let action=if self.ink.panel_visible(){ink_annotations::Action::PanelClose}else{ink_annotations::Action::FinishDrawing};
                 self.ink_action(action);return;
             }
-            if ctrl && matches!(&key,Key::Character(c) if c.eq_ignore_ascii_case("z")) {
-                self.ink_action(ink_annotations::Action::Undo);return;
+            if ctrl && matches!(&key,Key::Character(c) if c.eq_ignore_ascii_case("z")||c.eq_ignore_ascii_case("y")) {
+                let redo=shift||matches!(&key,Key::Character(c) if c.eq_ignore_ascii_case("y"));
+                self.ink_action(if redo{ink_annotations::Action::Redo}else{ink_annotations::Action::Undo});return;
             }
         }
 
@@ -4640,6 +4827,12 @@ impl App {
             if let Some(status) = status { self.status = status.into(); }
             return;
         }
+        if self.map_view&&self.ctx.is_none()&&self.menu_open.is_none()&&ctrl&&!modifiers.alt()&&
+            matches!(&key,Key::Character(c) if c.eq_ignore_ascii_case("z")||c.eq_ignore_ascii_case("y")){
+            let redo=shift||matches!(&key,Key::Character(c) if c.eq_ignore_ascii_case("y"));
+            self.map_ink_history_step(redo,false);return;
+        }
+
         // Delete на доске и карте удаляет выделенное; в редакторе его обрабатывает текст.
         if matches!(key, Key::Named(Named::Delete)) {
             match self.active_tab() {
@@ -4944,6 +5137,12 @@ impl App {
         self.flow_report=None;
         self.edge_edit=None;
         self.reset_project_image_pick();
+        // New/opened project starts from current theme accent, not an earlier
+        // project's transient custom drawing color. Persisted stroke RGBs are untouched.
+        self.ink.reset_color_to_accent();
+        self.map_studio.selected_brush_color=None;
+        self.map_studio.brush_hsv=None;
+        self.map_studio.stroke_color=None;
         self.open_tabs = vec![id];
         self.tab_overflow=None;
         self.active_space = None;
@@ -4960,6 +5159,7 @@ impl App {
         self.page_search_open = false;
         self.search.clear();
         self.expanded.clear();
+        self.tree_workspace=tree_workspace::State::default();
         self.tree_motion = None;
         self.tree_selected = Some(id);
         self.rename_target = None;
@@ -5235,6 +5435,27 @@ impl App {
     }
 
     /// Сохраняет все активные редакторы перед ручной командой, сменой проекта или закрытием.
+    fn export_game(&mut self, path: &std::path::Path) -> Result<(),String> {
+        use std::io::Write;
+        if !path.is_absolute() || !path.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("json")) {
+            return Err("Выберите абсолютный путь к новому файлу .json".into());
+        }
+        let parent=path.parent().ok_or("Недопустимый путь")?;
+        if path.symlink_metadata().is_ok() {return Err("Файл уже существует. Выберите другое имя.".into());}
+        let mut temp=tempfile::NamedTempFile::new_in(parent).map_err(|e|e.to_string())?;
+        if !self.save_all_now() { return Err(self.status.clone()); }
+        let project=self.project.as_ref().ok_or("Нет открытого проекта")?;
+        let data=writer_world_core::game_export::snapshot(&project.db).map_err(|e|e.to_string())?;
+        serde_json::to_writer(temp.as_file_mut(),&data).map_err(|e|e.to_string())?;
+        temp.as_file_mut().flush().map_err(|e|e.to_string())?;
+        if temp.as_file().metadata().map_err(|e|e.to_string())?.len() > 64*1024*1024 {
+            return Err("Игровой экспорт превышает 64 МиБ. Импортёры версии 1 не поддерживают этот размер.".into());
+        }
+        temp.as_file().sync_all().map_err(|e|e.to_string())?;
+        temp.persist_noclobber(path).map_err(|e|e.error.to_string())?;
+        Ok(())
+    }
+
     fn save_all_now(&mut self) -> bool {
         if self.ink.has_pending() && !self.ink_commit_pending(){return false;}
         if !self.drag_release() { return false; }
@@ -5272,6 +5493,7 @@ impl App {
         if self.detached_position_dirty_since.take().is_some() || context_changed {
             self.settings.save();
         }
+        self.publication.reset();
         self.shutdown = ShutdownState::Approved;
         true
     }
@@ -5825,6 +6047,7 @@ impl App {
     }
 
     fn load_graph(&mut self) {
+        self.tree_board_before_load();
         self.cancel_graph_drag();
         self.ensure_file(RowKind::Space);
         let Some(project) = &self.project else {
@@ -5848,6 +6071,7 @@ impl App {
                 self.graph_image_handles = self.collect_graph_image_handles(&cards);
                 self.graph_cards = cards;
                 self.graph_edges = edges;
+                self.tree_board_loaded();
             }
             _ => self.status = "Ошибка чтения доски".to_string(),
         }
@@ -6371,8 +6595,10 @@ impl App {
 
     fn load_map(&mut self) {
         if !self.finish_pending_map_work() || !self.finish_marker_rename(true) { return; }
+        self.tree_map_before_load();
         self.refresh_pages_if_changed();
         self.cancel_map_tool();
+        self.map_studio.ink_history=map_ink::History::default();
         self.map_selected = None; self.map_connection_selected = None; self.map_multi.clear();
         self.map_studio.details = false; self.browser_open = false; self.map_marker_search.clear();
         let has_file = self.pages.iter().any(|row| row.kind == RowKind::Map);
@@ -6399,6 +6625,7 @@ impl App {
         match project.db.get_project_setting(&key) {
             Ok(value) if map_workspace::readable(value.as_ref()) => {
                 self.map = MapData::from_value(value);
+                self.tree_map_loaded();
                 self.refresh_map_image_handles(); self.refresh_map_world_object_names();
             }
             result => {
@@ -6528,7 +6755,7 @@ impl App {
         self.map_zoom = ((viewport.width - 48.).max(1.) / (x1-x0).max(1.))
             .min((viewport.height - 48.).max(1.) / (y1-y0).max(1.)).clamp(f32::EPSILON,1.6);
         self.map_offset=((viewport.width-(x0+x1)*self.map_zoom)*0.5,(viewport.height-(y0+y1)*self.map_zoom)*0.5);
-        self.status = "Карта вписана в рабочую область".into();
+        self.status = "Обзор всей карты".into();
     }
 
     /// Пересчитывает экранное смещение камеры после изменения масштаба.
@@ -6577,6 +6804,7 @@ impl App {
                 Ok((id, suffix)) => {
                     project.db.set_active_map(&suffix);
                     self.active_map_file = Some(id);
+                    self.tree_map_loaded();
                     self.map_studio.needs_file = false;
                     self.map_studio.save_error = None;
                     self.refresh_pages();
@@ -6648,7 +6876,7 @@ impl App {
         self.map_multi.clear();
         self.map_multi.insert(id.clone());
         self.map_marker_color_input.clear();
-        self.map_drawing_mode = false;
+        self.map_drawing_mode = false;self.map_studio.erasing=false;
         self.status = "Метка создана. Введите название или нажмите Enter.".into();
         Some(id)
     }
@@ -7057,6 +7285,7 @@ impl App {
             }
         }
         if self.save_map() {
+            self.map_drawing_added(before);
             if matches!(self.map_studio.confirm, Some(MapRemoval::PendingStroke)) { self.invalidate_map_removal(); }
             self.status = "Рисунок сохранён на карте".into();
             true
@@ -7130,6 +7359,7 @@ impl App {
         // Keep the coherent query result but require a new full refresh next time.
         self.page_rows_version = before.filter(|v| Some(v) == after.as_ref());
         self.pages = rows;
+        self.prune_tree_workspace();
     }
 
     fn refresh_pages(&mut self) {
@@ -7390,6 +7620,7 @@ impl App {
             return;
         };
         let is_folder = row.is_folder;
+        let kind=row.kind;
         if self.rename_target.is_none() { self.rename_text = row.title.clone(); }
         if is_folder {
             let opening = !self.expanded.remove(&id);
@@ -7397,6 +7628,15 @@ impl App {
             let old = self.tree_motion.take().filter(|motion| motion.folder == id);
             if self.search.trim().is_empty() && self.pages.iter().any(|child| child.parent_id == Some(id)) {
                 self.tree_motion = Some(tree_ui::Motion::start(id, opening, old, Instant::now()));
+            }
+        } else if matches!(kind,RowKind::Map|RowKind::Space) {
+            let old=self.tree_motion.take().filter(|motion|motion.folder==id);
+            self.select_page(id);
+            if self.active_file()!=Some(id){return;}
+            let opening=!self.expanded.remove(&id);
+            if opening{self.expanded.insert(id);}
+            if self.search.trim().is_empty() && !self.tree_file_children(id,kind).is_empty(){
+                self.tree_motion=Some(tree_ui::Motion::start(id,opening,old,Instant::now()));
             }
         } else {
             self.select_page(id);
@@ -7871,6 +8111,8 @@ impl App {
         self.object_name.clear();
         self.object_short.clear();
         self.object_desc.clear();
+        self.world_form=world_form::State::default();
+        self.world_crafting=world_crafting::State::new();
         self.object_extra_json = text_editor::Content::with_text("{}");
         self.object_typed_values.clear();
     }
@@ -7967,6 +8209,7 @@ impl App {
     }
 
     fn show_tab(&mut self, kind: TabKind) {
+        self.close_tool_guide();
         self.tab_overflow=None;
         if !self.drag_release() { return; }
         if self.map_view && !self.finish_pending_map_work() { return; }
@@ -8018,6 +8261,19 @@ impl App {
             menu_item("Вид", Menu::View),
             menu_item("Окна", Menu::Window),
             menu_item("Справка", Menu::Help),
+            horizontal_space(),
+            self.motion_dropdown(popup_motion::Quick::Export,self.menu_open==Some(Menu::Export),
+                button(text("Экспорт").size(FONT_UI).wrapping(iced::widget::text::Wrapping::None))
+                    .width(Length::Fixed(Self::menu_button_w("Экспорт"))).padding([4,10])
+                    .style(flat_button_style(self.menu_open == Some(Menu::Export)))
+                    .on_press_maybe(self.project.is_some().then_some(Message::ToggleMenu(Menu::Export))).into(),
+                || {
+                    let (items,_,_)=Self::popup_column(vec![
+                        ("Вёрстка и PDF…".into(),Message::Publication(publication_ui::Action::Open)),
+                        ("Игровые данные (JSON)…".into(),Message::ExportGame)]);
+                    column![items, text("Изображения: только ссылки, без файлов").size(FONT_SMALL).color(pal_muted())].spacing(5).into()
+                }, 300., Message::MenuClose),
+
         ]
         .spacing(2)
         .padding([4, 6]);
@@ -8087,10 +8343,17 @@ impl App {
     }
 
     fn with_tab_overflow<'a>(&'a self,base:Element<'a,Message>)->Element<'a,Message>{
-        let Some((width,(x,y)))=self.tab_overflow else{return base;};
+        let live=self.tab_overflow.is_some();
+        let Some((width,(x,y)))=self.tab_overflow.or_else(||self.popup_motion.closing_tabs())else{return base;};
         let Some(panel)=self.tab_overflow_panel(width) else{return base;};
         let height=(self.tab_partition(width).hidden.len() as f32*46.).clamp(48.,(self.window_h-190.).clamp(120.,460.))+54.;
-        self.overlay_at(base,iced::widget::opaque(panel).into(),((x-84.).clamp(0.,(self.window_w-384.).max(0.)),(y+18.).clamp(0.,(self.window_h-height-4.).max(0.))),Message::TabOverflowClose)
+        let pos=((x-84.).clamp(0.,(self.window_w-384.).max(0.)),(y+18.).clamp(0.,(self.window_h-height-4.).max(0.)));
+        let panel=popup_motion::panel(iced::widget::opaque(panel).into(),self.popup_motion.tabs_paint(live));
+        if live{self.overlay_at(base,panel,pos,Message::TabOverflowClose)}else{
+            let placed=container(panel).width(Length::Fill).height(Length::Fill)
+                .padding(iced::Padding{top:pos.1,left:pos.0,right:0.,bottom:0.});
+            Stack::with_children(vec![base,placed.into()]).into()
+        }
     }
 
     /// Вкладки центральной области: режимы и вкладка открытой страницы; справа — статус проекта.
@@ -8358,17 +8621,14 @@ impl App {
             CtxMenu::BoardEmpty => {
                 entries.extend(board_ux::grouped_board_create_entries());
                 entries.push(("---".into(), Message::Noop));
-                entries.push(("Вставить диалог из текста…".into(), Message::DialogueImportToggle));
-                entries.push(("Переменные истории…".into(), Message::VarsToggle));
                 entries.push(("Проверить ветки и связи…".into(), Message::Tool(Tool::FlowValidate)));
                 entries.push(("Авторасположить узлы".into(), Message::Tool(Tool::FlowLayout)));
                 if self.selected.and_then(|id| self.graph_cards.iter().find(|c| c.id == id)).is_some_and(is_answer_card) {
                     entries.push(("Создать сцены для вариантов выбора".into(), Message::Tool(Tool::ChoiceBranches)));
                 }
-                entries.push((
-                    if self.link_mode { "Отменить соединение карточек".into() } else { "Соединить две карточки".into() },
-                    Message::Tool(Tool::Link),
-                ));
+                if self.link_mode {
+                    entries.push(("Отменить соединение карточек".into(),Message::Tool(Tool::Link)));
+                }
             }
             CtxMenu::MapMarker(id) => {
                 let Some(marker) = self.map.marker(&id) else { return None; };
@@ -8417,7 +8677,11 @@ impl App {
             CtxMenu::MapEmpty { x, y } => {
                 entries.push(("Создать метку здесь".into(), Message::MapAddMarkerAt { x, y }));
                 entries.push(("Включить режим рисования".into(), Message::Tool(Tool::MapDraw)));
-                entries.push(("Вписать карту".into(), Message::MapFitAll));
+                entries.push(("Обзор всей карты".into(), Message::MapFitAll));
+                entries.push(("---".into(), Message::Noop));
+                entries.push((if self.map.background_asset.is_empty(){"Добавить фон…".into()}else{"Заменить фон…".into()},Message::MapChooseBackground));
+                if !self.map.background_asset.is_empty(){entries.push(("Убрать фон…".into(),self.map_removal_message(MapRemoval::Background)));}
+
             }
             CtxMenu::PagesEmpty => {
                 entries.push(("Создать страницу".into(), Message::TreeAction(TreeAction::NewPage)));
@@ -8546,18 +8810,23 @@ impl App {
 
     /// Всплывающее меню у курсора: список пунктов в рамке; клик вне меню закрывает его.
     fn with_context_popup<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
-        let Some(entries) = self.context_entries() else {
-            return base;
-        };
+        let live=self.ctx.is_some();
+        let (entries,(x,y))=if live{
+            let Some(entries)=self.context_entries()else{return base;};(entries,self.ctx_pos)
+        }else if let Some(ghost)=self.popup_motion.closing_context(){(ghost.entries.clone(),ghost.pos)}else{return base;};
         let (items, width, height) = Self::popup_column(entries);
-        let (x, y) = self.ctx_pos;
         // Меню не выходит за правый и нижний край окна.
         let x = x.min((self.window_w - width - 4.0).max(0.0)).max(0.0);
         let y = y.min((self.window_h - height - 4.0).max(0.0)).max(0.0);
         let menu = container(items)
             .width(Length::Fixed(width))
             .style(popup_box_style);
-        self.overlay_at(base, menu.into(), (x, y), Message::CtxClose)
+        let panel=popup_motion::panel(menu.into(),self.popup_motion.context_paint(live));
+        if live{self.overlay_at(base,panel,(x,y),Message::CtxClose)}else{
+            let placed=container(panel).width(Length::Fill).height(Length::Fill)
+                .padding(iced::Padding{top:y,left:x,right:0.,bottom:0.});
+            Stack::with_children(vec![base,placed.into()]).into()
+        }
     }
 
     /// Ширина кнопки в строке меню; по ней же считается положение выпадающего списка.
@@ -8581,14 +8850,15 @@ impl App {
     /// Выпадающий список верхнего меню: всплывает под своей кнопкой, не сдвигает окно,
     /// закрывается кликом снаружи или Esc; при открытом меню наведение переключает пункты строки.
     fn with_menu_popup<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
-        let Some(menu) = self.menu_open else {
-            return base;
-        };
+        let live=self.menu_open.is_some();
+        let Some(menu)=self.menu_open.or_else(||self.popup_motion.closing_menu())else{return base;};
+        if menu == Menu::Export {return base;}
         let sep = || ("---".to_string(), Message::Noop);
         let item = |label: &str, tool: Tool| (label.to_string(), Message::MenuItem(tool));
         let mark = |on: bool| if on { "● " } else { "    " };
         let mut entries: Vec<(String, Message)> = Vec::new();
         match menu {
+            Menu::Export => unreachable!("export uses anchored overlay"),
             Menu::File => {
                 entries.push(item("Новый проект", Tool::New));
                 entries.push(item("Открыть проект", Tool::Open));
@@ -8677,10 +8947,10 @@ impl App {
                     )
                 );
             }
-            swatches = swatches.push(toolbar_dropdown::select(tip(
+            swatches = swatches.push(self.motion_dropdown(popup_motion::Quick::Accent,self.color_window&&self.color_accent,tip(
                 compact_icon_button(include_bytes!("../assets/icons/text-color-palette.svg"), Message::AccentWindow, self.color_window && self.color_accent),
                 "Другой цвет…", tooltip::Position::Bottom,
-            ).into(),(self.color_window&&self.color_accent).then(||self.color_form()),240.,Message::ColorWindow(false)));
+            ).into(),||self.color_form(),240.,Message::ColorWindow(false)));
             items = items.push(container(swatches).padding([4, 10]));
             height += 9.0 + 24.0 + 36.0;
         }
@@ -8699,11 +8969,12 @@ impl App {
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(iced::Padding { top: MENU_BAR_H, left: 0.0, right: 0.0, bottom: 0.0 });
+        let panel=popup_motion::panel(panel.into(),self.popup_motion.menu_paint(menu,live));
         let placed = container(panel)
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(iced::Padding { top: MENU_BAR_H, left: x, right: 0.0, bottom: 0.0 });
-        Stack::with_children(vec![base, backdrop.into(), placed.into()]).into()
+        if live{Stack::with_children(vec![base, backdrop.into(), placed.into()]).into()}else{Stack::with_children(vec![base,placed.into()]).into()}
     }
 
     /// Создаёт на доске карточку-ссылку на объект «Мира» (эквивалент Python dropEvent).
@@ -9116,6 +9387,9 @@ impl App {
             self.object_name = object.name.clone();
             self.object_short = object.short_description.clone();
             self.object_desc = object.description.clone();
+            self.world_form=world_form::State::default();
+            self.world_crafting=world_crafting::State::new();
+            self.world_form.set_description(&self.object_desc);
             let extra = match serde_json::from_str::<Value>(&object.extra_json) {
                 Ok(value) if value.is_object() => serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string()),
                 Ok(_) => "{}".to_string(),
@@ -9126,6 +9400,7 @@ impl App {
             for (key, _) in world_typed_field_schema(self.categories.iter().find(|c| Some(c.id) == self.selected_category).map(|c| c.name.as_str()).unwrap_or("")) {
                 self.object_typed_values.insert((*key).to_string(), world_extra_field_value(&extra, key));
             }
+            self.world_form.sync_typed(&self.object_typed_values);
         }
     }
 
@@ -9450,15 +9725,15 @@ impl App {
         }
     }
 
-    /// Режим «Список» из Python: компактная портретная плитка с изображением
-    /// и названием под ним; ширина плитки зависит от доступной ширины панели.
+    /// One fixed portrait image and gray frame in both view modes.
+    /// The compact object card shows its name above, the list below.
     fn object_card(
         &self,
         object: &WorldObject,
-        tile_width: f32,
-        image_width: f32,
-        image_height: f32,
+        list_mode: bool,
     ) -> Element<'_, Message> {
+        let image_width = world_cards::THUMBNAIL_W;
+        let image_height = world_cards::THUMBNAIL_H;
         let preview: Element<'_, Message> = match self.object_images.get(&object.id) {
             Some(handle) => Image::new(handle.clone())
                 .width(Length::Fixed(image_width))
@@ -9466,26 +9741,19 @@ impl App {
                 .content_fit(iced::ContentFit::Contain)
                 .into(),
             None => container(text("нет фото").size(FONT_SMALL).color(pal_muted()))
-                .width(Length::Fixed(image_width))
-                .height(Length::Fixed(image_height))
-                .center_x(Length::Fixed(image_width))
-                .center_y(Length::Fixed(image_height)).clip(true)
-                .into(),
+                .width(Length::Fixed(image_width)).height(Length::Fixed(image_height))
+                .center_x(Length::Fixed(image_width)).center_y(Length::Fixed(image_height))
+                .clip(true).into(),
         };
+        let label = text(world_cards::name_line(&object.name, WORLD_TILE_W-8.0, FONT_SMALL))
+            .size(FONT_SMALL).wrapping(iced::widget::text::Wrapping::None);
+        let preview = container(preview).width(Length::Fill).center_x(Length::Fill);
+        let content = if list_mode {column![preview,label]} else {column![label,preview]}.spacing(5);
         let selected = self.selected_object == Some(object.id);
-        let card = button(
-            column![
-                container(preview).width(Length::Fill).center_x(Length::Fill),
-                text(world_cards::name_line(&object.name, (tile_width - 8.0).max(0.0), FONT_SMALL))
-                    .size(FONT_SMALL).wrapping(iced::widget::text::Wrapping::None),
-            ]
-            .spacing(5)
-            .width(Length::Fixed((tile_width - 8.0).max(0.0))),
-        )
-        .width(Length::Fixed(tile_width))
-        .height(Length::Fixed(image_height + 49.0))
-        .clip(true)
-        .padding(4)
+        let card = button(content.width(Length::Fixed(WORLD_TILE_W-8.0)))
+        .width(Length::Fixed(WORLD_TILE_W))
+        .height(Length::Fixed(if list_mode {world_cards::LIST_TILE_H} else {world_cards::CARD_TILE_H}))
+        .clip(true).padding(4)
         .style(move |theme: &Theme, status| button::Style {
             background: Some(Background::Color(if selected { pal_panel() } else { pal_panel_alt() })),
             text_color: pal_text(),
@@ -9493,11 +9761,8 @@ impl App {
             ..button::secondary(theme, status)
         })
         .on_press(Message::ObjectSelect(object.id));
-        mouse_area(card)
-            .on_right_press(Message::CtxOpen(CtxMenu::Object(object.id)))
-            .on_enter(Message::HoverItem(Some((format!("writerworld-world://{}", object.id), object.name.clone()))))
-            .on_exit(Message::HoverItem(None))
-            .into()
+        let target=self.world_drag_source(object,card.into());
+        tip(target, object.name.clone(),tooltip::Position::FollowCursor).into()
     }
 
     /// Правая панель: категории мира, объекты и карточка выбранного объекта.
@@ -9509,18 +9774,27 @@ impl App {
     /// Панель «Мир»; без собственного заголовка, если его показывает полоса панели.
     fn world_panel_inner(&self, header: bool) -> Element<'_, Message> {
         let mut categories = Column::new().spacing(2);
-        for category in &self.categories {
-            let selected = self.selected_category == Some(category.id);
-            let label = category.name.clone();
-            let category_row = button(text(label).size(FONT_UI))
-                .width(Length::Fill)
-                .padding([4, 10])
-                .style(flat_button_style(selected))
-                .on_press(Message::CategorySelect(category.id));
-            categories = categories.push(
-                mouse_area(category_row)
-                    .on_right_press(Message::CtxOpen(CtxMenu::Category(category.id))),
-            );
+        // Presentation only: keep every category ID and stable order within
+        // each group. Never add, move, rename or delete stored categories.
+        for (index,group) in world_crafting::split_categories(&self.categories).into_iter().enumerate() {
+            if group.is_empty(){continue;}
+            let production=index==1;
+            if production{categories=categories.push(container(hline()).padding([5.,0.]));}
+            categories=categories.push(container(text(if production{"Предметы и производство"}else{"Мир"}).size(FONT_SMALL).color(pal_muted())
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)).padding([4.,4.]).width(Length::Fill));
+            for category in group{
+                let selected = self.selected_category == Some(category.id);
+                let label = category.name.clone();
+                let category_row = button(text(label).size(FONT_UI))
+                    .width(Length::Fill)
+                    .padding([4, 10])
+                    .style(flat_button_style(selected))
+                    .on_press(Message::CategorySelect(category.id));
+                categories = categories.push(
+                    mouse_area(category_row)
+                        .on_right_press(Message::CtxOpen(CtxMenu::Category(category.id))),
+                );
+            }
         }
         let category_name = self
             .categories
@@ -9546,9 +9820,10 @@ impl App {
             self.world_objects_column(&category_name, &filtered, size.width)).into();
         let categories_column = column![
             panel_heading("Категории"),
+            container(hline()).height(Length::Fixed(TOOL_GAP)).center_y(Length::Fixed(TOOL_GAP)),
             mouse_area(scrollable(categories).height(Length::Fill)).on_right_press(Message::CtxOpen(CtxMenu::WorldEmpty)),
         ]
-        .spacing(6)
+        .spacing(0)
         .width(Length::Fixed(160.0));
         let columns = row![
             categories_column,
@@ -9560,6 +9835,9 @@ impl App {
         let mut content = Column::new().spacing(8);
         if header {
             content = content.push(top).push(hline());
+        } else {
+            // PaneGrid provides the title bar; match the Pages content divider.
+            content = content.push(hline());
         }
         content = content.push(columns).padding(8);
         container(content)
@@ -9575,27 +9853,24 @@ impl App {
     /// The portrait gallery has exactly two columns; a narrow viewport
     /// temporarily uses the horizontal cards instead of making a one-column list.
     fn world_objects_column(&self, category_name: &str, filtered: &[&WorldObject], width: f32) -> Element<'_, Message> {
-        let available = world_cards::content_width(width);
         let tile = world_cards::portrait_tile_width(self.world_list_view, width);
         let gallery_mode = tile.is_some();
-        let body: Element<'_, Message> = if let Some(tile_width) = tile {
-            let image_width = (tile_width - 26.0).clamp(60.0, 112.0);
-            let image_height = image_width * 1.36;
+        let body: Element<'_, Message> = if tile.is_some() {
             let mut gallery = Column::new().spacing(world_cards::GALLERY_GAP);
             for pair in filtered.chunks(2) {
                 let mut line = Row::new().spacing(world_cards::GALLERY_GAP);
                 for object in pair {
-                    line = line.push(self.object_card(object, tile_width, image_width, image_height));
+                    line = line.push(self.object_card(object, true));
                 }
                 gallery = gallery.push(line);
             }
             scrollable(gallery).width(Length::Fill).height(Length::Fill).into()
         } else {
             let mut catalogue = Column::new().spacing(6);
-            if available >= 36.0 {
-                for object in filtered {
-                    catalogue = catalogue.push(self.object_row(object, available));
-                }
+            // The thumbnail geometry never follows panel width. Even a very
+            // narrow detached window crops only its viewport, not the image.
+            for object in filtered {
+                catalogue = catalogue.push(self.object_card(object, false));
             }
             scrollable(catalogue).width(Length::Fill).height(Length::Fill).into()
         };
@@ -9603,6 +9878,7 @@ impl App {
             container(text(category_name.to_owned()).size(FONT_SMALL).color(pal_muted()))
                 .width(Length::Fill)
                 .clip(true),
+            container(hline()).height(Length::Fixed(TOOL_GAP)).center_y(Length::Fixed(TOOL_GAP)),
             row![
                 world_toolbar_button(
                     ICON_SEARCH,
@@ -9628,7 +9904,7 @@ impl App {
             .spacing(TOOL_GAP)
             .width(Length::Fill),
         ]
-        .spacing(TOOL_GAP);
+        .spacing(0);
         let mut objects_column = column![object_bar].spacing(8);
         if self.world_search_open {
             objects_column = objects_column.push(
@@ -9638,112 +9914,13 @@ impl App {
             );
         }
         objects_column = objects_column.push(hline());
-        objects_column = objects_column.push(mouse_area(body).on_right_press(Message::CtxOpen(CtxMenu::WorldEmpty)));
+        objects_column = objects_column.push(world_cards::mode_transition(
+            mouse_area(body).on_right_press(Message::CtxOpen(CtxMenu::WorldEmpty)).into(),gallery_mode));
         objects_column.width(Length::Fill).height(Length::Fill).into()
     }
 
-    /// Режим «Карточки» из Python: горизонтальная карточка-каталог,
-    /// изображение слева, название и краткое описание справа.
-    fn object_row(&self, object: &WorldObject, card_width: f32) -> Element<'_, Message> {
-        let geometry = world_cards::horizontal_geometry(card_width);
-        let organization = world_cards::organization(&object.extra_json);
-        let title = world_cards::title_parts(&object.name, &organization, geometry.text_width);
-        let mut title_row = Row::new().align_y(iced::Alignment::Center);
-        title_row = title_row.push(text(title.name).size(FONT_UI)
-            .wrapping(iced::widget::text::Wrapping::None).width(Length::Fixed(title.name_width)));
-        if title.organization_width > 0.0 {
-            title_row = title_row.spacing(world_cards::TITLE_GAP).push(
-                text(title.organization).size(FONT_SMALL).color(pal_muted())
-                    .wrapping(iced::widget::text::Wrapping::None)
-                    .align_x(iced::alignment::Horizontal::Right)
-                    .width(Length::Fixed(title.organization_width)));
-        }
-        let description = world_cards::description_lines(&object.short_description, geometry.text_width);
-        let mut details = column![title_row].spacing(4).width(Length::Fixed(geometry.text_width));
-        if !description.is_empty() {
-            details = details.push(text(description.join("\n")).size(FONT_SMALL).color(pal_muted())
-                .wrapping(iced::widget::text::Wrapping::None).line_height(1.2));
-        }
-        let preview: Element<'_, Message> = match self.object_images.get(&object.id) {
-            Some(handle) => Image::new(handle.clone())
-                .width(Length::Fixed(geometry.image_width))
-                .height(Length::Fixed(126.0))
-                .content_fit(iced::ContentFit::Contain)
-                .into(),
-            None => container(text("нет фото").size(FONT_SMALL).color(pal_muted()))
-                .width(Length::Fixed(geometry.image_width))
-                .height(Length::Fixed(126.0))
-                .center_x(Length::Fixed(geometry.image_width))
-                .center_y(Length::Fixed(126.0)).clip(true)
-                .into(),
-        };
-        let selected = self.selected_object == Some(object.id);
-        let card = button(
-            row![
-                preview,
-                container(details).width(Length::Fixed(geometry.text_width)).clip(true),
-            ]
-            .spacing(geometry.gap)
-            .width(Length::Fill),
-        )
-        .width(Length::Fixed(card_width))
-        .height(Length::Fixed(world_cards::ROW_HEIGHT))
-        .clip(true)
-        .padding(6)
-        .style(move |theme: &Theme, status| button::Style {
-            background: Some(Background::Color(if selected { pal_panel() } else { pal_panel_alt() })),
-            text_color: pal_text(),
-            border: Border { color: if selected { pal_accent_outline() } else { pal_border() }, width: if selected { 1.4 } else { 1.0 }, radius: 4.0.into() },
-            ..button::secondary(theme, status)
-        })
-        .on_press(Message::ObjectSelect(object.id));
-        mouse_area(card)
-            .on_right_press(Message::CtxOpen(CtxMenu::Object(object.id)))
-            .on_enter(Message::HoverItem(Some((format!("writerworld-world://{}", object.id), object.name.clone()))))
-            .on_exit(Message::HoverItem(None))
-            .into()
-    }
-
-    /// Поля выбранного объекта: название, описания, картинка и сохранение.
-    fn object_editor(&self) -> Element<'_, Message> {
-        let category_name = self.categories.iter()
-            .find(|category| Some(category.id) == self.selected_category)
-            .map(|category| category.name.as_str()).unwrap_or("");
-        let mut typed_fields = Column::new().spacing(5);
-        let schema = world_typed_field_schema(category_name);
-        if !schema.is_empty() {
-            typed_fields = typed_fields.push(panel_heading("Дополнительно"));
-            for (key, label) in schema {
-                let value = self.object_typed_values.get(*key).map(String::as_str).unwrap_or("");
-                typed_fields = typed_fields.push(
-                    world_field_row(label, text_input(label, value)
-                        .padding([6.0, 8.0])
-                        .style(input_style)
-                        .on_input({ let key = (*key).to_string(); move |value| Message::ObjectTypedFieldInput { key: key.clone(), value } })
-                        .width(Length::Fill).into())
-                );
-            }
-        }
-        column![
-            world_field_row("Название объекта", text_input("Название объекта", &self.object_name).padding([6.5, 8.0]).style(input_style).on_input(Message::ObjectNameInput).width(Length::Fill).into()),
-            world_field_row("Краткое описание", text_input("Краткое описание", &self.object_short).id(text_input::Id::new("world-object-short")).padding([6.5, 8.0]).style(input_style).on_input(Message::ObjectShortInput).width(Length::Fill).into()),
-            world_field_row("Описание", text_input("Описание", &self.object_desc).padding([6.5, 8.0]).style(input_style).on_input(Message::ObjectDescInput).width(Length::Fill).into()),
-            typed_fields,
-            panel_heading("Дополнительные данные · JSON"),
-            world_clipped_control(text_editor(&self.object_extra_json)
-                .placeholder("{\n  \"role\": \"Главный персонаж\",\n  \"status\": \"Жив\"\n}")
-                .height(Length::Fixed(132.0))
-                .on_action(Message::ObjectExtraEdit).into()),
-            text("Типизированные поля и JSON-редактор изменяют одни и те же данные. Неизвестные ключи сохраняются.")
-                .size(FONT_SMALL).color(pal_muted()),
-            row![
-                text_btn("Картинка", Message::WorldAction(WorldAction::PickImage)),
-                text_btn("Сохранить объект", Message::WorldAction(WorldAction::SaveObject)),
-            ].spacing(4),
-        ]
-        .spacing(6)
-        .into()
-    }
+    /// Friendly object form with the existing save/autosave and stable ID.
+    fn object_editor(&self) -> Element<'_, Message> { world_form::body(self) }
 
     fn theme(&self) -> Theme {
         use iced::theme::Palette;
@@ -9866,7 +10043,16 @@ impl App {
                 _ => None,
             })
         } else { Subscription::none() };
-        Subscription::batch([keys, window, autosave, close_requested, closed, tree_animation, tree_cancel])
+        let popup_animation=if self.popup_motion.active(){iced::time::every(Duration::from_millis(16)).map(Message::PopupMotionTick)}else{Subscription::none()};
+        // The global cursor cache only needs captured moves during World DnD.
+        let world_motion = if self.world_drag.is_some() {
+            event::listen_with(|event,status,window_id| match (event,status) {
+                (Event::Mouse(mouse::Event::CursorMoved{position}),event::Status::Captured)=>
+                    Some(Message::PointerMoved{window_id,x:position.x,y:position.y}),
+                _=>None,
+            })
+        } else { Subscription::none() };
+        Subscription::batch([keys, window, autosave, close_requested, closed, tree_animation, tree_cancel,popup_animation, world_motion])
     }
 
     /// Панель инструментов в три строки, чтобы все кнопки помещались в окно:
@@ -10050,13 +10236,13 @@ impl App {
             tool_button("", Tool::Redo).into(),
         ];
         let group_style: Vec<Element<'_, Message>> = vec![
-            tip(
+            tooltip_body(
                 pick_list(style_options(), Some(style_name(self.editor.cursor_heading())), Message::StylePicked)
                     .width(Length::Fixed(toolbar_slots(4))).style(combo_style).menu_style(combo_menu_style).text_size(FONT_UI).padding([5.5, 8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) }),
                 "Стиль абзаца", tooltip::Position::Bottom,
             ).into(),
             font_button(self.editor.cursor_font_family(), self.font_grid_open),
-            tip(
+            tooltip_body(
                 pick_list(size_options(), Some(format!("{:.0}", self.editor.cursor_font_size())), Message::SizePicked)
                     .width(Length::Fixed(toolbar_slots(2))).style(combo_style).menu_style(combo_menu_style).text_size(FONT_UI).padding([5.5, 8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) }),
                 "Размер шрифта в пунктах", tooltip::Position::Bottom,
@@ -10069,7 +10255,7 @@ impl App {
             toggle_button(Tool::Bold, self.editor.is_bold()).into(),
             toggle_button(Tool::Italic, self.editor.is_italic()).into(),
             toggle_button(Tool::Underline, self.editor.is_underline()).into(),
-            toolbar_dropdown::select(tip(
+            self.motion_dropdown(popup_motion::Quick::TextColor,self.color_window&&!self.color_accent&&!self.map_studio.brush_palette_open,tip(
                 button(row![
                     toolbar_icon(include_bytes!("../assets/icons/text-color-palette.svg"), self.color_window&&!self.color_accent&&!self.map_studio.brush_palette_open),
                     container(text("")).width(Length::Fixed(13.0)).height(Length::Fixed(13.0))
@@ -10082,15 +10268,15 @@ impl App {
                     .width(Length::Fixed(48.0))
                     .height(Length::Fixed(TOOL_BTN)).padding([4, 6]).style(ui_btn_style(self.color_window&&!self.color_accent&&!self.map_studio.brush_palette_open)).on_press(Message::ColorWindow(true)),
                 color_hint, tooltip::Position::Bottom,
-            ).into(),(self.color_window&&!self.color_accent&&!self.map_studio.brush_palette_open).then(||self.color_form()),240.,Message::ColorWindow(false)),
+            ).into(),||self.color_form(),240.,Message::ColorWindow(false)),
         ];
         let group_paragraph: Vec<Element<'_, Message>> = vec![
-            tip(
+            tooltip_body(
                 pick_list(align_options(), Some(align_name(self.editor.cursor_align())), Message::AlignPicked)
-                    .width(Length::Fixed(toolbar_slots(4))).style(combo_style).menu_style(combo_menu_style).text_size(FONT_UI).padding([5.5, 8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) }),
+                    .width(Length::Fixed(toolbar_slots(4)-32.)).style(combo_style).menu_style(combo_menu_style).text_size(FONT_UI).padding([5.5, 8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) }),
                 "Выравнивание абзаца", tooltip::Position::Bottom,
             ).into(),
-            tip(
+            tooltip_body(
                 pick_list(list_options(), Some(list_name(self.editor.cursor_list())), Message::ListPicked)
                     .width(Length::Fixed(toolbar_slots(2))).style(combo_style).menu_style(combo_menu_style).text_size(FONT_UI).padding([5.5, 8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) }),
                 "Тип списка", tooltip::Position::Bottom,
@@ -10104,16 +10290,17 @@ impl App {
             tool_button("", Tool::Image).into(),
             tool_button("", Tool::Table).into(),
             self.ink_pencil_button(),
+            self.ink_eraser_button(),
         ];
-        // The six groups keep their original control widths. A centered
-        // separator occupies exactly the same gap as two adjacent controls.
-        // This leaves room for the pencil at the existing native minimum.
+        // The direct eraser shares the existing one-row budget. Short
+        // size/list/alignment choices use 32px less combined; text style and
+        // font keep their original widths at the native minimum.
         let mut row=Row::new().align_y(iced::alignment::Vertical::Center);
         for (index, group) in [group_history,group_style,group_format,group_paragraph,group_insert,group_media].into_iter().enumerate() {
             if index>0 {row=row.push(separator());}
             row=row.push(Row::with_children(group).spacing(TOOL_GAP).align_y(iced::alignment::Vertical::Center));
         }
-        let format_row: Element<'_, Message> = row.into();
+        let format_row: Element<'_, Message> = row.push(horizontal_space()).push(self.tool_guide_button()).into();
         let table_row = Row::new()
             .spacing(3)
             .push(tool_button("", Tool::New))
@@ -10128,9 +10315,6 @@ impl App {
             TabKind::Board => board_row,
             TabKind::Map => self.map_tools(),
         };
-        if self.graph_view && self.graph_cards.is_empty() {
-            return horizontal_space().height(Length::Fixed(0.)).into();
-        }
         let tool_container = container(tab_rows)
             .width(Length::Fill)
             .padding(6)
@@ -10190,11 +10374,17 @@ impl App {
                 [Message::Tool(Tool::MapZoomOut), Message::Tool(Tool::MapZoomReset), Message::Tool(Tool::MapZoomIn)],
                 "Масштаб карты. Нажатие вернёт 100%", tooltip::Position::Top),
         };
-        let status = row![
+        let mut status = row![
             text(self.surface_statistics()).size(FONT_UI).color(pal_muted()).wrapping(iced::widget::text::Wrapping::None),
             details,
-            out, reset, inward,
         ].width(Length::Fill).height(Length::Fixed(TOOL_BTN)).spacing(TOOL_GAP).align_y(iced::alignment::Vertical::Center);
+        if self.active_tab()==TabKind::Editor&&self.ink.mode(){
+            let finish=button(row![toolbar_icon(ICON_SELECT,true),text("Закончить рисование").size(FONT_UI)].spacing(4).align_y(iced::Alignment::Center))
+                .width(Length::Fixed(164.)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
+                .style(ui_btn_style(true)).on_press_maybe((!self.ink.has_pending()).then_some(Message::Ink(ink_annotations::Action::FinishDrawing)));
+            status=status.push(tip(finish,"Закончить рисование (Esc)",tooltip::Position::Top));
+        }
+        let status=status.push(out).push(reset).push(inward);
         column![
             hline(),
             container(status).width(Length::Fill).padding([5, 10]).style(|_theme| container::Style {
@@ -10235,6 +10425,7 @@ impl App {
         let following = tree_ui::following_siblings(&depths);
         let reveal = motion.and_then(|motion| {
             let index = rows.iter().position(|(_, row)| row.id == motion.folder)?;
+            if !rows[index].1.is_folder{return None;}
             let depth = rows[index].0;
             let end = index + 1 + depths[index+1..].iter().take_while(|value| **value > depth).count();
             (end > index + 1).then_some((index + 1, end, motion.fraction(), motion.opening))
@@ -10253,7 +10444,10 @@ impl App {
             } else {
                 Vec::new()
             };
-            let branch_below = !chapters.is_empty() || (row.is_folder &&
+            let workspace_motion=motion.filter(|m|m.folder==row.id && matches!(row.kind,RowKind::Map|RowKind::Space));
+            let workspace_visible=!searching && (self.expanded.contains(&row.id)||workspace_motion.is_some_and(|m|!m.opening));
+            let workspace_children=if workspace_visible{self.tree_file_children(row.id,row.kind)}else{Vec::new()};
+            let branch_below = !chapters.is_empty() || !workspace_children.is_empty() || (row.is_folder &&
                 depths.get(position + 1).is_some_and(|child_depth| *child_depth > depth));
             let folder_open = self.expanded.contains(&row.id);
             let label:Element<'_,Message>=if searching{
@@ -10270,7 +10464,7 @@ impl App {
             // Closed and empty folders use a raw 18px icon; expanded folders
             // use a full-row branch stub. Keep their icon and label centered
             // inside the same 26px body in both states.
-            .height(if searching { Length::Fixed(36.) } else if row.is_folder { Length::Fixed(TREE_ROW_H) } else { Length::Shrink })
+            .height(if searching { Length::Fixed(36.) } else if row.is_folder || matches!(row.kind,RowKind::Map|RowKind::Space) { Length::Fixed(TREE_ROW_H) } else { Length::Shrink })
             .align_y(iced::alignment::Vertical::Center);
             let source = (!row.is_folder).then(|| (format!("writerworld-page://{}", row.id), row.title.clone()));
             let page_row = row![guides, button(body)
@@ -10305,6 +10499,29 @@ impl App {
                         .style(flat_button_style(false))
                         .on_press(Message::ChapterOpen(row.id, index)),
                 ]);
+            }
+            if !workspace_children.is_empty(){
+                let total=workspace_children.len();let mut branch=Column::new().width(Length::Fill);
+                let width=self.pane_width(PaneKind::Pages).unwrap_or(self.pages_w);
+                for (idx,child) in workspace_children.into_iter().enumerate(){
+                    let guides=tree_ui::guides((1..=depth).map(|level|if more(level){tree_ui::Guide::Pass}else{tree_ui::Guide::Blank})
+                        .chain(std::iter::once(tree_ui::Guide::for_level(true,idx+1<total))).collect());
+                    let available=(width-16.-(depth+1)as f32*TREE_INDENT-(ICON_PX+TREE_ICON_GAP+2.*TREE_ROW_PAD as f32)-15.).max(0.);
+                    let title=board_cards::clipped_label(&child.title,available,FONT_SMALL,false);
+                    let selected=match &child.id{
+                        tree_workspace::ChildId::Marker(id)=>self.map_view && self.active_map_file==Some(row.id) && self.map_selected.as_ref()==Some(id),
+                        tree_workspace::ChildId::Card(id)=>self.graph_view && self.active_space==Some(row.id) && self.selected==Some(*id),
+                    };
+                    let bytes=if row.kind==RowKind::Map{ICON_MARKER_BROWSER}else{ICON_SPACE};
+                    let click=button(row![icon(bytes),text(title).size(FONT_SMALL).wrapping(iced::widget::text::Wrapping::None)]
+                        .spacing(TREE_ICON_GAP).align_y(iced::alignment::Vertical::Center))
+                        .width(Length::Fill).height(Length::Fixed(TREE_ROW_H)).padding([0,TREE_ROW_PAD]).clip(true)
+                        .style(flat_button_style(selected)).on_press(Message::TreeWorkspaceChild(self.image_project_epoch,row.id,child.id));
+                    let line=row![guides,tree_ui::workspace_row(click.into())];
+                    branch=branch.push(line);
+                }
+                let branch:Element<'_,Message>=branch.into();
+                entry=entry.push(if let Some(m)=workspace_motion{tree_ui::reveal(branch,m.fraction(),m.opening)}else{branch});
             }
             items.push(entry.into());
         }
@@ -10421,6 +10638,9 @@ impl App {
                 width: if wide { Length::Fixed(zoomed_width) } else { Length::Fill },
                 height: Length::Fixed(canvas_height),
             });
+        let canvas = world_drag::target(canvas, self.world_drag.as_ref(), world_drag::Target::Editor {
+            page_width:self.layout.config.page_width, page_height:self.layout.config.page_height, pages:self.layout.pages.len(),
+        });
         let body: Element<'_, Message> = if self.project.is_none() {
             self.welcome_view()
         } else if self.map_view {
@@ -10524,8 +10744,10 @@ impl App {
 
     fn float_kind_open(&self, kind: FloatKind) -> bool {
         match kind {
+            FloatKind::Publication => self.publication.open(),
             FloatKind::MapRemoval => self.map_view&&self.map_studio.confirm.is_some()&&self.map_studio.removal_guard.is_some(),
             FloatKind::Shortcuts=>self.shortcuts_open,
+            FloatKind::ToolGuide=>self.tool_guide_open,
             FloatKind::InlineName => self.inline_name_open(),
             FloatKind::BoardRename => self.graph_view && self.board_rename_open(),
             FloatKind::Object => self.object_window && self.selected_object.is_some(),
@@ -10647,7 +10869,7 @@ impl App {
                 let body = self.object_editor();
                 let name: String = self.object_name.trim().chars().take(100).map(|c| if c.is_control() { ' ' } else { c }).collect();
                 let title = format!("Объект · {}", if name.is_empty() { "Без названия".to_owned() } else { clip_chars(&name, 29) });
-                layers.push(self.float_window(FloatKind::Object, title, 380.0, self.object_window_pos, Message::ObjectWindowClose, body));
+                layers.push(self.float_window(FloatKind::Object, title, world_form::WIDTH, self.object_window_pos, Message::ObjectWindowClose, body));
             }
         }
         if self.table_window {
@@ -10681,7 +10903,11 @@ impl App {
                 .padding(iced::Padding { top: y, left: x, right: 0.0, bottom: 0.0 })
                 .into()
         };
-        if let Some((_, title, from)) = &self.drag_link {
+        if let Some(gesture) = &self.world_drag {
+            if gesture.travelled(self.cursor_pos) {
+                layers.push(note(column![text(gesture.title.clone()).size(FONT_UI)], self.cursor_pos));
+            }
+        } else if let Some((_, title, from)) = &self.drag_link {
             if (self.cursor_pos.0 - from.0).abs() + (self.cursor_pos.1 - from.1).abs() > 8.0 {
                 layers.push(note(column![text(title.clone()).size(FONT_UI)], self.cursor_pos));
             }
@@ -10694,6 +10920,17 @@ impl App {
         }
         if self.graph_view {self.push_board_rename(&mut layers);}
         self.push_inline_name(&mut layers);
+        // A modal backdrop blocks background clicks, but Iced Stack
+        // normally still collects overlays from every background layer.
+        // Leave the active dialogue's own overlays intact.
+        if self.creation_draft.is_some() || self.pending_tree_delete.is_some()
+            || self.pending_world_delete.is_some() || self.float_kind_open(FloatKind::MapRemoval)
+            || self.tool_guide_open || self.shortcuts_open || self.publication.open() {
+            for layer in &mut layers {
+                let child=std::mem::replace(layer,text("").into());
+                *layer=overlay_guard::Guard::suppress(child);
+            }
+        }
         if let Some(draft) = &self.creation_draft {
             // Modal backdrop stops editing through the new floating form.
             let close = Message::CreationCancel(draft.request);
@@ -10720,10 +10957,20 @@ impl App {
                 .on_press(Message::Noop).on_release(close.clone()).on_right_press(Message::Noop).on_right_release(close).into());
             layers.push(self.map_removal_window(request,self.map_studio.confirm.as_ref().unwrap()));
         }
+        if self.tool_guide_open {
+            layers.push(mouse_area(container(text("")).width(Length::Fill).height(Length::Fill))
+                .on_press(Message::Noop).on_release(Message::ToolGuideClose).on_right_press(Message::Noop).on_right_release(Message::ToolGuideClose).into());
+            layers.push(self.tool_guide_window());
+        }
         if self.shortcuts_open {
             layers.push(mouse_area(container(text("")).width(Length::Fill).height(Length::Fill))
                 .on_press(Message::Noop).on_release(Message::ShortcutsClose).on_right_press(Message::Noop).on_right_release(Message::ShortcutsClose).into());
             layers.push(self.shortcuts_window());
+        }
+        if let Some(window)=self.publication_window(){
+            layers.push(mouse_area(container(text("")).width(Length::Fill).height(Length::Fill))
+                .on_press(Message::Noop).on_release(Message::Noop).on_right_press(Message::Noop).on_right_release(Message::Noop).into());
+            layers.push(window);
         }
         if self.float_drag.is_some_and(|(kind, _)| self.float_kind_open(kind)) {
             layers.push(mouse_area(container(text("")).width(Length::Fill).height(Length::Fill))
@@ -10762,8 +11009,19 @@ impl App {
         // The title and close button remain outside the scrollable body. A
         // short body stays at its natural height (no scrollbar); tall forms
         // can scroll to their last action even on reduced viewport heights.
-        let body=scrollable(body).width(Length::Fill).height(Length::Shrink);
-        let window=container(column![header,body].spacing(8))
+        let full_object=matches!(kind,FloatKind::Object)&&self.object_rename.is_none();
+        let body=scrollable(body).width(Length::Fill).height(if full_object{Length::Fixed((self.window_h-140.).clamp(240.,620.))}else{Length::Shrink});
+        let body=if full_object{body.id(scrollable::Id::new("world-object-scroll"))}else{body};
+        let mut content=column![header,body].spacing(8);
+        if full_object {
+            content=content.push(hline()).push(row![
+                text(if self.object_dirty_since.is_some(){"Изменения не сохранены"}else{"Автосохранение включено"}).size(FONT_SMALL).color(pal_muted()),
+                horizontal_space(),
+                text_btn("Закрыть",Message::ObjectWindowClose),
+                text_btn("Сохранить объект",Message::WorldAction(WorldAction::SaveObject)).style(ui_btn_style(true)),
+            ].spacing(6).align_y(iced::Alignment::Center));
+        }
+        let window=container(content)
             .width(Length::Fixed(width)).padding(10).style(popup_box_style);
         float_bounds::place(iced::widget::opaque(window),kind,pos,&self.float_metrics)
     }
@@ -10850,7 +11108,7 @@ impl App {
             Stack::with_children(vec![
                 iced::widget::image(color_wheel_texture(v))
                     .width(Length::Fixed(COLOR_WHEEL_SIZE as f32)).height(Length::Fixed(COLOR_WHEEL_SIZE as f32)).into(),
-                Canvas::new(ColorWheel { hsv })
+                Canvas::new(ColorWheel { hsv, ink:false })
                     .width(Length::Fixed(COLOR_WHEEL_SIZE as f32)).height(Length::Fixed(COLOR_WHEEL_SIZE as f32)).into(),
             ]),
             text("Яркость").size(FONT_SMALL),
@@ -10979,6 +11237,7 @@ fn color_wheel_texture(value: f32) -> ImageHandle {
 
 struct ColorWheel {
     hsv: (f32, f32, f32),
+    ink: bool,
 }
 
 impl canvas::Program<Message> for ColorWheel {
@@ -11000,7 +11259,7 @@ impl canvas::Program<Message> for ColorWheel {
         let (dx, dy) = (p.x - radius, p.y - radius);
         let hue = (dy.atan2(dx) / std::f32::consts::TAU).rem_euclid(1.0);
         let saturation = ((dx * dx + dy * dy).sqrt() / radius).min(1.0);
-        (event::Status::Captured, Some(Message::ColorWheel(hue, saturation)))
+        (event::Status::Captured, Some(if self.ink{Message::Ink(ink_annotations::Action::HueSat(hue,saturation))}else{Message::ColorWheel(hue,saturation)}))
     }
 
     fn draw(&self, _: &bool, renderer: &Renderer, _: &Theme, bounds: Rectangle, _: iced::mouse::Cursor) -> Vec<canvas::Geometry> {
@@ -12570,6 +12829,7 @@ struct MapCanvas<'a> {
     selected_route: Option<&'a str>,
     viewport: &'a std::cell::Cell<Option<Size>>,
     drawing_mode: bool,
+    erasing: bool,
     drawing_preview: &'a [(f64, f64)],
     drawing_preview_color: &'a str,
     image_handles: &'a HashMap<String, ImageHandle>,
@@ -12633,8 +12893,15 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
     ) -> (event::Status, Option<Message>) {
         let z = self.zoom;
         self.viewport.set(Some(bounds.size()));
-        if !self.drawing_mode { state.drawing_active = false; }
+        if !self.drawing_mode || self.drawing_preview.is_empty() { state.drawing_active = false; }
         match event {
+            canvas::Event::Mouse(mouse::Event::CursorLeft) if state.drawing_active=>{
+                state.drawing_active=false;(event::Status::Captured,Some(Message::MapDrawCancel))
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) if self.drawing_mode&&state.drawing_active=>{
+                state.drawing_active=false;(event::Status::Captured,Some(Message::MapDrawCancel))
+            }
+            canvas::Event::Mouse(mouse::Event::WheelScrolled{..}) if state.drawing_active=>(event::Status::Captured,None),
             // Колесо масштабирует карту относительно положения курсора, как Python MapView.wheelEvent.
             canvas::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
                 let amount = match delta {
@@ -12653,7 +12920,8 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
                 let Some(p) = cursor.position_in(bounds) else { return (event::Status::Ignored,None); };
                 state.pan_active = true; state.left_panning = false;
                 state.last_pan_cursor = Some(p);
-                (event::Status::Captured, None)
+                let cancel=std::mem::take(&mut state.drawing_active);
+                (event::Status::Captured, cancel.then_some(Message::MapDrawCancel))
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) if state.pan_active => {
                 if let Some(current) = cursor.position_in(bounds) {
@@ -12833,7 +13101,7 @@ impl MapCanvas<'_> {
         }
 
         // Предпросмотр текущего штриха рисуется отдельно и не меняет модель до отпускания мыши.
-        if !self.drawing_preview.is_empty() {
+        if !self.erasing&&!self.drawing_preview.is_empty() {
             let preview_points: Vec<Point> = self.drawing_preview.iter()
                 .map(|(x, y)| Point::new(*x as f32 * z, *y as f32 * z)).collect();
             let stroke_color = parse_color(self.drawing_preview_color);
@@ -12845,6 +13113,14 @@ impl MapCanvas<'_> {
                     for point in &preview_points[1..] { builder.line_to(*point); }
                 });
                 frame.stroke(&preview, canvas::Stroke::default().with_color(stroke_color).with_width(4.0 * z));
+            }
+        }
+
+        if self.erasing {
+            if let Some(p)=cursor.position_in(bounds) {
+                let center=Point::new(p.x-self.offset.0,p.y-self.offset.1);
+                frame.stroke(&canvas::Path::circle(center,map_ink::ERASER_SCREEN_WIDTH/2.),
+                    canvas::Stroke::default().with_color(pal_muted()).with_width(1.));
             }
         }
 
@@ -13648,7 +13924,7 @@ mod map_marker_browser_tests {
     use writer_world_core::map_model::MapMarker;
 
     fn marker(kind: &str, color: &str, image_path: &str) -> MapMarker {
-        MapMarker { id: "m1".into(), title: "Северная башня".into(), kind: kind.into(), color: color.into(), image_path: image_path.into(), x: 0.0, y: 0.0 }
+        MapMarker { id: "m1".into(), title: "Северная башня".into(), kind: kind.into(), color: color.into(), image_path: image_path.into(), world_object_id: None, x: 0.0, y: 0.0 }
     }
 
     #[test]
@@ -13684,7 +13960,7 @@ mod map_marker_editor_feedback_tests {
     use writer_world_core::map_model::MapMarker;
 
     fn marker(kind: &str, image_path: &str) -> MapMarker {
-        MapMarker { id: "m1".into(), title: "Тест".into(), kind: kind.into(), color: String::new(), image_path: image_path.into(), x: 0.0, y: 0.0 }
+        MapMarker { id: "m1".into(), title: "Тест".into(), kind: kind.into(), color: String::new(), image_path: image_path.into(), world_object_id: None, x: 0.0, y: 0.0 }
     }
 
     #[test]
@@ -13718,7 +13994,7 @@ mod map_cluster_tests {
     fn marker(id: &str, x: f64, y: f64) -> MapMarker {
         MapMarker {
             id: id.to_string(), title: id.to_string(), kind: "location".to_string(),
-            color: String::new(), image_path: String::new(), x, y,
+            color: String::new(), image_path: String::new(), world_object_id: None, x, y,
         }
     }
 
@@ -13744,7 +14020,7 @@ mod map_cluster_tests {
             link_from: None,
             selected_route: None,
             viewport: &std::cell::Cell::new(None),
-            drawing_mode: false,
+            drawing_mode: false, erasing:false,
             drawing_preview: &[],
             drawing_preview_color: writer_world_core::map_model::DRAWING_COLOR,
             image_handles: &HashMap::new(),
@@ -15546,11 +15822,12 @@ mod beta9_responsive_format_toolbar_tests {
 
     fn flatten_toolbar(l:iced::advanced::Layout<'_>)->Option<Vec<Rectangle>> {
         let children=l.children().collect::<Vec<_>>();
-        if children.len()!=11 || [1,3,5,7,9].iter().any(|i|(children[*i].bounds().width-TOOL_GAP).abs()>0.01)
-            || [0,2,4,6,8,10].iter().zip([2,3,4,2,2,3]).any(|(i,n)|children[*i].children().count()!=n) {return None;}
+        if children.len()!=13 || [1,3,5,7,9].iter().any(|i|(children[*i].bounds().width-TOOL_GAP).abs()>0.01)
+            || [0,2,4,6,8,10].iter().zip([2,3,4,2,2,4]).any(|(i,n)|children[*i].children().count()!=n) {return None;}
         let mut controls=Vec::new();
         for (i,child) in children.into_iter().enumerate(){
-            if i%2==1 {controls.push(child.bounds());}
+            if i==11 {continue;}
+            if i==12 || i%2==1 {controls.push(child.bounds());}
             else {controls.extend(child.children().map(|c|c.bounds()));}
         }
         Some(controls)
@@ -15576,23 +15853,23 @@ mod beta9_responsive_format_toolbar_tests {
                 let size=Size::new(width,320.);let viewport=Rectangle::with_size(size);
                 let renderer=software_renderer();let element=app.toolbar();let mut tree=Tree::new(element.as_widget());
                 let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(Size::ZERO,size));
-                let rects=row_children(&node);assert_eq!(rects.len(),21);
+                let rects=row_children(&node);assert_eq!(rects.len(),23);
                 for (i,b) in rects.iter().enumerate(){assert!(b.width.is_normal()&&b.width>0.&&b.height.is_normal()&&b.height>0.,"zero toolbar item {i} width {width}: {b:?}");assert!(b.x>=0.&&b.x+b.width<=width+0.01,"clipped toolbar item {i} width {width}: {b:?}");}
                 for (i,b) in rects.iter().enumerate() {
                     assert!((b.center_y()-rects[0].center_y()).abs()<0.01,
                         "toolbar split or misaligned at {width}, item {i}: {b:?}");
-                    if i>0 {
+                    if i>0 && i!=22 {
                         let separators=[2,6,11,14,17];
                         let expected=if separators.contains(&i)||separators.contains(&(i-1)){0.}else{TOOL_GAP};
                         assert!((b.x-rects[i-1].x-rects[i-1].width-expected).abs()<0.01,
                             "toolbar gap at {width}, item {i}");
                     }
                 }
-                assert!((rects[20].x+rects[20].width+6.-FORMAT_TOOLBAR_WIDTH).abs()<0.01);
+                assert!((rects[22].x+rects[22].width+6.-width).abs()<0.01);
                 for i in [2,6,11,14,17] {assert!((rects[i].width-TOOL_GAP).abs()<0.01);}
-                for i in [0,1,7,8,9,15,16,18,19,20] {assert!((rects[i].width-TOOL_BTN).abs()<0.01 || i==16);}
+                for i in [0,1,7,8,9,15,16,18,19,20,21,22] {assert!((rects[i].width-TOOL_BTN).abs()<0.01 || i==16);}
                 // Fresh widget state for each click so an open pick-list cannot mask the next control.
-                for i in [0,1,3,4,5,7,8,9,10,12,13,15,16,18,19,20] {
+                for i in [0,1,3,4,5,7,8,9,10,12,13,15,16,18,19,20,21,22] {
                     let mut element=app.toolbar();let mut tree=Tree::new(element.as_widget());let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(Size::ZERO,size));
                     let b=row_children(&node)[i];let cursor=mouse::Cursor::Available(Point::new(b.x+b.width/2.,b.y+b.height/2.));let mut clipboard=iced::advanced::clipboard::Null;let mut messages=Vec::new();let mut shell=iced::advanced::Shell::new(&mut messages);
                     let press=element.as_widget_mut().on_event(&mut tree,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),iced::advanced::Layout::new(&node),cursor,&renderer,&mut clipboard,&mut shell,&viewport);
@@ -15602,6 +15879,8 @@ mod beta9_responsive_format_toolbar_tests {
                     if i==4 {assert!(messages.iter().any(|m|matches!(m,Message::ToggleFontGrid)));}
                     if i==10 {assert!(messages.iter().any(|m|matches!(m,Message::ColorWindow(true))));}
                     if i==20 {assert!(messages.iter().any(|m|matches!(m,Message::Ink(ink_annotations::Action::PanelToggle))));}
+                    if i==21 {assert!(messages.iter().any(|m|matches!(m,Message::Ink(ink_annotations::Action::EraserToggle))));}
+                    if i==22 {assert!(messages.iter().any(|m|matches!(m,Message::ToolGuideToggle)));}
                     // Pick lists open their own overlays on click; they emit no selection until a choice is selected.
                 }
                 // Exercise real draw with theme catalog; the global palette is not mutated in this parallel-safe test.
@@ -15629,14 +15908,14 @@ mod beta9_responsive_format_toolbar_tests {
 
         fn check(app:&App,w:f32,h:f32) {
             let size=Size::new(w,h);let viewport=Rectangle::with_size(size);
-            for index in [18,19,20] {
+            for index in [18,19,20,21,22] {
                 let mut element=app.main_view();let renderer=software_renderer();
                 let mut tree=Tree::new(element.as_widget());
                 let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(size,size));
                 let controls=find_toolbar_row(iced::advanced::Layout::new(&node)).expect("full formatting toolbar row");
-                assert_eq!(controls.len(),21);
+                assert_eq!(controls.len(),23);
                 let first=controls[0];
-                assert!((controls[20].x+controls[20].width-first.x-(FORMAT_TOOLBAR_WIDTH-12.)).abs()<0.01);
+                assert!(controls[22].x>=controls[21].x+controls[21].width);
                 for (i,b) in controls.iter().enumerate() {
                     assert!(b.width>0. && b.height>0. && b.x>=0. && b.x+b.width<=w
                         && (b.center_y()-first.center_y()).abs()<0.01,"control {i}: {b:?}");
@@ -15649,7 +15928,7 @@ mod beta9_responsive_format_toolbar_tests {
                         cursor,&renderer,&mut clipboard,&mut shell,&viewport);
                 }
                 drop(shell);
-                assert!(messages.iter().any(|m|matches!((index,m),(18,Message::Tool(Tool::Image))|(19,Message::Tool(Tool::Table))|(20,Message::Ink(ink_annotations::Action::PanelToggle)))),
+                assert!(messages.iter().any(|m|matches!((index,m),(18,Message::Tool(Tool::Image))|(19,Message::Tool(Tool::Table))|(20,Message::Ink(ink_annotations::Action::PanelToggle))|(21,Message::Ink(ink_annotations::Action::EraserToggle))|(22,Message::ToolGuideToggle))),
                     "actual toolbar control {index} unreachable: {messages:?}");
             }
         }
@@ -15716,7 +15995,7 @@ mod beta9_responsive_format_toolbar_tests {
         let bounds={
             let element=app.main_view();let mut renderer=software_renderer();let mut tree=Tree::new(element.as_widget());
             let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(size,size));
-            let bounds=find_toolbar_row(iced::advanced::Layout::new(&node)).unwrap();assert_eq!(bounds.len(),21);
+            let bounds=find_toolbar_row(iced::advanced::Layout::new(&node)).unwrap();assert_eq!(bounds.len(),23);
             assert_eq!(bounds[20].width,28.);assert_eq!(bounds[19].width,28.);
             assert!(bounds[20].x+bounds[20].width<=1500.-app.pane_width(PaneKind::World).unwrap()+1.);
             element.as_widget().draw(&tree,&mut renderer,&Theme::Light,&renderer::Style::default(),iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
@@ -15782,6 +16061,12 @@ mod beta9_responsive_format_toolbar_tests {
         let (ev,at)=press(bounds[20].center());let _=event_at(&mut app,&mut tree,&renderer,size,ev,at);
         let (ev,at)=release(bounds[20].center());let messages=event_at(&mut app,&mut tree,&renderer,size,ev,at);
         assert!(messages.iter().any(|m|matches!(m,Message::Ink(Action::PanelToggle))));
+        assert!(app.ink.mode() && !app.ink.panel_visible());
+        assert_eq!(app.editor.selection_range(),selection);
+        snapshot(&app,"editor-pencil-first-selects");
+        let (ev,at)=press(bounds[20].center());let _=event_at(&mut app,&mut tree,&renderer,size,ev,at);
+        let (ev,at)=release(bounds[20].center());let messages=event_at(&mut app,&mut tree,&renderer,size,ev,at);
+        assert!(messages.iter().any(|m|matches!(m,Message::Ink(Action::PanelToggle))));
         assert!(app.ink.mode() && app.ink.panel_visible());
         assert_eq!(app.editor.selection_range(),selection);
         snapshot(&app,"editor-pencil-panel-open");
@@ -15808,6 +16093,20 @@ mod beta9_responsive_format_toolbar_tests {
         let _=app.update(Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None));
         assert!(app.ink.mode()&&!app.ink.panel_visible());
         let _=app.update(Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None));assert!(!app.ink.mode());
+        let _=app.update(Message::Ink(Action::PanelToggle));assert!(app.ink.mode()&&!app.ink.panel_visible());
+        // Locate and click the actual fixed-width exit button in the live footer.
+        fn exit_bounds(l:iced::advanced::Layout<'_>)->Option<Rectangle>{
+            let b=l.bounds();if (b.width-164.).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1&&b.y>700.{Some(b)}else{l.children().find_map(exit_bounds)}
+        }
+        let finish={let element=app.main_view();tree.diff(element.as_widget());let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(size,size));
+            exit_bounds(iced::advanced::Layout::new(&node)).expect("visible finish drawing button")};
+        let (ev,at)=press(finish.center());let _=event_at(&mut app,&mut tree,&renderer,size,ev,at);
+        let (ev,at)=release(finish.center());let messages=event_at(&mut app,&mut tree,&renderer,size,ev,at);
+        assert!(messages.iter().any(|m|matches!(m,Message::Ink(Action::FinishDrawing))));
+        assert!(!app.ink.mode());
+        let _=app.update(Message::Key(win,Key::Character("x".into()),Modifiers::empty(),Some("x".into())));
+        assert!(app.editor.document().to_html().contains("x"));
+        let _=app.update(Message::Ink(Action::PanelToggle));assert!(app.ink.mode()&&!app.ink.panel_visible());
         let _=app.update(Message::Ink(Action::PanelToggle));assert!(app.ink.panel_visible());
         let _=app.update(Message::SelectPage(other));assert!(!app.ink.mode()&&!app.ink.panel_visible());
         assert!(app.float_drag.is_none());
@@ -16839,7 +17138,7 @@ mod beta9_toolbar_alignment_tests {
                 let mut tree = Tree::new(element.as_widget());
                 let node = element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(Size::ZERO,size));
                 let children:Vec<_> = iced::advanced::Layout::new(&node).children().collect();
-                assert_eq!(children.len(), if more {7} else {6});
+                assert_eq!(children.len(), if more {9} else {8});
                 let bounds: Vec<_> = children.iter().map(|child|child.bounds()).collect();
                 for i in 0..6 {
                     dimensions(bounds[i],TOOL_BTN); centered_content(children[i],true);
@@ -16853,6 +17152,9 @@ mod beta9_toolbar_alignment_tests {
                         (4,Message::Tool(Tool::FlowLayout))|(5,Message::BoardMore)=>true, _=>false,
                     });
                 }
+                let last=bounds.len()-1;
+                dimensions(bounds[last],TOOL_BTN);assert!(near(bounds[last].x+bounds[last].width,width));
+                let(msg,_)=click(&mut element,&mut tree,&node,&renderer,viewport,bounds[last]);assert!(matches!(msg,Message::ToolGuideToggle));
                 if more {
                     assert!(near(bounds[6].width,toolbar_slots(5)));
                     assert!(near(bounds[6].center_y(),bounds[5].center_y()));
@@ -16868,21 +17170,24 @@ mod beta9_toolbar_alignment_tests {
         let mut tree=Tree::new(element.as_widget());
         let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(Size::ZERO,size));
         let children:Vec<_>=iced::advanced::Layout::new(&node).children().collect();
-        assert_eq!(children.len(),7);
+        assert_eq!(children.len(),10);
         let bounds:Vec<_>=children.iter().map(|child|child.bounds()).collect();
-        for i in 0..7 {
+        for i in [0,1,2,3,4,5,6,7,9] {
             dimensions(bounds[i],if i==2 {48.} else {TOOL_BTN});
-            if i>0 {gap(bounds[i-1],bounds[i]);}
+            if i>0&&i!=9 {gap(bounds[i-1],bounds[i]);}
             assert!(bounds[i].x+bounds[i].width<=EDITOR_MIN_W);
+            if i==9 {assert!(near(bounds[i].x+bounds[i].width,EDITOR_MIN_W));}
             let (msg,_)=click(&mut element,&mut tree,&node,&renderer,Rectangle::with_size(size),bounds[i]);
             assert!(matches!((i,msg),
                 (0,Message::Tool(Tool::AddMarker)) |
                 (1,Message::Tool(Tool::MapLink)) |
                 (2,Message::MapBrushPalette) |
-                (3,Message::MarkerBrowserToggle) |
-                (4,Message::ToggleMapLabels) |
-                (5,Message::MapFoldInspector) |
-                (6,Message::MapFitAll)));
+                (3,Message::MapEraserToggle) |
+                (4,Message::MapRemovalPropose{removal:MapRemoval::Drawings,..}) |
+                (5,Message::MarkerBrowserToggle) |
+                (6,Message::ToggleMapLabels) |
+                (7,Message::MapFitAll) |
+                (9,Message::MapFoldInspector)));
         }
     }
 
@@ -16948,7 +17253,7 @@ mod beta9_toolbar_alignment_tests {
                     zoom:app.map_zoom, offset:app.map_offset, show_labels:app.map_labels_visible,
                     name_preview:None, placing:app.map_studio.placing, linking:app.map_link_mode,
                     link_from:app.map_link_from.as_deref(), selected_route:None, viewport:&app.map_studio.viewport,
-                    drawing_mode:app.map_drawing_mode,drawing_preview:&app.map_drawing_points,
+                    drawing_mode:app.map_drawing_mode,erasing:app.map_studio.erasing,drawing_preview:&app.map_drawing_points,
                     drawing_preview_color:app.map_studio.stroke_color(), image_handles:&app.map_image_handles,
                     world_object_names:&app.map_world_object_names,
                 }, &mut state, canvas::Event::Mouse(event), bounds, mouse::Cursor::Available(at));
@@ -17033,6 +17338,25 @@ mod beta9_toolbar_alignment_tests {
         assert!(!app.map_drawing_mode);
         assert_eq!(app.map.drawings,saved.drawings);
         assert_eq!(app.editor.document().to_html(),chapter);
+        // Actual eraser toolbar click, followed by a real canvas gesture.
+        let msg=brush_click(&app,3);assert!(matches!(msg,Message::MapEraserToggle));let _=app.update(msg);
+        assert!(app.map_studio.erasing && app.map_drawing_mode);
+        draw(&mut app,25.,25.);
+        assert!(app.map.drawings.len()<saved.drawings.len());
+        let erased=app.map.drawings.clone();
+        snapshot(&app,"map-eraser-active");
+        app.on_key(Key::Character("z".into()),Modifiers::CTRL,None);
+        assert_eq!(app.map.drawings,saved.drawings);
+        app.on_key(Key::Character("y".into()),Modifiers::CTRL,None);
+        assert_eq!(app.map.drawings,erased);
+        let reopened=MapData::load(&app.project.as_ref().unwrap().db).unwrap();
+        assert_eq!(reopened.drawings,erased);
+        assert_eq!(reopened.markers,saved.markers);
+        assert_eq!(reopened.connections,saved.connections);
+        assert_eq!(app.editor.document().to_html(),chapter);
+        let _=app.update(Message::MapDrawStart{x:90.,y:100.});
+        let _=app.update(Message::MapDrawCancel);
+        assert!(app.map_drawing_points.is_empty());assert_eq!(app.map.drawings,erased);
     }
 
     #[test]
@@ -18220,6 +18544,57 @@ mod stable_folder_anchor_tests {
         assert!(near(b[0].center_y(),b[1].center_y()),"icon not centered: {b:?}");
     }
     #[test]
+    fn actual_workspace_children_reveal_and_focus_without_creating_pages(){
+        let td=tempfile::tempdir().unwrap();let path=td.path().join("workspace-children.nw");
+        let db=ProjectDatabase::open(&path).unwrap();db.create_page("Начало",PageKind::Page,None).unwrap();
+        let mut map=MapData::default();map.add_marker("Маяк для навигации","location",80.,40.);map.add_marker("Берег для навигации","location",800.,400.);
+        let (mapfile,_)=db.create_map_file_verified(None,Some(map.to_value())).unwrap();
+        let space=db.create_space_file_verified(None).unwrap();let board_id=db.get_page(space).unwrap().unwrap().content.strip_prefix(SPACE_MARK).unwrap().parse::<i64>().unwrap();
+        let card=db.create_board_card(board_id,"Карточка для навигации","scene",500.,300.).unwrap();
+        db.update_page(mapfile,&PagePatch{title:Some("Атлас QA".into()),..PagePatch::default()}).unwrap();
+        db.update_page(space,&PagePatch{title:Some("Доска QA".into()),..PagePatch::default()}).unwrap();
+        let exact_pages=db.list_pages().unwrap();drop(db);
+        let(mut app,_)=App::new();app.show_pages=true;app.show_world=true;
+        let win=app.main_window_opening.unwrap();update(&mut app,Message::MainWindowOpened(win));app.open_path(path.clone());
+        update(&mut app,Message::WindowResized(win,SIZE.width,SIZE.height));app.settings.dark=false;set_dark_mode(false);
+        let mut tree=initial_tree(&app);app.tree_selected=Some(mapfile);
+        let before=render(&app,&mut tree,"map-tree-closed");let anchor=before.anchor("Атлас QA");
+        let start=click(&mut app,&mut tree,mapfile,anchor[0].center());
+        assert!(app.expanded.contains(&mapfile));assert_eq!(app.tree_file_children(mapfile,RowKind::Map).len(),2);
+        // map tab has same title, so isolate selected row in Pages by geometry.
+        let row_anchor=|r:&Rendered,name:&str|{
+            let label=r.labels.iter().find(|(s,b)|s==name && b.x<220.).unwrap().1;
+            let row=r.rects.iter().find(|(b,bg)|near(b.height,TREE_ROW_H)&&b.x<500.&&b.contains(label.center())&&matches!(bg,Background::Color(c) if *c==pal_accent())).unwrap().0;
+            [row,r.icons.iter().find(|b|near(b.width,ICON_PX)&&near(b.height,ICON_PX)&&row.contains(b.center())&&b.x<label.x).copied().unwrap(),label]
+        };
+        let mid=|app:&mut App,tree:&mut Tree,start:Instant,name:&str|{update(app,Message::TreeMotionTick(start+Duration::from_millis(85)));render(app,tree,name)};
+        let half=mid(&mut app,&mut tree,start,"map-tree-middle");anchor_match(anchor,row_anchor(&half,"Атлас QA"),"map reveal");
+        update(&mut app,Message::TreeMotionTick(start+Duration::from_millis(220)));
+        let full=render(&app,&mut tree,"map-tree-full");anchor_match(anchor,row_anchor(&full,"Атлас QA"),"map anchor full");
+        let child=full.labels.iter().find(|(s,b)|s=="Маяк для навигации"&&b.x<230.).unwrap().1;
+        let msgs=events(&app,&mut tree,child.center(),vec![Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))]);
+        assert!(msgs.iter().any(|m|matches!(m,Message::TreeWorkspaceChild(_,file,tree_workspace::ChildId::Marker(_)) if *file==mapfile)));
+        assert!(msgs.iter().any(|m|matches!(m,Message::TreeMotionPause)));
+        for m in msgs{update(&mut app,m);}
+        assert_eq!(app.map_selected.as_deref(),Some(map.markers[0].id.as_str()));
+        let start=click(&mut app,&mut tree,mapfile,anchor[0].center());let half=mid(&mut app,&mut tree,start,"map-tree-closing");
+        anchor_match(anchor,row_anchor(&half,"Атлас QA"),"map closing");
+        let hidden=events(&app,&mut tree,child.center(),vec![Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))]);
+        assert!(!hidden.iter().any(|m|matches!(m,Message::TreeWorkspaceChild(..))));
+        update(&mut app,Message::TreeMotionTick(start+Duration::from_millis(220)));
+        app.tree_selected=Some(space);
+        let before=render(&app,&mut tree,"space-tree-closed");let anchor=row_anchor(&before,"Доска QA");
+        let start=click(&mut app,&mut tree,space,anchor[0].center());
+        update(&mut app,Message::TreeMotionTick(start+Duration::from_millis(220)));
+        let full=render(&app,&mut tree,"space-tree-full");anchor_match(anchor,row_anchor(&full,"Доска QA"),"space anchor");
+        let child=full.labels.iter().find(|(s,b)|s.starts_with("Карточка для")&&b.x<230.).unwrap().1;
+        let msgs=events(&app,&mut tree,child.center(),vec![Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))]);
+        assert!(msgs.iter().any(|m|matches!(m,Message::TreeWorkspaceChild(_,file,tree_workspace::ChildId::Card(id)) if *file==space&&*id==card)));
+        for m in msgs{update(&mut app,m);}
+        assert_eq!(app.selected,Some(card));
+        assert_eq!(ProjectDatabase::open(path).unwrap().list_pages().unwrap(),exact_pages);
+    }
+    #[test]
     fn actual_folder_icon_label_and_hitbox_stay_anchored() {
         let(_td,mut app,root,child,nested,_bottom)=fixture();let mut tree=initial_tree(&app);
         let closed=render(&app,&mut tree,"root-closed");let anchor=closed.anchor("Закреплённая папка");
@@ -18344,7 +18719,7 @@ mod recovery_world_visual_tests {
         for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
             if let iced_tiny_skia::graphics::text::Text::Paragraph{paragraph,..}=t {
                 if let Some(p)=paragraph.upgrade(){let label=p.buffer().lines.iter().map(|line|line.text()).collect::<Vec<_>>().join("\n");
-                    if label.starts_with("Объект ·") {assert!(paragraph.min_bounds.height<21.,"long object title wrapped: {:?}",paragraph.min_bounds);assert!(paragraph.min_bounds.width<=330.,"long object title exceeded available width: {:?}",paragraph.min_bounds);}
+                    if label.starts_with("Объект ·") {assert!(paragraph.min_bounds.height<21.,"long object title wrapped: {:?}",paragraph.min_bounds);assert!(paragraph.min_bounds.width<=world_form::WIDTH-50.,"long object title exceeded available width: {:?}",paragraph.min_bounds);}
                 }
             }
         }}}
@@ -18408,7 +18783,7 @@ mod recovery_world_visual_tests {
         let home=raster(&el,&tree,&node,software(),&app.theme(),SIZE,&[1.,1.25,2.],&format!("world-home-dark{dark}"));
         actual_event(&mut el,&mut tree,Key::Named(Named::End),None);
         let end=raster(&el,&tree,&node,software(),&app.theme(),SIZE,&[1.,1.25,2.],&format!("world-end-dark{dark}"));
-        for((w,a),(_,b))in home.iter().zip(&end){let scale=*w as f32/SIZE.width;let left=(app.object_window_pos.0*scale).floor()as u32;let right=((app.object_window_pos.0+380.)*scale).ceil()as u32;
+        for((w,a),(_,b))in home.iter().zip(&end){let scale=*w as f32/SIZE.width;let left=(app.object_window_pos.0*scale).floor()as u32;let right=((app.object_window_pos.0+world_form::WIDTH)*scale).ceil()as u32;
             outside_mask(a,b,*w,left,right,&format!("focused Home/End dark={dark} dpi={scale}"));}
         let messages=actual_event(&mut el,&mut tree,Key::Character("Ж".into()),Some("Ж".into()));
         assert!(messages.into_iter().any(|m| matches!(m,Message::ObjectShortInput(value) if value==format!("{long}Ж"))), "field clipped its stored value or End failed");
@@ -18430,7 +18805,7 @@ mod recovery_world_visual_tests {
             send(&mut app,Message::ObjectNameInput("Ш".repeat(800)));send(&mut app,Message::ObjectShortInput(long.clone()));send(&mut app,Message::ObjectDescInput("Очень длинный текст ".repeat(160)));
             send(&mut app,Message::ObjectTypedFieldInput{key:"points_of_interest".into(),value:"Достопримечательность ".repeat(160)});
             let b=main_frames(&app,&dpis,&format!("world-long-dark{dark}"));
-            for((w,a),(_,b))in a.iter().zip(&b){let scale=*w as f32/SIZE.width;let left=(app.object_window_pos.0*scale).floor()as u32;let right=((app.object_window_pos.0+380.)*scale).ceil()as u32;
+            for((w,a),(_,b))in a.iter().zip(&b){let scale=*w as f32/SIZE.width;let left=(app.object_window_pos.0*scale).floor()as u32;let right=((app.object_window_pos.0+world_form::WIDTH)*scale).ceil()as u32;
               outside_mask(a,b,*w,left,right,&format!("full popup dark={dark} dpi={scale}"));}
             assert_eq!(app.object_short,long);focused_frames_and_end(&app,dark,&long);
             let a=row_frames("КОРОТКО",&app.theme(),&dpis,&format!("row-short-dark{dark}"));

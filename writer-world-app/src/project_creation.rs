@@ -71,9 +71,13 @@ fn pick_path(dialog: rfd::AsyncFileDialog) -> Task<Option<PathBuf>> {
 }
 
 pub(super) fn pick_destination(owner: Option<window::Id>) -> Task<Option<PathBuf>> {
+    pick_save_dialog(owner, save_dialog)
+}
+
+pub(super) fn pick_save_dialog(owner: Option<window::Id>, make_dialog: fn() -> rfd::AsyncFileDialog) -> Task<Option<PathBuf>> {
     if let Some(id) = owner {
-        window::run_with_handle(id, |handle| {
-            let dialog = save_dialog();
+        window::run_with_handle(id, move |handle| {
+            let dialog = make_dialog();
             if matches!(handle.as_raw(), RawWindowHandle::Win32(_)) {
                 dialog.set_parent(&WindowsOwner(handle))
             } else {
@@ -81,7 +85,7 @@ pub(super) fn pick_destination(owner: Option<window::Id>) -> Task<Option<PathBuf
             }
         }).then(pick_path)
     } else {
-        pick_path(save_dialog())
+        pick_path(make_dialog())
     }
 }
 

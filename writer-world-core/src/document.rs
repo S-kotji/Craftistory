@@ -360,7 +360,7 @@ fn fmt_num(value: f32) -> String {
     format!("{value}")
 }
 
-fn parse_length(value: &str) -> Option<f32> {
+pub(crate) fn parse_length(value: &str) -> Option<f32> {
     let v = value.trim().to_ascii_lowercase();
     if let Some(px) = v.strip_suffix("px") {
         return px.trim().parse::<f32>().ok();

@@ -70,7 +70,7 @@ pub(super) fn cable_target(cards: &[BoardCard], edges: &[BoardConnection], point
     Some(CableTarget {id,anchor,error:link_candidate(cards,edges,src,id).err()})
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug,PartialEq)]
 pub(super) struct BoardCableMenu {
     pub from: i64,
     pub board_id: i64,
@@ -279,10 +279,10 @@ impl App {
 
     pub(super) fn board_tools(&self) -> Element<'_,Message> {
         if self.board_preview.is_some() {
-            return row![text("Прохождение").size(FONT_UI),horizontal_space(),text_btn("Выйти",Message::BoardPlayExit)]
+            return row![text("Прохождение").size(FONT_UI),horizontal_space(),text_btn("Выйти",Message::BoardPlayExit),self.tool_guide_button()]
                 .align_y(iced::alignment::Vertical::Center).spacing(8).into();
         }
-        if self.graph_cards.is_empty() { return Row::new().into(); }
+        if self.graph_cards.is_empty() && self.world_drag.is_none() { return row![horizontal_space(),self.tool_guide_button()].spacing(TOOL_GAP).into(); }
         let ib = |bytes,hint,message,active| outlined_icon_button(bytes,hint,message,active,TOOL_BTN,TOOL_BTN);
         let mut bar = row![
             ib(include_bytes!("../assets/icons/board-play.svg"),"Пройти историю",Message::BoardPlayOpen,false),
@@ -300,19 +300,23 @@ impl App {
                 .text_size(FONT_UI).padding([5.5,8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) })
                 .style(combo_style).menu_style(combo_menu_style));
         }
-        bar.into() // Same fixed-size single row as the manuscript toolbar.
+        bar.push(horizontal_space()).push(self.tool_guide_button()).into() // Same fixed-size single row as the manuscript toolbar.
     }
-    fn board_cable_popup<'a>(&'a self, graph: Element<'a,Message>, menu: BoardCableMenu) -> Element<'a,Message> {
+    fn board_cable_popup<'a>(&'a self, graph: Element<'a,Message>, menu: BoardCableMenu,paint:popup_motion::Paint) -> Element<'a,Message> {
         // Build the overlay from the current layout, not the last canvas frame.
         // Its footer can change height on the first frame after a drop.
         let backdrop=mouse_area(container(horizontal_space()).width(Length::Fill).height(Length::Fill))
             .on_press(Message::GraphCableCancel).on_right_press(Message::GraphCableCancel);
-        Stack::new().push(graph).push(backdrop)
-            .push(iced::widget::responsive(move |view| self.board_cable_popup_layer(menu, view)))
+        let stack=Stack::new().push(graph);
+        let stack=if paint.interactive{stack.push(backdrop)}else{stack};
+        stack.push(iced::widget::responsive(move |view| self.board_cable_popup_layer_motion(menu, view,paint)))
             .width(Length::Fill).height(Length::Fill).into()
     }
 
     fn board_cable_popup_layer(&self, menu: BoardCableMenu, view: Size) -> Element<'_,Message> {
+        self.board_cable_popup_layer_motion(menu,view,popup_motion::Paint::FULL)
+    }
+    fn board_cable_popup_layer_motion(&self, menu: BoardCableMenu, view: Size,paint:popup_motion::Paint) -> Element<'_,Message> {
         use iced::widget::vertical_space;
         let point=graph_model_to_screen(menu.drop,self.board_zoom,self.graph_offset);
         const W:f32=155.;
@@ -328,7 +332,7 @@ impl App {
         let popup=mouse_area(container(choices).width(Length::Fixed(W)).padding(8).style(popup_box_style)).on_press(Message::Noop);
         column![
             vertical_space().height(Length::Fixed(y)),
-            row![horizontal_space().width(Length::Fixed(x)),popup],
+            row![horizontal_space().width(Length::Fixed(x)),popup_motion::panel(popup.into(),paint)],
         ].width(Length::Fill).height(Length::Fill).into()
     }
 
@@ -352,8 +356,11 @@ impl App {
                     text("4. «Пройти историю» позволяет проверить маршрут читателя без изменения проекта.").size(FONT_UI).color(pal_muted()),
                 ].spacing(7)).max_width(440.).padding(10).style(popup_box_style));
             }
-            return mouse_area(container(guide).padding(12).center_x(Length::Fill).center_y(Length::Fill))
+            let guide = mouse_area(container(guide).padding(12).center_x(Length::Fill).center_y(Length::Fill))
                 .on_right_press(Message::CtxOpen(CtxMenu::BoardEmpty)).into();
+            return world_drag::target(guide,self.world_drag.as_ref(),world_drag::Target::Board {
+                zoom:self.board_zoom,offset:self.graph_offset,guide:true,
+            });
         }
         let graph = crate::clipped_canvas::ordered_clipped_canvas_with_viewport(GraphCanvas {
             viewport: &self.board_viewport,
@@ -366,7 +373,11 @@ impl App {
             pending_target_anchor:self.board_cable_menu.map(|m|m.target_anchor), link_mode:self.link_mode,
             selected_edge:self.selected_edge, multi:&self.board_multi, band:self.board_band,
         }, GraphCanvas::draw_clipped);
-        let graph=if let Some(menu)=self.board_cable_menu { self.board_cable_popup(graph,menu) } else { graph };
+        let graph=world_drag::target(graph,self.world_drag.as_ref(),world_drag::Target::Board {
+            zoom:self.board_zoom,offset:self.graph_offset,guide:false,
+        });
+        let live=self.board_cable_menu.is_some();
+        let graph=if let Some(menu)=self.board_cable_menu.or_else(||self.popup_motion.closing_cable()) { self.board_cable_popup(graph,menu,self.popup_motion.cable_paint(live)) } else { graph };
         column![graph,hline(),self.board_context_actions()].height(Length::Fill).into()
     }
 
@@ -438,7 +449,7 @@ mod tests {
                 Point::new(popup.center_x(),popup.y+popup.height-8.-14.)
             };
             let blank:Element<'_,Message>=container(horizontal_space()).width(Length::Fill).height(Length::Fill).into();
-            let mut element=a.board_cable_popup(blank,menu);let mut tree=Tree::new(element.as_widget());
+            let mut element=a.board_cable_popup(blank,menu,popup_motion::Paint::FULL);let mut tree=Tree::new(element.as_widget());
             let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(size,size));
             let mut clipboard=iced::advanced::clipboard::Null;
             let mut messages=Vec::new();let mut shell=iced::advanced::Shell::new(&mut messages);

@@ -33,6 +33,8 @@ pub struct MapMarker {
     /// Пустая строка — цвет по умолчанию для вида метки.
     pub color: String,
     pub image_path: String,
+    /// Existing object in the project; absent in historical unlinked markers.
+    pub world_object_id: Option<i64>,
     pub x: f64,
     pub y: f64,
 }
@@ -79,6 +81,16 @@ fn text_field(object: &Map<String, Value>, key: &str) -> String {
     object.get(key).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
+/// Accept a positive SQLite ID; imported explicit decimal string IDs may
+/// also be read exactly. Never coerce floating-point or arbitrary values.
+pub fn marker_world_object_id(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| {
+        let raw=value.as_str()?;
+        let id=raw.parse::<i64>().ok()?;
+        (id.to_string()==raw).then_some(id)
+    }).filter(|id|*id>0)
+}
+
 fn marker_from_value(value: &Value) -> Option<MapMarker> {
     let object = value.as_object()?;
     let id = match text_field(object, "id") {
@@ -102,13 +114,14 @@ fn marker_from_value(value: &Value) -> Option<MapMarker> {
         kind: normalize_kind(&text_field(object, "kind")),
         color: normalize_color(&text_field(object, "color")),
         image_path: text_field(object, "image_path"),
+        world_object_id: object.get("world_object_id").and_then(marker_world_object_id),
         x,
         y,
     })
 }
 
 fn marker_to_value(marker: &MapMarker) -> Value {
-    json!({
+    let mut value = json!({
         "id": marker.id,
         "title": marker.title,
         "kind": marker.kind,
@@ -117,7 +130,10 @@ fn marker_to_value(marker: &MapMarker) -> Value {
         "coordinate_anchor": "tip",
         "x": marker.x,
         "y": marker.y,
-    })
+    });
+    // Do not change bytes of unlinked historical markers.
+    if let Some(id) = marker.world_object_id { value["world_object_id"] = Value::from(id); }
+    value
 }
 
 const WORKSPACE_KEYS: [&str; 4] = ["background_asset", "markers", "connections", "drawings"];
@@ -170,7 +186,38 @@ impl Serialize for WorkspaceView<'_> {
     }
 }
 
+/// Serialize only the changed drawing array, borrowing all unrelated fields
+/// from the exact workspace read inside the verified SQLite transaction.
+struct DrawingEditView<'a> {
+    previous: &'a serde_json::Map<String,Value>,
+    drawings: &'a [&'a Value],
+}
+impl serde::Serialize for DrawingEditView<'_> {
+    fn serialize<S:serde::Serializer>(&self,serializer:S)->std::result::Result<S::Ok,S::Error>{
+        use serde::ser::SerializeMap;
+        let mut output=serializer.serialize_map(Some(self.previous.len()))?;
+        for (key,value) in self.previous {
+            if key=="drawings"{output.serialize_entry(key,self.drawings)?;}
+            else{output.serialize_entry(key,value)?;}
+        }
+        output.end()
+    }
+}
+
 impl MapData {
+    /// Compare the old drawing records and write just the new drawing array.
+    /// A competing drawing edit or changed file binding fails without dropping
+    /// unknown records; unrelated marker/route/background fields are untouched.
+    pub fn save_drawings_verified(&self,db:&ProjectDatabase,file_id:Option<i64>,drawings:&[&Value])->Result<()> {
+        db.write_bound_map_workspace_encoded(file_id,file_id.is_none(),|previous|{
+            let object=previous.and_then(Value::as_object).ok_or_else(||crate::error::Error::validation("Исходная карта недоступна"))?;
+            if !workspace_readable(previous) || object.get("drawings").and_then(Value::as_array).map(Vec::as_slice)!=Some(self.drawings.as_slice()) {
+                return Err(crate::error::Error::validation("Рисунок карты изменился в другом окне. Откройте карту снова."));
+            }
+            Ok(serde_json::to_string(&DrawingEditView{previous:object,drawings})?)
+        })
+    }
+
     /// Existing editor workspaces retain unknown legacy fields atomically.
     /// File-less atlases keep the existing legacy identity checks.
     pub fn save_preserving_legacy(&self, db: &ProjectDatabase, file_id: Option<i64>) -> Result<()> {
@@ -233,10 +280,21 @@ impl MapData {
             kind: normalize_kind(kind),
             color: String::new(),
             image_path: String::new(),
+            world_object_id: None,
             x,
             y,
         });
         id
+    }
+
+    /// All five existing marker kinds can refer to an existing World object.
+    /// No new category/type is silently invented.
+    pub fn add_world_marker(&mut self, title: &str, kind: &str, x: f64, y: f64, object_id: i64) -> Option<String> {
+        if object_id <= 0 || !x.is_finite() || !y.is_finite()
+            || !MARKER_KINDS.iter().any(|(_, k)| *k == kind) { return None; }
+        let id = self.add_marker(title, kind, x, y);
+        self.markers.last_mut().expect("new marker").world_object_id = Some(object_id);
+        Some(id)
     }
 
     /// Удаляет метку и все связи, которые к ней ведут.

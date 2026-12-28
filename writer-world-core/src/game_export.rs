@@ -1,0 +1,196 @@
+//! Portable narrative data, never a project backup or executable asset bundle.
+use crate::{document::{Block, Document, Inline}, map_model::{MapData, workspace_readable,marker_world_object_id}, Error, ProjectDatabase, Result};
+use rusqlite::{Connection, OptionalExtension, Row};
+use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
+use std::collections::{BTreeSet, HashSet};
+
+type Assets = BTreeSet<String>;
+fn asset(raw: &str, assets: &mut Assets) -> Option<String> {
+    if raw.trim().is_empty() { return None; }
+    // Opaque ID only. No path resolution, file reads, or network access.
+    let id = format!("{:x}", Sha1::digest(raw.as_bytes()));
+    assets.insert(id.clone());
+    Some(id)
+}
+fn invalid(reason: impl Into<String>) -> Error { Error::Validation(reason.into()) }
+fn id(row: &Row<'_>, index: usize) -> rusqlite::Result<String> { Ok(row.get::<_, i64>(index)?.to_string()) }
+fn ref_id(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<String>> {
+    Ok(row.get::<_, Option<i64>>(index)?.map(|v| v.to_string()))
+}
+fn s(row: &Row<'_>, index: usize) -> rusqlite::Result<String> { row.get(index) }
+fn n(row: &Row<'_>, index: usize) -> rusqlite::Result<i64> { row.get(index) }
+fn f(row: &Row<'_>, index: usize) -> Result<f64> {
+    let v: f64 = row.get(index)?;
+    if v.is_finite() { Ok(v) } else { Err(invalid("Некорректная геометрия карточки")) }
+}
+fn query<P: rusqlite::Params>(db: &Connection, sql: &str, args: P, mut decode: impl FnMut(&Row<'_>) -> Result<Value>) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare(sql)?;
+    let mut rows = stmt.query(args)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? { out.push(decode(row)?); }
+    Ok(out)
+}
+
+fn portable_blocks(blocks: &mut [Block], assets: &mut Assets) {
+    for block in blocks {
+        match block {
+            Block::Paragraph(p) => for inline in &mut p.inlines {
+                match inline {
+                    Inline::Image {src, ..} => {
+                        *src = asset(src, assets).map(|id| format!("worldwriter-asset://{id}")).unwrap_or_default();
+                    }
+                    Inline::Text {style, ..} => {
+                        // Only the existing internal numeric reference forms, not arbitrary local URLs.
+                        if style.link.as_deref().is_some_and(|url| !["writerworld-page://","writerworld-object://","writerworld-world://"].iter()
+                            .any(|prefix| url.strip_prefix(prefix).is_some_and(|v| v.parse::<i64>().is_ok()))) {
+                            style.link = None;
+                        }
+                    }
+                    _ => {}
+                }
+            },
+            Block::Table(table) => {
+                // Older documents can retain arbitrary HTML table attributes.
+                table.attrs.retain(|(k,_)| matches!(k.to_ascii_lowercase().as_str(), "border"|"cellpadding"|"cellspacing"|"width"|"height"|"align"));
+                for row in &mut table.rows { for cell in row {
+                    cell.attrs.retain(|(k,_)| matches!(k.to_ascii_lowercase().as_str(), "colspan"|"rowspan"|"width"|"height"|"align"|"valign"));
+                    portable_blocks(&mut cell.blocks, assets);
+                }}
+            }
+            _ => {}
+        }
+    }
+}
+
+fn portable_extra(raw: &str, assets: &mut Assets) -> Result<String> {
+    fn clean(value: &mut Value, assets: &mut Assets) {
+        match value {
+            Value::Object(o) => {
+                let keys: Vec<String> = o.keys().cloned().collect();
+                for key in keys {
+                    let lower = key.to_ascii_lowercase();
+                    if lower == "image_path" || lower == "background_asset" {
+                        let replacement = o.remove(&key).and_then(|v| v.as_str().and_then(|s| asset(s, assets)));
+                        o.insert(if lower == "image_path" {"image_asset_id"} else {"background_asset_id"}.into(),json!(replacement));
+                    } else if lower == "path" || lower.ends_with("_path") || lower.ends_with("_url") {
+                        o.remove(&key);
+                    } else if let Some(v) = o.get_mut(&key) {
+                        if (lower == "id" || lower.ends_with("_id")) && v.is_number() { *v = Value::String(v.to_string()); }
+                        else { clean(v, assets); }
+                    }
+                }
+            }
+            Value::Array(a) => for v in a { clean(v,assets); },
+            _ => {}
+        }
+    }
+    let mut v: Value = if raw.trim().is_empty() { json!({}) } else { serde_json::from_str(raw)? };
+    clean(&mut v,assets);
+    Ok(serde_json::to_string(&v)?)
+}
+
+fn map_record(db: &Connection, map_id: &str, page_id: Option<&str>, title: &str, key: &str, assets: &mut Assets) -> Result<Value> {
+    let raw: Option<String> = db.query_row("SELECT value FROM project_meta WHERE key=?1",[key],|r|r.get(0)).optional()?;
+    let raw: Option<Value> = raw.map(|s|serde_json::from_str(&s)).transpose()?;
+    if !workspace_readable(raw.as_ref()) { return Err(invalid("Карта содержит неподдерживаемые данные")); }
+    let mut seen = HashSet::new();
+    for marker in raw.as_ref().and_then(|v|v.get("markers")).and_then(Value::as_array).into_iter().flatten() {
+        let i=marker.get("id").and_then(Value::as_str).filter(|s|!s.is_empty()).ok_or_else(||invalid("Метка карты без ID"))?;
+        if !seen.insert(i) { return Err(invalid("Дублирующийся ID метки карты")); }
+        if marker.get("world_object_id").is_some_and(|v|!v.is_null()&&marker_world_object_id(v).is_none()){
+            return Err(invalid("Некорректная ссылка метки на объект мира"));
+        }
+    }
+    let data = MapData::from_value(raw.clone());
+    let markers: Vec<Value> = data.markers.iter().map(|m|{
+        let mut marker=json!({"id":m.id,"title":m.title,"kind":m.kind,"color":m.color,"image_asset_id":asset(&m.image_path,assets),"x":m.x,"y":m.y,"coordinate_anchor":"tip"});
+        // v1 IDs are strings, including >2^53. Historical unlinked markers
+        // retain exactly the old field set.
+        if let Some(id)=m.world_object_id {marker["world_object_id"]=Value::String(id.to_string());}
+        marker
+    }).collect();
+    let mut route_ids=HashSet::new();
+    let mut routes=Vec::new();
+    for c in &data.connections {
+        let i=c.get("id").and_then(Value::as_str).filter(|s|!s.is_empty()).ok_or_else(||invalid("Маршрут карты без ID"))?;
+        if !route_ids.insert(i) { return Err(invalid("Дублирующийся ID маршрута карты")); }
+        let source=c.get("source_id").and_then(Value::as_str).unwrap_or("");
+        let target=c.get("target_id").and_then(Value::as_str).unwrap_or("");
+        if !seen.contains(source)||!seen.contains(target) {return Err(invalid("Маршрут ссылается на отсутствующую метку"));}
+        let world=c.get("world_object_id").and_then(|v|if v.is_string(){v.as_str().map(str::to_owned)}else{v.as_i64().map(|i|i.to_string())}).filter(|v|!v.is_empty());
+        routes.push(json!({"id":i,"title":c.get("title").and_then(Value::as_str).unwrap_or(""),"source_id":source,"target_id":target,"color":c.get("color").and_then(Value::as_str).unwrap_or(""),"world_object_id":world}));
+    }
+    Ok(json!({"id":map_id,"page_id":page_id,"title":title,"background_asset_id":asset(&data.background_asset,assets),"markers":markers,"routes":routes}))
+}
+
+/// Read exactly one already-saved project in a consistent SQLite snapshot.
+pub fn snapshot(project: &ProjectDatabase) -> Result<Value> {
+    let tx=project.connection().unchecked_transaction()?;
+    let db=&*tx;
+    let mut assets=Assets::new();
+    let mut maps=Vec::new();
+    let mut map_keys=HashSet::new();
+    let pages=query(db,"SELECT id,parent_id,node_type,title,content,sort_order FROM pages ORDER BY parent_id,sort_order,id",[],|r|{
+        let i=id(r,0)?; let node=s(r,2)?; let title=s(r,3)?; let content=s(r,4)?;
+        let mut board=None;let mut map=None;let mut html=String::new();let mut text=String::new();
+        let kind=if node=="folder" {"folder"} else if let Some(b)=content.strip_prefix("ww:space:") {
+            let b=b.parse::<i64>().map_err(|_|invalid("Некорректная ссылка на доску"))?;
+            board=Some(b.to_string()); "board"
+        } else if let Some(suffix)=content.strip_prefix("ww:map:") {
+            let key=format!("map_workspace{suffix}");
+            if !map_keys.insert(key.clone()){return Err(invalid("Две страницы ссылаются на одну карту"));}
+            maps.push(map_record(db,&i,Some(&i),&title,&key,&mut assets)?);
+            map=Some(i.clone()); "map"
+        } else {
+            let mut doc=Document::from_html(&content);
+            text=doc.plain_text();
+            portable_blocks(&mut doc.blocks,&mut assets);
+            html=doc.to_html(); "page"
+        };
+        Ok(json!({"id":i,"parent_id":ref_id(r,1)?,"kind":kind,"title":title,"sort_order":n(r,5)?,"html":html,"text":text,"board_id":board,"map_id":map}))
+    })?;
+    if !map_keys.contains("map_workspace") && map_keys.is_empty() {
+        let exists: bool=db.query_row("SELECT EXISTS(SELECT 1 FROM project_meta WHERE key='map_workspace')",[],|r|r.get(0))?;
+        if exists {maps.push(map_record(db,"legacy",None,"Карта","map_workspace",&mut assets)?);}
+    }
+    let categories=query(db,"SELECT id,name,sort_order,is_default FROM world_categories ORDER BY sort_order,id",[],|r|
+        Ok(json!({"id":id(r,0)?,"name":s(r,1)?,"sort_order":n(r,2)?,"is_default":n(r,3)?!=0})))?;
+    let world_objects=query(db,"SELECT id,category_id,name,short_description,description,image_path,extra_json,sort_order FROM world_objects ORDER BY category_id,sort_order,id",[],|r|
+        Ok(json!({"id":id(r,0)?,"category_id":id(r,1)?,"name":s(r,2)?,"short_description":s(r,3)?,"description":s(r,4)?,"image_asset_id":asset(&s(r,5)?,&mut assets),"extra_json":portable_extra(&s(r,6)?,&mut assets)?,"sort_order":n(r,7)?})))?;
+    let boards=query(db,"SELECT id,title FROM boards ORDER BY id",[],|r|{
+        let b=n(r,0)?;
+        let cards=query(db,"SELECT id,card_type,title,content,x,y,width,height,color,linked_object_type,linked_object_id,extra_json FROM board_cards WHERE board_id=?1 ORDER BY id",[b],|c|
+            Ok(json!({"id":id(c,0)?,"card_type":s(c,1)?,"title":s(c,2)?,"content":s(c,3)?,"x":f(c,4)?,"y":f(c,5)?,"width":f(c,6)?,"height":f(c,7)?,"color":s(c,8)?,"linked_object_type":s(c,9)?,"linked_object_id":ref_id(c,10)?,"extra_json":portable_extra(&s(c,11)?,&mut assets)?})))?;
+        let connections=query(db,"SELECT id,source_card_id,target_card_id,connection_type,label,source_anchor,target_anchor FROM board_connections WHERE board_id=?1 ORDER BY id",[b],|c|
+            Ok(json!({"id":id(c,0)?,"source_card_id":id(c,1)?,"target_card_id":id(c,2)?,"connection_type":s(c,3)?,"label":s(c,4)?,"source_anchor":s(c,5)?,"target_anchor":s(c,6)?})))?;
+        let card_ids:HashSet<_>=cards.iter().filter_map(|v|v["id"].as_str()).collect();
+        if connections.iter().any(|e| !card_ids.contains(e["source_card_id"].as_str().unwrap_or(""))||!card_ids.contains(e["target_card_id"].as_str().unwrap_or(""))) {
+            return Err(invalid("Связь доски ссылается на отсутствующую карточку"));
+        }
+        let variables=query(db,"SELECT id,name,value_type,initial_value,description FROM story_variables WHERE board_id=?1 ORDER BY id",[b],|v|
+            Ok(json!({"id":id(v,0)?,"name":s(v,1)?,"value_type":s(v,2)?,"initial_value":s(v,3)?,"description":s(v,4)?})))?;
+        Ok(json!({"id":b.to_string(),"title":s(r,1)?,"cards":cards,"connections":connections,"variables":variables}))
+    })?;
+    let board_ids:HashSet<_>=boards.iter().filter_map(|v|v["id"].as_str()).collect();
+    if pages.iter().any(|p|p["board_id"].as_str().is_some_and(|i|!board_ids.contains(i))) {return Err(invalid("Страница ссылается на отсутствующую доску"));}
+    let page_ids:HashSet<_>=pages.iter().filter_map(|v|v["id"].as_str()).collect();
+    let category_ids:HashSet<_>=categories.iter().filter_map(|v|v["id"].as_str()).collect();
+    let world_ids:HashSet<_>=world_objects.iter().filter_map(|v|v["id"].as_str()).collect();
+    if pages.iter().any(|p|p["parent_id"].as_str().is_some_and(|i|!page_ids.contains(i))) {
+        return Err(invalid("Страница ссылается на отсутствующую папку"));
+    }
+    if world_objects.iter().any(|o|!category_ids.contains(o["category_id"].as_str().unwrap_or(""))) {
+        return Err(invalid("Объект ссылается на отсутствующую категорию"));
+    }
+    if boards.iter().flat_map(|b|b["cards"].as_array().into_iter().flatten()).any(|c|c["linked_object_id"].as_str().is_some_and(|i|!world_ids.contains(i)))
+        || maps.iter().flat_map(|m|m["routes"].as_array().into_iter().flatten()).any(|r|r["world_object_id"].as_str().is_some_and(|i|!world_ids.contains(i))) {
+        return Err(invalid("Карточка или маршрут ссылается на отсутствующий объект мира"));
+    }
+    if maps.iter().flat_map(|m|m["markers"].as_array().into_iter().flatten())
+        .any(|m|m["world_object_id"].as_str().is_some_and(|i|!world_ids.contains(i))) {
+        return Err(invalid("Метка ссылается на отсутствующий объект мира"));
+    }
+    tx.commit()?;
+    Ok(json!({"format":"worldwriter-game","schema_version":1,"pages":pages,"categories":categories,"world_objects":world_objects,"boards":boards,"maps":maps,"assets":assets.into_iter().map(|id|json!({"id":id,"kind":"image"})).collect::<Vec<_>>()}))
+}

@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 const MAX_POINTS: usize = 8192;
 const MAX_INK_BYTES: usize = 24 * 1024 * 1024;
 pub(super) const PANEL_W: f32 = 360.;
-const PANEL_KEEP_H: f32 = 250.;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pen { Pencil, Marker, Pen, Brush, Eraser }
@@ -32,8 +31,7 @@ struct Draft { point:At, points:Vec<(f32,f32)>, pen:Pen, rgb:u32,width:f32, docu
 pub(super) struct State {
     pub(super) enabled:bool,
     panel_open:bool,
-    pub(super) panel_pos:(f32,f32),
-    pen:Pen, rgb:u32, width:f32, color_input:String,
+    pen:Pen, rgb:Option<u32>, width:f32, color_input:Option<String>,
     identity:Option<(u64,i64)>,
     raw:Option<String>,
     layer:Layer,
@@ -44,7 +42,7 @@ pub(super) struct State {
     load_failed:bool,
 }
 impl Default for State {
-    fn default()->Self { Self { enabled:false,panel_open:false,panel_pos:(480.,140.),pen:Pen::Pencil,rgb:0x202020,width:1.5,color_input:"#202020".into(),
+    fn default()->Self { Self { enabled:false,panel_open:false,pen:Pen::Pencil,rgb:None,width:1.5,color_input:None,
         identity:None,raw:None,layer:BTreeMap::new(),encoded_sheets:None,draft:None,pending:None,undo:Vec::new(),load_failed:false } }
 }
 
@@ -135,6 +133,15 @@ fn decode(raw:&str)->Result<Layer,String> {
 }
 
 impl State {
+    fn effective_rgb(&self)->u32 { self.rgb.unwrap_or_else(pal_accent_rgb) }
+    fn displayed_color_input(&self)->std::borrow::Cow<'_,str> {
+        self.color_input.as_deref().map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(||std::borrow::Cow::Owned(format!("#{:06x}",self.effective_rgb())))
+    }
+    fn set_rgb(&mut self,rgb:u32) {
+        let rgb=rgb.min(0xffffff);
+        self.rgb=Some(rgb); self.color_input=Some(format!("#{rgb:06x}"));
+    }
     pub(super) fn has_pending(&self)->bool { self.pending.is_some() }
     pub(super) fn cancel(&mut self){ self.draft=None; }
     pub(super) fn drawing(&self)->bool { self.enabled && !self.load_failed && !self.has_pending() }
@@ -255,17 +262,7 @@ impl EraserPath {
 fn hit(stroke:&Stroke,points:&[(f32,f32)],width:f32,w:f32,h:f32)->bool{EraserPath::new(points,width,w,h).hit(stroke)}
 
 impl App {
-    pub(super) fn ink_panel_limits(&self)->(f32,f32) {
-        ((self.window_w-PANEL_W).max(0.),(self.window_h-PANEL_KEEP_H).max(0.))
-    }
-    pub(super) fn ink_panel_position(&self)->(f32,f32) {
-        let (x,y)=self.ink.panel_pos;let (max_x,max_y)=self.ink_panel_limits();
-        (x.clamp(0.,max_x),y.clamp(0.,max_y))
-    }
-    fn close_ink_panel(&mut self) {
-        self.ink.panel_open=false;
-        if matches!(self.float_drag,Some((FloatKind::Ink,_))) {self.float_drag=None;}
-    }
+    fn close_ink_panel(&mut self) {self.ink.panel_open=false;}
     pub(super) fn refresh_ink(&mut self) {
         let identity=self.project.as_ref().map(|p|(self.image_project_epoch,p.page_id));
         if self.ink.identity==identity {
@@ -350,19 +347,20 @@ impl App {
             }
             Action::PanelClose=>{self.close_ink_panel();self.ink.cancel();}
             Action::Tool(pen)=>{self.ink.pen=pen;self.ink.width=pen.width();self.ink.cancel();}
-            Action::Color(rgb)=>{self.ink.rgb=rgb.min(0xffffff);self.ink.color_input=format!("#{:06x}",self.ink.rgb);}
-            Action::ColorInput(value)=>self.ink.color_input=value.chars().take(7).collect(),
+            Action::Color(rgb)=>self.ink.set_rgb(rgb),
+            Action::ColorInput(value)=>self.ink.color_input=Some(value.chars().take(7).collect()),
             Action::ColorApply=>{
-                let input=self.ink.color_input.trim_start_matches('#');
+                let displayed=self.ink.displayed_color_input();
+                let input=displayed.trim_start_matches('#');
                 if input.len()==6 {
-                    if let Ok(rgb)=u32::from_str_radix(input,16){self.ink.rgb=rgb;self.ink.color_input=format!("#{rgb:06x}");return;}
+                    if let Ok(rgb)=u32::from_str_radix(input,16){self.ink.set_rgb(rgb);return;}
                 }
                 self.status="Цвет пометок: шесть шестнадцатеричных цифр, например #3975b7".into();
             }
             Action::Width(width) if width.is_finite()=>self.ink.width=width.clamp(1.,32.),
             Action::Begin(point) if self.ink.drawing() && point.sheet<self.layout.pages.len() &&
                 (0.0..=1.0).contains(&point.x) && (0.0..=1.0).contains(&point.y)=>{
-                self.ink.draft=Some(Draft{point,points:vec![(point.x,point.y)],pen:self.ink.pen,rgb:self.ink.rgb,width:self.ink.width,document_instance:self.editor.document_instance(),document_revision:self.editor.document_revision(),limit_reached:false});
+                self.ink.draft=Some(Draft{point,points:vec![(point.x,point.y)],pen:self.ink.pen,rgb:self.ink.effective_rgb(),width:self.ink.width,document_instance:self.editor.document_instance(),document_revision:self.editor.document_revision(),limit_reached:false});
             }
             Action::Move(point)=>{
                 self.ink.push_point(point);
@@ -394,6 +392,27 @@ impl App {
         }
     }
 
+    pub(super) fn ink_pencil_button(&self)->Element<'_,Message>{
+        let active=self.ink.mode();
+        let icon=if active { toolbar_icon(ICON_MAP_DRAW,true) } else {
+            // One cached handle is sufficient even with arbitrary custom colors.
+            // An active icon uses the normal contrasting toolbar foreground.
+            static LAST:std::sync::OnceLock<std::sync::Mutex<Option<(u32,svg::Handle)>>> = std::sync::OnceLock::new();
+            let rgb=self.ink.effective_rgb();
+            let mut last=LAST.get_or_init(||std::sync::Mutex::new(None)).lock().unwrap_or_else(|e|e.into_inner());
+            if last.as_ref().is_none_or(|(color,_)|*color!=rgb) {
+                let svg_source=std::str::from_utf8(ICON_MAP_DRAW).expect("pencil SVG is UTF-8");
+                *last=Some((rgb,svg::Handle::from_memory(thicken_strokes(&svg_source.replace("currentColor",&format!("#{rgb:06x}")),1.0).into_bytes())));
+            }
+            svg(last.as_ref().expect("cached pencil icon").1.clone())
+                .width(Length::Fixed(ICON_PX)).height(Length::Fixed(ICON_PX)).content_fit(iced::ContentFit::Contain).into()
+        };
+        toolbar_dropdown::select(tip(button(container(icon).center(Length::Fill)).width(Length::Fixed(TOOL_BTN)).height(Length::Fixed(TOOL_BTN))
+            .padding(4).style(ui_btn_style(active)).on_press(Message::Ink(Action::PanelToggle)),
+            "Рисование поверх текста",tooltip::Position::Bottom).into(),
+            self.ink.panel_visible().then(||self.ink_panel()),PANEL_W,Message::Ink(Action::PanelClose))
+    }
+
     pub(super) fn ink_panel(&self)->Element<'_,Message>{
         if self.ink.has_pending(){
             return column![text("Пометки не сохранены").color(pal_muted()).size(FONT_UI),
@@ -404,7 +423,7 @@ impl App {
             .height(Length::Fixed(TOOL_BTN)).padding([4,8]).on_press(Message::Ink(Action::Tool(pen)));
         let mut colors=Row::new().spacing(TOOL_GAP).align_y(iced::alignment::Vertical::Center);
         for rgb in [0x202020,0xE53935,0xF9A825,0x2E7D32,0x3975B7,0x5E35B1] {
-            let active=self.ink.rgb==rgb;
+            let active=self.ink.effective_rgb()==rgb;
             colors=colors.push(button(text("")).width(Length::Fixed(22.)).height(Length::Fixed(22.))
                 .style(move|_,_|button::Style{background:Some(Background::Color(hex(rgb))),border:Border{color:if active {pal_accent_outline()}else{pal_border()},width:if active {2.}else{1.},radius:RADIUS_CTRL.into()},..Default::default()})
                 .on_press(Message::Ink(Action::Color(rgb))));
@@ -412,7 +431,7 @@ impl App {
         column![
             row![pen_button(Pen::Pencil),pen_button(Pen::Marker),pen_button(Pen::Pen)].spacing(TOOL_GAP),
             row![pen_button(Pen::Brush),pen_button(Pen::Eraser)].spacing(TOOL_GAP),
-            row![colors,text_input("#RRGGBB",&self.ink.color_input).size(FONT_UI).width(Length::Fixed(82.))
+            row![colors,text_input("#RRGGBB",&self.ink.displayed_color_input()).size(FONT_UI).width(Length::Fixed(82.))
                 .on_input(|s|Message::Ink(Action::ColorInput(s))).on_submit(Message::Ink(Action::ColorApply)),
                 text_btn("ОК",Message::Ink(Action::ColorApply))].spacing(TOOL_GAP).align_y(iced::alignment::Vertical::Center),
             row![text("Толщина").size(FONT_SMALL),iced::widget::slider(1.0..=32.0,self.ink.width,|v|Message::Ink(Action::Width(v))).step(0.5_f32).width(Length::Fill),
@@ -577,6 +596,61 @@ mod actual_ink_tests {
     }
 
     #[test]
+    fn default_editor_pencil_tracks_accent_but_preserves_overrides_and_existing_strokes(){
+        let _lock=PAGE_ZOOM_TEST_LOCK.lock().unwrap();
+        let (_dir,path,page,_other,mut app)=fixture();
+        let choose=|app:&mut App,color:Option<&str>| {
+            let _=app.update(Message::AccentWindow);
+            let _=app.update(Message::ColorSet(color.map(str::to_owned)));
+            let _=app.update(Message::ColorWindow(false));
+        };
+        let snapshot=|app:&App,label:&str| {
+            let Some(dir)=std::env::var_os("WW_E_PENCIL_FRAME_DIR") else{return;};
+            let size=Size::new(1500.,800.);let viewport=Rectangle::with_size(size);
+            let mut element=app.main_view();let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+            let mut tree=Tree::new(element.as_widget());let node=element.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));
+            element.as_widget().draw(&tree,&mut r,&app.theme(),&renderer::Style::default(),iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+            let Renderer::Secondary(mut r)=r else{panic!()};let mut pixels=tiny_skia::Pixmap::new(1500,800).unwrap();let mut mask=tiny_skia::Mask::new(1500,800).unwrap();
+            let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(1500,800),1.);
+            r.draw::<&str>(&mut pixels.as_mut(),&mut mask,&physical,&[viewport],Color::WHITE,&[]);
+            pixels.save_png(PathBuf::from(dir).join(format!("{label}.png"))).unwrap();
+        };
+        let _=app.update(Message::Tool(Tool::SetLight));choose(&mut app,None);
+        app.show_pages=true;app.show_world=true;
+        let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));let _=app.update(Message::WindowResized(win,1500.,800.));
+        assert!(app.ink.rgb.is_none());assert_eq!(app.ink.displayed_color_input(),"#c6c6c6");
+        snapshot(&app,"editor-pencil-inactive-light");
+        send(&mut app,Action::PanelToggle);assert!(app.ink.mode()&&app.ink.panel_visible());
+        snapshot(&app,"editor-pencil-default-light");
+        send(&mut app,Action::PanelClose);
+        let begin=|app:&mut App,y:f32|send(app,Action::Begin(At{sheet:0,x:0.18,y}));
+        let finish=|app:&mut App,y:f32|{send(app,Action::Move(At{sheet:0,x:0.5,y}));send(app,Action::Finish(None));};
+        begin(&mut app,0.2);choose(&mut app,Some("#3975b7"));finish(&mut app,0.2);
+        assert_eq!(app.ink.strokes(0)[0].rgb,0xc6c6c6);assert_eq!(app.ink.displayed_color_input(),"#3975b7");
+        begin(&mut app,0.24);finish(&mut app,0.24);
+        let _=app.update(Message::Tool(Tool::SetDark));choose(&mut app,None);
+        assert_eq!(app.ink.displayed_color_input(),"#4d5134");
+        begin(&mut app,0.28);finish(&mut app,0.28);
+        send(&mut app,Action::PanelToggle);snapshot(&app,"editor-pencil-default-dark");send(&mut app,Action::Toggle);
+        snapshot(&app,"editor-pencil-inactive-dark");send(&mut app,Action::Toggle);
+        send(&mut app,Action::Color(0xE53935));let _=app.update(Message::Tool(Tool::SetLight));choose(&mut app,Some("#aa7733"));
+        assert_eq!(app.ink.displayed_color_input(),"#e53935");
+        begin(&mut app,0.32);finish(&mut app,0.32);
+        send(&mut app,Action::ColorInput("#12ab34".into()));send(&mut app,Action::ColorApply);
+        choose(&mut app,None);assert_eq!(app.ink.effective_rgb(),0x12ab34);
+        begin(&mut app,0.36);finish(&mut app,0.36);
+        send(&mut app,Action::PanelToggle);snapshot(&app,"editor-pencil-explicit-after-theme-accent");
+        send(&mut app,Action::Toggle);snapshot(&app,"editor-pencil-inactive-explicit");
+        let colors=|app:&App|app.ink.strokes(0).iter().map(|s|s.rgb).collect::<Vec<_>>();
+        let expected=vec![0xc6c6c6,0x3975b7,0x4d5134,0xe53935,0x12ab34];
+        assert_eq!(colors(&app),expected);
+        let raw=app.project.as_ref().unwrap().db.get_page_ink_raw(page).unwrap().unwrap();
+        assert_eq!(decode(&raw).unwrap(),app.ink.layer);
+        let(mut reopened,_)=App::new();reopened.open_path(path);reopened.refresh_ink();
+        assert_eq!(colors(&reopened),expected);assert!(reopened.ink.rgb.is_none());assert_eq!(reopened.ink.effective_rgb(),settings::LIGHT_DEFAULT_ACCENT);
+    }
+
+    #[test]
     fn ink_conflict_does_not_replace_remote_or_leave_failed_draft_silently(){
         let(_dir,path,a,b,mut app)=fixture();
         send(&mut app,Action::Toggle);
@@ -585,7 +659,7 @@ mod actual_ink_tests {
         peer.save_page_ink_verified(a,None,&remote).unwrap();
         send(&mut app,Action::Begin(At{sheet:0,x:0.2,y:0.2}));
         send(&mut app,Action::Finish(None));assert!(app.ink.has_pending());assert!(app.ink.encoded_sheets.is_some());
-        assert!(app.ink.panel_visible() && app.float_kind_open(FloatKind::Ink));
+        assert!(app.ink.panel_visible());
         send(&mut app,Action::Retry);assert!(app.ink.has_pending());
         assert_eq!(peer.get_page_ink_raw(a).unwrap().as_deref(),Some(remote.as_str()));
         let _=app.update(Message::SelectPage(b));

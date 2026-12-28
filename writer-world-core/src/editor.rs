@@ -1951,25 +1951,46 @@ fn restyle_heading(p: &mut Paragraph, level: Option<u8>) {
 }
 
 impl Editor {
-    /// Картинка сразу перед курсором: адрес и размер; `None`, если перед курсором не картинка.
-    pub fn image_before_cursor(&self) -> Option<(String, Option<f32>, Option<f32>)> {
+    // Replacement is an explicit single inline edit, never a Delete+Insert.
+    // Refuse ambiguous selections/cell cursors; use the actual paragraph caret.
+    fn image_index_before_cursor(&self) -> Option<usize> {
+        if self.cell.is_some() || self.selection_range().is_some() { return None; }
         let p = self.paragraph(self.cursor.block)?;
-        if self.cursor.offset == 0 {
-            return None;
-        }
-        let target = self.cursor.offset - 1;
+        let target = self.cursor.offset.checked_sub(1)?;
         let mut pos = 0usize;
-        for inline in &p.inlines {
+        for (index, inline) in p.inlines.iter().enumerate() {
             let len = inline_len(inline);
             if target >= pos && target < pos + len {
-                return match inline {
-                    Inline::Image { src, width, height } => Some((src.clone(), *width, *height)),
-                    _ => None,
-                };
+                return matches!(inline, Inline::Image { .. }).then_some(index);
             }
             pos += len;
         }
         None
+    }
+
+    /// Картинка сразу перед курсором: адрес и размер; `None`, если цель неоднозначна.
+    pub fn image_before_cursor(&self) -> Option<(String, Option<f32>, Option<f32>)> {
+        let index = self.image_index_before_cursor()?;
+        match self.paragraph(self.cursor.block)?.inlines.get(index)? {
+            Inline::Image { src, width, height } => Some((src.clone(), *width, *height)),
+            _ => None,
+        }
+    }
+
+    /// Replace the source only, maintaining size, position, formatting, and caret.
+    /// A no-op or missing image does not create history or clear Redo.
+    pub fn replace_image_before_cursor(&mut self, src: &str) -> bool {
+        let Some(index) = self.image_index_before_cursor() else { return false; };
+        let block = self.cursor.block;
+        let Some(Inline::Image { src: old, .. }) = self.paragraph(block).and_then(|p| p.inlines.get(index)) else { return false; };
+        if old == src { return false; }
+        let affinity = self.affinity;
+        self.begin_edit(EditKind::Other);
+        self.affinity = affinity;
+        if let Some(Inline::Image { src: old, .. }) = self.paragraph_mut(block).and_then(|p| p.inlines.get_mut(index)) {
+            *old = src.to_owned();
+            true
+        } else { unreachable!("begin_edit does not change the document") }
     }
 }
 

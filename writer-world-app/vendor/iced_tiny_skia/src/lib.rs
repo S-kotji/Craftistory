@@ -106,6 +106,26 @@ impl Renderer {
 
         self.layers.flush();
 
+        // Each damage region traverses the layer stack and rasterizes its
+        // primitives. Highly fragmented or overlapping damage can therefore
+        // be much more expensive than repainting the entire viewport. Use
+        // the normal full repaint path (no change to scene geometry or
+        // sampling) when the cost of partial repaint is clearly excessive.
+        // Keep ordinary small damage and the diagnostic overlay unchanged.
+        const MAX_DAMAGE_REGIONS: usize = 128;
+        let full_damage = [Rectangle::with_size(viewport.logical_size())];
+        let damage = if overlay.is_empty()
+            && damage.len() > 1
+            && (damage.len() > MAX_DAMAGE_REGIONS
+                || damage.iter().map(|region| f64::from(region.width)
+                    * f64::from(region.height)).sum::<f64>()
+                    >= f64::from(full_damage[0].width) * f64::from(full_damage[0].height))
+        {
+            &full_damage[..]
+        } else {
+            damage
+        };
+
         for &region in damage {
             let region = region * scale_factor;
 

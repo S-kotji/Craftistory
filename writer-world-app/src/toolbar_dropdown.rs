@@ -1,0 +1,186 @@
+//! A quick selector is an Iced overlay of the real trigger, not a floating
+//! dialog. Its geometry is remeasured from the current layout every frame.
+use super::*;
+use iced::advanced::{layout,renderer,widget::{self,Tree},Clipboard,Layout,Shell,Widget};
+use iced::advanced::overlay::{self,Overlay};
+use iced::{event,mouse,Event,Length,Point,Rectangle,Size,Vector};
+
+const GAP:f32=4.;
+#[derive(Default)]
+struct State {outside_pressed:bool}
+struct Anchor<'a>{trigger:Element<'a,Message>,popup:Option<Element<'a,Message>>,close:Message}
+
+pub(super) fn select<'a>(trigger:Element<'a,Message>,popup:Option<Element<'a,Message>>,width:f32,close:Message)->Element<'a,Message>{
+    let popup=popup.map(|body|container(scrollable(body).width(Length::Fill).height(Length::Shrink))
+        .width(Length::Fixed(width)).padding(8).style(popup_box_style).into());
+    Element::new(Anchor{trigger,popup,close})
+}
+impl Widget<Message,Theme,Renderer> for Anchor<'_>{
+    fn tag(&self)->widget::tree::Tag{widget::tree::Tag::of::<State>()}
+    fn state(&self)->widget::tree::State{widget::tree::State::new(State::default())}
+    fn size(&self)->Size<Length>{self.trigger.as_widget().size()}
+    fn size_hint(&self)->Size<Length>{self.trigger.as_widget().size_hint()}
+    fn children(&self)->Vec<Tree>{std::iter::once(Tree::new(&self.trigger)).chain(self.popup.as_ref().map(Tree::new)).collect()}
+    fn diff(&self,tree:&mut Tree){
+        tree.children[0].diff(&self.trigger);
+        if let Some(popup)=&self.popup {if tree.children.len()==1 {tree.children.push(Tree::new(popup));}else{tree.children[1].diff(popup);}}
+        else{tree.children.truncate(1);tree.state.downcast_mut::<State>().outside_pressed=false;}
+    }
+    fn layout(&self,tree:&mut Tree,renderer:&Renderer,limits:&layout::Limits)->layout::Node{self.trigger.as_widget().layout(&mut tree.children[0],renderer,limits)}
+    fn draw(&self,tree:&Tree,r:&mut Renderer,theme:&Theme,style:&renderer::Style,l:Layout<'_>,cursor:mouse::Cursor,v:&Rectangle){self.trigger.as_widget().draw(&tree.children[0],r,theme,style,l,cursor,v)}
+    fn operate(&self,tree:&mut Tree,l:Layout<'_>,r:&Renderer,op:&mut dyn widget::Operation){self.trigger.as_widget().operate(&mut tree.children[0],l,r,op)}
+    fn on_event(&mut self,tree:&mut Tree,e:Event,l:Layout<'_>,cursor:mouse::Cursor,r:&Renderer,c:&mut dyn Clipboard,s:&mut Shell<'_,Message>,v:&Rectangle)->event::Status{
+        self.trigger.as_widget_mut().on_event(&mut tree.children[0],e,l,cursor,r,c,s,v)
+    }
+    fn mouse_interaction(&self,tree:&Tree,l:Layout<'_>,cursor:mouse::Cursor,v:&Rectangle,r:&Renderer)->mouse::Interaction{
+        self.trigger.as_widget().mouse_interaction(&tree.children[0],l,cursor,v,r)
+    }
+    fn overlay<'b>(&'b mut self,tree:&'b mut Tree,l:Layout<'_>,r:&Renderer,translation:Vector)->Option<overlay::Element<'b,Message,Theme,Renderer>>{
+        if let Some(popup)=self.popup.as_mut(){
+            Some(overlay::Element::new(Box::new(Popup{body:popup,state:&mut tree.children[1],outside:&mut tree.state.downcast_mut::<State>().outside_pressed,
+                anchor:l.bounds()+translation,close:self.close.clone()})))
+        }else{self.trigger.as_widget_mut().overlay(&mut tree.children[0],l,r,translation)}
+    }
+}
+struct Popup<'a,'b>{body:&'a mut Element<'b,Message>,state:&'a mut Tree,outside:&'a mut bool,anchor:Rectangle,close:Message}
+impl Overlay<Message,Theme,Renderer> for Popup<'_,'_>{
+    fn layout(&mut self,r:&Renderer,host:Size)->layout::Node{
+        let above=(self.anchor.y-GAP).max(0.);
+        let below=(host.height-self.anchor.y-self.anchor.height-GAP).max(0.);
+        let height=above.max(below).min(host.height);
+        let node=self.body.as_widget().layout(self.state,r,&layout::Limits::new(Size::ZERO,Size::new(host.width,height)));
+        let size=node.size();
+        let y=if size.height<=below+0.01{self.anchor.y+self.anchor.height+GAP}else{self.anchor.y-GAP-size.height};
+        let x=self.anchor.x.clamp(0.,(host.width-size.width).max(0.));
+        node.move_to(Point::new(x,y.clamp(0.,(host.height-size.height).max(0.))))
+    }
+    fn draw(&self,r:&mut Renderer,theme:&Theme,style:&renderer::Style,l:Layout<'_>,cursor:mouse::Cursor){
+        self.body.as_widget().draw(self.state,r,theme,style,l,cursor,&l.bounds());
+    }
+    fn operate(&mut self,l:Layout<'_>,r:&Renderer,op:&mut dyn widget::Operation){self.body.as_widget().operate(self.state,l,r,op);}
+    fn on_event(&mut self,e:Event,l:Layout<'_>,cursor:mouse::Cursor,r:&Renderer,c:&mut dyn Clipboard,s:&mut Shell<'_,Message>)->event::Status{
+        let b=l.bounds();
+        // Capture the complete outside mouse gesture so its release cannot
+        // activate the canvas or another toolbar button after closing.
+        match &e{
+            Event::Keyboard(keyboard::Event::KeyPressed{key:Key::Named(Named::Escape),..}) | Event::Window(iced::window::Event::Unfocused)=>{
+                *self.outside=false;s.publish(self.close.clone());return event::Status::Captured;
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(_)) if !cursor.is_over(b)=>{*self.outside=true;return event::Status::Captured;}
+            Event::Mouse(mouse::Event::ButtonReleased(_)) if *self.outside=>{*self.outside=false;s.publish(self.close.clone());return event::Status::Captured;}
+            Event::Mouse(mouse::Event::CursorLeft) if *self.outside=>{*self.outside=false;s.publish(self.close.clone());return event::Status::Captured;}
+            Event::Touch(iced::touch::Event::FingerPressed{position,..}) if !b.contains(*position)=>{*self.outside=true;return event::Status::Captured;}
+            Event::Touch(iced::touch::Event::FingerLifted{..}|iced::touch::Event::FingerLost{..}) if *self.outside=>{*self.outside=false;s.publish(self.close.clone());return event::Status::Captured;}
+            _=>{}
+        }
+        if *self.outside{return event::Status::Captured;}
+        let input=matches!(&e,Event::Mouse(_)|Event::Keyboard(_)|Event::Touch(_));
+        let status=self.body.as_widget_mut().on_event(self.state,e,l,cursor,r,c,s,&b);
+        if input{event::Status::Captured}else{status}
+    }
+    fn mouse_interaction(&self,l:Layout<'_>,cursor:mouse::Cursor,v:&Rectangle,r:&Renderer)->mouse::Interaction{self.body.as_widget().mouse_interaction(self.state,l,cursor,v,r)}
+    fn overlay<'c>(&'c mut self,l:Layout<'_>,r:&Renderer)->Option<overlay::Element<'c,Message,Theme,Renderer>>{
+        self.body.as_widget_mut().overlay(self.state,l,r,Vector::ZERO)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::widget::column;
+    fn software()->Renderer{Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)))}
+    fn send(app:&mut App,m:Message){let _=app.update(m);}
+    fn rects(l:Layout<'_>,out:&mut Vec<Rectangle>){out.push(l.bounds());for c in l.children(){rects(c,out);}}
+    fn geometry(app:&App,tree:&mut Tree,size:Size)->(Vec<Rectangle>,Vec<Rectangle>){
+        let mut el=app.main_view();tree.diff(el.as_widget());let r=software();let n=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let mut base=vec![];let mut over=vec![];
+        rects(Layout::new(&n),&mut base);
+        if let Some(mut o)=el.as_widget_mut().overlay(tree,Layout::new(&n),&r,Vector::ZERO){let n=o.layout(&r,size);rects(Layout::new(&n),&mut over);}
+        (base,over)
+    }
+    fn event_at(app:&App,tree:&mut Tree,size:Size,point:Point,e:Event)->(event::Status,Vec<Message>){
+        let mut el=app.main_view();tree.diff(el.as_widget());let r=software();let n=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+        let mut msgs=vec![];let mut shell=Shell::new(&mut msgs);let mut cb=iced::advanced::clipboard::Null;
+        let status=if let Some(mut o)=el.as_widget_mut().overlay(tree,Layout::new(&n),&r,Vector::ZERO){let n=o.layout(&r,size);o.on_event(e.clone(),Layout::new(&n),mouse::Cursor::Available(point),&r,&mut cb,&mut shell)}else{event::Status::Ignored};
+        let status=if status==event::Status::Ignored{el.as_widget_mut().on_event(tree,e,Layout::new(&n),mouse::Cursor::Available(point),&r,&mut cb,&mut shell,&Rectangle::with_size(size))}else{status};drop(shell);(status,msgs)
+    }
+    fn click(app:&App,tree:&mut Tree,size:Size,point:Point)->Vec<Message>{
+        let mut msgs=event_at(app,tree,size,point,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))).1;
+        msgs.extend(event_at(app,tree,size,point,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))).1);msgs
+    }
+    fn locate(app:&App,tree:&mut Tree,size:Size,in_overlay:bool,filter:impl Fn(Rectangle)->bool,chosen:impl Fn(&Message)->bool)->(Rectangle,Message){
+        let(base,over)=geometry(app,tree,size);let boxes=if in_overlay{over}else{base};let mut seen=vec![];
+        for b in boxes.into_iter().filter(|b|filter(*b)){
+            let at=b.center();if seen.contains(&at){continue;}seen.push(at);
+            let mut probe=Tree::empty();let msgs=click(app,&mut probe,size,at);
+            if let Some(m)=msgs.into_iter().find(|m|chosen(m)){return(b,m);}
+        }
+        panic!("no real message for requested control, candidates {:?}",seen)
+    }
+    fn panel(app:&App,tree:&mut Tree,size:Size,width:f32)->Rectangle{
+        let(_,over)=geometry(app,tree,size);
+        let b=over.into_iter().find(|b|(b.width-width).abs()<0.2&&b.height>100.&&b.height<size.height).expect("actual popup measured rectangle");
+        assert!(b.x>=0.&&b.y>=0.&&b.x+b.width<=size.width+0.1&&b.y+b.height<=size.height+0.1,"outside viewport {b:?}");b
+    }
+    fn frame(app:&App,tree:&mut Tree,size:Size,scale:f64,name:&str){
+        let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR")else{return;};let mut el=app.main_view();tree.diff(el.as_widget());let mut r=software();let n=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let theme=app.theme();let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};let v=Rectangle::with_size(size);
+        el.as_widget().draw(tree,&mut r,&theme,&style,Layout::new(&n),mouse::Cursor::Unavailable,&v);
+        if let Some(mut o)=el.as_widget_mut().overlay(tree,Layout::new(&n),&r,Vector::ZERO){let n=o.layout(&r,size);o.draw(&mut r,&theme,&style,Layout::new(&n),mouse::Cursor::Unavailable);}
+        let Renderer::Secondary(mut skia)=r else{panic!()};let(w,h)=((size.width as f64*scale)as u32,(size.height as f64*scale)as u32);let mut p=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),scale);
+        skia.draw::<&str>(&mut p.as_mut(),&mut mask,&physical,&[v],palette.background.base.color,&[]);p.save_png(PathBuf::from(dir).join(format!("{name}.png"))).unwrap();
+    }
+    #[test]
+    fn actual_quick_selectors_anchor_and_preserve_colors_mouse_dpi_no_clickthrough(){
+        let td=tempfile::tempdir().unwrap();settings::with_test_file(td.path().join("settings.json"),||{
+            let path=td.path().join("QA dropdown.nw");let db=ProjectDatabase::open(&path).unwrap();let page=db.create_page("Рукопись",PageKind::Page,None).unwrap();db.update_page(page,&PagePatch{content:Some("<p>Проверка цвета</p>".into()),..Default::default()}).unwrap();
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));app.open_path(path);app.show_pages=true;app.show_world=true;
+            let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));send(&mut app,Message::Tool(Tool::SetLight));
+            let mut tree=Tree::empty();let narrow=|b:Rectangle|(b.width-48.).abs()<0.2&&(b.height-TOOL_BTN).abs()<0.2;
+            let swatch=|b:Rectangle|(b.width-24.).abs()<0.2&&(b.height-24.).abs()<0.2;
+            app.editor.set_cursor(EditorPosition{block:0,offset:0},false);app.editor.set_cursor(EditorPosition{block:0,offset:4},true);
+            let selection=app.editor.selection_range();let before=geometry(&app,&mut tree,size).0;
+            let (anchor,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m,Message::ColorWindow(true)));send(&mut app,m);
+            assert_eq!(geometry(&app,&mut tree,size).0,before);let pop=panel(&app,&mut tree,size,240.);
+            assert!((pop.y-anchor.y-anchor.height-GAP).abs()<0.2,"top {anchor:?} -> {pop:?}");
+            assert_eq!(app.editor.selection_range(),selection);
+            for scale in [1.,1.25,2.]{frame(&app,&mut tree,size,scale,&format!("editor-color-{}",(scale*100.)as u32));}
+            let(_,m)=locate(&app,&mut tree,size,true,swatch,|m|matches!(m,Message::ColorSet(Some(s)) if s=="#2e7d32"));send(&mut app,m);
+            assert!(app.editor.document().to_html().to_lowercase().contains("#2e7d32"));
+            let outside=Point::new(80.,600.);let(s,ms)=event_at(&app,&mut tree,size,outside,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));assert_eq!(s,event::Status::Captured);assert!(ms.is_empty());
+            let(s,ms)=event_at(&app,&mut tree,size,outside,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));assert_eq!(s,event::Status::Captured);assert!(ms.iter().all(|m|matches!(m,Message::ColorWindow(false))));for m in ms{send(&mut app,m);}assert!(!app.color_window);
+            // Same actual text selector at bottom opens upward.
+            send(&mut app,Message::SetToolPosition("bottom".into()));let (anchor,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m,Message::ColorWindow(true)));send(&mut app,m);let p=panel(&app,&mut tree,size,240.);
+            assert!((p.y+p.height+GAP-anchor.y).abs()<0.2,"bottom {anchor:?} -> {p:?}");frame(&app,&mut tree,size,1.,"editor-color-bottom");
+            send(&mut app,Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None));assert!(!app.color_window);
+            send(&mut app,Message::SetToolPosition("top".into()));send(&mut app,Message::Tab(TabKind::Map));
+            let(anchor,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m,Message::MapBrushPalette));send(&mut app,m);assert!(app.map_drawing_mode&&!app.color_window);let before=geometry(&app,&mut tree,size).0;
+            let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m,Message::MapBrushPalette));send(&mut app,m);assert!(app.map_studio.brush_palette_open);
+            let p=panel(&app,&mut tree,size,240.);assert!((p.y-anchor.y-anchor.height-GAP).abs()<0.2);assert_eq!(geometry(&app,&mut tree,size).0,before);
+            frame(&app,&mut tree,size,1.,"map-palette-light");let(_,m)=locate(&app,&mut tree,size,true,swatch,|m|matches!(m,Message::ColorSet(Some(s)) if s=="#3975b7"));send(&mut app,m);assert_eq!(app.map_studio.brush_color(),"#3975b7");
+            let old=app.map.drawings.clone();let outside=Point::new(800.,650.);for m in click(&app,&mut tree,size,outside){assert!(matches!(m,Message::ColorWindow(false)));send(&mut app,m);}assert_eq!(app.map.drawings,old);assert!(app.map_drawing_mode&&!app.color_window);
+            let from=Point::new(650.,500.);let to=Point::new(690.,545.);let mut emitted=vec![];
+            for (p,e) in [(from,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))),(to,Event::Mouse(mouse::Event::CursorMoved{position:to})),(to,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)))] {
+                for m in event_at(&app,&mut tree,size,p,e).1 {emitted.push(format!("{m:?}"));send(&mut app,m);}
+            }
+            assert_eq!(app.map.drawings.len(),old.len()+1,"actual map draw {emitted:?}");assert_eq!(app.map.drawings.last().unwrap().get("color").unwrap().as_str(),Some("#3975b7"));
+            send(&mut app,Message::Tool(Tool::SetDark));assert_eq!(app.map_studio.brush_color(),"#3975b7");let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m,Message::MapBrushPalette));send(&mut app,m);frame(&app,&mut tree,size,1.,"map-palette-dark");send(&mut app,Message::ColorWindow(false));
+            // Open View and its custom accent button through actual hitboxes.
+            let(_,m)=locate(&app,&mut tree,size,false,|b|b.y<34.&&b.x<400.&&b.width>=20.&&b.width<140.&&b.height>=14.,|m|matches!(m,Message::ToggleMenu(Menu::View)));send(&mut app,m);
+            let(a,m)=locate(&app,&mut tree,size,false,|b|(b.width-28.).abs()<0.2&&(b.height-28.).abs()<0.2,|m|matches!(m,Message::AccentWindow));send(&mut app,m);assert!(app.color_accent&&app.menu_open==Some(Menu::View));
+            let p=panel(&app,&mut tree,size,240.);assert!((p.y-a.y-a.height-GAP).abs()<0.2 || (p.y+p.height+GAP-a.y).abs()<0.2);frame(&app,&mut tree,size,1.,"view-accent-dropdown");
+            let(_,m)=locate(&app,&mut tree,size,true,swatch,|m|matches!(m,Message::ColorSet(Some(s)) if s=="#5e35b1"));send(&mut app,m);assert_eq!(app.settings.active_accent(),0x5e35b1);assert_eq!(app.map_studio.brush_color(),"#3975b7");
+            for m in click(&app,&mut tree,size,Point::new(1400.,700.)){assert!(matches!(m,Message::ColorWindow(false)));send(&mut app,m);}assert!(app.menu_open.is_none()&&!app.color_window);assert_eq!(app.map.drawings.last().unwrap().get("color").unwrap().as_str(),Some("#3975b7"));
+        });
+    }
+    #[test]
+    fn quick_overlay_corner_and_small_host_measurement(){
+        let renderer=software();let host=Size::new(420.,260.);
+        let body=column![text("Строка 1"),text("Строка 2"),text("Строка 3"),text("Строка 4"),text("Строка 5"),text("Строка 6"),text_btn("Последняя кнопка",Message::Noop)].spacing(8);
+        let trigger:Element<'_,Message>=text_btn("Цвет",Message::Noop).width(Length::Fixed(28.)).height(Length::Fixed(28.)).into();
+        let mut el:Element<'_,Message>=container(select(trigger,Some(body.into()),240.,Message::ColorWindow(false)))
+            .padding(iced::Padding{left:host.width-30.,top:host.height-30.,right:0.,bottom:0.}).width(Length::Fill).height(Length::Fill).into();
+        let mut tree=Tree::new(el.as_widget());let n=el.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(host,host));
+        let mut overlay=el.as_widget_mut().overlay(&mut tree,Layout::new(&n),&renderer,Vector::ZERO).unwrap();let node=overlay.layout(&renderer,host);let mut boxes=vec![];rects(Layout::new(&node),&mut boxes);
+        let p=boxes.into_iter().find(|r|(r.width-240.).abs()<0.1&&r.height>0.).unwrap();assert!((p.x+p.width-host.width).abs()<0.1);assert!((p.y+p.height+GAP-(host.height-30.)).abs()<0.1);assert!(p.y>=0.);
+    }
+
+}

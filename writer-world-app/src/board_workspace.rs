@@ -287,7 +287,7 @@ impl App {
         let mut bar = row![
             ib(include_bytes!("../assets/icons/board-play.svg"),"Пройти историю",Message::BoardPlayOpen,false),
             ib(include_bytes!("../assets/icons/board-validate.svg"),"Проверить ветки и связи: найти тупики и пропущенные переходы",Message::Tool(Tool::FlowValidate),false),
-            ib(ICON_LINK,"Соединить две карточки: выберите начало и конец",Message::Tool(Tool::Link),self.link_mode),
+            ib(ICON_LINK,"Потяните кружок на краю карточки к другой карточке или выберите начало и конец здесь",Message::Tool(Tool::Link),self.link_mode),
             ib(ICON_VIEW_GRID,"Показать всю доску",Message::BoardFit,false),
             ib(include_bytes!("../assets/icons/074-plot-auto-layout.svg"),"Расставить карточки автоматически по связям",Message::Tool(Tool::FlowLayout),false),
             ib(ICON_CARD_NEW,"Добавить отдельную карточку",Message::BoardMore,self.board_author.more)
@@ -302,9 +302,18 @@ impl App {
         }
         bar.into() // Same fixed-size single row as the manuscript toolbar.
     }
-    fn board_cable_popup<'a>(&self, graph: Element<'a,Message>, menu: BoardCableMenu) -> Element<'a,Message> {
+    fn board_cable_popup<'a>(&'a self, graph: Element<'a,Message>, menu: BoardCableMenu) -> Element<'a,Message> {
+        // Build the overlay from the current layout, not the last canvas frame.
+        // Its footer can change height on the first frame after a drop.
+        let backdrop=mouse_area(container(horizontal_space()).width(Length::Fill).height(Length::Fill))
+            .on_press(Message::GraphCableCancel).on_right_press(Message::GraphCableCancel);
+        Stack::new().push(graph).push(backdrop)
+            .push(iced::widget::responsive(move |view| self.board_cable_popup_layer(menu, view)))
+            .width(Length::Fill).height(Length::Fill).into()
+    }
+
+    fn board_cable_popup_layer(&self, menu: BoardCableMenu, view: Size) -> Element<'_,Message> {
         use iced::widget::vertical_space;
-        let view=self.board_viewport.get().unwrap_or(Size::new(self.editor_width(),(self.window_h-200.).max(150.)));
         let point=graph_model_to_screen(menu.drop,self.board_zoom,self.graph_offset);
         const W:f32=155.;
         const H:f32=151.;
@@ -317,12 +326,10 @@ impl App {
         }
         choices=choices.push(text_btn("Отмена",Message::GraphCableCancel).width(Length::Fill));
         let popup=mouse_area(container(choices).width(Length::Fixed(W)).padding(8).style(popup_box_style)).on_press(Message::Noop);
-        let backdrop=mouse_area(container(horizontal_space()).width(Length::Fill).height(Length::Fill))
-            .on_press(Message::GraphCableCancel).on_right_press(Message::GraphCableCancel);
-        Stack::new().push(graph).push(backdrop).push(column![
+        column![
             vertical_space().height(Length::Fixed(y)),
             row![horizontal_space().width(Length::Fixed(x)),popup],
-        ]).width(Length::Fill).height(Length::Fill).into()
+        ].width(Length::Fill).height(Length::Fill).into()
     }
 
     pub(super) fn board_body(&self) -> Element<'_,Message> {
@@ -413,6 +420,36 @@ mod tests {
     }
     fn changes(a:&App)->i64 { a.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get(0)).unwrap() }
     fn run(a:&mut App,m:Message) {let _=a.update(m);}
+    #[test]
+    fn recovery_first_cable_popup_cancel_uses_actual_layout_not_stale_canvas() {
+        use iced::advanced::{layout, widget::Tree};
+        let (_d,mut a,b)=app();
+        let src=a.project.as_ref().unwrap().db.create_board_card(b,"Начало","scene",0.,0.).unwrap();
+        a.load_graph();a.board_zoom=1.;a.graph_offset=(0.,0.);
+        let menu=BoardCableMenu{from:src,board_id:b,source_anchor:"right",target_anchor:"left",drop:Point::new(410.,285.)};
+        let renderer=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+        for size in [Size::new(500.,300.),Size::new(540.,320.)] {
+            a.board_viewport.set(Some(Size::new(620.,450.)));
+            let target={
+                let layer=a.board_cable_popup_layer(menu,size);let mut tree=Tree::new(layer.as_widget());
+                let node=layer.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(size,size));
+                let root=iced::advanced::Layout::new(&node);let row=root.children().nth(1).unwrap();
+                let popup=row.children().nth(1).unwrap().bounds();
+                Point::new(popup.center_x(),popup.y+popup.height-8.-14.)
+            };
+            let blank:Element<'_,Message>=container(horizontal_space()).width(Length::Fill).height(Length::Fill).into();
+            let mut element=a.board_cable_popup(blank,menu);let mut tree=Tree::new(element.as_widget());
+            let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(size,size));
+            let mut clipboard=iced::advanced::clipboard::Null;
+            let mut messages=Vec::new();let mut shell=iced::advanced::Shell::new(&mut messages);
+            for ev in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)] {
+                element.as_widget_mut().on_event(&mut tree,Event::Mouse(ev),iced::advanced::Layout::new(&node),mouse::Cursor::Available(target),&renderer,&mut clipboard,&mut shell,&Rectangle::with_size(size));
+            }
+            drop(shell);
+            assert!(messages.iter().any(|m| matches!(m,Message::GraphCableCancel)),"cancel at {target:?} got {messages:?}");
+            assert!(!messages.iter().any(|m| matches!(m,Message::GraphCableSpawn(_))),"Cancel created a card: {messages:?}");
+        }
+    }
     #[test]
     fn context_edge_delete_keeps_the_unrelated_selected_card_in_a_legacy_file() {
         let dir = tempfile::tempdir().unwrap();

@@ -3,13 +3,47 @@
 //! Хранятся в `%APPDATA%\WriterWorld\settings.json`. Ошибки чтения и записи
 //! не прерывают работу: в этом случае берутся значения по умолчанию.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
 pub const LIGHT_DEFAULT_ACCENT: u32 = 0xC6C6C6;
 pub const DARK_DEFAULT_ACCENT: u32 = 0x4D5134;
+
+/// Local navigation only: no manuscript text, draft, search, or board/map state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProjectContext {
+    pub active_page: Option<i64>,
+    pub open_tabs: Vec<i64>,
+    pub expanded_folders: Vec<i64>,
+}
+
+impl ProjectContext {
+    fn from_value(value: &Value) -> Self {
+        let ids = |key| {
+            let mut seen = HashSet::new();
+            value.get(key).and_then(Value::as_array).into_iter().flatten()
+                .filter_map(Value::as_i64).filter(|id| *id > 0 && seen.insert(*id)).collect()
+        };
+        Self {
+            active_page: value.get("active_page").and_then(Value::as_i64).filter(|id| *id > 0),
+            open_tabs: ids("open_tabs"),
+            expanded_folders: ids("expanded_folders"),
+        }
+    }
+
+    fn value(&self) -> Value {
+        json!({"active_page":self.active_page,"open_tabs":self.open_tabs,"expanded_folders":self.expanded_folders})
+    }
+}
+
+fn context_key(path: &Path) -> Option<String> {
+    // Resolve aliases and relative paths; non-representable/unavailable paths
+    // deliberately get no context rather than sharing a lossy key.
+    fs::canonicalize(path).ok()?.to_str().map(str::to_owned)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
@@ -21,6 +55,7 @@ pub struct Settings {
     pub light_accent: Option<u32>,
     /// Пути недавно открытых проектов, самый свежий первый.
     pub recent: Vec<String>,
+    pub project_contexts: BTreeMap<String, ProjectContext>,
     /// Имя последней выбранной категории «Мира» (восстанавливается при открытии проекта).
     pub last_category: String,
     /// Видимость боковых панелей.
@@ -47,7 +82,25 @@ pub struct Settings {
     pub detached_group_active: String,
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SETTINGS_FILE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Thread-local test settings; even parallel tests cannot overwrite real settings.
+#[cfg(test)]
+pub(crate) fn with_test_file<R>(path: PathBuf, run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) { TEST_SETTINGS_FILE.with(|slot| { slot.replace(self.0.take()); }); }
+    }
+    let _restore = Restore(TEST_SETTINGS_FILE.with(|slot| slot.replace(Some(path))));
+    run()
+}
+
 fn file_path() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = TEST_SETTINGS_FILE.with(|slot| slot.borrow().clone()) { return path; }
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
@@ -55,6 +108,21 @@ fn file_path() -> PathBuf {
 }
 
 impl Settings {
+    pub fn project_context(&self, path: &Path) -> Option<&ProjectContext> {
+        self.project_contexts.get(&context_key(path)?)
+    }
+
+    pub fn remember_project_context(&mut self, path: &Path, context: ProjectContext) -> bool {
+        let Some(key) = context_key(path) else { return false; };
+        if self.project_contexts.get(&key) == Some(&context) { return false; }
+        self.project_contexts.insert(key, context);
+        true
+    }
+
+    pub fn forget_project_context(&mut self, path: &Path) {
+        if let Some(key) = context_key(path) { self.project_contexts.remove(&key); }
+    }
+
     pub fn active_accent(&self) -> u32 {
         if self.dark { self.accent } else { self.light_accent.unwrap_or(LIGHT_DEFAULT_ACCENT) }
     }
@@ -80,6 +148,10 @@ impl Settings {
             .get("recent")
             .and_then(Value::as_array)
             .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        settings.project_contexts = value.get("project_contexts").and_then(Value::as_object)
+            .map(|items| items.iter().filter(|(key,value)| !key.is_empty() && value.is_object())
+                .map(|(key,value)| (key.to_owned(),ProjectContext::from_value(value))).collect())
             .unwrap_or_default();
         settings.last_category = value.get("last_category").and_then(Value::as_str).unwrap_or("").to_string();
         settings.pages_visible = value.get("pages_visible").and_then(Value::as_bool).unwrap_or(true);
@@ -110,7 +182,9 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = fs::create_dir_all(dir);
         }
-        let value = json!({ "dark": self.dark, "accent": self.accent, "light_accent": self.light_accent, "recent": self.recent, "last_category": self.last_category, "pages_visible": self.pages_visible, "world_visible": self.world_visible, "world_gallery": self.world_gallery, "pages_width": self.pages_width, "world_width": self.world_width, "panel_layout": self.panel_layout, "tools_position": self.tools_position, "detached_sizes": self.detached_sizes, "detached_positions": self.detached_positions, "detached_panels": self.detached_panels, "detached_group_open": self.detached_group_open, "detached_group_active": self.detached_group_active });
+        let project_contexts: serde_json::Map<String, Value> = self.project_contexts.iter()
+            .map(|(key,context)| (key.clone(),context.value())).collect();
+        let value = json!({ "project_contexts": project_contexts, "dark": self.dark, "accent": self.accent, "light_accent": self.light_accent, "recent": self.recent, "last_category": self.last_category, "pages_visible": self.pages_visible, "world_visible": self.world_visible, "world_gallery": self.world_gallery, "pages_width": self.pages_width, "world_width": self.world_width, "panel_layout": self.panel_layout, "tools_position": self.tools_position, "detached_sizes": self.detached_sizes, "detached_positions": self.detached_positions, "detached_panels": self.detached_panels, "detached_group_open": self.detached_group_open, "detached_group_active": self.detached_group_active });
         let _ = fs::write(path, value.to_string());
     }
 }

@@ -26,6 +26,7 @@ pub(super) struct BoardAuthor {
 #[derive(Clone, Default)]
 struct QuickEdit {
     title: Option<(i64, String)>,
+    rename_request: Option<(u64,u64,i64,String)>,
     answer: Option<(i64, String)>,
 }
 
@@ -208,7 +209,9 @@ impl App {
     pub(super) fn edit_story_title(&mut self, id: i64) -> Task<Message> {
         if !self.persist_board_quick() { return Task::none(); }
         if let Some(c) = self.graph_cards.iter().find(|c| c.id == id) {
-            self.board_author.quick = Some(QuickEdit { title: Some((id, c.title.clone())), answer: None });
+            let original=c.title.clone();let request=self.allocate_name_request();
+            self.board_rename_pos=(480.,90.);
+            self.board_author.quick = Some(QuickEdit { title: Some((id, original.clone())), answer: None, rename_request:Some((request,self.image_project_epoch,id,original)) });
             return focus_quick_title();
         }
         Task::none()
@@ -218,7 +221,7 @@ impl App {
         if !self.persist_board_quick() { return Task::none(); }
         if let Some(e) = self.graph_edges.iter().find(|e| e.id == id && self.is_choice_edge(e)) {
             let target = self.graph_cards.iter().find(|c| c.id == e.target_card_id);
-            self.board_author.quick = Some(QuickEdit { title: None, answer: Some((id, answer_text(e, target).to_string())) });
+            self.board_author.quick = Some(QuickEdit { title: None, answer: Some((id, answer_text(e, target).to_string())), rename_request:None });
             return focus_quick_answer();
         }
         Task::none()
@@ -462,6 +465,7 @@ impl App {
         if dropped.is_none() { self.reveal_story_card(id, from); }
         self.board_author.quick = Some(QuickEdit {
             title: Some((id, title.into())),
+            rename_request:None,
             answer: edge.filter(|_| prompt_for_answer).zip(transition.map(|(_, spec)| spec.label)),
         });
         self.status = if from.is_none() { "Первая сцена создана".into() } else { "Карточка добавлена и соединена с предыдущей".into() };
@@ -533,6 +537,15 @@ impl App {
         if self.board_author.option.is_some() && !self.save_board_option() {return false;}
         let Some(draft) = self.board_author.quick.as_ref() else { return true; };
         let Some(project) = &self.project else { return false; };
+        if let Some((_,epoch,id,original))=&draft.rename_request {
+            let valid=if *epoch==self.image_project_epoch {
+                match self.graph_cards.iter().find(|c|c.id==*id) {
+                    Some(c)=>project.db.list_board_cards(c.board_id).map(|rows|rows.iter().any(|r|r.id==*id&&r.title==*original)),
+                    None=>Ok(false),
+                }
+            }else{Ok(false)};
+            match valid {Ok(true)=>{},Ok(false)=>{self.board_author.quick=None;self.status="Карточка изменилась. Откройте переименование заново.".into();return false;},Err(e)=>{self.status=format!("Не удалось проверить карточку: {e}");return false;}}
+        }
         if draft.title.as_ref().is_some_and(|(_,s)|s.trim().is_empty()) {
             self.status = "Введите название карточки или нажмите «Оставить как есть»".into();
             return false;
@@ -586,6 +599,22 @@ impl App {
         }
     }
 
+    pub(super) fn board_rename_open(&self)->bool { self.board_author.quick.as_ref().is_some_and(|q|q.rename_request.is_some()) }
+    pub(super) fn board_rename_action(&mut self,request:u64,action:inline_forms::Action) {
+        if !self.board_author.quick.as_ref().and_then(|q|q.rename_request.as_ref()).is_some_and(|(r,e,_,_)|*r==request&&*e==self.image_project_epoch){return;}
+        match action {inline_forms::Action::Input(v)=>self.change_quick_title(v),inline_forms::Action::Accept=>{let _=self.persist_board_quick();},inline_forms::Action::Cancel=>self.cancel_board_quick()}
+    }
+    pub(super) fn push_board_rename<'a>(&'a self,layers:&mut Vec<Element<'a,Message>>) {
+        let Some(q)=self.board_author.quick.as_ref() else{return;};
+        let (Some((request,_,_,_)),Some((_,value)))=(&q.rename_request,&q.title) else{return;};let request=*request;
+        let cancel=Message::BoardRename(request,inline_forms::Action::Cancel);
+        let accept=Message::BoardRename(request,inline_forms::Action::Accept);
+        let form=column![story_hint("Название карточки"),text_input("Напишите название",value).id(TITLE_INPUT)
+            .on_input(move|v|Message::BoardRename(request,inline_forms::Action::Input(v))).on_submit(accept.clone()).style(input_style).padding([5,8]),
+            row![horizontal_space(),story_btn("Отмена",cancel.clone(),false),story_btn("Готово",accept,true)].spacing(6)].spacing(6);
+        layers.push(self.float_window(FloatKind::BoardRename,"Переименовать карточку",380.,self.board_rename_pos,cancel,form.into()));
+    }
+
     pub(super) fn board_context_actions(&self) -> Element<'_, Message> {
         let mut content = Column::new().spacing(5).width(Length::Fill);
         if let Some(draft)=&self.board_author.option {
@@ -594,7 +623,7 @@ impl App {
                     .on_submit(Message::BoardQuickSave).style(input_style).padding([5,8]).width(Length::Fill),
                 story_btn("Готово",Message::BoardQuickSave,true),story_btn("Отмена",Message::BoardQuickCancel,false)
             ].spacing(6).align_y(iced::alignment::Vertical::Center));
-        } else if let Some(draft) = &self.board_author.quick {
+        } else if let Some(draft) = self.board_author.quick.as_ref().filter(|q|q.rename_request.is_none()) {
             let mut inputs = Row::new().spacing(6);
             if let Some((_, value)) = &draft.title {
                 inputs = inputs.push(column![story_hint("Название карточки"),
@@ -685,7 +714,7 @@ impl App {
                 story_btn("Удалить связь",Message::DeleteSelectedEdge,false),
             ].spacing(8).wrap());
         } else {
-            content = content.push(story_hint("Щёлкните карточку, чтобы продолжить историю от неё."));
+            content = content.push(story_hint("Потяните кружок на краю карточки к другой карточке или на пустую доску."));
         }
         container(content).width(Length::Fill).padding([8,10]).style(|_| container::Style {
             background: Some(Background::Color(pal_panel())),

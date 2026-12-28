@@ -88,22 +88,21 @@ impl App {
     }
 
     pub(super) fn push_board_floats<'a>(&'a self,layers:&mut Vec<Element<'a,Message>>) {
-        // Keep the title bar reachable even after the host window shrinks.
-        let pos=|p:(f32,f32),w:f32| ((p.0).clamp(0.,(self.window_w-w).max(0.)),p.1.clamp(0.,(self.window_h-220.).max(0.)));
+        // Common float layout measures and clamps the complete panel.
         if self.card_edit.is_some() {
-            layers.push(self.float_window(FloatKind::BoardCard,"Редактировать карточку",500.,pos(self.board_ux.card_pos,500.),Message::CardEditCancel,self.card_edit_panel()));
+            layers.push(self.float_window(FloatKind::BoardCard,"Редактировать карточку",500.,self.board_ux.card_pos,Message::CardEditCancel,self.card_edit_panel()));
         }
         if self.edge_edit.is_some() {
-            layers.push(self.float_window(FloatKind::BoardEdge,"Подпись связи",360.,pos(self.board_ux.edge_pos,360.),Message::EdgeLabelCancel,self.edge_label_panel()));
+            layers.push(self.float_window(FloatKind::BoardEdge,"Подпись связи",360.,self.board_ux.edge_pos,Message::EdgeLabelCancel,self.edge_label_panel()));
         }
         if self.dialogue_import_open {
-            layers.push(self.float_window(FloatKind::BoardDialogue,"Вставить диалог из текста",490.,pos(self.board_ux.dialogue_pos,490.),Message::DialogueImportCancel,self.dialogue_import_panel()));
+            layers.push(self.float_window(FloatKind::BoardDialogue,"Вставить диалог из текста",490.,self.board_ux.dialogue_pos,Message::DialogueImportCancel,self.dialogue_import_panel()));
         }
         if self.vars_open {
-            layers.push(self.float_window(FloatKind::BoardVars,"Переменные истории",520.,pos(self.board_ux.vars_pos,520.),Message::VarsToggle,self.variables_panel()));
+            layers.push(self.float_window(FloatKind::BoardVars,"Переменные истории",520.,self.board_ux.vars_pos,Message::VarsToggle,self.variables_panel()));
         }
         if let Some(report)=&self.flow_report {
-            layers.push(self.float_window(FloatKind::BoardReport,"Проверить ветки и связи",600.,pos(self.board_ux.report_pos,600.),Message::FlowReportClose,self.flow_report_panel(report)));
+            layers.push(self.float_window(FloatKind::BoardReport,"Проверить ветки и связи",600.,self.board_ux.report_pos,Message::FlowReportClose,self.flow_report_panel(report)));
         }
     }
 }

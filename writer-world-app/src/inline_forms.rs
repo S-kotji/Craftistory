@@ -1,0 +1,92 @@
+//! Naming forms retain an exact target and project epoch independently of selection.
+use super::*;
+use iced::widget::column;
+
+#[derive(Clone,Debug)]
+pub(super) enum Action { Input(String), Accept, Cancel }
+#[derive(Clone,Debug)]
+pub(super) enum Target { Page(i64,String), NewCategory, Category(i64,String), Object(i64,String) }
+#[derive(Clone,Debug)]
+pub(super) struct Draft {pub request:u64, pub epoch:u64, pub target:Target}
+pub(super) fn focus(id:&'static str)->Task<Message>{
+    let id=text_input::Id::new(id);
+    text_input::focus(id.clone()).chain(text_input::select_all(id))
+}
+impl App {
+    pub(super) fn focus_inline_name(&self,id:&'static str)->Task<Message> {
+        match self.main_window_id {Some(win)=>iced::window::gain_focus(win).chain(focus(id)),None=>focus(id)}
+    }
+    pub(super) fn allocate_name_request(&mut self)->u64 {
+        self.next_inline_name=self.next_inline_name.wrapping_add(1);self.next_inline_name
+    }
+    pub(super) fn start_inline_name(&mut self,target:Target) {
+        let request=self.allocate_name_request();
+        self.inline_name=Some(Draft{request,epoch:self.image_project_epoch,target});
+        self.inline_name_pos=(480.,90.);
+        self.ctx=None;
+    }
+    pub(super) fn inline_name_open(&self)->bool {
+        self.inline_name.as_ref().is_some_and(|d| d.epoch==self.image_project_epoch && match d.target {
+            Target::Page(id,_)=>self.rename_target==Some(id),
+            Target::NewCategory=>self.world_category_prompt&&self.world_category_edit_id.is_none(),
+            Target::Category(id,_)=>self.world_category_prompt&&self.world_category_edit_id==Some(id),
+            Target::Object(id,_)=>self.world_object_prompt&&self.world_create_object_origin==Some((d.epoch,id)),
+        })
+    }
+    pub(super) fn cancel_inline_name(&mut self) {
+        self.inline_name=None;self.rename_target=None;self.rename_text.clear();
+        self.world_category_prompt=false;self.world_category_edit_id=None;self.world_category_name.clear();
+        self.clear_world_object_prompt();
+        if self.float_drag.is_some_and(|(k,_)|k==FloatKind::InlineName){self.float_drag=None;}
+    }
+    pub(super) fn validate_inline_name(&mut self)->bool {
+        let result=if let (Some(d),Some(p))=(&self.inline_name,&self.project) {
+            if !self.inline_name_open(){Ok(false)}else{match &d.target {
+                Target::Page(id,name)=>p.db.get_page(*id).map(|row|row.is_some_and(|r|r.title==*name)),
+                Target::NewCategory=>Ok(true),
+                Target::Category(id,name)=>p.db.list_categories().map(|rows|rows.iter().any(|r|r.id==*id&&r.name==*name&&!r.is_default)),
+                Target::Object(id,name)=>p.db.list_categories().map(|rows|rows.iter().any(|r|r.id==*id&&r.name==*name)),
+            }}
+        }else{Ok(false)};
+        match result {Ok(true)=>true,Ok(false)=>{self.cancel_inline_name();self.status="Название или проект изменились. Откройте форму заново.".into();false},Err(e)=>{self.status=format!("Не удалось проверить название: {e}");false}}
+    }
+    pub(super) fn inline_name_action(&mut self,request:u64,action:Action) {
+        if !self.inline_name_open(){return;}
+        let Some(d)=self.inline_name.as_ref().filter(|d|d.request==request).cloned() else{return;};
+        match action {
+            Action::Cancel=>self.cancel_inline_name(),
+            Action::Input(value)=>match d.target {
+                Target::Page(..)=>self.rename_text=value,
+                Target::NewCategory|Target::Category(..)=>self.world_category_name=value,
+                Target::Object(..)=>self.world_create_object_name=value,
+            },
+            Action::Accept=>match d.target {
+                Target::Page(..)=>self.tree_rename(),
+                Target::NewCategory=>self.create_world_category_from_prompt(),
+                Target::Category(..)=>self.rename_world_category_from_prompt(),
+                Target::Object(..)=>self.create_world_object_from_prompt(),
+            },
+        }
+    }
+    pub(super) fn push_inline_name<'a>(&'a self,layers:&mut Vec<Element<'a,Message>>) {
+        if !self.inline_name_open(){return;}
+        let d=self.inline_name.as_ref().unwrap();let req=d.request;
+        let (heading,placeholder,id,value,action)=match d.target {
+            Target::Page(id,..)=>(if self.pages.iter().any(|r|r.id==id&&r.is_folder){"Переименовать папку"}else{"Переименовать страницу"},"Название","rename-page",&self.rename_text,"Сохранить"),
+            Target::NewCategory=>("Создать категорию","Название категории","world-category-name",&self.world_category_name,"Создать"),
+            Target::Category(..)=>("Переименовать категорию","Название категории","world-category-name",&self.world_category_name,"Сохранить"),
+            Target::Object(..)=>("Создать объект","Название объекта","world-create-name",&self.world_create_object_name,"Создать"),
+        };
+        let cancel=Message::InlineName(req,Action::Cancel);
+        let accept=Message::InlineName(req,Action::Accept);
+        let form=column![text(placeholder).size(FONT_SMALL).color(pal_muted()),
+            text_input(placeholder,value).id(text_input::Id::new(id)).padding([6.5,8.]).style(input_style)
+                .on_input(move |v|Message::InlineName(req,Action::Input(v))).on_submit(accept.clone()),
+            row![horizontal_space(),text_btn("Отмена",cancel.clone()),text_btn(action,accept).style(ui_btn_style(true))].spacing(6)
+        ].spacing(6);
+        // Modal backdrop prevents any underlying selection from replacing the target.
+        layers.push(mouse_area(container(text("")).width(Length::Fill).height(Length::Fill))
+            .on_press(cancel.clone()).on_right_press(cancel.clone()).into());
+        layers.push(self.float_window(FloatKind::InlineName,heading,380.,self.inline_name_pos,cancel,form.into()));
+    }
+}

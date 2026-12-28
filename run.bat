@@ -9,26 +9,37 @@ set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 where cargo >nul 2>nul
 if errorlevel 1 goto no_rust
 if not exist "Cargo.toml" goto project_dir_failed
+if not exist "%~dp0writer-world-core\Cargo.toml" goto project_dir_failed
+if not exist "%~dp0writer-world-app\Cargo.lock" goto lock_missing
+if not exist "%~dp0writer-world-core\Cargo.lock" goto lock_missing
 
-echo Building Writer World - v0.80...
+echo Building Writer World - v0.81-beta.1...
 rem Remove the old EXE so a failed build cannot launch a stale version.
 if exist "%~dp0WriterWorld.exe" del /q "%~dp0WriterWorld.exe"
+if errorlevel 1 goto build_failed
+if exist "%~dp0worldwriter-mcp.exe" del /q "%~dp0worldwriter-mcp.exe"
 if errorlevel 1 goto build_failed
 if exist "%~dp0BUILD_VERSION.txt" del /q "%~dp0BUILD_VERSION.txt"
 if errorlevel 1 goto build_failed
 
 if not exist "%~dp0writer-world-app\target" echo Cache not found: the first build downloads and compiles everything (slow). Keep the writer-world-app folder between builds.
-if not exist "%~dp0writer-world-app\Cargo.lock" echo Cargo.lock not found: dependency versions will be resolved again. Keep the file from the previous build.
-cargo build --release
+cargo build --locked --release --bin writer-world-app --target-dir "%~dp0writer-world-app\target"
+if errorlevel 1 goto build_failed
+rem Separate console server: build it, but never start it automatically.
+cargo build --locked --release --manifest-path "%~dp0writer-world-core\Cargo.toml" --bin worldwriter-mcp --target-dir "%~dp0writer-world-core\target"
 if errorlevel 1 goto build_failed
 if not exist "target\release\writer-world-app.exe" goto exe_missing
+if not exist "%~dp0writer-world-core\target\release\worldwriter-mcp.exe" goto exe_missing
 copy /y "target\release\writer-world-app.exe" "%~dp0WriterWorld.exe" >nul
 if errorlevel 1 goto copy_failed
+copy /y "%~dp0writer-world-core\target\release\worldwriter-mcp.exe" "%~dp0worldwriter-mcp.exe" >nul
+if errorlevel 1 goto copy_failed
 
-echo v0.80>"%~dp0BUILD_VERSION.txt"
+echo v0.81-beta.1>"%~dp0BUILD_VERSION.txt"
 if errorlevel 1 goto version_failed
 echo.
-echo Done: WriterWorld.exe (v0.80)
+echo Done: WriterWorld.exe and worldwriter-mcp.exe (v0.81-beta.1)
+echo MCP is read-only and opt-in; see docs\MCP-RU.md for configuration.
 echo Starting Writer World...
 start "" "%~dp0WriterWorld.exe"
 if errorlevel 1 goto launch_failed
@@ -44,8 +55,14 @@ goto finish
 
 :project_dir_failed
 echo.
-echo ERROR: The writer-world-app folder or Cargo.toml was not found.
+echo ERROR: A writer-world-app or writer-world-core folder/Cargo.toml was not found.
 echo Make sure run.bat is next to the writer-world-app folder.
+goto finish
+
+:lock_missing
+echo.
+echo ERROR: Cargo.lock missing. Restore both lockfiles from the same source archive.
+echo Locked builds do not resolve different dependency versions.
 goto finish
 
 :build_failed
@@ -57,7 +74,7 @@ goto finish
 
 :exe_missing
 echo.
-echo ERROR: Build finished but target\release\writer-world-app.exe was not found.
+echo ERROR: Build finished but one or both executables were not found.
 goto finish
 
 :copy_failed

@@ -6,7 +6,9 @@
 
 **Редактор историй и миров для писателей, сценаристов и разработчиков игр.** Пишите сцены, связывайте развилки на доске и отмечайте места на карте. Текст, персонажи, локации и сюжет остаются в одном проекте.
 
-**[Скачать для Windows x64 (0.80)](https://github.com/S-kotji/World-Writer/releases/download/v0.80/WorldWriter-Windows-x64-v0.80.zip)** · [Что изменилось](https://github.com/S-kotji/World-Writer/releases/tag/v0.80) · [Все выпуски](https://github.com/S-kotji/World-Writer/releases)
+**[Скачать стабильную Windows x64 (0.80)](https://github.com/S-kotji/World-Writer/releases/download/v0.80/WorldWriter-Windows-x64-v0.80.zip)** · [Что изменилось](https://github.com/S-kotji/World-Writer/releases/tag/v0.80) · [Все выпуски](https://github.com/S-kotji/World-Writer/releases)
+
+> **[Скачать 0.81 Beta 1 для Windows x64](https://github.com/S-kotji/World-Writer/releases/tag/v0.81-beta.1)** — предварительная версия. Стабильная 0.80 остаётся доступна по ссылкам выше. Перед обновлением сделайте резервную копию проекта.
 
 ## WorldWriter в работе: «Последний маяк»
 
@@ -46,10 +48,14 @@
 
 ```powershell
 cd writer-world-app
-cargo build --release
+cargo build --locked --release --bin writer-world-app
+cd ../writer-world-core
+cargo build --locked --release --bin worldwriter-mcp
 ```
 
-Сборка по тегу `v0.80` соответствует исходникам стабильной версии 0.80; ветка `main` может отличаться. Подробнее: [инструкция запуска](README-run.txt).
+Сборка по тегу `v0.80` соответствует стабильной версии 0.80; `v0.81-beta.1` содержит предварительную версию 0.81. Для установки из готового Windows ZIP Rust не нужен. Подробнее: [инструкция запуска](README-run.txt).
+
+**Локальный MCP (по желанию)** — отдельный консольный `worldwriter-mcp.exe` (Windows) или `worldwriter-mcp` (Linux), без автозапуска GUI или сетевого сервиса. В MCP-клиенте укажите stdio, абсолютный путь к серверу и `--project` с абсолютным путём к одному существующему проекту. 13 инструментов предоставляют только чтение сохранённых глав, объектов мира, досок и карт; никакого режима записи. [Подробности и конфигурация MCP](docs/MCP-RU.md). Сервер входит в ZIP 0.81 Beta 1 и запускается только по явной настройке клиента.
 
 Интерфейс: [`writer-world-app/`](writer-world-app/). Модели и логика: [`writer-world-core/`](writer-world-core/). Стек: Rust, iced, SQLite.
 

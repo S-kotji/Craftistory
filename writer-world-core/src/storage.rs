@@ -34,6 +34,67 @@ fn space_file_board(content: &str) -> Option<i64> {
 }
 
 
+/// Metadata of an exact subtree offered for a user's deletion confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageDeleteEntry {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub node_type: String,
+    pub title: String,
+    pub marker: Option<String>,
+    pub created_at: String,
+}
+
+fn page_delete_scope(conn: &Connection, page_id: i64) -> Result<Vec<PageDeleteEntry>> {
+    let mut stmt = conn.prepare(
+        "WITH RECURSIVE removed(id) AS (
+            SELECT id FROM pages WHERE id = ?1
+            UNION SELECT p.id FROM pages p JOIN removed r ON p.parent_id = r.id
+         ) SELECT p.id,p.parent_id,p.node_type,p.title,
+             CASE WHEN substr(p.content,1,3)='ww:' THEN p.content END,p.created_at
+           FROM pages p JOIN removed r ON p.id = r.id ORDER BY p.id")?;
+    let rows = stmt.query_map([page_id], |r| Ok(PageDeleteEntry {
+        id: r.get(0)?, parent_id: r.get(1)?, node_type: r.get(2)?,
+        title: r.get(3)?, marker: r.get(4)?, created_at: r.get(5)?,
+    }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Identity metadata for a World object offered for deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorldDeleteObject {
+    pub id: i64,
+    pub category_id: i64,
+    pub name: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorldDeleteScope {
+    Category { id: i64, name: String, is_default: bool, objects: Vec<WorldDeleteObject> },
+    Object { entry: WorldDeleteObject, category_name: String },
+}
+
+fn world_delete_entry(row: &Row<'_>) -> rusqlite::Result<WorldDeleteObject> {
+    Ok(WorldDeleteObject { id: row.get(0)?, category_id: row.get(1)?, name: row.get(2)?, created_at: row.get(3)? })
+}
+
+fn world_delete_scope(conn: &Connection, id: i64, category: bool) -> Result<Option<WorldDeleteScope>> {
+    if category {
+        let row: Option<(String, i64)> = conn.query_row("SELECT name,is_default FROM world_categories WHERE id=?1",[id],
+            |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let Some((name,is_default)) = row else { return Ok(None); };
+        let mut stmt=conn.prepare("SELECT id,category_id,name,created_at FROM world_objects WHERE category_id=?1 ORDER BY id")?;
+        let objects=stmt.query_map([id],world_delete_entry)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Some(WorldDeleteScope::Category { id,name,is_default:is_default!=0,objects }))
+    } else {
+        Ok(conn.query_row(
+            "SELECT o.id,o.category_id,o.name,o.created_at,c.name FROM world_objects o JOIN world_categories c ON c.id=o.category_id WHERE o.id=?1",
+            [id],|r|Ok(WorldDeleteScope::Object { entry:world_delete_entry(r)?,category_name:r.get(4)? })
+        ).optional()?)
+    }
+}
+
 /// Result of comparing the exact loaded manuscript source inside SQLite.
 /// `Current` means the source matched (and, for a checked write, was committed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -625,7 +686,27 @@ impl ProjectDatabase {
     /// and never mistake an externally missing active row for a local deletion.
     /// Return the exact replacement only if this deletion removes the active page.
     pub fn delete_page_preserving_editor(&self, page_id: i64, active_id: i64) -> Result<Option<Page>> {
+        self.delete_page_preserving_editor_impl(page_id, active_id, None)
+    }
+
+    /// Read only metadata, not manuscript bodies, when proposing a deletion.
+    pub fn page_delete_scope(&self, page_id: i64) -> Result<Vec<PageDeleteEntry>> {
+        page_delete_scope(&self.conn, page_id)
+    }
+
+    /// Check the exact confirmed subtree inside the same transaction as the
+    /// cascade, so a concurrent rename/move/new child cannot widen consent.
+    pub fn delete_page_confirmed(&self, page_id: i64, active_id: i64, expected: &[PageDeleteEntry]) -> Result<Option<Page>> {
+        self.delete_page_preserving_editor_impl(page_id, active_id, Some(expected))
+    }
+
+    fn delete_page_preserving_editor_impl(&self, page_id: i64, active_id: i64, expected: Option<&[PageDeleteEntry]>) -> Result<Option<Page>> {
         let tx = self.conn.unchecked_transaction()?;
+        if let Some(expected) = expected {
+            if expected.is_empty() || page_delete_scope(&tx, page_id)? != expected {
+                return Err(Error::validation("Элемент или его содержимое изменились. Подтвердите удаление заново."));
+            }
+        }
         let active_exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pages WHERE id = ?1)", [active_id], |r| r.get(0))?;
         if !active_exists {
             return Err(Error::validation("Текущая страница отсутствует"));
@@ -660,12 +741,22 @@ impl ProjectDatabase {
         let Some(replacement_id) = replacement else {
             return Err(Error::validation("Нельзя удалить последнюю текстовую страницу проекта"));
         };
-        let format_count: u64 = tx.query_row(
+        let (format_count, ink_count): (u64, u64) = tx.query_row(
             "WITH RECURSIVE removed(id) AS (
                 SELECT id FROM pages WHERE id=?1 UNION SELECT p.id FROM pages p JOIN removed r ON p.parent_id=r.id
-             ) SELECT COUNT(*) FROM page_formats WHERE page_id IN (SELECT id FROM removed)",
-            [page_id], |r| r.get(0))?;
+             ) SELECT (SELECT COUNT(*) FROM page_formats WHERE page_id IN (SELECT id FROM removed)),
+                      (SELECT COUNT(*) FROM manuscript_ink WHERE page_id IN (SELECT id FROM removed))",
+            [page_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let before = tx.total_changes();
+        // Delete both dependent layers explicitly so imported databases with
+        // foreign key enforcement disabled are cleaned up as well. Validate
+        // each count, then the total including triggers and page cascades.
+        for (table, count) in [("page_formats", format_count), ("manuscript_ink", ink_count)] {
+            let sql = format!("WITH RECURSIVE removed(id) AS (SELECT id FROM pages WHERE id=?1 UNION SELECT p.id FROM pages p JOIN removed r ON p.parent_id=r.id) DELETE FROM {table} WHERE page_id IN (SELECT id FROM removed)");
+            if tx.execute(&sql, [page_id])? as u64 != count {
+                return Err(Error::validation("Не удалось удалить дополнительные данные страницы"));
+            }
+        }
         // Explicitly address the whole subtree, including imported databases
         // without working cascades. The CTE and deltas are checked together.
         let affected = tx.execute(
@@ -674,11 +765,11 @@ impl ProjectDatabase {
                 UNION SELECT p.id FROM pages p JOIN removed r ON p.parent_id = r.id
              ) DELETE FROM pages WHERE id IN (SELECT id FROM removed)",
             [page_id])?;
-        if affected == 0 || tx.total_changes().checked_sub(before) != Some(removed.len() as u64 + format_count) {
+        if affected == 0 || tx.total_changes().checked_sub(before) != Some(removed.len() as u64 + format_count + ink_count) {
             return Err(Error::validation("Элемент не найден или удаление отклонено"));
         }
         {
-            let mut check = tx.prepare("SELECT EXISTS(SELECT 1 FROM pages WHERE id = ?1 UNION ALL SELECT 1 FROM page_formats WHERE page_id=?1)")?;
+            let mut check = tx.prepare("SELECT EXISTS(SELECT 1 FROM pages WHERE id = ?1 UNION ALL SELECT 1 FROM page_formats WHERE page_id=?1 UNION ALL SELECT 1 FROM manuscript_ink WHERE page_id=?1)")?;
             for (id, _) in &removed {
                 if check.query_row([id], |r| r.get::<_, bool>(0))? {
                     return Err(Error::validation("Не удалось проверить удаление вложенных страниц"));
@@ -938,6 +1029,54 @@ impl ProjectDatabase {
                 Ok(true)
             }
         }
+    }
+
+    /// Read only the identity and membership of the proposed World deletion.
+    pub fn world_delete_scope(&self, id: i64, category: bool) -> Result<Option<WorldDeleteScope>> {
+        world_delete_scope(&self.conn,id,category)
+    }
+
+    /// The confirmed World scope is compared inside the deletion transaction.
+    /// No trigger can silently delete or edit additional records.
+    pub fn delete_world_confirmed(&self, expected: &WorldDeleteScope) -> Result<()> {
+        let (id,category)=match expected {
+            WorldDeleteScope::Category{id,is_default,..} => {
+                if *is_default { return Err(Error::validation("Встроенные категории нельзя удалять")); }
+                (*id,true)
+            }
+            WorldDeleteScope::Object{entry,..} => (entry.id,false),
+        };
+        let tx=self.conn.unchecked_transaction()?;
+        if world_delete_scope(&tx,id,category)?.as_ref()!=Some(expected) {
+            return Err(Error::validation("Объект, категория или её состав изменились. Подтвердите удаление заново."));
+        }
+        let before=tx.total_changes();
+        let wanted=if let WorldDeleteScope::Category{objects,..}=expected {
+            // Explicitly remove the exact confirmed member set even when a
+            // legacy/imported connection has disabled foreign keys.
+            if tx.execute("DELETE FROM world_objects WHERE category_id=?1",[id])?!=objects.len()
+                || tx.execute("DELETE FROM world_categories WHERE id=?1 AND is_default=0",[id])?!=1
+            { return Err(Error::validation("Удаление категории отклонено")); }
+            let remains:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM world_categories WHERE id=?1 UNION ALL SELECT 1 FROM world_objects WHERE category_id=?1)",[id],|r|r.get(0))?;
+            if remains { return Err(Error::validation("Не удалось проверить удаление категории")); }
+            for object in objects {
+                let remains:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM world_objects WHERE id=?1)",[object.id],|r|r.get(0))?;
+                if remains { return Err(Error::validation("Не удалось проверить удаление объекта категории")); }
+            }
+            objects.len() as u64+1
+        } else {
+            if tx.execute("DELETE FROM world_objects WHERE id=?1",[id])?!=1 {
+                return Err(Error::validation("Удаление объекта отклонено"));
+            }
+            let remains:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM world_objects WHERE id=?1)",[id],|r|r.get(0))?;
+            if remains { return Err(Error::validation("Не удалось проверить удаление объекта")); }
+            1
+        };
+        if tx.total_changes().checked_sub(before)!=Some(wanted) {
+            return Err(Error::validation("Удаление изменило непредусмотренные записи"));
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     // ---- Объекты мира ------------------------------------------------------------

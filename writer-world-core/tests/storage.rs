@@ -1204,3 +1204,28 @@ fn invalid_or_rejected_paper_format_creates_no_partial_page() {
     assert!(db.create_page_with_format("Новая", PageKind::Page, None, Some(0)).is_err());
     assert_eq!(db.list_pages().unwrap().len(), 1);
 }
+
+
+#[test]
+fn recovery_delete_pages_with_ink_preserves_unrelated_layers_and_checks_failures() {
+    for foreign_keys in [true,false] {
+        let (_dir,db)=setup();
+        let keep=db.create_page_with_format("Живая глава",PageKind::Page,None,Some(3)).unwrap();
+        let folder=db.create_page("Папка",PageKind::Folder,None).unwrap();
+        let inner=db.create_page("Вложено",PageKind::Folder,Some(folder)).unwrap();
+        let gone=db.create_page_with_format("Рисунок",PageKind::Page,Some(inner),Some(2)).unwrap();
+        let other=db.create_page("Без рисунка",PageKind::Page,Some(folder)).unwrap();
+        db.save_page_ink_verified(keep,None,"{\"keep\":true}").unwrap();
+        db.save_page_ink_verified(gone,None,"{\"gone\":true}").unwrap();
+        db.connection().execute_batch(if foreign_keys {"PRAGMA foreign_keys=ON"}else{"PRAGMA foreign_keys=OFF"}).unwrap();
+        let before=db.list_pages().unwrap();
+        db.connection().execute_batch("CREATE TRIGGER reject_ink BEFORE DELETE ON manuscript_ink BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        assert!(db.delete_page_preserving_editor(folder,gone).is_err());
+        assert_eq!(db.list_pages().unwrap(),before);assert_eq!(db.page_format_override(gone).unwrap(),Some(2));
+        db.connection().execute_batch("DROP TRIGGER reject_ink").unwrap();
+        let replacement=db.delete_page_preserving_editor(folder,gone).unwrap().unwrap();assert_eq!(replacement.id,keep);
+        for id in [folder,inner,gone,other] {assert!(!db.page_exists(id).unwrap());assert_eq!(db.get_page_ink_raw(id).unwrap(),None);assert_eq!(db.page_format_override(id).unwrap(),None);}
+        assert_eq!(db.get_page_ink_raw(keep).unwrap().as_deref(),Some("{\"keep\":true}"));assert_eq!(db.page_format_override(keep).unwrap(),Some(3));
+        assert!(db.delete_page_preserving_editor(keep,keep).is_err());assert!(db.get_page_ink_raw(keep).unwrap().is_some());
+    }
+}

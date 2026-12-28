@@ -590,3 +590,25 @@ fn cell_link_deletion_keeps_table_structure_siblings_and_undo_caret() {
         assert!(ed.undo());assert_eq!(ed.document(),&original);assert_eq!(ed.cell(),Some(caret));
     }
 }
+
+
+#[test]
+fn recovery_image_replacement_is_single_undo_without_adjacent_changes() {
+    let mut ed = editor(r#"<p><b><a href="https://example.invalid/1">А</a></b><img src="first.png" width="120" height="72"/><i>Б🌍</i></p>"#);
+    ed.set_cursor(pos(0, 2), false);
+    let before=ed.document().clone();let caret=ed.visual_cursor();let revision=ed.document_revision();
+    let (_,w,h)=ed.image_before_cursor().unwrap();
+    assert!(!ed.replace_image_before_cursor("first.png"));assert_eq!(ed.document_revision(),revision);assert!(!ed.can_undo());
+    assert!(ed.replace_image_before_cursor("second.png"));
+    assert_eq!(ed.visual_cursor(),caret);assert_ne!(ed.document_revision(),revision);
+    assert_eq!(ed.image_before_cursor(),Some(("second.png".into(),w,h)));
+    let mut expected=before.clone();
+    if let Block::Paragraph(p)=&mut expected.blocks[0] { for inline in &mut p.inlines { if let Inline::Image{src,..}=inline { *src="second.png".into(); } } }
+    assert_eq!(ed.document(),&expected);
+    assert!(ed.undo());assert_eq!(ed.document(),&before);assert_eq!(ed.visual_cursor(),caret);assert!(!ed.can_undo());assert!(ed.can_redo());
+    assert!(!ed.replace_image_before_cursor("first.png"));assert!(ed.can_redo());
+    assert!(ed.redo());assert_eq!(ed.document(),&expected);assert_eq!(ed.visual_cursor(),caret);assert!(!ed.can_redo());
+    select(&mut ed,pos(0,0),pos(0,2));
+    let before=ed.document().clone();let revision=ed.document_revision();
+    assert!(!ed.replace_image_before_cursor("third.png"));assert_eq!(ed.document(),&before);assert_eq!(ed.document_revision(),revision);
+}

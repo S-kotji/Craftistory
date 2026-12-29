@@ -1,17 +1,30 @@
 #!/usr/bin/env python3
 """Process-level reproducible smoke/negative tests for WorldWriter MCP.
 Uses the actual WorldWriter schema as synthetic fixture, no real projects."""
+import argparse
 import hashlib
 import json
+import os
 import pathlib
 import sqlite3
 import subprocess
-import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-BIN = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv)>1 else ROOT / "writer-world-core/target/release/worldwriter-mcp"
-SCHEMA = (ROOT / "writer-world-core/src/storage.rs").read_text().split('const SCHEMA: &str = "', 1)[1].split('";', 1)[0]
+def cli_config(argv=None):
+    parser = argparse.ArgumentParser(description="Process-level WorldWriter MCP test against standalone or integrated EXE")
+    parser.add_argument("binary", nargs="?", type=pathlib.Path,
+                        help="Path to the executable (standalone by default)")
+    parser.add_argument("--integrated", action="store_true", help="Test the editor EXE with its explicit --mcp entry point")
+    args = parser.parse_args(argv)
+    exe = ".exe" if os.name == "nt" else ""
+    default = (ROOT / ("writer-world-app/target/release/writer-world-app" if args.integrated else
+                       "writer-world-core/target/release/worldwriter-mcp")).with_suffix(exe)
+    return (args.binary.resolve() if args.binary else default, ("--mcp",) if args.integrated else ())
+
+BIN = (ROOT / "writer-world-core/target/release/worldwriter-mcp").with_suffix(".exe" if os.name == "nt" else "")
+MCP_PREFIX = ()
+SCHEMA = (ROOT / "writer-world-core/src/storage.rs").read_text(encoding="utf-8").split('const SCHEMA: &str = "', 1)[1].split('";', 1)[0]
 INIT = {"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"WorldWriter integration smoke","version":"1"}}
 CHECKS = 0
 
@@ -34,9 +47,12 @@ def notification(method):
 def tool(i, name, args=None):
     return req(i,"tools/call",{"name":name,"arguments":args or {}})
 
+def process_args(args, lines, env=None):
+    return subprocess.run([str(BIN),*MCP_PREFIX,*args],
+        input=("\n".join(lines)+"\n").encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=20,env=env)
+
 def process(project, lines, extra=()):
-    return subprocess.run([str(BIN),"--project",str(project),*extra],
-        input=("\n".join(lines)+"\n").encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=20)
+    return process_args(["--project",str(project),*extra],lines)
 
 def replies(project, lines):
     p=process(project,lines)
@@ -80,6 +96,8 @@ def fixture(path, compact=False):
     return c,text
 
 def main():
+    global BIN, MCP_PREFIX
+    BIN, MCP_PREFIX = cli_config()
     with tempfile.TemporaryDirectory(prefix="ww-mcp-synthetic-") as d:
         path=pathlib.Path(d)/"Мир.nw"
         c, text=fixture(path); c.close()
@@ -152,12 +170,33 @@ def main():
         part=payload(rr[1]);check(part["next_offset"] is None and part["truncated_at_limit"] and len(part["content"])==8000,"large terminal cursor explicitly truncated")
         check(rr[2]["result"]["isError"],"above-cap cursor rejected")
         check(sha(large)==lb,"large DB unchanged")
+        # Exact argument rejection: the embedded executable must exit through its
+        # headless route without launching the GUI or touching GUI settings.
+        with tempfile.TemporaryDirectory(prefix="ww-mcp-no-gui-") as profile:
+            env = dict(os.environ, APPDATA=profile, HOME=profile,
+                       XDG_CONFIG_HOME=profile, USERPROFILE=profile)
+            for malformed in ([], ["--project"], ["--network", str(path)],
+                              ["--project", str(path), "--project", str(path)]):
+                rejected = process_args(malformed, [], env)
+                check(rejected.returncode == 2 and not rejected.stdout and bool(rejected.stderr),
+                      f"malformed command: {malformed!r}")
+            valid = process_args(["--project", str(path)], [init, ready, req(2, "tools/list")], env)
+            check(valid.returncode == 0 and not valid.stderr and len(valid.stdout.splitlines()) == 2,
+                  "explicit MCP invocation returns JSON over inherited stdio")
+            check(not list(pathlib.Path(profile).iterdir()), "MCP never initializes GUI settings/profile")
         # No missing file creation, no symlink, no unsupported/old database, no write mode.
         missing=path.parent/"missing.nw"
         check(process(missing,[]).returncode!=0 and not missing.exists(),"missing not created")
         check(process(path,[],["--allow-write"]).returncode!=0,"write rejected")
-        link=path.parent/"symlink.nw";link.symlink_to(path)
-        check(process(link,[]).returncode!=0,"symlink rejected")
+        link=path.parent/"symlink.nw"
+        try:
+            link.symlink_to(path)
+        except OSError as e:
+            if os.name != "nt" or getattr(e, "winerror", None) != 1314:
+                raise
+            print("SKIP symlink rejection: Windows account lacks symbolic-link privilege")
+        else:
+            check(process(link,[]).returncode!=0,"symlink rejected")
         bad=path.parent/"bad.nw";bad.write_bytes(b"not sqlite")
         bsha=sha(bad);check(process(bad,[]).returncode!=0 and sha(bad)==bsha,"invalid file unchanged")
         wrong=path.parent/"wrong.nw";w=sqlite3.connect(wrong);w.execute("CREATE TABLE unrelated(a)");w.commit();w.close()

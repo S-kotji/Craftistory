@@ -238,7 +238,7 @@ impl App{
                 self.menu_open=None;
                 if self.pending_export.is_some(){self.status="Сначала завершите выбор файла для экспорта JSON.".into();return Task::none();}
                 if self.publication.open()||self.creation_draft.is_some()||self.object_rename.is_some()||self.pending_tree_delete.is_some()
-                    ||self.pending_world_delete.is_some()||self.shortcuts_open||self.tool_guide_open||self.inline_name_open()||self.map_studio.removal_guard.is_some(){return Task::none();}
+                    ||self.pending_world_delete.is_some()||self.shortcuts_open||self.inline_name_open()||self.map_studio.removal_guard.is_some(){return Task::none();}
                 let Some(project)=&self.project else{return Task::none();};
                 let path=project.db.path().to_path_buf();
                 let scopes=self.publication_scope_choices();let scope=scopes[0].clone();

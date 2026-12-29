@@ -246,7 +246,7 @@ mod tests {
         let win = app.main_window_opening.unwrap();
         let _ = app.update(Message::MainWindowOpened(win));
         app.settings.recent = vec![path.to_string_lossy().to_string()];
-        let _ = app.update(Message::OpenRecent(0));
+        let _ = app.update(Message::OpenRecent(path.to_path_buf()));
         assert_eq!(app.project.as_ref().unwrap().page_id, id);
         let target = pos(app.editor.document().blocks.len()-1,1);
         assert!(app.layout.visual_caret(app.editor.document(), &measurer(), VisualCaret::downstream(target)).unwrap().page > 0);
@@ -552,7 +552,7 @@ mod tests {
         drop(db);
         let(mut app,_)=App::new();app.show_pages=true;app.show_world=true;app.settings.tools_position="top".into();
         app.settings.recent=vec![path.to_string_lossy().to_string()];
-        let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));let _=app.update(Message::OpenRecent(0));
+        let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));let _=app.update(Message::OpenRecent(path.to_path_buf()));
         let _=app.update(Message::WindowResized(win,MAIN_WINDOW_MIN_W,800.));
         PAGE_ZOOM.store(100,std::sync::atomic::Ordering::Relaxed);
         let mut w=RootWalk{app,tree:Tree::empty(),size:Size::new(MAIN_WINDOW_MIN_W,800.),cursor:Point::ORIGIN};

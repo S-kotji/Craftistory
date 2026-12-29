@@ -176,7 +176,20 @@ pub(crate) mod tests {
                 for m in event_at(&app,&mut tree,size,p,e).1 {emitted.push(format!("{m:?}"));send(&mut app,m);}
             }
             assert_eq!(app.map.drawings.len(),old.len()+1,"actual map draw {emitted:?}");assert_eq!(app.map.drawings.last().unwrap().get("color").unwrap().as_str(),Some("#3975b7"));
-            send(&mut app,Message::Tool(Tool::SetDark));assert_eq!(app.map_studio.brush_color(),"#3975b7");let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m,Message::MapBrushPalette));send(&mut app,m);frame(&app,&mut tree,size,1.,"map-palette-dark");send(&mut app,Message::ColorWindow(false));
+            send(&mut app,Message::Tool(Tool::SetDark));assert_eq!(app.map_studio.brush_color(),"#3975b7");let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m,Message::MapBrushPalette));send(&mut app,m);frame(&app,&mut tree,size,1.,"map-palette-dark");
+            let eraser_choice=|b:Rectangle|(b.height-TOOL_BTN).abs()<0.2&&b.width>100.;
+            let(_,stale)=locate(&app,&mut tree,size,true,eraser_choice,|m|matches!(m,Message::MapEraserToggle));
+            let drawings=app.map.drawings.clone();
+            send(&mut app,Message::ColorWindow(false));send(&mut app,stale);
+            assert!(app.map_drawing_mode&&!app.map_studio.erasing&&!app.color_window,"closed palette action must be inert");
+            let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m,Message::MapBrushPalette));send(&mut app,m);
+            let(_,m)=locate(&app,&mut tree,size,true,eraser_choice,|m|matches!(m,Message::MapEraserToggle));send(&mut app,m);
+            assert!(app.map_studio.erasing&&app.map_drawing_mode&&!app.color_window&&!app.map_studio.brush_palette_open);
+            assert_eq!(app.map.drawings,drawings,"selecting eraser is not erasing");
+            let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m,Message::MapBrushPalette));send(&mut app,m);
+            assert!(app.map_drawing_mode&&!app.map_studio.erasing&&!app.color_window);
+            assert_eq!(app.map_studio.brush_color(),"#3975b7");
+            assert_eq!(app.map.drawings,drawings);
             // Open View and its custom accent button through actual hitboxes.
             let(_,m)=locate(&app,&mut tree,size,false,|b|b.y<34.&&b.x<400.&&b.width>=20.&&b.width<140.&&b.height>=14.,|m|matches!(m,Message::ToggleMenu(Menu::View)));send(&mut app,m);
             let(a,m)=locate(&app,&mut tree,size,false,|b|(b.width-28.).abs()<0.2&&(b.height-28.).abs()<0.2,|m|matches!(m,Message::AccentWindow));send(&mut app,m);assert!(app.color_accent&&app.menu_open==Some(Menu::View));

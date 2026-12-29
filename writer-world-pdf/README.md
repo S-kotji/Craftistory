@@ -13,7 +13,7 @@ cargo build --locked
 writer-world-pdf project.nw system new-document.pdf A4 "Noto Serif"
 writer-world-pdf project.nw /explicit/local/font-dir new-book.pdf A5 "Liberation Serif"
 ```
-The CLI is a developer test runtime; the GUI uses its library through Export → Вёрстка и PDF… (0.81 Beta 2 and Beta 3). It is not a third portable executable.
+The CLI is a developer test runtime; the GUI uses its library through Export → Вёрстка и PDF… (WorldWriter 0.81). It is not a third portable executable.
 
 Font resolution uses fontdb 0.18 (already present in GUI dependency tree) and
 only local installed fonts or a user-selected directory. Matches exact family,

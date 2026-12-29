@@ -6,7 +6,7 @@ fn open(path:&PathBuf)->App{
     let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();
     send(&mut app,Message::MainWindowOpened(win));
     app.settings.recent=vec![path.to_string_lossy().to_string()];
-    send(&mut app,Message::OpenRecent(0));
+    send(&mut app,Message::OpenRecent(path.to_path_buf()));
     app
 }
 fn key(app:&mut App,n:Named) {

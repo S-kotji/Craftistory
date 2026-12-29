@@ -721,7 +721,7 @@ impl App {
         layers.push(self.float_window(FloatKind::BoardRename,"Переименовать карточку",380.,self.board_rename_pos,cancel,form.into()));
     }
 
-    pub(super) fn board_context_actions(&self) -> Element<'_, Message> {
+    pub(super) fn board_context_actions(&self) -> Option<Element<'_, Message>> {
         let mut content = Column::new().spacing(5).width(Length::Fill);
         if let Some(draft)=&self.board_author.option {
             content=content.push(row![story_hint("Текст варианта"),
@@ -822,12 +822,14 @@ impl App {
                 story_btn("Удалить связь",Message::DeleteSelectedEdge,false),
             ].spacing(8).wrap());
         } else {
-            content = content.push(story_hint("Потяните кружок на краю карточки к другой карточке или на пустую доску."));
+            // No actionable selection or active connection: leave the board
+            // canvas unobstructed. The tool guide still explains connections.
+            return None;
         }
-        container(content).width(Length::Fill).padding([8,10]).style(|_| container::Style {
+        Some(container(content).width(Length::Fill).padding([8,10]).style(|_| container::Style {
             background: Some(Background::Color(pal_panel())),
             ..Default::default()
-        }).into()
+        }).into())
     }
 }
 

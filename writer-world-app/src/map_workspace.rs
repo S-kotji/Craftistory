@@ -263,6 +263,7 @@ pub(super) struct MapStudio {
     pub context_revision:u64,
     pub route_name_revision:u64,
     pub route_color_revision:u64,
+    pub marker_color_revision:u64,
     next_removal:u64,
     pub selected_brush_color: Option<String>,
     pub stroke_color: Option<String>,
@@ -588,7 +589,7 @@ impl App {
             return "Введите имя. Enter или щелчок вне поля сохраняет, Esc отменяет.".into();
         }
         if self.map_studio.placing { return "Новое место: щёлкните там, где оно должно появиться.".into(); }
-        if self.map_studio.erasing {return "Ластик: удаляет целые штрихи. Ctrl+Z — отмена; Ctrl+Y — повтор.".into();}
+        if self.map_studio.erasing {return "Ластик: стирает участок при отпускании кнопки. Ctrl+Z — отмена; Ctrl+Y — повтор.".into();}
         if self.map_drawing_mode { return "Кисть: рисуйте левой кнопкой. Штрих не соединяет места.".into(); }
         if self.map_link_mode {
             return match self.map_link_from.as_deref().and_then(|id| self.map.marker(id)) {
@@ -743,18 +744,32 @@ impl App {
         self.float_window(FloatKind::MapRemoval,heading,420.,self.map_removal_pos,cancel,content.into())
     }
 
+    fn map_pencil_menu(&self) -> Element<'_,Message> {
+        column![
+            button(row![toolbar_icon(ICON_ERASER,false),text("Ластик").size(FONT_UI)]
+                .spacing(7).align_y(iced::Alignment::Center))
+                .width(Length::Fill).height(Length::Fixed(TOOL_BTN)).padding([4,8])
+                .style(ui_btn_style(false)).on_press(Message::MapEraserToggle),
+            self.color_form(),
+        ].spacing(8).into()
+    }
+
     pub(super) fn map_tools(&self) -> Element<'_, Message> {
         if let Some(error) = &self.map_studio.read_error {
             return row![hint(format!("Карта не прочитана: {error}")), map_button("Повторить", Message::MapReload)].spacing(8).into();
         }
         let active = self.map_studio.placing || self.map_drawing_mode || self.map_link_mode;
         let icon = |bytes, label, action, selected| outlined_icon_button(bytes, label, action, selected, TOOL_BTN, TOOL_BTN);
-        // Selection is the default mode. The pencil first selects drawing and
-        // then opens its color palette; Escape/Cancel returns to selection.
+        // Selection is the default mode. This single drawing control enters
+        // the pencil, then opens its color/eraser menu. In eraser mode clicking
+        // it once returns to the pencil; Escape/Cancel returns to selection.
         let swatch = parse_color(&self.map_studio.brush_color());
-        let pencil_active=self.map_drawing_mode&&!self.map_studio.erasing;
+        let active_drawing=self.map_drawing_mode;
+        let erasing=self.map_studio.erasing;
+        let pencil_active=active_drawing&&!erasing;
+        let brush_icon=if erasing {ICON_ERASER} else {include_bytes!("../assets/icons/map-pencil.svg").as_slice()};
         let brush_color = self.motion_dropdown(popup_motion::Quick::MapColor,self.color_window&&self.map_studio.brush_palette_open,tip(button(row![
-            toolbar_icon(include_bytes!("../assets/icons/map-pencil.svg"), pencil_active),
+            toolbar_icon(brush_icon, active_drawing),
             container(text("")).width(Length::Fixed(13.)).height(Length::Fixed(13.))
                 .style(move |_| container::Style {
                     background:Some(Background::Color(swatch)),
@@ -762,14 +777,14 @@ impl App {
                 }),
         ].spacing(5).align_y(iced::Alignment::Center))
             .width(Length::Fixed(48.)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
-            .style(ui_btn_style(pencil_active)).on_press(Message::MapBrushPalette),
-            format!("{}: {}",if pencil_active { "Цвет карандаша" } else { "Рисовать карандашом" },self.map_studio.brush_color()),tooltip::Position::Bottom).into(),
-            ||self.color_form(),240.,Message::ColorWindow(false));
+            .style(ui_btn_style(active_drawing)).on_press(Message::MapBrushPalette),
+            if erasing {"Ластик активен — нажмите, чтобы вернуться к карандашу".to_string()}
+            else {format!("{}: {}",if pencil_active { "Цвет и ластик" } else { "Рисовать карандашом" },self.map_studio.brush_color())},tooltip::Position::Bottom).into(),
+            ||self.map_pencil_menu(),240.,Message::ColorWindow(false));
         let mut tools = row![
             icon(ICON_MARKER_NEW, "Добавить место", Message::Tool(Tool::AddMarker), self.map_studio.placing),
             icon(ICON_LINK_CARDS, "Соединить места маршрутом", Message::Tool(Tool::MapLink), self.map_link_mode),
             brush_color,
-            icon(ICON_ERASER,"Ластик — удалить пометки целыми штрихами (Ctrl+Z / Ctrl+Y)",Message::MapEraserToggle,self.map_studio.erasing),
             icon(include_bytes!("../assets/icons/map-clear-drawings.svg"),"Очистить штрихи…",self.map_removal_message(MapRemoval::Drawings),false),
             icon(ICON_SEARCH, "Поиск мест (Ctrl+F)", Message::MarkerBrowserToggle, self.browser_open),
             icon(if self.map_labels_visible { ICON_LABELS_ON } else { ICON_LABELS_OFF },
@@ -795,7 +810,7 @@ impl App {
             tools=tools.push(flexible(self.map_tool_hint())).push(map_button("Отмена", Message::Tool(Tool::MapSelect)));
         }
         else { tools=tools.push(horizontal_space()); }
-        tools.push(icon(ICON_MAP_INSPECTOR, if self.map_studio.folded {"Показать свойства и руководство"} else {"Скрыть свойства и руководство"}, Message::MapFoldInspector,!self.map_studio.folded)).into()
+        tools.push(icon(ICON_MAP_INSPECTOR, tool_guide::guide_tooltip(!self.map_studio.folded), Message::MapFoldInspector,!self.map_studio.folded)).into()
     }
 
     pub(super) fn map_workspace(&self) -> Element<'_, Message> {
@@ -878,10 +893,13 @@ impl App {
                 fields = fields.push(hint(map_marker_image_label(m)))
                     .push(map_button("Выбрать картинку…", self.map_scoped_action(None,Message::MapChooseMarkerImage)));
                 if !m.image_path.is_empty() { fields = fields.push(map_button("Убрать картинку", self.map_scoped_action(None,Message::MapClearMarkerImage))); }
+                let color_scope=self.map_marker_color_scope();
+                let input_scope=color_scope.clone();
                 fields = fields.push(hint("Цвет метки"))
-                    .push(text_input("#RRGGBB", &self.map_marker_color_input).on_input(Message::MapMarkerColorInput)
-                        .on_submit(Message::MapMarkerColorApply).padding(6).style(input_style))
-                    .push(row![map_button("Применить",Message::MapMarkerColorApply), map_button("По типу",Message::MapMarkerColorReset)].spacing(3).wrap())
+                    .push(text_input("#RRGGBB", &self.map_marker_color_input)
+                        .on_input(move |value|Message::MapMarkerColorInput{value,scope:input_scope.clone()})
+                        .on_submit(Message::MapMarkerColorApply(color_scope.clone())).padding(6).style(input_style))
+                    .push(row![map_button("Применить",Message::MapMarkerColorApply(color_scope.clone())), map_button("По типу",Message::MapMarkerColorReset(color_scope))].spacing(3).wrap())
                     .push(self.map_swatches(true));
             }
             if let Some(id)=m.world_object_id {
@@ -936,8 +954,8 @@ impl App {
         } else {
             let broken = self.map.connections.iter().filter(|r|route_problem(r,&marker_ids).is_some()).count();
             fields = fields.push(row![hint("КАРТА МИРА"),horizontal_space(),
-                outlined_icon_button(ICON_CLOSE,"Скрыть подсказку и свойства",Message::MapFoldInspector,false,TOOL_BTN,TOOL_BTN)]
-                .align_y(iced::Alignment::Center)).push(text("Атлас истории").size(20))
+                outlined_icon_button(ICON_CLOSE,tool_guide::guide_tooltip(true),Message::MapFoldInspector,false,TOOL_BTN,TOOL_BTN)]
+                .align_y(iced::Alignment::Center)).push(text("Руководство").size(20))
                 .push(hint(format!("Меток: {}   ·   Маршрутов: {}", self.map.markers.len(), self.map.connections.len()-broken)))
                 .push(hint("Выберите инструмент или метку на карте."));
         }
@@ -978,7 +996,7 @@ impl App {
             &[("Синий","#4C91C7"),("Зелёный","#4E9A72"),("Красный","#D65A5A"),("Фиолетовый","#9670C2"),("Охра","#D98A4E"),("Бирюза","#2FAFA3")]
         };
         Row::with_children(colors.iter().map(|(name,col)| {
-            let msg = if marker { Message::MapMarkerColorPreset(col.to_string()) } else {
+            let msg = if marker { Message::MapMarkerColorPreset{color:col.to_string(),scope:self.map_marker_color_scope()} } else {
                 Message::MapConnectionColorPreset{color:col.to_string(),scope:self.map_route_color_scope()}
             };
             tip(button(text("●").color(parse_color(col))).style(ui_btn_style(false)).padding([2,4]).on_press(msg), name, tooltip::Position::Top).into()
@@ -1003,6 +1021,47 @@ mod tests {
     }
 
     #[test]
+    fn actual_marker_swatch_click_keeps_painted_marker_scope() {
+        let (_dir,mut app)=project();
+        let a=app.map.add_marker("A","location",10.,20.);
+        let b=app.map.add_marker("B","event",30.,40.);
+        assert!(app.save_map());
+        let _=app.update(Message::MapContextSelect(a.clone()));
+        let _=app.update(Message::MapToggleDetails);
+        let click=|app:&App,index:usize| {
+            let mut element=app.map_swatches(true);
+            let mut tree=Tree::new(element.as_widget());
+            let renderer=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+            let screen=Rectangle::with_size(Size::new(200.,80.));
+            let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(Size::ZERO,screen.size()));
+            let field=Layout::new(&node);
+            let cursor=mouse::Cursor::Available(field.children().nth(index).unwrap().bounds().center());
+            let mut clipboard=iced::advanced::clipboard::Null;
+            let mut messages=Vec::new();
+            let mut shell=Shell::new(&mut messages);
+            for e in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)] {
+                element.as_widget_mut().on_event(&mut tree,Event::Mouse(e),field,cursor,&renderer,&mut clipboard,&mut shell,&screen);
+            }
+            drop(shell);
+            assert_eq!(messages.len(),1,"actual swatch click emits exactly one action");
+            messages.pop().unwrap()
+        };
+        let old=click(&app,0);
+        assert!(matches!(&old,Message::MapMarkerColorPreset{color,scope} if color=="#2FAFA3" && scope.marker_id.as_deref()==Some(a.as_str())));
+        let _=app.update(Message::MapContextSelect(b.clone()));
+        let raw=MapData::load(&app.project.as_ref().unwrap().db).unwrap();
+        let _=app.update(old);
+        assert_eq!(app.map,raw);
+        assert_eq!(MapData::load(&app.project.as_ref().unwrap().db).unwrap(),raw);
+        let new=click(&app,1);
+        assert!(matches!(&new,Message::MapMarkerColorPreset{color,scope} if color=="#D98A4E" && scope.marker_id.as_deref()==Some(b.as_str())));
+        let _=app.update(new);
+        assert_eq!(app.map.marker(&a).unwrap().color,"");
+        assert_eq!(app.map.marker(&b).unwrap().color,"#D98A4E");
+        assert_eq!(MapData::load(&app.project.as_ref().unwrap().db).unwrap(),app.map);
+    }
+
+    #[test]
     fn ctrl_deselection_does_not_remove_that_marker_or_its_route() {
         let (_dir, mut app) = project();
         let a = app.map.add_marker("А", "location", 40., 70.);
@@ -1024,6 +1083,8 @@ mod tests {
         assert!(saved.marker(&a).is_none());
         assert!(saved.marker(&b).is_some());
         assert!(saved.connection(&keep).is_some());
+        assert_eq!(app.footer_notice(), "", "no redundant deletion notice in the footer");
+        assert_eq!(app.surface_statistics(), "Карта · меток: 2");
 
         app.map_press(b.clone(), 0., 0.);
         app.map_press(b.clone(), 0., 0.);
@@ -1303,7 +1364,7 @@ mod tests {
         let whitespace=format!(" \n{raw} \n");
         external.connection().execute("UPDATE project_meta SET value=?2 WHERE key=?1",[&key,&whitespace]).unwrap();
         let _=app.update(Message::MapContextSelect(a.clone()));
-        let _=app.update(Message::MapMarkerColorPreset("#010203".into()));
+        let _=app.update(Message::MapMarkerColorPreset{color:"#010203".into(),scope:app.map_marker_color_scope()});
         assert!(app.map_studio.save_error.is_some());
         assert_eq!(external.get_project_setting_raw(&key).unwrap().as_deref(),Some(whitespace.as_str()));
         let _=app.update(Message::MapReload);
@@ -1315,7 +1376,7 @@ mod tests {
         assert_eq!(MapData::load(&external).unwrap().marker(&a).unwrap().title,"Внешнее имя");
         let merged=external.get_project_setting_raw(&key).unwrap();
         let _=app.update(Message::MapContextSelect(a.clone()));
-        let _=app.update(Message::MapMarkerColorPreset("#010203".into()));
+        let _=app.update(Message::MapMarkerColorPreset{color:"#010203".into(),scope:app.map_marker_color_scope()});
         assert!(app.map_studio.save_error.is_some());
         assert_eq!(external.get_project_setting_raw(&key).unwrap(),merged);
         // Drawing history remains reversible, while another whole save
@@ -1325,7 +1386,7 @@ mod tests {
         let _=app.update(Message::MapReload);
         assert!(app.clear_map_ink());
         let _=app.update(Message::MapContextSelect(a.clone()));
-        let _=app.update(Message::MapMarkerColorPreset("#010203".into()));
+        let _=app.update(Message::MapMarkerColorPreset{color:"#010203".into(),scope:app.map_marker_color_scope()});
         assert!(app.map_studio.save_error.is_none());
         let stored=MapData::load(&external).unwrap();
         assert_eq!(stored,app.map);

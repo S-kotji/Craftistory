@@ -1,5 +1,5 @@
 //! Page-tree connector layout and bounded, input-safe folder animation.
-use super::{canvas, clipped_frame, pal_muted, CtxMenu, Message, PageRow, TREE_INDENT, TREE_ROW_H, TREE_ROW_PAD, ICON_PX};
+use super::{canvas, clipped_frame, pal_muted, CtxMenu, DetachedPanelScope, Message, PageRow, TREE_INDENT, TREE_ROW_H, TREE_ROW_PAD, ICON_PX};
 use iced::advanced::{layout, renderer, widget::{self, tree, Tree}, Clipboard, Layout, Renderer as _, Shell, Widget};
 use iced::{event, mouse, Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme};
 use std::collections::{HashMap, HashSet};
@@ -144,14 +144,17 @@ pub(super) fn node_icon(icon: Element<'static,Message>,branch_below:bool)->Eleme
 /// Resolve the real row press before its button captures the event. One
 /// wrapper replaces the previous two nested MouseAreas. This keeps DnD
 /// correct when an animation moves a row under a stationary cursor.
-struct PageRowWidget<'a>{child:Element<'a,Message>,id:i64,source:Option<(String,String)>,workspace:bool}
+struct PageRowWidget<'a>{child:Element<'a,Message>,id:i64,source:Option<(String,String)>,workspace:bool,detached:bool}
 #[derive(Default)]
 struct RowState{hovered:bool}
 pub(super) fn page_row<'a>(child:Element<'a,Message>,id:i64,source:Option<(String,String)>)->Element<'a,Message>{
-    Element::new(PageRowWidget{child,id,source,workspace:false})
+    Element::new(PageRowWidget{child,id,source,workspace:false,detached:false})
+}
+pub(super) fn detached_page_row<'a>(child:Element<'a,Message>,id:i64,source:Option<(String,String)>)->Element<'a,Message>{
+    Element::new(PageRowWidget{child,id,source,workspace:false,detached:true})
 }
 pub(super) fn workspace_row<'a>(child:Element<'a,Message>)->Element<'a,Message>{
-    Element::new(PageRowWidget{child,id:0,source:None,workspace:true})
+    Element::new(PageRowWidget{child,id:0,source:None,workspace:true,detached:false})
 }
 impl Widget<Message,Theme,Renderer> for PageRowWidget<'_>{
     fn tag(&self)->tree::Tag{tree::Tag::of::<RowState>()}
@@ -192,6 +195,11 @@ impl Widget<Message,Theme,Renderer> for PageRowWidget<'_>{
         if over && matches!(&event,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))) {
             shell.publish(Message::TreePress(self.id,self.source.clone()));
         }
+        if self.detached && over && matches!(&event,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))) {
+            // Exactly the painted, clipped row under the release, independent
+            // of hover ordering or the main window's cursor cache.
+            shell.publish(Message::DetachedRowDropHit(Some(self.id)));
+        }
         if over && matches!(&event,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))) {
             shell.publish(Message::CtxOpen(CtxMenu::Page(self.id)));
             return event::Status::Captured;
@@ -207,11 +215,18 @@ impl Widget<Message,Theme,Renderer> for PageRowWidget<'_>{
 /// growing it again can resurrect that hidden offset and move the folder.
 /// Commit the actual clamped translation at layout time. This leaves regular
 /// wheel/drag geometry untouched and does not change any other scroller.
-struct PagesScroll<'a> { child: Element<'a, Message> }
+#[derive(Clone,Copy)]
+struct DetachedScroll {scope:DetachedPanelScope,painted_sequence:u64,active:Option<(u64,Point)>}
+struct PagesScroll<'a> { child: Element<'a, Message>, detached:Option<DetachedScroll> }
 
 pub(super) fn pages_scrollable<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
     let child = iced::widget::scrollable(content).height(Length::Fill).into();
-    Element::new(PagesScroll { child })
+    Element::new(PagesScroll { child,detached:None })
+}
+pub(super) fn detached_pages_scrollable<'a>(content: Element<'a, Message>, scope: DetachedPanelScope,
+    painted_sequence:u64, active:Option<(u64,Point)>) -> Element<'a,Message> {
+    let child=iced::widget::scrollable(content).height(Length::Fill).into();
+    Element::new(PagesScroll{child,detached:Some(DetachedScroll{scope,painted_sequence,active})})
 }
 
 struct CommitClampedOffset;
@@ -249,7 +264,25 @@ impl Widget<Message, Theme, Renderer> for PagesScroll<'_> {
     }
     fn on_event(&mut self, tree: &mut Tree, event: Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer,
         clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, viewport: &Rectangle) -> event::Status {
-        self.child.as_widget_mut().on_event(tree, event, layout, cursor, renderer, clipboard, shell, viewport)
+        let Some(detached)=self.detached else {
+            return self.child.as_widget_mut().on_event(tree,event,layout,cursor,renderer,clipboard,shell,viewport);
+        };
+        let at=layout.bounds().intersection(viewport).and_then(|bounds|cursor.position_over(bounds));
+        let mut out=Vec::new();
+        let mut local=Shell::new(&mut out);
+        let status=self.child.as_widget_mut().on_event(tree,event,layout,cursor,renderer,clipboard,&mut local,viewport);
+        // Scrollable translates the cursor while dispatching to children.
+        // Capture the true window-local coordinate here for both endpoints.
+        let travelled=at.zip(detached.active).is_some_and(|(point,(_,origin))|
+            (point.x-origin.x).abs()+(point.y-origin.y).abs()>8.0);
+        shell.merge(local,|message|match message {
+            Message::TreePress(id,_) => at.map(|at|Message::DetachedPagePress{scope:detached.scope,painted_sequence:detached.painted_sequence,id,at}).unwrap_or(Message::Noop),
+            Message::DetachedRowDropHit(target) => at.zip(detached.active).map(|(at,(request,_))|Message::DetachedPageDrop{
+                scope:detached.scope,request,target,at}).unwrap_or(Message::Noop),
+            Message::TreeSelect(_) if travelled=>Message::Noop,
+            other=>other,
+        });
+        status
     }
     fn overlay<'a>(&'a mut self, tree: &'a mut Tree, layout: Layout<'_>, renderer: &Renderer, translation: iced::Vector)
         -> Option<iced::advanced::overlay::Element<'a, Message, Theme, Renderer>> {
@@ -390,6 +423,8 @@ mod tests{
     #[test]
     fn app_real_sidebar_animates_height_and_leaves_logical_tree_immediately_correct(){
         let(mut app,_)=App::new();
+        let main=app.main_window_opening.unwrap();
+        let _=app.update(Message::MainWindowOpened(main));
         app.pages=vec![page(1,None,true),page(2,Some(1),false),page(3,Some(1),false),page(4,None,false)];
         // Scrollable content height is floored at viewport height. Fill the tree
         // beyond that floor so this measures real revealing row geometry.
@@ -405,7 +440,7 @@ mod tests{
         let _=app.update(Message::PointerDown);
         let _=app.update(Message::TreeMotionTick(start+Duration::from_secs(2)));
         assert!((actual_sidebar_height(&app)-half).abs()<0.01);
-        let _=app.update(Message::SplitEnd(iced::window::Id::unique()));
+        let _=app.update(Message::SplitEnd(main));
         let resumed=app.tree_motion.as_ref().unwrap().last_tick;
         let _=app.update(Message::TreeMotionTick(resumed+Duration::from_secs(1)));
         assert!(app.tree_motion.is_none());

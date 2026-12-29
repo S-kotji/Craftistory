@@ -210,7 +210,7 @@ mod tests {
             let base=layout_app(&app,&mut tree,size);let first=by_label(&base,"Глава А");let second=by_label(&base,"Глава Б");let world=by_label(&base,"QA персонаж");
             let right=second.center();let (_,m)=event(&app,&mut tree,size,right,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)));
             let m=m.into_iter().find(|m|matches!(m,Message::CtxOpen(CtxMenu::Page(id))if *id==b)).unwrap();send(&mut app,Message::PointerMoved{window_id:win,x:right.x,y:right.y});send(&mut app,m);
-            let labels=layout_app(&app,&mut tree,size);let rename=by_label(&labels,"Переименовать");hit(&mut app,&mut tree,size,rename.center(),|m|matches!(m,Message::CtxAction(CtxAction::Rename,id) if *id==b));
+            let labels=layout_app(&app,&mut tree,size);let rename=by_label(&labels,"Переименовать");hit(&mut app,&mut tree,size,rename.center(),|m|matches!(m,Message::CtxAction(CtxAction::Page { action: PageCtxAction::Rename, .. },id) if *id==b));
             assert!(app.inline_name_open());let req=app.inline_name.as_ref().unwrap().request;
             let labels=layout_app(&app,&mut tree,size);assert_eq!(by_label(&labels,"Глава А"),first);assert_eq!(by_label(&labels,"QA персонаж"),world);
             send(&mut app,Message::InlineName(req,inline_forms::Action::Input("Не сохранять".into())));
@@ -218,7 +218,7 @@ mod tests {
             let labels=layout_app(&app,&mut tree,size);let cancel=by_label(&labels,"Отмена");frame(&app,&mut tree,size,1.,"rename-page");
             hit(&mut app,&mut tree,size,cancel.center(),|m|matches!(m,Message::InlineName(r,inline_forms::Action::Cancel)if *r==req));
             assert_eq!(db.get_page(b).unwrap().unwrap().title,"Глава Б");
-            send(&mut app,Message::CtxAction(CtxAction::Rename,b));let req2=app.inline_name.as_ref().unwrap().request;
+            let message=app.page_context_action(PageCtxAction::Rename,b).unwrap();send(&mut app,message);let req2=app.inline_name.as_ref().unwrap().request;
             send(&mut app,Message::InlineName(req,inline_forms::Action::Input("STALE".into())));assert_eq!(app.rename_text,"Глава Б");
             send(&mut app,Message::InlineName(req2,inline_forms::Action::Input("Глава новая".into())));
             let labels=layout_app(&app,&mut tree,size);let save=by_label(&labels,"Сохранить");hit(&mut app,&mut tree,size,save.center(),|m|matches!(m,Message::InlineName(r,inline_forms::Action::Accept)if *r==req2));
@@ -258,7 +258,7 @@ mod tests {
             let ia=a.create_page("A",PageKind::Page,None).unwrap();let ib=b.create_page("B",PageKind::Page,None).unwrap();assert_eq!(ia,ib);
             let ca=a.create_category("Категория А").unwrap();let cb=b.create_category("Категория Б").unwrap();assert_eq!(ca,cb);
             let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));app.open_path(pa.clone());
-            send(&mut app,Message::CtxAction(CtxAction::Rename,ia));let req=app.inline_name.as_ref().unwrap().request;
+            let message=app.page_context_action(PageCtxAction::Rename,ia).unwrap();send(&mut app,message);let req=app.inline_name.as_ref().unwrap().request;
             send(&mut app,Message::InlineName(req,inline_forms::Action::Input("new".into())));
             a.connection().execute_batch("CREATE TRIGGER reject_name BEFORE UPDATE OF title ON pages BEGIN SELECT RAISE(ABORT,'QA reject'); END;").unwrap();
             send(&mut app,Message::InlineName(req,inline_forms::Action::Accept));assert!(app.inline_name_open());assert_eq!(app.rename_text,"new");assert_eq!(a.get_page(ia).unwrap().unwrap().title,"A");

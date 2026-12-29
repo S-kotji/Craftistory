@@ -171,7 +171,7 @@ pub(super) fn is_edit(m:&Message)->bool {
     matches!(m, GraphPress{..}|GraphPortPress{..}|BoardChoicePortPress{..}|BoardCardAction{..}|BoardNoteEdit(_)|GraphCableLeave|GraphCableSpawn(_)|GraphCableCancel|GraphRelease|GraphDrop{..}|GraphMove{..}|GraphBandStart{..}|
         GraphZoomAt{..}|BoardFit|GraphPanStart{..}|GraphPanMove{..}|GraphPanEnd|BoardQuickSelect(_)|
         BoardAddOption(_)|BoardEditOption(_,_)|DeleteSelectedEdge|OpenCardEdit|CardEditSave|CardEditCancel|CardEditDiscard|BoardSetCardType{..}|BoardSetEdgeType{..}|
-        BoardSetEdgeAnchors{..}|BoardEdgeLabelOpen(_)|EdgeLabelSave|BoardAddCard(_)|DialogueImportCreate|VarAdd|VarSave|VarDelete(_)|
+        BoardSetEdgeAnchors{..}|BoardEdgeLabelOpen(_)|EdgeLabelSave|BoardAddCard(_)|DialogueImportCreate|CardVarsOpen(_)|CardVarsAction{..}|
         BoardQuickAdd{..}|BoardQuickRename(_)|BoardQuickEditAnswer(_)|BoardQuickTitle(_)|BoardQuickTitleDone|BoardQuickAnswer(_)|BoardQuickSave|BoardQuickCancel|
         CtxAction(super::CtxAction::ObjAddToBoard{..}|super::CtxAction::BoardDelete{..}|super::CtxAction::BoardLinkSelectedWorld|super::CtxAction::BoardUnlinkWorld,_)|
         Tool(super::Tool::Link|super::Tool::AddNode|super::Tool::DeleteNode|super::Tool::FlowLayout|super::Tool::ChoiceBranches|super::Tool::BoardZoomIn|super::Tool::BoardZoomOut|super::Tool::BoardZoomReset)|
@@ -381,7 +381,11 @@ impl App {
         });
         let live=self.board_cable_menu.is_some();
         let graph=if let Some(menu)=self.board_cable_menu.or_else(||self.popup_motion.closing_cable()) { self.board_cable_popup(graph,menu,self.popup_motion.cable_paint(live)) } else { graph };
-        column![graph,hline(),self.board_context_actions()].height(Length::Fill).into()
+        let mut body=column![graph].height(Length::Fill);
+        if let Some(actions)=self.board_context_actions() {
+            body=body.push(hline()).push(actions);
+        }
+        body.into()
     }
 
     fn board_reader<'a>(&'a self,preview:&'a BoardPreview)->Element<'a,Message> {
@@ -434,6 +438,153 @@ mod tests {
     }
     fn changes(a:&App)->i64 { a.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get(0)).unwrap() }
     fn run(a:&mut App,m:Message) {let _=a.update(m);}
+    #[test]
+    fn condition_and_action_forms_expose_variables_and_preserve_the_draft() {
+        use iced::advanced::{layout,renderer,widget::Tree,Layout};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        use board_ux::VarsAction;
+        let (_d,mut a,b)=app();
+        let db=&a.project.as_ref().unwrap().db;
+        let action=db.create_board_card(b,"Получить ключ","instruction",0.,0.).unwrap();
+        let condition=db.create_board_card(b,"Есть ключ?","condition",500.,0.).unwrap();
+        let yes=db.create_board_card(b,"Дверь открыта","ending",1000.,0.).unwrap();
+        let no=db.create_board_card(b,"Дверь закрыта","ending",1000.,300.).unwrap();
+        let next=db.create_board_connection(b,action,condition,&ConnectionSpec::default()).unwrap();
+        let true_edge=db.create_board_connection(b,condition,yes,&ConnectionSpec{connection_type:"true".into(),..Default::default()}).unwrap();
+        db.create_board_connection(b,condition,no,&ConnectionSpec{connection_type:"false".into(),..Default::default()}).unwrap();
+        a.load_graph();
+        let size=Size::new(520.,640.);
+        // Locate and click the actual Iced button painted in the contextual form.
+        let click=|a:&mut App,variables:bool,label:&str| {
+            let messages={
+                let mut tree=Tree::empty();
+                let mut view=if variables { a.variables_panel() } else { a.card_edit_panel() };
+                let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                tree.diff(view.as_widget());
+                let node=view.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));
+                let theme=a.theme();let viewport=Rectangle::with_size(size);
+                view.as_widget().draw(&tree,&mut r,&theme,&renderer::Style{text_color:theme.extended_palette().background.base.text},Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+                let mut hits=Vec::new();
+                if let Renderer::Secondary(ref mut skia)=r {
+                    for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+                        let title=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+                        if title.as_deref()==Some(label){if let Some(bounds)=t.visible_bounds(){let bounds=bounds*item.transformation();if viewport.contains(bounds.center()){hits.push(bounds.center());}}}
+                    }}}
+                }
+                assert_eq!(hits.len(),1,"painted button {label:?}: {hits:?}");
+                let mut messages=Vec::new();let mut clipboard=iced::advanced::clipboard::Null;
+                let mut shell=iced::advanced::Shell::new(&mut messages);
+                for event in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)] {
+                    view.as_widget_mut().on_event(&mut tree,Event::Mouse(event),Layout::new(&node),mouse::Cursor::Available(hits[0]),&r,&mut clipboard,&mut shell,&viewport);
+                }
+                drop(shell);messages
+            };
+            assert!(!messages.is_empty(),"button {label:?} produced no action");
+            for message in messages {run(a,message);}
+        };
+        a.selected=Some(action);a.open_card_edit();
+        run(&mut a,Message::CardFieldInput{index:0,value:"has_key = true".into()});
+        let draft=a.card_edit_fingerprint();let before=changes(&a);
+        click(&mut a,false,"Переменные истории…");
+        assert!(a.vars_open);assert_eq!(a.card_edit_fingerprint(),draft);assert_eq!(changes(&a),before);
+        let request=a.board_ux.vars_request;
+        run(&mut a,Message::CardVarsAction{request,action:VarsAction::Name("has_key".into())});
+        click(&mut a,true,"Добавить");
+        assert_eq!(a.variables.len(),1);assert_eq!(a.variables[0].name,"has_key");assert_eq!(a.variables[0].initial_value,"false");
+        assert_eq!(a.card_edit_fingerprint(),draft);
+        a.on_key(Key::Named(Named::Escape),Modifiers::empty(),None);
+        assert!(!a.vars_open);assert_eq!(a.card_edit_fingerprint(),draft);
+        run(&mut a,Message::CardEditSave);
+        a.selected=Some(condition);a.open_card_edit();
+        run(&mut a,Message::CardFieldInput{index:0,value:"has_key == true".into()});
+        let draft=a.card_edit_fingerprint();
+        click(&mut a,false,"Переменные истории…");
+        assert_eq!(a.variables.len(),1);assert!(a.vars_open);
+        assert_ne!(a.board_ux.vars_request,request);
+        let writes=changes(&a);
+        run(&mut a,Message::CardVarsAction{request,action:VarsAction::Name("stale".into())});
+        run(&mut a,Message::CardVarsAction{request,action:VarsAction::Add});
+        assert_eq!(changes(&a),writes);assert!(a.var_name.is_empty());
+        a.on_key(Key::Named(Named::Escape),Modifiers::empty(),None);
+        assert_eq!(a.card_edit_fingerprint(),draft);
+        run(&mut a,Message::CardEditSave);
+        let db=&a.project.as_ref().unwrap().db;
+        let cards=db.list_board_cards(b).unwrap();let edges=db.list_board_connections(b).unwrap();
+        let vars=db.list_story_variables(b).unwrap();
+        let mut session=PlaySession::new(&cards,&edges,&vars,action).unwrap();
+        assert_eq!(session.frame().status,PlayStatus::Playing);
+        session.advance(next).unwrap();
+        assert_eq!(session.frame().choices.iter().map(|c|c.edge_id).collect::<Vec<_>>(),[true_edge]);
+        session.advance(true_edge).unwrap();
+        assert_eq!(session.frame().card_id,yes);assert_eq!(session.frame().status,PlayStatus::Ending);
+    }
+
+    #[test]
+    fn idle_board_has_no_context_strip_and_restores_full_canvas_after_selection() {
+        use iced::advanced::{layout,widget::Tree,Layout};
+        let (_d,mut a,b)=app();
+        let db=&a.project.as_ref().unwrap().db;
+        let source=db.create_board_card(b,"Сцена","scene",40.,40.).unwrap();
+        let target=db.create_board_card(b,"Финал","ending",560.,40.).unwrap();
+        let edge=db.create_board_connection(b,source,target,&ConnectionSpec::default()).unwrap();
+        let cards=db.list_board_cards(b).unwrap();
+        let edges=db.list_board_connections(b).unwrap();
+        a.load_graph();
+        a.board_zoom=1.;a.graph_offset=(0.,0.);a.selected=None;a.selected_edge=None;a.board_multi.clear();
+        let writes=changes(&a);
+        let size=Size::new(1024.,600.);
+        let renderer=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+        let mut tree=Tree::empty();
+        let geometry=|a:&App,tree:&mut Tree| {
+            let view=a.board_body();tree.diff(view.as_widget());
+            let node=view.as_widget().layout(tree,&renderer,&layout::Limits::new(size,size));
+            (node.children().len(),node.children()[0].size().height)
+        };
+        let mouse_event=|a:&mut App,tree:&mut Tree,at:Point,event:mouse::Event| {
+            let messages={
+                let mut view=a.board_body();tree.diff(view.as_widget());
+                let node=view.as_widget().layout(tree,&renderer,&layout::Limits::new(size,size));
+                let mut messages=Vec::new();
+                let mut clipboard=iced::advanced::clipboard::Null;
+                let mut shell=iced::advanced::Shell::new(&mut messages);
+                let _=view.as_widget_mut().on_event(tree,Event::Mouse(event),Layout::new(&node),
+                    mouse::Cursor::Available(at),&renderer,&mut clipboard,&mut shell,&Rectangle::with_size(size));
+                drop(shell);messages
+            };
+            for m in messages {run(a,m);}
+        };
+        let click=|a:&mut App,tree:&mut Tree,p:Point| {
+            mouse_event(a,tree,p,mouse::Event::ButtonPressed(mouse::Button::Left));
+            mouse_event(a,tree,p,mouse::Event::ButtonReleased(mouse::Button::Left));
+        };
+        assert!(a.board_context_actions().is_none());
+        assert_eq!(geometry(&a,&mut tree),(1,size.height));
+        // Actual painted graph card selection must reveal its shortcuts only.
+        click(&mut a,&mut tree,Point::new(74.,72.));
+        assert_eq!(a.selected,Some(source));assert!(a.board_context_actions().is_some());
+        let (children,selected_height)=geometry(&a,&mut tree);
+        assert_eq!(children,3);assert!(selected_height<size.height);
+        // A click on empty canvas clears selection and removes both panel and separator.
+        click(&mut a,&mut tree,Point::new(970.,410.));
+        assert!(a.board_context_actions().is_none());
+        assert_eq!(geometry(&a,&mut tree),(1,size.height));
+        // Edge actions and an in-progress cable still need the contextual footer.
+        run(&mut a,Message::EdgePress{id:edge});
+        assert_eq!(a.selected_edge,Some(edge));assert!(a.board_context_actions().is_some());
+        assert_eq!(geometry(&a,&mut tree).0,3);
+        run(&mut a,Message::GraphPortPress{id:source,anchor:"top"});
+        assert_eq!(a.port_from,Some(source));assert!(a.board_context_actions().is_some());
+        assert_eq!(geometry(&a,&mut tree).0,3);
+        run(&mut a,Message::GraphCableCancel);
+        click(&mut a,&mut tree,Point::new(970.,410.));
+        assert!(a.board_context_actions().is_none());
+        assert_eq!(geometry(&a,&mut tree),(1,size.height));
+        assert_eq!(changes(&a),writes);
+        let db=&a.project.as_ref().unwrap().db;
+        assert_eq!(db.list_board_cards(b).unwrap(),cards);
+        assert_eq!(db.list_board_connections(b).unwrap(),edges);
+    }
+
     #[test]
     fn board_properties_close_and_title_edit_preserve_exact_legacy_payload() {
         let (_d,mut a,b)=app();

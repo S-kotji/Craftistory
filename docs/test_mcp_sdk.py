@@ -7,13 +7,14 @@ from pathlib import Path
 import tempfile
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from test_mcp import BIN, fixture
+from test_mcp import cli_config, fixture
 
 async def test():
+    binary, prefix = cli_config()
     with tempfile.TemporaryDirectory(prefix='ww-mcp-sdk-') as d:
         project=Path(d)/'История с пробелами.nw'
         writer,text=fixture(project);writer.close()
-        config={"mcpServers":{"worldwriter":{"command":str(BIN),"args":["--project",str(project)]}}}
+        config={"mcpServers":{"worldwriter":{"command":str(binary),"args":[*prefix,"--project",str(project)]}}}
         parsed=json.loads(json.dumps(config))['mcpServers']['worldwriter']
         async with stdio_client(StdioServerParameters(**parsed)) as (read,write):
             async with ClientSession(read,write) as session:

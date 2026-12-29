@@ -13,7 +13,7 @@ if not exist "%~dp0writer-world-core\Cargo.toml" goto project_dir_failed
 if not exist "%~dp0writer-world-app\Cargo.lock" goto lock_missing
 if not exist "%~dp0writer-world-core\Cargo.lock" goto lock_missing
 
-echo Building Writer World - v0.81-beta.3...
+echo Building Writer World - v0.81...
 rem Remove the old EXE so a failed build cannot launch a stale version.
 if exist "%~dp0WriterWorld.exe" del /q "%~dp0WriterWorld.exe"
 if errorlevel 1 goto build_failed
@@ -25,21 +25,16 @@ if errorlevel 1 goto build_failed
 if not exist "%~dp0writer-world-app\target" echo Cache not found: the first build downloads and compiles everything (slow). Keep the writer-world-app folder between builds.
 cargo build --locked --release --bin writer-world-app --target-dir "%~dp0writer-world-app\target"
 if errorlevel 1 goto build_failed
-rem Separate console server: build it, but never start it automatically.
-cargo build --locked --release --manifest-path "%~dp0writer-world-core\Cargo.toml" --bin worldwriter-mcp --target-dir "%~dp0writer-world-core\target"
-if errorlevel 1 goto build_failed
+rem MCP is embedded in WriterWorld.exe and launched only by the --mcp flag.
 if not exist "target\release\writer-world-app.exe" goto exe_missing
-if not exist "%~dp0writer-world-core\target\release\worldwriter-mcp.exe" goto exe_missing
 copy /y "target\release\writer-world-app.exe" "%~dp0WriterWorld.exe" >nul
 if errorlevel 1 goto copy_failed
-copy /y "%~dp0writer-world-core\target\release\worldwriter-mcp.exe" "%~dp0worldwriter-mcp.exe" >nul
-if errorlevel 1 goto copy_failed
 
-echo v0.81-beta.3>"%~dp0BUILD_VERSION.txt"
+echo v0.81>"%~dp0BUILD_VERSION.txt"
 if errorlevel 1 goto version_failed
 echo.
-echo Done: WriterWorld.exe and worldwriter-mcp.exe (v0.81-beta.3)
-echo MCP is read-only and opt-in; see docs\MCP-RU.md for configuration.
+echo Done: WriterWorld.exe (v0.81)
+echo MCP is embedded, read-only and opt-in via --mcp; see docs\MCP-RU.md for configuration.
 echo Starting Writer World...
 start "" "%~dp0WriterWorld.exe"
 if errorlevel 1 goto launch_failed
@@ -74,7 +69,7 @@ goto finish
 
 :exe_missing
 echo.
-echo ERROR: Build finished but one or both executables were not found.
+echo ERROR: Build finished but the executable was not found.
 goto finish
 
 :copy_failed

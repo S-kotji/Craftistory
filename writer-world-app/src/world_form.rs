@@ -3,14 +3,40 @@
 use super::*;
 use iced::widget::text_editor;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug,Clone)]
 pub(super) enum Field { Description, Typed(String) }
-#[derive(Default)]
+// Every loaded form has its own generation, even when the user returns to
+// the same object ID. Do not advance it for ordinary typing or save, since
+// more than one legitimate input may be queued from the same painted form.
+static NEXT_FORM: AtomicU64 = AtomicU64::new(1);
 pub(super) struct State {
+    generation:u64,
     description:text_editor::Content,
     typed:HashMap<String,text_editor::Content>,
 }
+impl Default for State {
+    fn default() -> Self {
+        Self {generation:NEXT_FORM.fetch_add(1,Ordering::Relaxed),description:text_editor::Content::default(),typed:HashMap::new()}
+    }
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(super) struct Scope { epoch:u64, id:Option<i64>, generation:u64 }
+impl Scope {
+    pub(super) fn capture(app:&App)->Self {
+        Self{epoch:app.image_project_epoch,id:app.selected_object,generation:app.world_form.generation}
+    }
+    pub(super) fn current(self,app:&App)->bool {
+        self==Self::capture(app) && self.id.is_some() && app.project.is_some()
+            && app.object_window && app.object_rename.is_none()
+            && app.object_form_original.as_ref().is_some_and(|o|Some(o.id)==self.id && Some(o.category_id)==app.selected_category)
+    }
+    pub(super) fn wrap(self,message:Message)->Message {
+        Message::WorldFormScoped{scope:self,message:Box::new(message)}
+    }
+}
+
 pub(super) const WIDTH:f32=530.;
 fn content_exact(value:&str)->text_editor::Content{
     // CosmicText's input line iterator drops a terminal empty line. Add one
@@ -153,7 +179,9 @@ pub(super) fn body(app:&App)->Element<'_,Message>{
         text("Пользовательские поля (JSON). Неизвестные ключи сохраняются.").size(FONT_SMALL).color(pal_muted()),
         multiline(&app.object_extra_json,"{}",100.,Message::ObjectExtraEdit),
     ].spacing(6)));
-    container(form).width(Length::Fill).id(iced::widget::container::Id::new("world-object-form")).into()
+    let body:Element<'_,Message>=container(form).width(Length::Fill).id(iced::widget::container::Id::new("world-object-form")).into();
+    let scope=Scope::capture(app);
+    body.map(move|message|scope.wrap(message))
 }
 
 pub(super) fn tab(backward:bool)->Task<Message>{
@@ -228,6 +256,94 @@ mod tests{
             assert_eq!(db.get_world_object(object).unwrap().unwrap(),saved);
             app.object_extra_json=text_editor::Content::with_text(&saved.extra_json);
             send(&mut app,Message::ObjectWindowClose);assert!(!app.object_window);
+        });
+    }
+
+    #[test]
+    fn painted_world_form_callbacks_cannot_touch_another_or_reopened_form() {
+        use iced::advanced::{layout,widget::{self,Tree},Layout,Shell};
+        let temp=tempfile::tempdir().unwrap();
+        let create=|name:&str| {
+            let path=temp.path().join(name);let db=ProjectDatabase::open(&path).unwrap();
+            db.create_page("Глава",PageKind::Page,None).unwrap();
+            let category=db.list_categories().unwrap().into_iter().find(|c|c.name=="Локации").unwrap().id;
+            let first=db.create_world_object(category,"Башня").unwrap();
+            let second=db.create_world_object(category,"Город").unwrap();
+            (path,db,category,first,second)
+        };
+        let (path,db,category,a,b)=create("first.nw");
+        let (other_path,other_db,other_category,other_a,_)=create("second.nw");
+        assert_eq!(a,other_a,"fixture must reuse a persistent object ID across projects");
+        let picture=temp.path().join("portrait.png");
+        image::RgbaImage::from_pixel(8,8,image::Rgba([1,2,3,255])).save(&picture).unwrap();
+        crate::settings::with_test_file(temp.path().join("settings.json"),|| {
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();
+            let send=|app:&mut App,m|{let _=app.update(m);};
+            send(&mut app,Message::MainWindowOpened(win));send(&mut app,Message::WindowResized(win,1500.,800.));
+            app.open_path(path);send(&mut app,Message::CategorySelect(category));send(&mut app,Message::ObjectSelect(a));
+            let painted_scope=Scope::capture(&app);assert!(painted_scope.current(&app));
+            // Focus the actual painted short-description input, then capture
+            // its native Iced keyboard callback without dispatching it yet.
+            let painted_input={
+                let size=Size::new(1500.,800.);let mut el=app.main_view();
+                let renderer=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                let mut tree=Tree::new(el.as_widget());let node=el.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(size,size));
+                let mut focus=widget::operation::focusable::focus(text_input::Id::new("world-object-short").into());
+                el.as_widget().operate(&mut tree,Layout::new(&node),&renderer,&mut focus);
+                let mut messages=vec![];let mut clipboard=iced::advanced::clipboard::Null;let mut shell=Shell::new(&mut messages);
+                let key=Key::Character("Ж".into());
+                let event=Event::Keyboard(keyboard::Event::KeyPressed{key:key.clone(),modified_key:key,physical_key:keyboard::key::Physical::Code(keyboard::key::Code::KeyA),location:keyboard::Location::Standard,modifiers:Modifiers::empty(),text:Some("Ж".into())});
+                assert_eq!(el.as_widget_mut().on_event(&mut tree,event,Layout::new(&node),mouse::Cursor::Unavailable,&renderer,&mut clipboard,&mut shell,&Rectangle::with_size(size)),iced::event::Status::Captured);
+                drop(shell);
+                messages.into_iter().find(|m|matches!(m,Message::WorldFormScoped{scope,message} if *scope==painted_scope&&matches!(message.as_ref(),Message::ObjectShortInput(value) if value=="Ж"))).expect("actual painted input callback")
+            };
+            send(&mut app,painted_input.clone());assert_eq!(app.object_short,"Ж");
+            send(&mut app,painted_scope.wrap(Message::WorldAction(WorldAction::SaveObject)));
+            let saved_a=db.get_world_object(a).unwrap().unwrap();assert_eq!(saved_a.short_description,"Ж");
+            let late=[
+                painted_input,
+                painted_scope.wrap(Message::ObjectNameInput("НЕ ТОТ ОБЪЕКТ".into())),
+                painted_scope.wrap(Message::ObjectTypedFieldInput{key:"location_type".into(),value:"Чужое поле".into()}),
+                painted_scope.wrap(Message::ObjectExtraEdit(text_editor::Action::Edit(text_editor::Edit::Insert('X')))),
+                painted_scope.wrap(Message::WorldFormEdit{epoch:app.image_project_epoch,id:a,field:Field::Description,action:text_editor::Action::Edit(text_editor::Edit::Insert('X'))}),
+                painted_scope.wrap(Message::WorldAction(WorldAction::SaveObject)),
+                painted_scope.wrap(Message::WorldAction(WorldAction::PickImage)),
+                painted_scope.wrap(Message::ObjectWindowClose),
+            ];
+            // Start an image request for A; closing/reopening A must not
+            // accept its stale native completion either.
+            let retry=Message::WorldAction(WorldAction::PickImage);
+            let request=app.begin_image_pick(&retry).unwrap();
+            send(&mut app,Message::ObjectSelect(b));
+            let scope_b=Scope::capture(&app);assert_ne!(painted_scope,scope_b);
+            send(&mut app,scope_b.wrap(Message::ObjectShortInput("Черновик Б".into())));
+            let original_b=db.get_world_object(b).unwrap().unwrap();
+            let typed=app.object_typed_values.clone();let raw=app.object_extra_json.text();
+            let writes=app.project.as_ref().unwrap().db.connection().query_row("SELECT total_changes()",[],|r|r.get::<_,i64>(0)).unwrap();
+            for m in &late {send(&mut app,m.clone());}
+            assert_eq!(app.selected_object,Some(b));assert!(app.object_window);
+            assert!(app.object_dirty_since.is_some());assert_eq!(app.object_name,original_b.name);assert_eq!(app.object_short,"Черновик Б");
+            assert_eq!(app.object_typed_values,typed);assert_eq!(app.object_extra_json.text(),raw);assert_eq!(app.object_desc,original_b.description);
+            assert_eq!(app.pending_image_pick.as_ref().map(|p|p.0),Some(request),"old photo callback did not replace pending request");
+            assert_eq!(db.get_world_object(b).unwrap().unwrap(),original_b);
+            assert_eq!(app.project.as_ref().unwrap().db.connection().query_row("SELECT total_changes()",[],|r|r.get::<_,i64>(0)).unwrap(),writes);
+            send(&mut app,scope_b.wrap(Message::WorldAction(WorldAction::SaveObject)));
+            assert_eq!(db.get_world_object(b).unwrap().unwrap().short_description,"Черновик Б");
+            // Same persistent A, new loaded generation; old signals cannot
+            // edit the new form or save/close it, even within one project.
+            send(&mut app,Message::ObjectSelect(a));assert_ne!(Scope::capture(&app),painted_scope);
+            for m in &late {send(&mut app,m.clone());}
+            send(&mut app,Message::ImagePicked(request,Box::new(retry),Some(picture)));
+            assert!(app.object_window);assert!(app.object_dirty_since.is_none());assert_eq!(db.get_world_object(a).unwrap().unwrap(),saved_a);
+            assert_eq!(app.object_name,saved_a.name);assert_eq!(app.object_short,saved_a.short_description);
+            assert!(app.pending_image_pick.is_none());
+            app.open_path(other_path);send(&mut app,Message::CategorySelect(other_category));send(&mut app,Message::ObjectSelect(other_a));
+            let original_other=other_db.get_world_object(other_a).unwrap().unwrap();
+            let writes=app.project.as_ref().unwrap().db.connection().query_row("SELECT total_changes()",[],|r|r.get::<_,i64>(0)).unwrap();
+            for m in &late {send(&mut app,m.clone());}
+            assert!(app.object_window&&app.object_dirty_since.is_none());assert_eq!(app.object_short,original_other.short_description);assert_eq!(app.object_name,original_other.name);
+            assert_eq!(other_db.get_world_object(other_a).unwrap().unwrap(),original_other);assert!(app.pending_image_pick.is_none());
+            assert_eq!(app.project.as_ref().unwrap().db.connection().query_row("SELECT total_changes()",[],|r|r.get::<_,i64>(0)).unwrap(),writes);
         });
     }
 

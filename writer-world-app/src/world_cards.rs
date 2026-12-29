@@ -347,7 +347,7 @@ mod tests {
         crate::settings::with_test_file(temp.path().join("settings.json"),||{
             let(mut app,_)=App::new();app.show_pages=true;app.show_world=true;
             let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));
-            app.settings.recent=vec![path.to_string_lossy().to_string()];let _=app.update(Message::OpenRecent(0));
+            app.settings.recent=vec![path.to_string_lossy().to_string()];let _=app.update(Message::OpenRecent(path.to_path_buf()));
             let size=Size::new(1920.,900.);let _=app.update(Message::WindowResized(win,size.width,size.height));
             let mut initial=app.main_view();let mut tree=Tree::new(initial.as_widget());drop(initial);
             fn click(app:&mut App,tree:&mut Tree,size:Size,list:bool) {

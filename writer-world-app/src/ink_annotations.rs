@@ -16,7 +16,7 @@ impl Pen {
     fn label(self) -> &'static str { match self { Self::Pencil=>"Карандаш",Self::Marker=>"Маркер",Self::Pen=>"Фломастер",Self::Brush=>"Кисть",Self::Eraser=>"Ластик" } }
     fn icon(self)->&'static [u8]{
         match self{
-            Self::Pencil=>ICON_MAP_DRAW,
+            Self::Pencil=>include_bytes!("../assets/icons/map-pencil.svg"),
             Self::Marker=>include_bytes!("../assets/icons/ink-marker.svg"),
             Self::Pen=>include_bytes!("../assets/icons/ink-pen.svg"),
             Self::Brush=>include_bytes!("../assets/icons/ink-brush.svg"),
@@ -60,7 +60,7 @@ impl Default for State {
 
 #[derive(Debug,Clone)]
 pub(super) enum Action {
-    Toggle, FinishDrawing, EraserToggle, PanelToggle, PanelClose, Tool(Pen), Color(u32), ColorAccent, ColorInput(String), ColorApply, HueSat(f32,f32), Brightness(f32), Width(f32),
+    Toggle, FinishDrawing, PanelToggle, PanelClose, Tool(Pen), Color(u32), ColorAccent, ColorInput(String), ColorApply, HueSat(f32,f32), Brightness(f32), Width(f32),
     Begin(At), Move(At), Finish(Option<At>), Cancel, Undo, Redo, Retry, Discard,
 }
 
@@ -172,6 +172,9 @@ impl State {
     pub(super) fn cancel(&mut self){ self.draft=None; }
     pub(super) fn drawing(&self)->bool { self.enabled && !self.load_failed && !self.has_pending() }
     pub(super) fn mode(&self)->bool { self.enabled }
+    pub(super) fn can_step_history(&self, redo:bool)->bool {
+        self.drawing() && (if redo { !self.redo.is_empty() } else { !self.undo.is_empty() })
+    }
     pub(super) fn erasing(&self)->bool { self.drawing() && self.pen==Pen::Eraser }
     // A failed commit must have reachable retry/discard controls, even if the
     // user hid the settings panel before starting the stroke.
@@ -245,8 +248,186 @@ pub(super) fn pointer(state:&State,grab:&mut bool,ev:&canvas::Event,bounds:Recta
     }
 }
 
-/// Distance between two closed segments: crossing segments have zero distance.
-/// Inputs in document units (not zoomed pixels), including degenerate point segments.
+// Sweep the eraser against stroke centerlines in document units (not pixels).
+// Expand the capsule by the stroke radius, so round cut ends do not protrude
+// into the erased area. Use f64 for intersections even for f32 manuscript ink.
+type Pt = (f64,f64);
+type Bounds = (f64,f64,f64,f64);
+fn sub(a:Pt,b:Pt)->Pt {(a.0-b.0,a.1-b.1)}
+fn dot(a:Pt,b:Pt)->f64 {a.0*b.0+a.1*b.1}
+fn cross(a:Pt,b:Pt)->f64 {a.0*b.1-a.1*b.0}
+fn mul(a:Pt,v:f64)->Pt {(a.0*v,a.1*v)}
+fn seg_bounds(a:Pt,b:Pt)->Bounds {(a.0.min(b.0),a.1.min(b.1),a.0.max(b.0),a.1.max(b.1))}
+fn bounds_union(a:Bounds,b:Bounds)->Bounds {(a.0.min(b.0),a.1.min(b.1),a.2.max(b.2),a.3.max(b.3))}
+fn bounds_overlap(a:Bounds,b:Bounds,r:f64)->bool {
+    a.0<=b.2+r && b.0<=a.2+r && a.1<=b.3+r && b.1<=a.3+r
+}
+fn point_bounds(points:impl Iterator<Item=Pt>)->Bounds {
+    points.fold((f64::INFINITY,f64::INFINITY,f64::NEG_INFINITY,f64::NEG_INFINITY),|a,p|bounds_union(a,seg_bounds(p,p)))
+}
+fn finite(p:Pt)->bool {p.0.is_finite()&&p.1.is_finite()}
+
+#[derive(Clone,Copy)]
+struct SweepSegment { a:Pt,b:Pt,bounds:Bounds }
+// Build once per gesture, not once per stored stroke. AABB tree keeps common
+// dense drawings from scanning every eraser segment for every stroke segment.
+struct SweepNode { bounds:Bounds, kind:SweepKind }
+enum SweepKind { Leaf(Vec<SweepSegment>), Branch(Box<SweepNode>,Box<SweepNode>) }
+impl SweepNode {
+    fn build(mut segments:Vec<SweepSegment>)->Self {
+        let bounds=segments.iter().map(|s|s.bounds).reduce(bounds_union).expect("nonempty sweep");
+        let kind=if segments.len()<=8 {SweepKind::Leaf(segments)} else {
+            let x=(bounds.2-bounds.0)>=(bounds.3-bounds.1);
+            let center=|s:&SweepSegment|if x {s.bounds.0*0.5+s.bounds.2*0.5}else{s.bounds.1*0.5+s.bounds.3*0.5};
+            let mid=segments.len()/2;
+            segments.select_nth_unstable_by(mid,|a,b|center(a).total_cmp(&center(b)));
+            let right=segments.split_off(mid);
+            SweepKind::Branch(Box::new(Self::build(segments)),Box::new(Self::build(right)))
+        };
+        Self{bounds,kind}
+    }
+    fn intervals(&self,a:Pt,b:Pt,bounds:Bounds,r:f64,out:&mut Vec<(f64,f64)>) {
+        if !bounds_overlap(bounds,self.bounds,r){return;}
+        match &self.kind {
+            SweepKind::Leaf(segs)=>for s in segs {
+                if bounds_overlap(bounds,s.bounds,r) {
+                    if let Some(interval)=capsule_interval(a,b,s.a,s.b,r){out.push(interval);}
+                }
+            },
+            SweepKind::Branch(a_node,b_node)=>{a_node.intervals(a,b,bounds,r,out);b_node.intervals(a,b,bounds,r,out);}
+        }
+    }
+}
+
+// Convex capsule = middle strip over the segment + two endpoint circles.
+// Intersect the input segment A+t(B-A) with each; union is one interval.
+// Positive overlap only: exact tangency of a nonzero segment is a no-op.
+fn capsule_interval(a:Pt,b:Pt,c:Pt,d:Pt,r:f64)->Option<(f64,f64)> {
+    let v=sub(b,a);let len=v.0.hypot(v.1);
+    let sweep=sub(d,c);let sweep_len=sweep.0.hypot(sweep.1);
+    if !len.is_finite()||!sweep_len.is_finite()||!r.is_finite()||r<=0.{return None;}
+    if len==0. {
+        let rel=sub(a,c);
+        let dist=if sweep_len==0. {rel.0.hypot(rel.1)} else {
+            let unit=mul(sweep,1./sweep_len);
+            let t=dot(rel,unit);
+            if t<0.{rel.0.hypot(rel.1)}else if t>sweep_len {let q=sub(a,d);q.0.hypot(q.1)}else{cross(unit,rel).abs()}
+        };
+        return (dist<r).then_some((0.,1.));
+    }
+    let unit=mul(v,1./len);
+    let mut result:Option<(f64,f64)>=None;
+    let mut add=|lo:f64,hi:f64| {
+        let (lo,hi)=(lo.max(0.),hi.min(1.));
+        if lo.is_finite()&&hi.is_finite()&&hi>lo {
+            result=Some(result.map_or((lo,hi),|(a,b)|(a.min(lo),b.max(hi))));
+        }
+    };
+    for center in [c,d] {
+        let rel=sub(center,a);
+        let dist=cross(unit,rel).abs();
+        if dist<r {
+            // Difference-of-squares as (r-dist)(r+dist), avoiding
+            // cancellation for intersections close to tangency.
+            let half=((r-dist)*(r+dist)).sqrt()/len;
+            let t=dot(unit,rel)/len;
+            add(t-half,t+half);
+        }
+    }
+    if sweep_len>0. {
+        let tangent=mul(sweep,1./sweep_len);
+        let rel=sub(a,c);
+        let mut lo:f64=0.;let mut hi:f64=1.;
+        let mut band=|offset:f64,delta:f64,low:f64,high:f64,strict:bool| {
+            if delta==0. {
+                if strict {offset>low&&offset<high}else{offset>=low&&offset<=high}
+            } else {
+                let t1=(low-offset)/delta;let t2=(high-offset)/delta;
+                lo=lo.max(t1.min(t2));hi=hi.min(t1.max(t2));hi>lo
+            }
+        };
+        if band(dot(tangent,rel),dot(tangent,v),0.,sweep_len,false) &&
+           band(cross(tangent,rel),cross(tangent,v),-r,r,true) {add(lo,hi);}
+    }
+    result
+}
+
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub(super) struct ClipPoint {
+    pub(super) xy:Pt,
+    // Preserve original JSON vertices exactly, including their numeric type.
+    pub(super) original:Option<usize>,
+}
+pub(super) struct EraserPath { root:Option<SweepNode>, width:f64,w:f64,h:f64 }
+impl EraserPath {
+    pub(super) fn new(points:&[Pt],width:f64,w:f64,h:f64)->Self {
+        let p=|q:Pt|(q.0*w,q.1*h);
+        let root=if points.is_empty() || !width.is_finite()||width<=0.||!w.is_finite()||!h.is_finite()||w<=0.||h<=0.||
+            points.iter().any(|&q|!finite(p(q))) {None} else {
+            let mut segments:Vec<_>=points.windows(2).map(|pair| {
+                let (a,b)=(p(pair[0]),p(pair[1]));SweepSegment{a,b,bounds:seg_bounds(a,b)}
+            }).collect();
+            if segments.is_empty(){let a=p(points[0]);segments.push(SweepSegment{a,b:a,bounds:seg_bounds(a,a)});}
+            Some(SweepNode::build(segments))
+        };
+        Self{root,width,w,h}
+    }
+    /// None means exact no-op. Some(empty) means fully covered, otherwise
+    /// return the outside fragments in their original traversal order.
+    pub(super) fn clip(&self,points:&[Pt],width:f64)->Option<Vec<Vec<ClipPoint>>> {
+        let tree=self.root.as_ref()?;
+        let r=(self.width+width)*0.5;
+        let p=|q:Pt|(q.0*self.w,q.1*self.h);
+        if points.is_empty()||!width.is_finite()||width<=0.||!r.is_finite()||
+           points.iter().any(|&q|!finite(p(q)))||
+           !bounds_overlap(point_bounds(points.iter().copied().map(p)),tree.bounds,r){return None;}
+        let mut intervals=Vec::new();
+        if points.len()==1 {
+            let a=p(points[0]);tree.intervals(a,a,seg_bounds(a,a),r,&mut intervals);
+            return (!intervals.is_empty()).then(Vec::new);
+        }
+        let vertex=|i:usize,t:f64| {
+            if t<=0. {ClipPoint{xy:points[i],original:Some(i)}}
+            else if t>=1. {ClipPoint{xy:points[i+1],original:Some(i+1)}}
+            else {
+                let (a,b)=(points[i],points[i+1]);
+                ClipPoint{xy:(a.0+(b.0-a.0)*t,a.1+(b.1-a.1)*t),original:None}
+            }
+        };
+        let mut fragments=Vec::new();let mut current=Vec::new();let mut changed=false;
+        for i in 0..points.len()-1 {
+            let (a,b)=(p(points[i]),p(points[i+1]));
+            intervals.clear();tree.intervals(a,b,seg_bounds(a,b),r,&mut intervals);
+            if intervals.is_empty() {
+                if current.is_empty(){current.push(vertex(i,0.));}
+                current.push(vertex(i,1.));
+                continue;
+            }
+            changed=true;
+            intervals.sort_unstable_by(|a,b|a.0.total_cmp(&b.0));
+            let mut end=0.;
+            for &(lo,hi) in &intervals {
+                if lo>end {
+                    if current.is_empty(){current.push(vertex(i,end));}
+                    current.push(vertex(i,lo));
+                }
+                // Finish any surviving part before entering this erased interval.
+                if !current.is_empty(){fragments.push(std::mem::take(&mut current));}
+                end=f64::max(end,hi);
+            }
+            if end<1. {
+                current.push(vertex(i,end));
+                current.push(vertex(i,1.));
+            }
+        }
+        if !current.is_empty(){fragments.push(current);}
+        // A vertex that lies exactly on a capsule boundary after a fully
+        // erased adjoining edge must not become an isolated surviving dot.
+        fragments.retain(|f| f.len()>1 && f.windows(2).any(|p|p[0].xy!=p[1].xy));
+        changed.then_some(fragments)
+    }
+}
+#[cfg(test)]
 fn segment_distance(a:(f32,f32),b:(f32,f32),c:(f32,f32),d:(f32,f32))->f32 {
     fn cross(a:(f32,f32),b:(f32,f32),c:(f32,f32))->f32 {
         (b.0-a.0)*(c.1-a.1)-(b.1-a.1)*(c.0-a.0)
@@ -260,35 +441,11 @@ fn segment_distance(a:(f32,f32),b:(f32,f32),c:(f32,f32),d:(f32,f32))->f32 {
     if cross(a,b,c)*cross(a,b,d)<0. && cross(c,d,a)*cross(c,d,b)<0. {0.}
     else {near(a,c,d).min(near(b,c,d)).min(near(c,a,b)).min(near(d,a,b))}
 }
-pub(super) struct EraserPath { segments: Vec<((f32,f32),(f32,f32))>, bounds:(f32,f32,f32,f32), width:f32,w:f32,h:f32 }
-fn point_bounds(points:impl Iterator<Item=(f32,f32)>)->(f32,f32,f32,f32){
-    points.fold((f32::INFINITY,f32::INFINITY,f32::NEG_INFINITY,f32::NEG_INFINITY),|(a,b,c,d),(x,y)|(a.min(x),b.min(y),c.max(x),d.max(y)))
-}
-fn seg_bounds(a:(f32,f32),b:(f32,f32))->(f32,f32,f32,f32){(a.0.min(b.0),a.1.min(b.1),a.0.max(b.0),a.1.max(b.1))}
-fn bounds_overlap(a:(f32,f32,f32,f32),b:(f32,f32,f32,f32),r:f32)->bool{
-    let r=r+0.001;
-    a.0<=b.2+r && b.0<=a.2+r && a.1<=b.3+r && b.1<=a.3+r
-}
-impl EraserPath {
-    pub(super) fn new(points:&[(f32,f32)],width:f32,w:f32,h:f32)->Self{
-        let p=|(x,y):(f32,f32)|(x*w,y*h);
-        let segments=points.iter().enumerate().map(|(i,&a)|(p(a),p(*points.get(i+1).unwrap_or(&a)))).collect();
-        Self{segments,bounds:point_bounds(points.iter().copied().map(p)),width,w,h}
-    }
-    fn hit(&self,stroke:&Stroke)->bool{self.hit_points(&stroke.points,stroke.width)}
-    pub(super) fn hit_points(&self,points:&[(f32,f32)],width:f32)->bool{
-        if points.is_empty(){return false;}
-        let p=|(x,y):(f32,f32)|(x*self.w,y*self.h);
-        let radius=(self.width+width)*0.5;
-        if !bounds_overlap(point_bounds(points.iter().copied().map(p)),self.bounds,radius){return false;}
-        points.iter().enumerate().any(|(i,&a)|{
-            let a=p(a);let b=p(*points.get(i+1).unwrap_or(&points[i]));let bounds=seg_bounds(a,b);
-            self.segments.iter().any(|&(c,d)|bounds_overlap(bounds,seg_bounds(c,d),radius)&&segment_distance(a,b,c,d)<=radius)
-        })
-    }
-}
 #[cfg(test)]
-fn hit(stroke:&Stroke,points:&[(f32,f32)],width:f32,w:f32,h:f32)->bool{EraserPath::new(points,width,w,h).hit(stroke)}
+fn hit(stroke:&Stroke,points:&[(f32,f32)],width:f32,w:f32,h:f32)->bool {
+    let to64=|p:&[(f32,f32)]|p.iter().map(|&(x,y)|(x as f64,y as f64)).collect::<Vec<_>>();
+    EraserPath::new(&to64(points),width as f64,w as f64,h as f64).clip(&to64(&stroke.points),stroke.width as f64).is_some()
+}
 
 // Keep each gesture reversible as a whole; cap stored snapshots by count/points.
 fn push_ink_history(stack:&mut Vec<(usize,Vec<Stroke>)>,sheet:usize,strokes:Vec<Stroke>){
@@ -382,16 +539,6 @@ impl App {
         if self.ink.has_pending() || self.ink.load_failed || self.active_tab()!=TabKind::Editor || self.project.is_none(){return;}
         match action {
             Action::Toggle=>{self.ink.enabled=!self.ink.enabled;self.ink.cancel();self.close_ink_panel();self.drag_link=None;self.link_hover=None;self.font_preview=None;self.font_grid_open=false;}
-            Action::EraserToggle=>{
-                if self.ink.erasing() {
-                    self.ink_action(Action::Toggle);
-                } else {
-                    if !self.ink.enabled {self.ink_action(Action::Toggle);}
-                    self.ink.pen=Pen::Eraser;self.ink.width=Pen::Eraser.width();
-                    self.close_ink_panel();self.ink.cancel();
-                    self.status="Ластик: проведите по пометкам, чтобы удалить штрихи. Ctrl+Z — отмена; Ctrl+Y — повтор.".into();
-                }
-            }
             Action::PanelToggle=>{
                 let selecting=!self.ink.enabled||self.ink.pen==Pen::Eraser;
                 if !self.ink.enabled {self.ink_action(Action::Toggle);}
@@ -413,7 +560,12 @@ impl App {
                 }
             }
             Action::PanelClose=>{self.close_ink_panel();self.ink.cancel();}
-            Action::Tool(pen)=>{self.ink.pen=pen;self.ink.width=pen.width();self.ink.cancel();}
+            Action::Tool(pen)=>{
+                self.ink.pen=pen;self.ink.width=pen.width();self.ink.cancel();
+                if pen==Pen::Eraser {
+                    self.status="Ластик: проведите по пометкам, чтобы стереть участок; отпустите кнопку. Ctrl+Z — отмена; Ctrl+Y — повтор.".into();
+                }
+            }
             Action::Color(rgb)=>self.ink.set_rgb(rgb),
             Action::ColorAccent=>self.ink.reset_color_to_accent(),
             Action::ColorInput(value)=>self.ink.color_input=Some(value.chars().take(7).collect()),
@@ -450,13 +602,34 @@ impl App {
                 let Some(draft)=self.ink.draft.take() else{return;};
                 if draft.document_instance!=self.editor.document_instance() || draft.document_revision!=self.editor.document_revision(){return;}
                 let sheet=draft.point.sheet;
-                let mut strokes=self.ink.layer.get(&sheet).cloned().unwrap_or_default();
-                if draft.pen==Pen::Eraser {
-                    let before=strokes.len();
-                    let eraser=EraserPath::new(&draft.points,draft.width,self.layout.config.page_width,self.layout.config.page_height);
-                    strokes.retain(|stroke|!eraser.hit(stroke));
-                    if before==strokes.len(){if draft.limit_reached{self.status="Достигнут предел длины штриха. Начните новый штрих.".into();}return;}
-                }else{strokes.push(Stroke{rgb:draft.rgb,width:draft.width,opacity:draft.pen.opacity(),points:draft.points});}
+                let before=self.ink.layer.get(&sheet).map(Vec::as_slice).unwrap_or(&[]);
+                let strokes=if draft.pen==Pen::Eraser {
+                    let p=draft.points.iter().map(|&(x,y)|(x as f64,y as f64)).collect::<Vec<_>>();
+                    let eraser=EraserPath::new(&p,draft.width as f64,self.layout.config.page_width as f64,self.layout.config.page_height as f64);
+                    let mut changed=false;
+                    let mut strokes=Vec::with_capacity(before.len());
+                    for stroke in before {
+                        let p=stroke.points.iter().map(|&(x,y)|(x as f64,y as f64)).collect::<Vec<_>>();
+                        if let Some(fragments)=eraser.clip(&p,stroke.width as f64) {
+                            changed=true;
+                            for fragment in fragments {
+                                let points=fragment.iter().map(|p|(p.xy.0 as f32,p.xy.1 as f32)).collect::<Vec<_>>();
+                                // In the normalized f32 layer, cuts below point
+                                // resolution cannot create useful fragments.
+                                if points.windows(2).any(|p|p[0]!=p[1]){
+                                    if points.len()>MAX_POINTS{self.status="Слишком много точек после стирания. Штрихи не изменены.".into();return;}
+                                    strokes.push(Stroke{rgb:stroke.rgb,width:stroke.width,opacity:stroke.opacity,points});
+                                }
+                            }
+                        }else{strokes.push(stroke.clone());}
+                    }
+                    if !changed||strokes.as_slice()==before {if draft.limit_reached{self.status="Достигнут предел длины штриха. Начните новый штрих.".into();}return;}
+                    strokes
+                }else{
+                    let mut strokes=before.to_vec();
+                    strokes.push(Stroke{rgb:draft.rgb,width:draft.width,opacity:draft.pen.opacity(),points:draft.points});
+                    strokes
+                };
                 self.ink.pending=Some(Pending{sheet,strokes,history:History::Normal});
                 if self.ink_commit_pending()&&draft.limit_reached{self.status="Достигнут предел длины штриха. Начните новый штрих.".into();}
             }
@@ -475,29 +648,25 @@ impl App {
     }
 
     pub(super) fn ink_pencil_button(&self)->Element<'_,Message>{
-        let active=self.ink.mode() && !self.ink.erasing();
-        let icon=if active { toolbar_icon(ICON_MAP_DRAW,true) } else {
-            // One cached handle is sufficient even with arbitrary custom colors.
-            // An active icon uses the normal contrasting toolbar foreground.
-            static LAST:std::sync::OnceLock<std::sync::Mutex<Option<(u32,svg::Handle)>>> = std::sync::OnceLock::new();
-            let rgb=self.ink.effective_rgb();
-            let mut last=LAST.get_or_init(||std::sync::Mutex::new(None)).lock().unwrap_or_else(|e|e.into_inner());
-            if last.as_ref().is_none_or(|(color,_)|*color!=rgb) {
-                let svg_source=std::str::from_utf8(ICON_MAP_DRAW).expect("pencil SVG is UTF-8");
-                *last=Some((rgb,svg::Handle::from_memory(thicken_strokes(&svg_source.replace("currentColor",&format!("#{rgb:06x}")),1.0).into_bytes())));
-            }
-            svg(last.as_ref().expect("cached pencil icon").1.clone())
-                .width(Length::Fixed(ICON_PX)).height(Length::Fixed(ICON_PX)).content_fit(iced::ContentFit::Contain).into()
-        };
-        self.motion_dropdown(popup_motion::Quick::Ink,self.ink.panel_visible(),tip(button(container(icon).center(Length::Fill)).width(Length::Fixed(TOOL_BTN)).height(Length::Fixed(TOOL_BTN))
-            .padding(4).style(ui_btn_style(active)).on_press(Message::Ink(Action::PanelToggle)),
-            format!("Рисование поверх текста · #{:06x}{}",self.ink.effective_rgb(),if self.ink.rgb.is_none() {" (акцент темы)"}else{""}),tooltip::Position::Bottom).into(),
+        // Match the single 48x28 map control: the selected drawing tool
+        // plus an always-visible 13px effective color swatch.
+        let active=self.ink.mode();
+        let erasing=self.ink.erasing();
+        let rgb=self.ink.effective_rgb();
+        let ink_icon=self.ink.pen.icon();
+        self.motion_dropdown(popup_motion::Quick::Ink,self.ink.panel_visible(),tip(button(row![
+            toolbar_icon(ink_icon,active),
+            container(text("")).width(Length::Fixed(13.)).height(Length::Fixed(13.))
+                .style(move |_| container::Style {
+                    background:Some(Background::Color(hex(rgb))),
+                    border:Border{color:pal_muted(),width:1.,radius:2.0.into()}, ..Default::default()
+                }),
+        ].spacing(5).align_y(iced::Alignment::Center))
+            .width(Length::Fixed(48.)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
+            .style(ui_btn_style(active)).on_press(Message::Ink(Action::PanelToggle)),
+            if erasing {"Ластик активен — нажмите, чтобы вернуться к карандашу".to_owned()}
+            else {format!("{} · #{rgb:06x}{}",if active {"Цвет и инструменты рисования"}else{"Рисование поверх текста"},if self.ink.rgb.is_none() {" (акцент темы)"}else{""})},tooltip::Position::Bottom).into(),
             ||self.ink_panel(),PANEL_W,Message::Ink(Action::PanelClose))
-    }
-
-    pub(super) fn ink_eraser_button(&self)->Element<'_,Message>{
-        outlined_icon_button(ICON_ERASER,"Ластик — удалить пометки целыми штрихами (Ctrl+Z / Ctrl+Y)",
-            Message::Ink(Action::EraserToggle),self.ink.erasing(),TOOL_BTN,TOOL_BTN)
     }
 
     pub(super) fn ink_panel(&self)->Element<'_,Message>{
@@ -560,10 +729,11 @@ pub(super) fn overlay(ink:&State,renderer:&Renderer,bounds:Rectangle,layout:&Doc
     let stride=h+SCREEN_GAP;
     let range=visible_page_range(layout.pages.len(),stride,visible);
     let draft=ink.current_draft();
-    if !range.clone().any(|sheet|!ink.strokes(sheet).is_empty() || draft.as_ref().is_some_and(|(p,_)|*p==sheet)){return Vec::new();}
+    let eraser=ink.draft.as_ref().filter(|d|d.pen==Pen::Eraser).and_then(|d|d.points.last().map(|&p|(d.point.sheet,p,d.width)));
+    if !range.clone().any(|sheet|!ink.strokes(sheet).is_empty() || draft.as_ref().is_some_and(|(p,_)|*p==sheet) || eraser.is_some_and(|(p,_,_)|p==sheet)){return Vec::new();}
     let mut result=Vec::new();
     for sheet in range {
-        if ink.strokes(sheet).is_empty() && !draft.as_ref().is_some_and(|(p,_)|*p==sheet){continue;}
+        if ink.strokes(sheet).is_empty() && !draft.as_ref().is_some_and(|(p,_)|*p==sheet) && !eraser.is_some_and(|(p,_,_)|p==sheet){continue;}
         let top=PAGE_TOP_GAP+sheet as f32*stride;
         let local_paper=Rectangle::new(Point::new(left,top),Size::new(w,h));
         let Some(clip)=local_paper.intersection(&visible)else{continue;};
@@ -605,6 +775,10 @@ pub(super) fn overlay(ink:&State,renderer:&Renderer,bounds:Rectangle,layout:&Doc
         };
         for stroke in ink.strokes(sheet){draw(&mut frame,stroke);}
         if let Some((_,stroke))=draft.as_ref().filter(|(p,_)|*p==sheet){draw(&mut frame,stroke);}
+        if let Some((_,(x,y),width))=eraser.filter(|(p,_,_)|*p==sheet){
+            frame.stroke(&canvas::Path::circle(Point::new(left+x*w,top+y*h),width*scale*0.5),
+                canvas::Stroke::default().with_color(pal_muted()).with_width(1.));
+        }
         let paper=Rectangle::new(Point::new(bounds.x+left,bounds.y+top),Size::new(w,h));
         result.push((paper,frame.into_geometry()));
     }
@@ -621,6 +795,36 @@ mod tests{
         assert!(hit(&stroke,&[(0.2,0.8),(0.8,0.2)],2.,800.,1100.));
         assert!(!hit(&stroke,&[(0.01,0.99)],2.,800.,1100.));
         assert!(decode(r#"{"version":2,"pages":[]}"#).is_err());
+    }
+    #[test]fn partial_capsule_clipping_preserves_sparse_segments_and_tangents(){
+        let line=[(0.,0.),(100.,0.)];
+        let cutter=EraserPath::new(&[(50.,-20.),(50.,20.)],18.,1.,1.);
+        let parts=cutter.clip(&line,2.).unwrap();
+        assert_eq!(parts.len(),2);
+        let near=|a:f64,b:f64|(a-b).abs()<1e-8;
+        assert_eq!(parts[0][0],ClipPoint{xy:line[0],original:Some(0)});
+        assert_eq!(parts[1][1],ClipPoint{xy:line[1],original:Some(1)});
+        assert!(near(parts[0][1].xy.0,40.)&&near(parts[1][0].xy.0,60.));
+        assert_eq!(parts[0][1].original,None);
+        assert!(cutter.clip(&[(50.,0.)],2.).unwrap().is_empty());
+        assert!(cutter.clip(&[(10.,0.)],2.).is_none());
+        assert!(EraserPath::new(&[(50.,10.)],18.,1.,1.).clip(&line,2.).is_none());
+        assert!(EraserPath::new(&[(20.,10.),(80.,10.)],18.,1.,1.).clip(&line,2.).is_none());
+        let dot=EraserPath::new(&[(0.,0.)],18.,1.,1.).clip(&line,2.).unwrap();
+        assert_eq!(dot.len(),1);assert!(near(dot[0][0].xy.0,10.));
+        let multi=[(0.,0.),(25.,0.),(75.,0.),(100.,0.)];
+        let sweep=EraserPath::new(&[(20.,-100.),(20.,100.),(80.,100.),(80.,-100.)],8.,1.,1.);
+        let parts=sweep.clip(&multi,2.).unwrap();
+        assert_eq!(parts.len(),3);
+        assert!(near(parts[0].last().unwrap().xy.0,15.)&&near(parts[1][0].xy.0,25.)&&near(parts[1].last().unwrap().xy.0,75.)&&near(parts[2][0].xy.0,85.));
+        // Rectangular page scale: equal normalized offsets are not equal distances.
+        let page=EraserPath::new(&[(0.5,0.4),(0.5,0.6)],18.,200.,1000.);
+        let parts=page.clip(&[(0.1,0.5),(0.9,0.5)],2.).unwrap();
+        assert_eq!(parts.len(),2);
+        assert!(near(parts[0].last().unwrap().xy.0,0.45)&&near(parts[1][0].xy.0,0.55));
+        // Repeated crossing intervals merge without phantom fragments; BVH branch.
+        let mut repeated=Vec::new();for i in 0..20 {repeated.push((50.,if i%2==0 {-20.}else{20.}));}
+        assert_eq!(EraserPath::new(&repeated,18.,1.,1.).clip(&line,2.).unwrap(),cutter.clip(&line,2.).unwrap());
     }
     #[test]fn ink_paper_coordinates_reject_gap_and_margin_at_different_zoom(){
         let _lock=PAGE_ZOOM_TEST_LOCK.lock().unwrap();
@@ -655,6 +859,62 @@ mod actual_ink_tests {
         let(mut app,_)=App::new();app.open_path(path.clone());app.refresh_ink();
         assert_eq!(app.project.as_ref().unwrap().page_id,a);
         (dir,path,a,b,app)
+    }
+
+    #[test]
+    fn actual_ink_history_toolbar_never_falls_back_to_manuscript_history(){
+        use crate::beta9_responsive_format_toolbar_tests::{assert_history_toolbar,click_toolbar_control};
+        let (_dir,_path,page,_other,mut app)=fixture();
+        let win=app.main_window_opening.unwrap();
+        let _=app.update(Message::MainWindowOpened(win));
+        let initial=app.editor.document().clone();
+        let _=app.update(Message::Key(win,Key::Character("X".into()),Modifiers::empty(),Some("X".into())));
+        let text=app.editor.document().clone();
+        assert_ne!(text,initial);
+        assert!(app.editor.can_undo());
+        assert_history_toolbar(&app,true,false);
+        send(&mut app,Action::Toggle);
+        assert!(app.ink.mode());
+        assert_history_toolbar(&app,false,false);
+        let _=app.update(Message::Key(win,Key::Character("z".into()),Modifiers::CTRL,None));
+        let _=app.update(Message::Key(win,Key::Character("y".into()),Modifiers::CTRL,None));
+        assert_eq!(app.editor.document(),&text);
+        send(&mut app,Action::Begin(At{sheet:0,x:0.2,y:0.2}));
+        send(&mut app,Action::Move(At{sheet:0,x:0.3,y:0.3}));
+        send(&mut app,Action::Finish(None));
+        let strokes=app.ink.layer.clone();
+        let raw=app.project.as_ref().unwrap().db.get_page_ink_raw(page).unwrap().unwrap();
+        assert!(!strokes.is_empty());
+        assert_history_toolbar(&app,true,false);
+        let click=|app:&mut App,redo:bool| {
+            let (captured,messages)=click_toolbar_control(app,EDITOR_MIN_W,usize::from(redo));
+            assert!(captured);
+            let action=messages.into_iter().find(|m|matches!((redo,m),
+                (false,Message::Tool(Tool::Undo)) | (true,Message::Tool(Tool::Redo)))).unwrap();
+            let _=app.update(action);
+        };
+        click(&mut app,false);
+        assert!(app.ink.layer.is_empty());
+        assert_eq!(app.editor.document(),&text);
+        assert_history_toolbar(&app,false,true);
+        click(&mut app,true);
+        assert_eq!(app.ink.layer,strokes);
+        assert_eq!(app.project.as_ref().unwrap().db.get_page_ink_raw(page).unwrap().as_deref(),Some(raw.as_str()));
+        let _=app.update(Message::Key(win,Key::Character("z".into()),Modifiers::CTRL,None));
+        assert!(app.ink.layer.is_empty());
+        assert_history_toolbar(&app,false,true);
+        let _=app.update(Message::Key(win,Key::Character("y".into()),Modifiers::CTRL,None));
+        assert_eq!(app.ink.layer,strokes);
+        assert_history_toolbar(&app,true,false);
+        send(&mut app,Action::FinishDrawing);
+        assert!(!app.ink.mode());
+        click(&mut app,false);
+        assert_eq!(app.editor.document(),&initial);
+        assert_eq!(app.ink.layer,strokes);
+        assert_history_toolbar(&app,false,true);
+        click(&mut app,true);
+        assert_eq!(app.editor.document(),&text);
+        assert_eq!(app.ink.layer,strokes);
     }
 
     #[test]
@@ -693,10 +953,35 @@ mod actual_ink_tests {
         assert!(app.ink.strokes(0).is_empty());assert!(!app.ink.mode());
         let _=app.update(Message::SelectPage(a));
         assert_eq!(app.ink.strokes(0).len(),1);
-        let(mut reopened,_)=App::new();reopened.open_path(path);reopened.refresh_ink();
+        let(mut reopened,_)=App::new();reopened.open_path(path.clone());reopened.refresh_ink();
         assert_eq!(reopened.ink.strokes(0).len(),1);assert!(reopened.ink.encoded_sheets.is_none());
-        send(&mut reopened,Action::EraserToggle);
-        assert!(reopened.ink.erasing());
+        // The only eraser control is inside the real drawing dropdown:
+        // first click draws, second opens tools, and the eraser is selected
+        // by a real press/release in the overlay. Keep thickness editable.
+        reopened.show_pages=true;reopened.show_world=true;
+        let win=reopened.main_window_opening.unwrap();
+        let _=reopened.update(Message::MainWindowOpened(win));
+        let size=Size::new(1500.,800.);
+        let _=reopened.update(Message::WindowResized(win,size.width,size.height));
+        let mut tree=Tree::empty();
+        let button_sized=|b:Rectangle|(b.width-TOOL_BTN).abs()<0.2&&(b.height-TOOL_BTN).abs()<0.2;
+        let trigger=|app:&App,tree:&mut Tree|toolbar_dropdown::tests::locate(app,tree,size,false,
+            |b|(b.width-48.).abs()<0.2&&(b.height-TOOL_BTN).abs()<0.2,
+            |m|matches!(m,Message::Ink(Action::PanelToggle))).1;
+        let msg=trigger(&reopened,&mut tree);let _=reopened.update(msg);
+        assert!(reopened.ink.drawing()&&!reopened.ink.panel_visible());
+        let msg=trigger(&reopened,&mut tree);let _=reopened.update(msg);
+        assert!(reopened.ink.panel_visible());
+        let(_,msg)=toolbar_dropdown::tests::locate(&reopened,&mut tree,size,true,button_sized,
+            |m|matches!(m,Message::Ink(Action::Tool(Pen::Eraser))));
+        let _=reopened.update(msg);
+        assert!(reopened.ink.erasing()&&reopened.ink.panel_visible());
+        assert_eq!(reopened.ink.width,Pen::Eraser.width());
+        let msgs=toolbar_dropdown::tests::click(&reopened,&mut tree,size,Point::new(500.,700.));
+        assert!(msgs.iter().any(|m|matches!(m,Message::Ink(Action::PanelClose))));
+        for msg in msgs {let _=reopened.update(msg);}
+        assert!(!reopened.ink.panel_visible()&&reopened.ink.erasing());
+        assert_eq!(reopened.ink.layer,decode(&saved).unwrap());
         for (event,pos) in [
             (canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),at_point(0.31,0.19)),
             (canvas::Event::Mouse(mouse::Event::CursorMoved{position:at_point(0.31,0.31)}),at_point(0.31,0.31)),
@@ -711,7 +996,8 @@ mod actual_ink_tests {
         let snapshot=|app:&mut App,label:&str| {
             let Some(dir)=std::env::var_os("WW_ERASER_FRAME_DIR") else{return;};
             app.show_pages=true;app.show_world=true;
-            let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));
+            if let Some(win)=app.main_window_opening {let _=app.update(Message::MainWindowOpened(win));}
+            let win=app.main_window_id.unwrap();
             for (w,h) in [(1500,800),(1920,1080)] {
                 let _=app.update(Message::WindowResized(win,w as f32,h as f32));
                 let size=Size::new(w as f32,h as f32);let viewport=Rectangle::with_size(size);
@@ -725,15 +1011,142 @@ mod actual_ink_tests {
             }
         };
         snapshot(&mut reopened,"editor-eraser-active");
-        assert!(reopened.ink.strokes(0).is_empty());
+        let original=decode(&saved).unwrap();
+        let clipped=reopened.ink.layer.clone();
+        let fragments=reopened.ink.strokes(0);
+        assert_eq!(fragments.len(),2);
+        let source=&original[&0][0];
+        assert_eq!(fragments[0].points.first(),source.points.first());
+        assert_eq!(fragments[1].points.last(),source.points.last());
+        assert!(fragments[0].points.last().unwrap().0<0.31 && fragments[1].points.first().unwrap().0>0.31);
+        for f in fragments {assert_eq!((f.rgb,f.width,f.opacity),(source.rgb,source.width,source.opacity));}
         reopened.on_key(Key::Character("z".into()),Modifiers::CTRL,None);
-        assert_eq!(reopened.ink.strokes(0).len(),1);
+        assert_eq!(reopened.ink.layer,original);
         reopened.on_key(Key::Character("y".into()),Modifiers::CTRL,None);
-        assert!(reopened.ink.strokes(0).is_empty());
+        assert_eq!(reopened.ink.layer,clipped);
         let raw=reopened.project.as_ref().unwrap().db.get_page_ink_raw(a).unwrap().unwrap();
         assert_eq!(decode(&raw).unwrap(),reopened.ink.layer);
-        send(&mut reopened,Action::EraserToggle);assert!(!reopened.ink.mode());
+        let history=reopened.ink.undo.len();
+        send(&mut reopened,Action::Begin(At{sheet:0,x:0.99,y:0.99}));send(&mut reopened,Action::Finish(None));
+        assert_eq!(reopened.ink.undo.len(),history);
+        send(&mut reopened,Action::Begin(At{sheet:0,x:0.2,y:0.2}));send(&mut reopened,Action::Move(At{sheet:0,x:0.45,y:0.25}));
+        send(&mut reopened,Action::Cancel);
+        assert_eq!(reopened.ink.layer,clipped);assert_eq!(reopened.ink.undo.len(),history);
+        assert_eq!(reopened.project.as_ref().unwrap().db.get_page_ink_raw(a).unwrap().as_deref(),Some(raw.as_str()));
+        // A click on the same trigger returns to Pencil. Finish remains
+        // reachable in the live footer; neither action changes saved ink.
+        let _=reopened.update(Message::WindowResized(win,size.width,size.height));
+        let msg=trigger(&reopened,&mut tree);let _=reopened.update(msg);
+        assert!(reopened.ink.drawing()&&!reopened.ink.erasing()&&!reopened.ink.panel_visible());
+        assert_eq!(reopened.ink.pen,Pen::Pencil);
+        assert_eq!(reopened.ink.layer,clipped);
+        let(_,msg)=toolbar_dropdown::tests::locate(&reopened,&mut tree,size,false,
+            |b|(b.width-164.).abs()<0.2&&(b.height-TOOL_BTN).abs()<0.2,
+            |m|matches!(m,Message::Ink(Action::FinishDrawing)));
+        let _=reopened.update(msg);assert!(!reopened.ink.mode());
         assert_eq!(reopened.editor.document().to_html(),before);
+        drop(reopened);
+        let(mut reopened_again,_)=App::new();reopened_again.open_path(path);reopened_again.refresh_ink();
+        assert_eq!(reopened_again.ink.layer,clipped);
+        assert_eq!(reopened_again.editor.document().to_html(),before);
+    }
+
+    fn assert_pencil_swatch(app:&App,rgb:u32){
+        let size=Size::new(100.,50.);let viewport=Rectangle::with_size(size);
+        let element=app.ink_pencil_button();let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+        let mut tree=Tree::new(element.as_widget());
+        let node=element.as_widget().layout(&mut tree,&r,&layout::Limits::new(Size::ZERO,size));
+        let bounds=iced::advanced::Layout::new(&node).bounds();
+        assert_eq!(bounds.size(),Size::new(48.,TOOL_BTN),"same combined tool geometry as the map");
+        element.as_widget().draw(&tree,&mut r,&app.theme(),&renderer::Style::default(),iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+        let Renderer::Secondary(mut skia)=r else{panic!("software renderer")};
+        let layers=skia.layers();
+        let swatches=layers.iter().flat_map(|layer|layer.quads.iter())
+            .filter(|(q,b)| (q.bounds.width-13.).abs()<0.01 && (q.bounds.height-13.).abs()<0.01
+                && *b==Background::Color(hex(rgb)) && q.border.width==1. && q.border.color==pal_muted())
+            .map(|(q,_)|q.bounds).collect::<Vec<_>>();
+        assert_eq!(swatches.len(),1,"expected one actual bordered swatch of #{rgb:06x}");
+        let swatch=swatches[0];
+        // Iced Button::layout uses padded(), not centered positioning:
+        // with 4px top padding and an 18px row, the center of the row is
+        // y=13, one logical pixel above the center of a 28px button.
+        // Match the actual map tool's rendered relative swatch geometry;
+        // retaining its shared padding and row alignment is intentional.
+        assert!((swatch.center_y()-bounds.center_y()).abs()<=1.01,
+            "drawing swatch must be centered to the map's padding: {swatch:?} / {bounds:?}");
+        assert!(swatch.x>bounds.center_x() && swatch.x+swatch.width<=bounds.x+bounds.width);
+        let icons=layers.iter().flat_map(|layer|layer.images.iter())
+            .filter_map(|image|match image { iced_tiny_skia::graphics::Image::Vector(svg,b)=>Some((svg.handle.id(),*b)),_=>None })
+            .collect::<Vec<_>>();
+        assert_eq!(icons.len(),1,"the combined tool must show one current-tool icon");
+        assert_eq!(icons[0].0,toolbar_icon_handle(app.ink.pen.icon(),app.ink.mode(),is_dark()).id());
+        let icon=icons[0].1;
+        assert!((swatch.x-icon.x-icon.width-5.).abs()<0.01,"drawing icon/swatch gap: {icon:?} / {swatch:?}");
+        assert!((icon.center_y()-swatch.center_y()).abs()<0.01,"drawing icon and swatch must share a row center");
+        let map_size=Size::new(1000.,50.);let viewport=Rectangle::with_size(map_size);
+        let map_tools=app.map_tools();let mut map_r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+        let mut map_tree=Tree::new(map_tools.as_widget());
+        let map_node=map_tools.as_widget().layout(&mut map_tree,&map_r,&layout::Limits::new(Size::ZERO,map_size));
+        map_tools.as_widget().draw(&map_tree,&mut map_r,&app.theme(),&renderer::Style::default(),iced::advanced::Layout::new(&map_node),mouse::Cursor::Unavailable,&viewport);
+        let Renderer::Secondary(mut map_skia)=map_r else{panic!("software map renderer")};
+        let map_layers=map_skia.layers();
+        let map_swatches=map_layers.iter().flat_map(|layer|layer.quads.iter())
+            .filter(|(q,b)| (q.bounds.width-13.).abs()<0.01 && (q.bounds.height-13.).abs()<0.01
+                && *b==Background::Color(parse_color(&app.map_studio.brush_color())) && q.border.width==1. && q.border.color==pal_muted())
+            .map(|(q,_)|q.bounds).collect::<Vec<_>>();
+        assert_eq!(map_swatches.len(),1,"expected one actual map swatch");
+        let map_swatch=map_swatches[0];
+        let map_button=map_layers.iter().flat_map(|layer|layer.quads.iter())
+            .find_map(|(q,_)| (q.bounds.size()==Size::new(48.,TOOL_BTN) && q.bounds.contains(map_swatch.center())).then_some(q.bounds))
+            .expect("actual 48x28 map swatch button");
+        assert!((swatch.x-bounds.x-(map_swatch.x-map_button.x)).abs()<0.01,
+            "editor and map horizontal swatch padding differ: {swatch:?}/{bounds:?} vs {map_swatch:?}/{map_button:?}");
+        assert!((swatch.y-bounds.y-(map_swatch.y-map_button.y)).abs()<0.01,
+            "editor and map vertical swatch padding differ: {swatch:?}/{bounds:?} vs {map_swatch:?}/{map_button:?}");
+    }
+
+    #[test]
+    fn actual_editor_drawing_dropdown_shows_selected_tool_icon_and_color(){
+        let (_dir,_path,page,_other,mut app)=fixture();
+        app.show_pages=true;app.show_world=true;
+        let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));
+        let size=Size::new(1500.,800.);let _=app.update(Message::WindowResized(win,size.width,size.height));
+        let mut tree=Tree::empty();
+        assert_eq!(app.ink.pen,Pen::Pencil);
+        assert_pencil_swatch(&app,app.ink.effective_rgb());
+        for selected in [false,true] {
+            let(_,msg)=toolbar_dropdown::tests::locate(&app,&mut tree,size,false,
+                |b|(b.width-48.).abs()<0.2&&(b.height-TOOL_BTN).abs()<0.2,
+                |m|matches!(m,Message::Ink(Action::PanelToggle)));
+            let _=app.update(msg);
+            assert!(app.ink.mode());assert_eq!(app.ink.panel_visible(),selected);
+        }
+        let(_,msg)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,
+            |b|(b.width-22.).abs()<0.2&&(b.height-22.).abs()<0.2,
+            |m|matches!(m,Message::Ink(Action::Color(0x3975b7))));
+        let _=app.update(msg);
+        for pen in [Pen::Marker,Pen::Pen,Pen::Brush,Pen::Pencil,Pen::Eraser] {
+            let(_,msg)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,
+                |b|(b.width-TOOL_BTN).abs()<0.2&&(b.height-TOOL_BTN).abs()<0.2,
+                |m|matches!(m,Message::Ink(Action::Tool(chosen)) if *chosen==pen));
+            let _=app.update(msg);
+            assert_eq!(app.ink.pen,pen);
+            assert_pencil_swatch(&app,0x3975b7);
+        }
+        assert!(app.ink.erasing());
+        let msgs=toolbar_dropdown::tests::click(&app,&mut tree,size,Point::new(500.,700.));
+        assert!(msgs.iter().any(|m|matches!(m,Message::Ink(Action::PanelClose))));
+        for msg in msgs {let _=app.update(msg);}
+        assert!(!app.ink.panel_visible());
+        assert_pencil_swatch(&app,0x3975b7);
+        let(_,msg)=toolbar_dropdown::tests::locate(&app,&mut tree,size,false,
+            |b|(b.width-164.).abs()<0.2&&(b.height-TOOL_BTN).abs()<0.2,
+            |m|matches!(m,Message::Ink(Action::FinishDrawing)));
+        let _=app.update(msg);
+        assert!(!app.ink.mode());assert_eq!(app.ink.pen,Pen::Eraser);
+        assert_pencil_swatch(&app,0x3975b7);
+        assert!(app.ink.layer.is_empty());
+        assert!(app.project.as_ref().unwrap().db.get_page_ink_raw(page).unwrap().is_none());
     }
 
     #[test]
@@ -760,29 +1173,29 @@ mod actual_ink_tests {
         app.show_pages=true;app.show_world=true;
         let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));let _=app.update(Message::WindowResized(win,1500.,800.));
         assert!(app.ink.rgb.is_none());assert_eq!(app.ink.displayed_color_input(),"#c6c6c6");
-        snapshot(&app,"editor-pencil-inactive-light");
+        assert_pencil_swatch(&app,0xc6c6c6);snapshot(&app,"editor-pencil-inactive-light");
         send(&mut app,Action::PanelToggle);assert!(app.ink.mode()&&!app.ink.panel_visible());
         send(&mut app,Action::PanelToggle);assert!(app.ink.panel_visible());
-        snapshot(&app,"editor-pencil-default-light");
+        assert_pencil_swatch(&app,0xc6c6c6);snapshot(&app,"editor-pencil-default-light");
         send(&mut app,Action::PanelClose);
         let begin=|app:&mut App,y:f32|send(app,Action::Begin(At{sheet:0,x:0.18,y}));
         let finish=|app:&mut App,y:f32|{send(app,Action::Move(At{sheet:0,x:0.5,y}));send(app,Action::Finish(None));};
         begin(&mut app,0.2);choose(&mut app,Some("#3975b7"));finish(&mut app,0.2);
-        assert_eq!(app.ink.strokes(0)[0].rgb,0xc6c6c6);assert_eq!(app.ink.displayed_color_input(),"#3975b7");
+        assert_eq!(app.ink.strokes(0)[0].rgb,0xc6c6c6);assert_eq!(app.ink.displayed_color_input(),"#3975b7");assert_pencil_swatch(&app,0x3975b7);
         begin(&mut app,0.24);finish(&mut app,0.24);
         let _=app.update(Message::Tool(Tool::SetDark));choose(&mut app,None);
-        assert_eq!(app.ink.displayed_color_input(),"#4d5134");
+        assert_eq!(app.ink.displayed_color_input(),"#4d5134");assert_pencil_swatch(&app,0x4d5134);
         begin(&mut app,0.28);finish(&mut app,0.28);
         send(&mut app,Action::PanelToggle);snapshot(&app,"editor-pencil-default-dark");send(&mut app,Action::Toggle);
         snapshot(&app,"editor-pencil-inactive-dark");send(&mut app,Action::Toggle);
         send(&mut app,Action::Color(0xE53935));let _=app.update(Message::Tool(Tool::SetLight));choose(&mut app,Some("#aa7733"));
-        assert_eq!(app.ink.displayed_color_input(),"#e53935");
+        assert_eq!(app.ink.displayed_color_input(),"#e53935");assert_pencil_swatch(&app,0xe53935);
         begin(&mut app,0.32);finish(&mut app,0.32);
         send(&mut app,Action::ColorInput("#12ab34".into()));send(&mut app,Action::ColorApply);
-        choose(&mut app,None);assert_eq!(app.ink.effective_rgb(),0x12ab34);
+        choose(&mut app,None);assert_eq!(app.ink.effective_rgb(),0x12ab34);assert_pencil_swatch(&app,0x12ab34);
         begin(&mut app,0.36);finish(&mut app,0.36);
         send(&mut app,Action::PanelToggle);snapshot(&app,"editor-pencil-explicit-after-theme-accent");
-        send(&mut app,Action::Toggle);snapshot(&app,"editor-pencil-inactive-explicit");
+        send(&mut app,Action::Toggle);assert_pencil_swatch(&app,0x12ab34);snapshot(&app,"editor-pencil-inactive-explicit");
         let colors=|app:&App|app.ink.strokes(0).iter().map(|s|s.rgb).collect::<Vec<_>>();
         let expected=vec![0xc6c6c6,0x3975b7,0x4d5134,0xe53935,0x12ab34];
         assert_eq!(colors(&app),expected);

@@ -1,6 +1,28 @@
 //! Onboarding, named story-node groups and floating board forms.
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct VarsOrigin {
+    pub epoch: u64,
+    pub space: Option<i64>,
+    pub card: i64,
+    pub board: i64,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum VarsAction {
+    Close,
+    Name(String),
+    Type(String),
+    Initial(String),
+    Description(String),
+    Add,
+    Edit(i64),
+    Save,
+    CancelEdit,
+    Delete(i64),
+}
+
 pub(super) struct BoardUx {
     editor_guide_hidden: bool,
     pub board_guide_hidden: bool,
@@ -8,13 +30,15 @@ pub(super) struct BoardUx {
     pub edge_pos: (f32,f32),
     pub dialogue_pos: (f32,f32),
     pub vars_pos: (f32,f32),
+    pub vars_request: u64,
+    pub vars_origin: Option<VarsOrigin>,
     pub report_pos: (f32,f32),
 }
 impl Default for BoardUx {
     fn default() -> Self {
         Self { editor_guide_hidden:false, board_guide_hidden:false,
             card_pos:(320.,110.), edge_pos:(375.,135.), dialogue_pos:(360.,125.),
-            vars_pos:(390.,150.), report_pos:(340.,115.) }
+            vars_pos:(390.,150.), vars_request:0, vars_origin:None, report_pos:(340.,115.) }
     }
 }
 impl BoardUx {
@@ -89,7 +113,7 @@ impl App {
 
     pub(super) fn push_board_floats<'a>(&'a self,layers:&mut Vec<Element<'a,Message>>) {
         // Common float layout measures and clamps the complete panel.
-        if self.card_edit.is_some() {
+        if self.card_edit.is_some() && !self.vars_open {
             layers.push(self.float_window(FloatKind::BoardCard,"Редактировать карточку",500.,self.board_ux.card_pos,Message::CardEditCancel,self.card_edit_panel()));
         }
         if self.edge_edit.is_some() {
@@ -99,7 +123,7 @@ impl App {
             layers.push(self.float_window(FloatKind::BoardDialogue,"Вставить диалог из текста",490.,self.board_ux.dialogue_pos,Message::DialogueImportCancel,self.dialogue_import_panel()));
         }
         if self.vars_open {
-            layers.push(self.float_window(FloatKind::BoardVars,"Переменные истории",520.,self.board_ux.vars_pos,Message::VarsToggle,self.variables_panel()));
+            layers.push(self.float_window(FloatKind::BoardVars,"Переменные истории",520.,self.board_ux.vars_pos,Message::CardVarsAction{request:self.board_ux.vars_request,action:VarsAction::Close},self.variables_panel()));
         }
         if let Some(report)=&self.flow_report {
             layers.push(self.float_window(FloatKind::BoardReport,"Проверить ветки и связи",600.,self.board_ux.report_pos,Message::FlowReportClose,self.flow_report_panel(report)));

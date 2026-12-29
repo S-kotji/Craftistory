@@ -1450,6 +1450,28 @@ impl Editor {
         });
     }
 
+    /// Активна ли цитата на всех затронутых строках. Определяем именно
+    /// оформление, которое создаёт set_quote, включая после сохранения в HTML.
+    pub fn is_quote(&self) -> bool {
+        if self.in_cell() { return false; }
+        let (start, end) = self.selection_range().unwrap_or((self.cursor, self.cursor));
+        // Как в isolate_lines: выделение до начала следующего абзаца
+        // не захватывает этот абзац.
+        let last = if end.block > start.block && end.offset == 0 { end.block - 1 } else { end.block };
+        let mut paragraphs = (start.block..=last).filter_map(|block| self.paragraph(block)).peekable();
+        paragraphs.peek().is_some() && paragraphs.all(|p| {
+            p.style.margin_left == Some(24.0) && p.style.margin_right == Some(18.0)
+                && p.style.background.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("#f0f0f0"))
+        })
+    }
+
+    /// Повторное нажатие снимает оформление; смешанное выделение включает его
+    /// для всех выбранных строк. Та же операция и шаг истории, что у set_quote.
+    pub fn toggle_quote(&mut self) {
+        if self.in_cell() { return; }
+        self.set_quote(!self.is_quote());
+    }
+
     /// Цитата: отступы, фон и курсив, как в Python-версии.
     pub fn set_quote(&mut self, on: bool) {
         self.edit_paragraphs(&move |p: &mut Paragraph| {

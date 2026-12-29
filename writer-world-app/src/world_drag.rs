@@ -145,7 +145,7 @@ impl App {
         self.ctx.is_some() || self.menu_open.is_some() || self.tab_overflow.is_some()
             || self.font_grid_open || self.color_window || self.map_studio.brush_palette_open
             || self.board_cable_menu.is_some()
-            || [FloatKind::Publication,FloatKind::ToolGuide,FloatKind::MapRemoval,FloatKind::Shortcuts,FloatKind::InlineName,FloatKind::BoardRename,
+            || [FloatKind::Publication,FloatKind::MapRemoval,FloatKind::Shortcuts,FloatKind::InlineName,FloatKind::BoardRename,
                 FloatKind::Object,FloatKind::Table,FloatKind::Link,FloatKind::Format,FloatKind::Creation,
                 FloatKind::TreeDelete,FloatKind::BoardCard,FloatKind::BoardEdge,FloatKind::BoardDialogue,
                 FloatKind::BoardVars,FloatKind::BoardReport].iter().any(|k|self.float_kind_open(*k))
@@ -273,7 +273,7 @@ mod tests {
         let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();
         send(&mut app,Message::MainWindowOpened(win));send(&mut app,Message::WindowResized(win,SIZE.width,SIZE.height));
         app.settings.detached_panels.clear();app.settings.detached_group_open=false;app.settings.recent=vec![path.to_string_lossy().to_string()];
-        send(&mut app,Message::OpenRecent(0));
+        send(&mut app,Message::OpenRecent(path.to_path_buf()));
         app.show_pages=true;app.show_world=true;app.settings.dark=false;set_dark_mode(false);
         app.world_w=480.;set_world_width(&mut app.panes,SIZE.width,480.);app.fix_pane_sizes(SIZE.width);
         app

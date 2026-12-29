@@ -348,7 +348,7 @@ fn new_automatic_text_and_opening_existing_manuscript_keep_implicit_color_in_sto
     let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();
     let _=app.update(Message::MainWindowOpened(win));
     app.settings.recent=vec![path.to_string_lossy().to_string()];
-    let _=app.update(Message::OpenRecent(0));
+    let _=app.update(Message::OpenRecent(path.to_path_buf()));
     assert!(app.editor.cursor_color().is_none());
     let original=app.editor.document().clone();
     let writes=app.project.as_ref().unwrap().db.connection().total_changes();

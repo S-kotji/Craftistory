@@ -77,7 +77,7 @@ impl App{
     pub(super) fn sync_popup_motion(&mut self,epoch:u64,old_ctx:Option<CtxMenu>,old_pos:(f32,f32),old_entries:Option<Vec<(String,Message)>>,old_menu:Option<Menu>,old_quick:Option<Quick>,old_cable:Option<BoardCableMenu>,old_tabs:Option<(f32,(f32,f32))>,old_surface:TabKind,old_file:Option<i64>){
         // A selected action may open a real floating form or switch workspace.
         // Never paint a closing transient menu over the new view/form.
-        let floating=[FloatKind::Publication,FloatKind::ToolGuide,FloatKind::MapRemoval,FloatKind::Shortcuts,
+        let floating=[FloatKind::Publication,FloatKind::MapRemoval,FloatKind::Shortcuts,
             FloatKind::InlineName,FloatKind::BoardRename,FloatKind::Object,FloatKind::Table,FloatKind::Link,
             FloatKind::Format,FloatKind::Creation,FloatKind::TreeDelete,FloatKind::BoardCard,FloatKind::BoardEdge,
             FloatKind::BoardDialogue,FloatKind::BoardVars,FloatKind::BoardReport].iter().any(|kind|self.float_kind_open(*kind));

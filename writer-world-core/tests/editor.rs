@@ -292,6 +292,64 @@ fn quote_formatting_round_trips() {
 }
 
 #[test]
+fn quote_toggle_uses_selected_lines_and_undo_preserves_other_formatting() {
+    let mut ed = editor("<p>Before</p><p style='text-align:right; margin-top:7px; margin-left:0px; margin-right:0px'><b>Alpha</b> <a href='https://example.test/'>beta</a></p><p>After</p>");
+    select(&mut ed, pos(1, 0), pos(2, 0));
+    let before = ed.document().clone();
+    assert!(!ed.is_quote());
+    ed.toggle_quote();
+    assert!(ed.is_quote(), "selection ending at the next paragraph excludes it");
+    assert_eq!(ed.document().blocks[0], before.blocks[0]);
+    assert_eq!(ed.document().blocks[2], before.blocks[2]);
+    assert_eq!(paragraph(&ed, 1).style.align, Some(Align::Right));
+    assert_eq!(paragraph(&ed, 1).style.margin_top, Some(7.0));
+    let quoted = ed.document().clone();
+    let mut reopened = Editor::new(Document::from_html(&quoted.to_html()));
+    reopened.set_cursor(pos(1, 2), false);
+    assert!(reopened.is_quote(), "quote state survives HTML");
+    ed.toggle_quote();
+    assert!(!ed.is_quote());
+    // The chosen fixture has ordinary margins and no pre-existing italic
+    // span, so removing the quote restores the exact original format.
+    assert_eq!(ed.document(), &before);
+    assert!(ed.undo());
+    assert_eq!(ed.document(), &quoted);
+    assert!(ed.is_quote());
+    assert!(ed.undo());
+    assert_eq!(ed.document(), &before);
+    assert!(!ed.can_undo());
+    assert!(ed.redo());
+    assert_eq!(ed.document(), &quoted);
+    assert!(ed.redo());
+    assert_eq!(ed.document(), &before);
+    assert!(!ed.can_redo());
+}
+
+#[test]
+fn mixed_quote_selection_applies_then_removes_with_single_history_step() {
+    let mut ed = editor("<p>First</p><p>Second</p><p>Third</p>");
+    ed.set_cursor(pos(1, 2), false);
+    ed.toggle_quote();
+    let mixed = ed.document().clone();
+    select(&mut ed, pos(0, 0), pos(2, 0));
+    assert!(!ed.is_quote());
+    ed.toggle_quote();
+    assert!(ed.is_quote());
+    assert_eq!(paragraph(&ed, 0).style.background.as_deref(), Some("#f0f0f0"));
+    assert_eq!(paragraph(&ed, 1).style.background.as_deref(), Some("#f0f0f0"));
+    assert_eq!(ed.document().blocks[2], mixed.blocks[2]);
+    assert!(ed.undo());
+    assert_eq!(ed.document(), &mixed);
+    assert!(!ed.is_quote());
+    assert!(ed.redo());
+    ed.toggle_quote();
+    assert!(!ed.is_quote());
+    assert_eq!(paragraph(&ed, 0).style.background, None);
+    assert_eq!(paragraph(&ed, 1).style.background, None);
+    assert_eq!(ed.document().blocks[2], mixed.blocks[2]);
+}
+
+#[test]
 fn edited_document_survives_html_round_trip() {
     let mut ed = editor("<p>Один</p>");
     ed.move_to_paragraph_end(false);

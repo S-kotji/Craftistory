@@ -368,7 +368,7 @@ mod tests {
         let win = app.main_window_opening.unwrap();
         let _ = app.update(Message::MainWindowOpened(win));
         app.settings.recent = vec![path.to_string_lossy().to_string()];
-        let _ = app.update(Message::OpenRecent(0));
+        let _ = app.update(Message::OpenRecent(path.to_path_buf()));
         assert_eq!(app.project.as_ref().unwrap().page_id, page);
         assert!(app.layout.page_count()>8);
         let size = Size::new(1920.,900.);

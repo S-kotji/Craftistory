@@ -1,4 +1,4 @@
-WorldWriter 0.81 Beta 2 — Windows x64
+WorldWriter 0.81 Beta 3 — Windows x64
 
 1. Распакуйте весь ZIP в отдельную папку (не запускайте EXE из архиватора).
 2. Откройте WriterWorld.exe. Для готовой сборки Rust и Visual Studio не нужны.

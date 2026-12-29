@@ -100,7 +100,9 @@ fn map_connection_can_be_renamed_recolored_and_unlinked() {
     let b = map.add_marker("B", "location", 10.0, 10.0);
     let id = map.add_connection(&a, &b, "Старая").unwrap();
     assert!(map.rename_connection(&id, "Новая"));
-    assert!(!map.rename_connection(&id, "  "));
+    assert!(map.rename_connection(&id, "  "));
+    assert_eq!(map.connection(&id).unwrap()["title"], "");
+    assert!(map.rename_connection(&id, "Новая"));
     assert!(map.set_connection_color(&id, "#aabbcc"));
     assert!(!map.set_connection_color(&id, "bad"));
     assert!(map.set_connection_world_object(&id, Some(7)));
@@ -430,4 +432,96 @@ fn borrowed_existing_file_and_legacy_save_preserve_exact_raw_binding_and_reject_
     assert_eq!(raw_string(&external,&empty_key),serde_json::to_string(&MapData::default().to_value()).unwrap());
     external.delete_page(empty_file).unwrap();assert!(map.save_preserving_legacy(&db,Some(empty_file)).is_err());
     assert_eq!(raw_string(&external,&empty_key),serde_json::to_string(&MapData::default().to_value()).unwrap());
+}
+
+#[test]
+fn unsupported_marker_fields_refuse_all_model_saves_without_touching_raw_records() {
+    use writer_world_core::{map_model::{workspace_readable, SETTING_KEY}, storage::ProjectDatabase};
+    let temp = tempfile::tempdir().unwrap();
+    let db = ProjectDatabase::open(temp.path().join("unsupported-markers.nw")).unwrap();
+    let (page, suffix) = db.create_map_file_verified(None, None).unwrap();
+    db.set_active_map(&suffix);
+    let key = format!("{SETTING_KEY}{suffix}");
+    let mut model=MapData::default();
+    model.add_marker("Replacement","location",1.,2.);
+    let base=json!({"id":"valid","title":"A","kind":"location","x":1,"y":2,"coordinate_anchor":"tip"});
+    let mut fixtures=Vec::new();
+    for (field, invalid) in [
+        ("id",json!(17)), ("id",json!("")), ("id",json!(null)), ("id",json!("  ")),
+        ("x",json!("12")),("x",json!(null)),("x",json!(9007199254740993_i64)),("y",json!({})),
+        ("kind",json!("future_kind")),("kind",json!(1)),("color",json!("#12345678")),
+        ("image_path",json!({"asset":"path"})),("title",json!(["A","B"])),
+        ("coordinate_anchor",json!("future_anchor")),("coordinate_anchor",json!(null)),
+        ("world_object_id",json!(1.5)),("world_object_id",json!("01")),
+    ] {
+        let mut marker=base.clone();marker[field]=invalid;
+        fixtures.push(json!({"markers":[marker],"drawings":[],"future":{"keep":true}}));
+    }
+    for field in ["id","x","y"] {
+        let mut marker=base.clone();marker.as_object_mut().unwrap().remove(field);
+        fixtures.push(json!({"markers":[marker],"drawings":[]}));
+    }
+    fixtures.push(json!({"markers":[base.clone(),base],"drawings":[]}));
+    fixtures.push(json!({"markers":[],"background_asset":17,"drawings":[]}));
+    for raw in fixtures {
+        let encoded=format!(" \n{} \n",serde_json::to_string(&raw).unwrap());
+        db.connection().execute("INSERT INTO project_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[&key,&encoded]).unwrap();
+        let before=db.connection().total_changes();
+        assert!(!workspace_readable(Some(&raw)),"{raw}");
+        assert!(MapData::load(&db).is_err(),"{raw}");
+        assert!(model.save(&db).is_err(),"{raw}");
+        assert!(model.save_for_file(&db,page).is_err(),"{raw}");
+        assert!(model.save_preserving_legacy(&db,Some(page)).is_err(),"{raw}");
+        assert!(model.save_preserving_legacy_checked(&db,Some(page),Some(&encoded)).is_err(),"{raw}");
+        assert!(model.save_drawings_verified(&db,Some(page),&[]).is_err(),"{raw}");
+        assert_eq!(db.connection().total_changes(),before,"{raw}");
+        assert_eq!(db.connection().query_row("SELECT value FROM project_meta WHERE key=?1",[&key],|r|r.get::<_,String>(0)).unwrap(),encoded);
+    }
+}
+
+#[test]
+fn recognized_legacy_markers_migrate_once_and_keep_extensions_and_explicit_link_edits() {
+    use writer_world_core::{map_model::{workspace_readable, SETTING_KEY}, storage::ProjectDatabase};
+    let temp=tempfile::tempdir().unwrap();
+    let db=ProjectDatabase::open(temp.path().join("legacy-anchors.nw")).unwrap();
+    let (page,suffix)=db.create_map_file_verified(None,None).unwrap();
+    db.set_active_map(&suffix);
+    let key=format!("{SETTING_KEY}{suffix}");
+    let raw=json!({"markers":[{"id":"a","x":-4,"y":1.5,"world_object_id":"9007199254740993","future":{"nested":[9,null]}},
+        {"id":"b","x":7,"y":8,"coordinate_anchor":"","world_object_id":null},
+        {"id":"c","x":-10,"y":-20,"coordinate_anchor":"tip","kind":"event"}],
+        "connections":[{"id":"edge","source_id":"a","target_id":"b","future":[{"x":0}]}],
+        "drawings":[{"points":[[1,2]],"future":{"ink":true}}],
+        "root_extension":{"n":18446744073709551615u64}});
+    assert!(workspace_readable(Some(&raw)));
+    db.set_project_setting(&key,&raw).unwrap();
+    let mut map=MapData::load(&db).unwrap();
+    assert_eq!((map.markers[0].x,map.markers[0].y),(85.,20.5));
+    assert_eq!((map.markers[1].x,map.markers[1].y),(96.,27.));
+    assert_eq!((map.markers[2].x,map.markers[2].y),(-10.,-20.));
+    assert_eq!(map.markers[0].world_object_id,Some(9007199254740993_i64));
+    map.rename_marker("a","Renamed");
+    map.save_for_file(&db,page).unwrap();
+    let saved=db.get_project_setting(&key).unwrap().unwrap();
+    assert_eq!(saved["markers"][0]["coordinate_anchor"],"tip");
+    assert_eq!(saved["markers"][0]["future"],raw["markers"][0]["future"]);
+    assert_eq!(saved["markers"][0]["world_object_id"],"9007199254740993");
+    assert!(saved["markers"][1]["world_object_id"].is_null());
+    assert_eq!(saved["connections"],raw["connections"]);
+    assert_eq!(saved["drawings"],raw["drawings"]);
+    assert_eq!(saved["root_extension"],raw["root_extension"]);
+    assert_eq!(MapData::load(&db).unwrap(),map);
+    // An intentional unlink changes the known field, not the opaque extensions.
+    map.markers[0].world_object_id=None;
+    map.save_preserving_legacy(&db,Some(page)).unwrap();
+    let unlinked=db.get_project_setting(&key).unwrap().unwrap();
+    assert!(unlinked["markers"][0].get("world_object_id").is_none());
+    assert_eq!(unlinked["markers"][0]["future"],raw["markers"][0]["future"]);
+    assert_eq!(MapData::load(&db).unwrap(),map);
+    // A nonfinite edit isn't persisted as a JSON null and does not poison the next load.
+    map.markers[0].x=f64::NAN;
+    let before=db.connection().total_changes();
+    assert!(map.save_for_file(&db,page).is_err());
+    assert_eq!(db.connection().total_changes(),before);
+    assert_eq!(db.get_project_setting(&key).unwrap(),Some(unlinked));
 }

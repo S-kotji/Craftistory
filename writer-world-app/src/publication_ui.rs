@@ -52,7 +52,7 @@ pub(super) enum Action{
     Completed(u64,u64,Result<Reply,String>),
 }
 #[derive(Debug,Clone)]
-pub(super) enum Reply{Frame(u64,Arc<PreviewFrame>),Saved(PathBuf,usize)}
+pub(super) enum Reply{Frame(u64,Arc<PreviewFrame>),Saved(PathBuf,usize),ExportFailed(u64,String),PageFailed(u64,String)}
 #[derive(Clone)]
 struct Draft{
     format:PaperFormat,scope:ScopeChoice,top:String,bottom:String,left:String,right:String,gutter:String,first:String,footer:String,
@@ -83,7 +83,7 @@ impl Frame{
 }
 struct Dialog{
     id:u64,epoch:u64,path:PathBuf,draft:Draft,scopes:Vec<ScopeChoice>,ready:Option<u64>,frame:Option<Frame>,status:String,
-    dirty_required:bool,picking:bool,busy:bool,close_when_cancelled:bool,
+    dirty_required:bool,picking:bool,pick_request:Option<(u64,u64)>,busy:bool,close_when_cancelled:bool,
 }
 impl Dialog{
     fn invalidate(&mut self){self.ready=None;self.frame=None;self.status="Нажмите «Обновить предпросмотр»".into();}
@@ -123,23 +123,32 @@ fn worker(rx:mpsc::Receiver<Work>){
             },
             Request::Page{session,index}=>{
                 (||->Result<Reply,String>{
-                    if cancel(){return Err("Отменено".into());}
                     let p=ready.as_ref().filter(|p|p.session==session).ok_or("Предпросмотр устарел")?;
                     let f=fonts.as_ref().ok_or("Шрифты не подготовлены")?;
-                    let frame=p.publication.preview_page(index,f,PREVIEW_W,PREVIEW_H).map_err(|e|e.to_string())?;
-                    if cancel(){return Err("Отменено".into());}
-                    Ok(Reply::Frame(session,Arc::new(frame)))
+                    // A page-only failure never replaces the prepared snapshot.
+                    let result=(||->Result<Reply,String>{
+                        if cancel(){return Err("Отменено".into());}
+                        let frame=p.publication.preview_page(index,f,PREVIEW_W,PREVIEW_H).map_err(|e|e.to_string())?;
+                        if cancel(){return Err("Отменено".into());}
+                        Ok(Reply::Frame(session,Arc::new(frame)))
+                    })();
+                    Ok(result.unwrap_or_else(|error|Reply::PageFailed(session,error)))
                 })()
             },
             Request::Export{session,path}=>{
                 (||->Result<Reply,String>{
                     let p=ready.as_ref().filter(|p|p.session==session).ok_or("Предпросмотр устарел")?;
                     let f=fonts.as_ref().ok_or("Шрифты не подготовлены")?;
-                    if path.symlink_metadata().is_ok(){return Err("Файл уже существует. Выберите другое имя.".into());}
-                    if !path.extension().is_some_and(|s|s.eq_ignore_ascii_case("pdf")){return Err("Выберите файл с расширением PDF".into());}
-                    let bytes=p.publication.export(f,cancel).map_err(|e|e.to_string())?;
-                    write_new_pdf_cancellable(&path,&bytes,cancel).map_err(|e|e.to_string())?;
-                    Ok(Reply::Saved(path,bytes.len()))
+                    // The prepared snapshot is valid and stays in the worker.
+                    // A save-only failure must not invalidate it or the shown page.
+                    let result=(||->Result<Reply,String>{
+                        if path.symlink_metadata().is_ok(){return Err("Файл уже существует. Выберите другое имя.".into());}
+                        if !path.extension().is_some_and(|s|s.eq_ignore_ascii_case("pdf")){return Err("Выберите файл с расширением PDF".into());}
+                        let bytes=p.publication.export(f,cancel).map_err(|e|e.to_string())?;
+                        write_new_pdf_cancellable(&path,&bytes,cancel).map_err(|e|e.to_string())?;
+                        Ok(Reply::Saved(path,bytes.len()))
+                    })();
+                    Ok(result.unwrap_or_else(|error|Reply::ExportFailed(session,error)))
                 })()
             },
         };
@@ -148,7 +157,7 @@ fn worker(rx:mpsc::Receiver<Work>){
 }
 pub(super) struct State{
     dialog:Option<Dialog>,pub(super) pos:(f32,f32),next:u64,
-    worker:Option<mpsc::Sender<Work>>,pending:Option<(u64,Arc<AtomicBool>)>,
+    worker:Option<mpsc::Sender<Work>>,pending:Option<(u64,Arc<AtomicBool>,Option<(u64,usize)>)>,
 }
 impl Default for State{
     fn default()->Self{Self{dialog:None,pos:(360.,70.),next:0,worker:None,pending:None}}
@@ -156,7 +165,7 @@ impl Default for State{
 impl State{
     pub(super) fn open(&self)->bool{self.dialog.is_some()}
     pub(super) fn reset(&mut self){
-        if let Some((_,flag))=self.pending.take(){flag.store(true,Ordering::Release);}
+        if let Some((_,flag,_))=self.pending.take(){flag.store(true,Ordering::Release);}
         self.dialog=None;
         if let Some(sender)=&self.worker{let _=sender.send(Work{request:Request::Reset,cancel:Arc::new(AtomicBool::new(false)),reply:None});}
     }
@@ -173,14 +182,15 @@ impl State{
             }
             self.worker=Some(send);
         }
+        let page=match &request{Request::Page{session,index}=>Some((*session,*index)),_=>None};
         let job_id=self.next_id();let cancel=Arc::new(AtomicBool::new(false));
         let (reply,receive)=oneshot::channel();
         if self.worker.as_ref().unwrap().send(Work{request,cancel:cancel.clone(),reply:Some(reply)}).is_err(){
             self.worker=None;
-            if let Some(d)=&mut self.dialog{d.status="Предпросмотр прерван. Повторите.".into();d.busy=false;}
+            if let Some(d)=&mut self.dialog{d.status="Предпросмотр прерван. Повторите.".into();d.busy=false;d.ready=None;d.frame=None;}
             return Task::none();
         }
-        self.pending=Some((job_id,cancel));
+        self.pending=Some((job_id,cancel,page));
         Task::perform(async move{receive.await.unwrap_or_else(|_|Err("Работа прервана".into()))},
             move|r|Message::Publication(Action::Completed(dialog_id,job_id,r)))
     }
@@ -226,6 +236,7 @@ impl App{
         match a{
             Action::Open=>{
                 self.menu_open=None;
+                if self.pending_export.is_some(){self.status="Сначала завершите выбор файла для экспорта JSON.".into();return Task::none();}
                 if self.publication.open()||self.creation_draft.is_some()||self.object_rename.is_some()||self.pending_tree_delete.is_some()
                     ||self.pending_world_delete.is_some()||self.shortcuts_open||self.tool_guide_open||self.inline_name_open()||self.map_studio.removal_guard.is_some(){return Task::none();}
                 let Some(project)=&self.project else{return Task::none();};
@@ -234,20 +245,20 @@ impl App{
                 let footer=if cfg!(target_os="windows"){"Arial"}else{"Noto Serif"}.to_owned();
                 let id=self.publication.next_id();let dirty=self.publication_dirty();
                 self.publication.dialog=Some(Dialog{id,epoch:self.image_project_epoch,path,draft:Draft::with_preset(PrintConfig::document_a4(),scope,footer),
-                    scopes,ready:None,frame:None,status:String::new(),dirty_required:dirty,picking:false,busy:false,close_when_cancelled:false});
+                    scopes,ready:None,frame:None,status:String::new(),dirty_required:dirty,picking:false,pick_request:None,busy:false,close_when_cancelled:false});
                 return self.publication_apply();
             },
             Action::Close=>{
                 if let Some(d)=&mut self.publication.dialog{
                     if d.busy{
-                        if let Some((_,flag))=&self.publication.pending{flag.store(true,Ordering::Release);}
+                        if let Some((_,flag,_))=&self.publication.pending{flag.store(true,Ordering::Release);}
                         d.close_when_cancelled=true;d.status="Отмена…".into();return Task::none();
                     }
                 }
                 self.publication.reset();if self.float_drag.is_some_and(|(k,_)|k==FloatKind::Publication){self.float_drag=None;}
             },
             Action::Save=>{
-                if self.publication.open(){
+                if self.publication.dialog.as_ref().is_some_and(|d|!d.busy&&!d.picking){
                     // Only the explicit manuscript save flow, never a hidden
                     // save-all of unrelated world/board/map drafts.
                     if self.save_project(){return self.publication_apply();}
@@ -256,27 +267,44 @@ impl App{
             },
             Action::Apply=>return self.publication_apply(),
             Action::Completed(dialog_id,job_id,result)=>{
-                if !self.publication.pending.as_ref().is_some_and(|(id,_)|*id==job_id){return Task::none();}
-                self.publication.pending=None;
+                if !self.publication.pending.as_ref().is_some_and(|(id,_,_)|*id==job_id)
+                    || !self.publication.dialog.as_ref().is_some_and(|d|d.id==dialog_id){return Task::none();}
+                let (_,flag,page)=self.publication.pending.take().unwrap();
                 let Some(d)=&mut self.publication.dialog else{return Task::none();};
-                if d.id!=dialog_id||d.epoch!=self.image_project_epoch{self.publication.reset();return Task::none();}
+                if d.epoch!=self.image_project_epoch||!self.project.as_ref().is_some_and(|p|p.db.path()==d.path){self.publication.reset();return Task::none();}
                 d.busy=false;
                 if d.close_when_cancelled{
                     if let Ok(Reply::Saved(path,_))=&result{self.status=format!("PDF сохранён: {}",path.display());}
                     self.publication.reset();return Task::none();
                 }
                 match result{
-                    Ok(Reply::Frame(session,frame))=>{d.frame=Some(Frame::new(&frame));d.status=if d.draft.world_links_as_text{"Предпросмотр готов · ссылки на объекты мира печатаются как текст"}else{"Предпросмотр готов"}.into();
+                    Ok(Reply::Frame(session,frame))=>{
+                        if let Some((expected,index))=page {
+                            if d.ready!=Some(expected)||session!=expected||frame.sheet_index!=index||d.frame.is_none(){d.invalidate();return Task::none();}
+                            // Cancel may race with an already computed result. Keep the
+                            // last *visible* sheet and the same prepared save scope.
+                            if flag.load(Ordering::Acquire){d.status="Переход отменён".into();return Task::none();}
+                        }
+                        d.frame=Some(Frame::new(&frame));d.status=if d.draft.world_links_as_text{"Предпросмотр готов · ссылки на объекты мира печатаются как текст"}else{"Предпросмотр готов"}.into();
                         d.ready=Some(session);
                     },
                     Ok(Reply::Saved(path,n))=>{self.status=format!("PDF сохранён: {} ({} КБ)",path.display(),n/1024);self.publication.reset();},
+                    Ok(Reply::ExportFailed(session,error))=>{
+                        if d.ready==Some(session)&&d.frame.is_some(){d.status=error;}
+                        else{d.invalidate();}
+                    },
+                    Ok(Reply::PageFailed(session,error))=>{
+                        if page.is_some_and(|(expected,_)|expected==session)&&d.ready==Some(session)&&d.frame.is_some(){d.status=error;}
+                        else{d.invalidate();}
+                    },
                     Err(e)=>{d.status=e;d.ready=None;d.frame=None;}
                 }
             },
-            Action::Picked(session,path)=>{
+            Action::Picked(request,path)=>{
                 let Some(d)=&mut self.publication.dialog else{return Task::none();};
-                if !d.picking||d.ready!=Some(session)||d.epoch!=self.image_project_epoch{return Task::none();}
-                d.picking=false;
+                let Some((expected,session))=d.pick_request else{return Task::none();};
+                if request!=expected||!d.picking||d.ready!=Some(session)||d.epoch!=self.image_project_epoch{return Task::none();}
+                d.picking=false;d.pick_request=None;
                 let Some(path)=path else{d.status="Сохранение отменено".into();return Task::none();};
                 d.busy=true;d.status="Создание PDF…".into();let id=d.id;
                 return self.publication.send(id,Request::Export{session,path});
@@ -284,7 +312,7 @@ impl App{
             other=>{
                 let Some(d)=&mut self.publication.dialog else{return Task::none();};
                 if matches!(other,Action::CancelWork){
-                    if let Some((_,flag))=&self.publication.pending{flag.store(true,Ordering::Release);d.status="Отмена…".into();}
+                    if let Some((_,flag,_))=&self.publication.pending{flag.store(true,Ordering::Release);d.status="Отмена…".into();}
                     return Task::none();
                 }
                 if d.busy||d.picking{return Task::none();}
@@ -314,11 +342,13 @@ impl App{
                         return self.publication.send(id,Request::Page{session,index:target});
                     },
                     Action::Export=>{
-                        let Some(session)=d.ready else{return Task::none();};
-                        d.picking=true;
+                        let Some(session)=d.ready.filter(|_|d.frame.is_some()) else{return Task::none();};
+                        let request=self.publication.next_id();
+                        let d=self.publication.dialog.as_mut().unwrap();
+                        d.picking=true;d.pick_request=Some((request,session));
                         self.dialog_task=Some(super::project_creation::pick_save_dialog(self.main_window_id,||rfd::AsyncFileDialog::new()
                             .set_title("Сохранить печатное издание").add_filter("PDF",&["pdf"]).set_file_name("WorldWriter.pdf"))
-                            .map(move|path|Message::Publication(Action::Picked(session,path))));
+                            .map(move|path|Message::Publication(Action::Picked(request,path))));
                     },
                     _=>(),
                 }
@@ -331,20 +361,31 @@ impl App{
         let enabled=!d.busy&&!d.picking;
         let action=|a|Message::Publication(a);
         let cmd=|label:&'static str,a:Action,on:bool|{
-            button(text(label).size(FONT_UI)).padding([5.,8.]).style(ui_btn_style(on)).on_press_maybe(enabled.then(||action(a)))
+            button(text(label).size(FONT_UI)).padding([5.,8.]).style(ui_btn_style(on&&enabled)).on_press_maybe(enabled.then(||action(a)))
         };
         let field=|label:&'static str,value:&str,which:Field|{
             let input=text_input("",value).padding([5.,7.]).style(input_style).width(Length::Fixed(74.));
-            // The reducer also guards busy inputs in case a stale UI event arrives.
-            row![text(label).size(FONT_SMALL).width(Length::Fill),input.on_input(move|s|Message::Publication(Action::Field(which,s)))].align_y(iced::Alignment::Center).spacing(6)
+            // Do not register an active input while the reducer would ignore it.
+            // The reducer still guards queued events during preparation/picking.
+            let input=if enabled{input.on_input(move|s|Message::Publication(Action::Field(which,s)))}
+                else{input.style(|theme,status|{let mut s=input_style(theme,status);s.value=pal_muted();s})};
+            row![text(label).size(FONT_SMALL).width(Length::Fill),input].align_y(iced::Alignment::Center).spacing(6)
         };
         let formats=PaperFormat::ALL.into_iter().map(FormatChoice).collect::<Vec<_>>();
+        // A disabled, read-only control retains the selected value but cannot
+        // open a picker or emit a change while the snapshot worker is busy.
+        let format:Element<'_,Message>=if enabled{
+            pick_list(formats,Some(FormatChoice(d.draft.format)),|f|Message::Publication(Action::ChooseFormat(f))).width(Length::Fill).style(combo_style).menu_style(combo_menu_style).into()
+        }else{button(text(FormatChoice(d.draft.format).to_string())).width(Length::Fill).padding(5.).style(ui_btn_style(false)).into()};
+        let scope:Element<'_,Message>=if enabled{
+            pick_list(d.scopes.clone(),Some(d.draft.scope.clone()),|s|Message::Publication(Action::ChooseScope(s))).width(Length::Fill).style(combo_style).menu_style(combo_menu_style).into()
+        }else{button(text(d.draft.scope.to_string())).width(Length::Fill).padding(5.).style(ui_btn_style(false)).into()};
         let mut left=column![
             row![cmd("Документ A4",Action::PresetA4,!d.draft.mirror&&d.draft.format==PaperFormat::A4),cmd("Книга A5",Action::PresetA5,d.draft.mirror&&d.draft.format==PaperFormat::A5)].spacing(6),
             text("Формат листа").size(FONT_SMALL),
-            pick_list(formats,Some(FormatChoice(d.draft.format)),|f|Message::Publication(Action::ChooseFormat(f))).width(Length::Fill).style(combo_style).menu_style(combo_menu_style),
+            format,
             text("Область издания").size(FONT_SMALL),
-            pick_list(d.scopes.clone(),Some(d.draft.scope.clone()),|s|Message::Publication(Action::ChooseScope(s))).width(Length::Fill).style(combo_style).menu_style(combo_menu_style),
+            scope,
             hline(),text("Поля, мм").size(FONT_UI),
             field("Верхнее",&d.draft.top,Field::Top),field("Нижнее",&d.draft.bottom,Field::Bottom),
             field(if d.draft.mirror{"Внутреннее"}else{"Левое"},&d.draft.left,Field::Left),
@@ -357,9 +398,12 @@ impl App{
                 .style(print_checkbox_style).on_toggle_maybe(enabled.then_some(|_|Message::Publication(Action::Numbers))),
         ].spacing(6).width(Length::Fixed(320.));
         if d.draft.numbers{
+            let footer=text_input("Установленный шрифт",&d.draft.footer).padding([5.,7.]).style(input_style);
+            let footer=if enabled{footer.on_input(|s|Message::Publication(Action::Field(Field::Footer,s)))}
+                else{footer.style(|theme,status|{let mut s=input_style(theme,status);s.value=pal_muted();s})};
             left=left.push(field("Первый номер",&d.draft.first,Field::First))
                 .push(text("Гарнитура номеров").size(FONT_SMALL))
-                .push(text_input("Установленный шрифт",&d.draft.footer).padding([5.,7.]).style(input_style).on_input(|s|Message::Publication(Action::Field(Field::Footer,s))));
+                .push(footer);
         }
         left=left.push(hline())
             .push(checkbox(WORLD_LINK_LABEL,d.draft.world_links_as_text).size(16).spacing(8).text_size(FONT_SMALL).width(Length::Fill)
@@ -476,11 +520,33 @@ mod tests{
         // Click the real save control; inject only the OS save-dialog callback.
         let m=rendered_click(&app,&mut tree,size,"Сохранить PDF…",|m|matches!(m,Message::Publication(Action::Export)));
         let _native_picker=app.update(m);assert!(app.publication.dialog.as_ref().unwrap().picking);
-        apply(&mut app,Message::Publication(Action::Picked(session,None)));
+        let request=app.publication.dialog.as_ref().unwrap().pick_request.unwrap().0;
+        apply(&mut app,Message::Publication(Action::Picked(request,None)));
         assert!(app.publication.open());
         let m=rendered_click(&app,&mut tree,size,"Сохранить PDF…",|m|matches!(m,Message::Publication(Action::Export)));let _native_picker=app.update(m);
-        let pdf=td.path().join("QA.pdf");apply(&mut app,Message::Publication(Action::Picked(session,Some(pdf.clone()))));
+        // An existing destination (or wrong extension) is a save-only error:
+        // keep the exact prepared session and visible page, without Apply.
+        let existing=td.path().join("existing.pdf");
+        std::fs::write(&existing,b"Do not overwrite").unwrap();
+        let request=app.publication.dialog.as_ref().unwrap().pick_request.unwrap().0;
+        apply(&mut app,Message::Publication(Action::Picked(request,Some(existing.clone()))));
+        let d=app.publication.dialog.as_ref().unwrap();
+        assert_eq!(std::fs::read(&existing).unwrap(),b"Do not overwrite");
+        assert!(d.status.contains("Файл уже существует"));
+        assert_eq!(d.ready,Some(session));assert!(!d.picking&&!d.busy);
+        assert_eq!(d.frame.as_ref().unwrap().index,0);
+        let m=rendered_click(&app,&mut tree,size,"Сохранить PDF…",|m|matches!(m,Message::Publication(Action::Export)));let _native_picker=app.update(m);
+        let wrong=td.path().join("wrong.txt");
+        let request=app.publication.dialog.as_ref().unwrap().pick_request.unwrap().0;
+        apply(&mut app,Message::Publication(Action::Picked(request,Some(wrong.clone()))));
+        let d=app.publication.dialog.as_ref().unwrap();
+        assert!(d.status.contains("расширением PDF"));assert_eq!(d.ready,Some(session));
+        assert!(d.frame.is_some());assert!(!wrong.exists());
+        let m=rendered_click(&app,&mut tree,size,"Сохранить PDF…",|m|matches!(m,Message::Publication(Action::Export)));let _native_picker=app.update(m);
+        let pdf=td.path().join("QA.pdf");let request=app.publication.dialog.as_ref().unwrap().pick_request.unwrap().0;
+        apply(&mut app,Message::Publication(Action::Picked(request,Some(pdf.clone()))));
         assert!(!app.publication.open());assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
+        assert_eq!(std::fs::read(existing).unwrap(),b"Do not overwrite");
         if let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR"){std::fs::copy(&pdf,PathBuf::from(dir).join("publication-proof.pdf")).unwrap();}
         assert_eq!(ProjectDatabase::open(&db_path).unwrap().get_page(chapter).unwrap().unwrap(),snapshot);
         // Dirty content must not implicitly save or publish.
@@ -533,7 +599,8 @@ mod tests{
         let m=rendered_click(&app,&mut tree,size,"Сохранить PDF…",|m|matches!(m,Message::Publication(Action::Export)));
         let _native_picker=app.update(m);assert!(app.publication.dialog.as_ref().unwrap().picking);
         let pdf=td.path().join("World link proof.pdf");
-        apply(&mut app,Message::Publication(Action::Picked(session,Some(pdf.clone()))));
+        let request=app.publication.dialog.as_ref().unwrap().pick_request.unwrap().0;
+        apply(&mut app,Message::Publication(Action::Picked(request,Some(pdf.clone()))));
         assert!(!app.publication.open());
         let bytes=std::fs::read(&pdf).unwrap();assert!(bytes.starts_with(b"%PDF-"));
         assert!(!bytes.windows(url.len()).any(|x|x==url.as_bytes()));
@@ -546,6 +613,103 @@ mod tests{
         assert!(!app.publication.dialog.as_ref().unwrap().draft.world_links_as_text);
         assert!(app.publication.dialog.as_ref().unwrap().frame.is_none());
         apply(&mut app,Message::Publication(Action::Close));
+    }
+
+    #[test]
+    fn json_picker_excludes_pdf_modal_cleans_cancel_and_rejects_stale_requests(){
+        let td=tempfile::tempdir().unwrap();
+        let db_path=td.path().join("game.nw");let db=ProjectDatabase::open(&db_path).unwrap();
+        let chapter=db.create_page("Глава",PageKind::Page,None).unwrap();
+        db.update_page(chapter,&PagePatch{content:Some("<p>История</p>".into()),..Default::default()}).unwrap();
+        let before=db.get_page(chapter).unwrap().unwrap();drop(db);
+        let(mut app,_)=App::new();app.open_path(db_path.clone());
+        // Do not execute the native picker; inject only its returned callback.
+        let _picker=app.update(Message::ExportGame);
+        let (first,epoch)=app.pending_export.unwrap();
+        let _=app.update(Message::Publication(Action::Open));
+        assert!(!app.publication.open());assert_eq!(app.pending_export,Some((first,epoch)));
+        assert!(app.status.contains("JSON"));
+        let _=app.update(Message::ExportGamePicked(first,None));assert!(app.pending_export.is_none());
+        let _picker=app.update(Message::ExportGame);
+        let (second,_)=app.pending_export.unwrap();assert_ne!(first,second);
+        let stale=td.path().join("stale.json");
+        let _=app.update(Message::ExportGamePicked(first,Some(stale.clone())));
+        assert!(!stale.exists());assert_eq!(app.pending_export.unwrap().0,second);
+        // Another modal can appear via an independent action. The completion
+        // must never be swallowed or mutate hidden drafts in that modal.
+        app.shortcuts_open=true;
+        let blocked=td.path().join("blocked.json");
+        let _=app.update(Message::ExportGamePicked(second,Some(blocked.clone())));
+        assert!(app.pending_export.is_none());assert!(!blocked.exists());assert!(app.shortcuts_open);
+        app.shortcuts_open=false;
+        let _picker=app.update(Message::ExportGame);let (third,_)=app.pending_export.unwrap();
+        let existing=td.path().join("exists.json");std::fs::write(&existing,b"untouched").unwrap();
+        let _=app.update(Message::ExportGamePicked(third,Some(existing.clone())));
+        assert_eq!(std::fs::read(&existing).unwrap(),b"untouched");assert!(app.pending_export.is_none());
+        let _picker=app.update(Message::ExportGame);let (fourth,_)=app.pending_export.unwrap();
+        let output=td.path().join("game.json");let _=app.update(Message::ExportGamePicked(fourth,Some(output.clone())));
+        assert_eq!(app.status,"Экспорт JSON завершён");assert!(app.pending_export.is_none());
+        assert!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(output).unwrap()).is_ok());
+        assert_eq!(app.project.as_ref().unwrap().db.get_page(chapter).unwrap().unwrap(),before);
+        // Project switch invalidates the old picker and allows a new request.
+        let _picker=app.update(Message::ExportGame);let (fifth,_)=app.pending_export.unwrap();
+        let other_path=td.path().join("other.nw");let other=ProjectDatabase::open(&other_path).unwrap();
+        other.create_page("Другая глава",PageKind::Page,None).unwrap();drop(other);
+        app.open_path(other_path);assert!(app.pending_export.is_none());
+        let _picker=app.update(Message::ExportGame);let (sixth,_)=app.pending_export.unwrap();
+        let _=app.update(Message::ExportGamePicked(fifth,Some(stale.clone())));
+        assert!(!stale.exists());assert_eq!(app.pending_export.unwrap().0,sixth);
+        let _=app.update(Message::ExportGamePicked(sixth,None));assert!(app.pending_export.is_none());
+    }
+
+    #[test]
+    fn cancelled_pdf_page_navigation_retains_previous_sheet_and_exact_save_scope(){
+        let td=tempfile::tempdir().unwrap();let db_path=td.path().join("cancel preview.nw");
+        let db=ProjectDatabase::open(&db_path).unwrap();let chapter=db.create_page("Глава",PageKind::Page,None).unwrap();
+        let family=if cfg!(target_os="windows"){"Arial"}else{"Noto Serif"};
+        let body=(0..60).map(|i|format!("<p>Строка для печатного документа {i}. История проверяет сохранённый текст.</p>")).collect::<String>();
+        let html=format!("<html><body style='font-family:{family};font-size:12pt'>{body}</body></html>");
+        db.update_page(chapter,&PagePatch{content:Some(html),..Default::default()}).unwrap();
+        let before=db.get_page(chapter).unwrap().unwrap();drop(db);
+        let(mut app,_)=App::new();app.open_path(db_path);
+        apply(&mut app,Message::Publication(Action::Open));
+        let scope=ScopeChoice{scope:PublicationScope::Chapter(chapter),label:"Глава".into()};
+        apply(&mut app,Message::Publication(Action::ChooseScope(scope.clone())));
+        apply(&mut app,Message::Publication(Action::Apply));
+        let d=app.publication.dialog.as_ref().unwrap();let session=d.ready.unwrap();
+        assert!(d.frame.as_ref().unwrap().total>1);assert_eq!(d.frame.as_ref().unwrap().index,0);
+        let total=d.frame.as_ref().unwrap().total;
+        // A user cancellation may happen before or after the worker finishes.
+        // Hold the real asynchronously computed reply before routing it.
+        let task=app.update(Message::Publication(Action::Next));let mut stream=iced_runtime::task::into_stream(task).unwrap();
+        let completed=block_on(async{while let Some(action)=stream.next().await{
+            if let iced_runtime::Action::Output(m)=action{return m;}
+        }panic!("missing page worker completion")});
+        assert!(matches!(&completed,Message::Publication(Action::Completed(_,_,Ok(Reply::Frame(_,f)))) if f.sheet_index==1));
+        let _=app.update(Message::Publication(Action::CancelWork));apply(&mut app,completed);
+        let d=app.publication.dialog.as_ref().unwrap();assert!(!d.busy);assert_eq!(d.ready,Some(session));
+        assert_eq!(d.frame.as_ref().unwrap().index,0);assert_eq!(d.frame.as_ref().unwrap().total,total);assert_eq!(d.draft.scope,scope);
+        // Retry with no reapply: the worker still has the same prepared scope.
+        apply(&mut app,Message::Publication(Action::Next));
+        assert_eq!(app.publication.dialog.as_ref().unwrap().frame.as_ref().unwrap().index,1);
+        let task=app.update(Message::Publication(Action::Prev));let _=app.update(Message::Publication(Action::CancelWork));
+        if let Some(mut pending)=iced_runtime::task::into_stream(task){
+            let mut messages=Vec::new();block_on(async{while let Some(action)=pending.next().await{
+                if let iced_runtime::Action::Output(m)=action{messages.push(m);}
+            }});for m in messages{apply(&mut app,m);}
+        }
+        let d=app.publication.dialog.as_ref().unwrap();assert!(!d.busy);assert_eq!(d.ready,Some(session));
+        assert_eq!(d.frame.as_ref().unwrap().index,1);assert_eq!(d.draft.scope,scope);
+        let _picker=app.update(Message::Publication(Action::Export));
+        let first=app.publication.dialog.as_ref().unwrap().pick_request.unwrap().0;
+        apply(&mut app,Message::Publication(Action::Picked(first,None)));
+        let _picker=app.update(Message::Publication(Action::Export));
+        let second=app.publication.dialog.as_ref().unwrap().pick_request.unwrap().0;assert_ne!(first,second);
+        let stale=td.path().join("stale.pdf");apply(&mut app,Message::Publication(Action::Picked(first,Some(stale.clone()))));
+        assert!(!stale.exists());assert_eq!(app.publication.dialog.as_ref().unwrap().pick_request,Some((second,session)));
+        let pdf=td.path().join("preserved.pdf");apply(&mut app,Message::Publication(Action::Picked(second,Some(pdf.clone()))));
+        assert!(!app.publication.open());assert!(std::fs::read(pdf).unwrap().starts_with(b"%PDF-"));
+        assert_eq!(app.project.as_ref().unwrap().db.get_page(chapter).unwrap().unwrap(),before);
     }
 
     #[test]fn validates_numeric_fields_without_writing_or_pagination(){

@@ -3,13 +3,13 @@
 //! Схема таблиц и версия схемы совпадают с Python-версией, поэтому проекты
 //! открываются и там, и там.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension, Row};
 use sha1::{Digest, Sha1};
 
 use crate::error::{Error, Result};
@@ -33,6 +33,48 @@ fn space_file_board(content: &str) -> Option<i64> {
     content.strip_prefix(SPACE_FILE_PREFIX)?.parse::<i64>().ok().filter(|id| *id > 0)
 }
 
+
+/// Exact confirmed deletion scope. Full snapshots also detect external edits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoardDeleteScope {
+    pub space: i64,
+    pub board: Board,
+    pub space_title: String,
+    pub cards: Vec<BoardCard>,
+    pub connections: Vec<BoardConnection>,
+}
+
+fn board_delete_scope(conn: &Connection, space: i64, board_id: i64, ids: &[i64]) -> Result<BoardDeleteScope> {
+    let binding = conn.query_row("SELECT node_type,content,title FROM pages WHERE id=?1", [space],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).optional()?;
+    let (_, _, space_title) = binding.filter(|(kind, content, _)| kind == "page" && space_file_board(content) == Some(board_id))
+        .ok_or_else(|| Error::validation("Пространство изменилось. Откройте его заново."))?;
+    let board = conn.query_row("SELECT * FROM boards WHERE id=?1", [board_id], board_from_row).optional()?
+        .ok_or_else(|| Error::validation("Доска больше не существует"))?;
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() { return Err(Error::validation("Не выбраны карточки")); }
+    let selected: HashSet<_> = ids.iter().copied().collect();
+    let mut cards = Vec::with_capacity(ids.len());
+    let mut card_query = conn.prepare("SELECT * FROM board_cards WHERE id=?1 AND board_id=?2")?;
+    for id in ids {
+        cards.push(card_query.query_row(params![id, board_id], card_from_row).optional()?
+            .ok_or_else(|| Error::validation("Карточка больше не находится на этой доске"))?);
+    }
+    let mut edge_query = conn.prepare("SELECT * FROM board_connections ORDER BY id")?;
+    let mut connections = Vec::new();
+    for row in edge_query.query_map([], connection_from_row)? {
+        let edge = row?;
+        if selected.contains(&edge.source_card_id) || selected.contains(&edge.target_card_id) {
+            if edge.board_id != board_id {
+                return Err(Error::validation("Связь принадлежит другой доске; удаление отменено"));
+            }
+            connections.push(edge);
+        }
+    }
+    Ok(BoardDeleteScope { space, board, space_title, cards, connections })
+}
 
 /// Metadata of an exact subtree offered for a user's deletion confirmation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +115,161 @@ pub struct WorldDeleteObject {
 pub enum WorldDeleteScope {
     Category { id: i64, name: String, is_default: bool, objects: Vec<WorldDeleteObject> },
     Object { entry: WorldDeleteObject, category_name: String },
+}
+
+impl WorldDeleteScope {
+    fn object_ids(&self) -> HashSet<i64> {
+        match self {
+            Self::Category{objects,..} => objects.iter().map(|o|o.id).collect(),
+            Self::Object{entry,..} => [entry.id].into_iter().collect(),
+        }
+    }
+
+    pub fn contains_object(&self,id:i64)->bool {
+        match self {
+            Self::Category{objects,..}=>objects.iter().any(|o|o.id==id),
+            Self::Object{entry,..}=>entry.id==id,
+        }
+    }
+
+    /// Check the live unsaved manuscript using the same numeric link grammar
+    /// as the persisted dependency scan, including recursively nested cells.
+    pub fn manuscript_dependencies(&self,doc:&crate::document::Document)->Vec<i64> {
+        manuscript_world_targets(doc,&self.object_ids()).into_iter().collect()
+    }
+
+    /// Check a typed recipe draft without saving it. Free-form named
+    /// ingredients have no stable object relation and are not interpreted.
+    pub fn recipe_dependencies(&self,raw:&str)->Result<Vec<i64>> {
+        let ids=self.object_ids();
+        Ok(recipe_world_targets(raw)?.into_iter().filter(|id|ids.contains(id)).collect())
+    }
+}
+
+fn manuscript_world_targets(doc:&crate::document::Document,ids:&HashSet<i64>)->BTreeSet<i64> {
+    use crate::document::{Block,Inline};
+    fn scan(blocks:&[Block],ids:&HashSet<i64>,found:&mut BTreeSet<i64>) {
+        for block in blocks {
+            match block {
+                Block::Paragraph(p)=>for inline in &p.inlines {
+                    if let Inline::Text{style,..}=inline {
+                        if let Some(id)=style.link.as_deref().and_then(|url|url.strip_prefix("writerworld-world://")
+                            .or_else(||url.strip_prefix("writerworld-object://"))).and_then(|v|v.parse::<i64>().ok()) {
+                            if ids.contains(&id) { found.insert(id); }
+                        }
+                    }
+                },
+                Block::Table(table)=>for row in &table.rows {for cell in row {scan(&cell.blocks,ids,found);}},
+                _=>{},
+            }
+        }
+    }
+    let mut found=BTreeSet::new();scan(&doc.blocks,ids,&mut found);found
+}
+
+fn recipe_world_targets(raw:&str)->Result<BTreeSet<i64>> {
+    if raw.trim().is_empty(){return Ok(BTreeSet::new());}
+    let value:serde_json::Value=serde_json::from_str(raw)?;
+    let Some(ingredients)=value.get("ingredients") else{return Ok(BTreeSet::new());};
+    // A broken structured string cannot safely be treated as a named list.
+    if let Some(text)=ingredients.as_str().filter(|s|s.trim_start().starts_with(['[','{'])) {
+        let _:serde_json::Value=serde_json::from_str(text)?;
+    }
+    Ok(crate::recipe::linked_ingredient_ids(ingredients).map_err(Error::validation)?.into_iter().collect())
+}
+
+/// Count dependent source/target pairs (one per card, marker, route, or
+/// page/recipe and target), not style runs or duplicate recipe entries.
+/// Keep a bounded, actionable sample rather than allocating an unbounded modal.
+#[derive(Default)]
+struct WorldDeleteDependencies { count:usize, sample:Vec<String> }
+impl WorldDeleteDependencies {
+    fn add(&mut self,location:impl FnOnce()->String) {
+        self.count+=1;
+        if self.sample.len()<12 {self.sample.push(location());}
+    }
+    fn check(self)->Result<()> {
+        if self.count==0{return Ok(());}
+        let mut message=format!("Удаление невозможно: мест использования — {}. Сначала удалите или замените ссылки на объекты мира.\n{}",self.count,self.sample.join("\n"));
+        if self.count>self.sample.len(){message.push_str(&format!("\n… и ещё {}",self.count-self.sample.len()));}
+        Err(Error::validation(message))
+    }
+}
+
+fn scan_map_world_dependencies(conn:&Connection,key:&str,location:&str,ids:&HashSet<i64>,out:&mut WorldDeleteDependencies)->Result<()> {
+    use crate::map_model::{marker_world_object_id,workspace_readable};
+    let raw:Option<String>=conn.query_row("SELECT value FROM project_meta WHERE key=?1",[key],|r|r.get(0)).optional()?;
+    let Some(raw)=raw else{return Ok(());};
+    let invalid=||Error::validation(format!("Не удалось проверить ссылки: {location} содержит неподдерживаемые данные. Проверьте карту перед удалением."));
+    let value:serde_json::Value=serde_json::from_str(&raw).map_err(|_|invalid())?;
+    if !workspace_readable(Some(&value)){return Err(invalid());}
+    for (field,label) in [("markers","метка"),("connections","маршрут")] {
+        for record in value.get(field).and_then(serde_json::Value::as_array).into_iter().flatten() {
+            let target=match record.get("world_object_id") {
+                None | Some(serde_json::Value::Null)=>continue,
+                Some(v)=>marker_world_object_id(v).ok_or_else(invalid)?,
+            };
+            if ids.contains(&target) {
+                let record_id=record.get("id").and_then(serde_json::Value::as_str).filter(|s|!s.is_empty()).ok_or_else(invalid)?;
+                let title=record.get("title").and_then(serde_json::Value::as_str).unwrap_or("");
+                out.add(||format!("{location}: {label} «{title}» (ID {record_id}) → объект #{target}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_no_world_dependencies(conn:&Connection,scope:&WorldDeleteScope)->Result<()> {
+    let ids=scope.object_ids();
+    if ids.is_empty(){return Ok(());}
+    let mut deps=WorldDeleteDependencies::default();
+    let mut query=conn.prepare("SELECT c.id,c.board_id,c.title,c.linked_object_id,b.title FROM board_cards c LEFT JOIN boards b ON b.id=c.board_id WHERE c.linked_object_id IS NOT NULL ORDER BY c.board_id,c.id")?;
+    let mut rows=query.query([])?;
+    while let Some(row)=rows.next()? {
+        let target:i64=row.get(3)?;
+        if ids.contains(&target) {
+            let card:i64=row.get(0)?;let board:i64=row.get(1)?;let name:String=row.get(2)?;let title:Option<String>=row.get(4)?;
+            deps.add(||format!("Доска «{}» (#{board}), карточка «{name}» (#{card}) → объект #{target}", title.unwrap_or_default()));
+        }
+    }
+    drop(rows);drop(query);
+    // Match the visible workspace binding: map pages own their suffix; a
+    // retired pre-file atlas is recovery data, never an active reference.
+    let mut map_keys=HashSet::new();
+    let mut query=conn.prepare("SELECT id,title,content FROM pages WHERE node_type='page' ORDER BY id")?;
+    let mut rows=query.query([])?;
+    while let Some(row)=rows.next()? {
+        let page:i64=row.get(0)?;let title:String=row.get(1)?;let content:String=row.get(2)?;
+        if let Some(suffix)=content.strip_prefix("ww:map:") {
+            let key=format!("map_workspace{suffix}");
+            if !map_keys.insert(key.clone()){return Err(Error::validation(format!("Не удалось проверить ссылки: две страницы используют один ключ карты ({key}).")));}
+            scan_map_world_dependencies(conn,&key,&format!("Карта «{title}» (#{page})"),&ids,&mut deps)?;
+        } else if !content.starts_with("ww:space:") && content.as_bytes().windows(4).any(|word|word.eq_ignore_ascii_case(b"href")) {
+            let doc=crate::document::Document::from_html(&content);
+            for target in manuscript_world_targets(&doc,&ids) {
+                deps.add(||format!("Страница «{title}» (#{page}) → объект #{target}"));
+            }
+        }
+    }
+    drop(rows);drop(query);
+    if map_keys.is_empty(){
+        let flag:Option<String>=conn.query_row("SELECT value FROM project_meta WHERE key='ww_first_map'",[],|r|r.get(0)).optional()?;
+        if flag.as_deref().and_then(|v|serde_json::from_str::<bool>(v).ok())!=Some(true) {
+            scan_map_world_dependencies(conn,"map_workspace","Старая карта (без отдельной страницы)",&ids,&mut deps)?;
+        }
+    }
+    let mut query=conn.prepare("SELECT o.id,o.name,o.extra_json,c.name FROM world_objects o JOIN world_categories c ON c.id=o.category_id ORDER BY o.id")?;
+    let mut rows=query.query([])?;
+    while let Some(row)=rows.next()? {
+        let recipe:i64=row.get(0)?;let category:String=row.get(3)?;
+        if ids.contains(&recipe) || !crate::recipe::recipe_category(&category){continue;}
+        let name:String=row.get(1)?;let raw:String=row.get(2)?;
+        let targets=recipe_world_targets(&raw).map_err(|e|Error::validation(format!("Не удалось проверить ссылки: рецепт «{name}» (объект #{recipe}): {e}. Проверьте ингредиенты перед удалением.")))?;
+        for target in targets.into_iter().filter(|id|ids.contains(id)) {
+            deps.add(||format!("Рецепт «{name}» (объект #{recipe}) → ресурс #{target}"));
+        }
+    }
+    deps.check()
 }
 
 fn world_delete_entry(row: &Row<'_>) -> rusqlite::Result<WorldDeleteObject> {
@@ -266,6 +463,101 @@ fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// Check the application's existing-project entry point before any schema change.
+/// Version 1 (old anchors) and version 2 are supported; unversioned early
+/// projects need the recognizable manuscript, World and board schema together.
+fn validate_existing_manuscript(conn: &Connection) -> Result<()> {
+    let is_table = |name: &str| -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1 AND type='table'
+               AND upper(substr(ltrim(sql),1,12))='CREATE TABLE')", [name], |r| r.get(0))?)
+    };
+    let not_project = || Error::validation("Файл не является поддерживаемым проектом Writer World.");
+    let version: Option<String> = if is_table("project_meta")? {
+        conn.query_row("SELECT value FROM project_meta WHERE key='schema_version'", [], |r| r.get(0)).optional()?
+    } else { None };
+    if let Some(version) = &version {
+        if version != "1" && version != "2" {
+            return Err(Error::validation(format!("Версия схемы проекта «{version}» не поддерживается. Откройте его в совместимой версии Writer World.")));
+        }
+    }
+    // These are the fields read and written by this schema. Only the two
+    // legacy anchor columns may be absent from an existing connections table.
+    let required = [
+        ("pages", &["id", "parent_id", "node_type", "title", "content", "sort_order", "created_at", "updated_at"][..]),
+        ("world_categories", &["id", "name", "is_default", "sort_order"][..]),
+        ("world_objects", &["id", "category_id", "name", "short_description", "description", "image_path", "extra_json", "sort_order", "created_at", "updated_at"][..]),
+        ("boards", &["id", "title", "created_at"][..]),
+        ("board_cards", &["id", "board_id", "card_type", "title", "content", "x", "y", "width", "height", "color", "linked_object_type", "linked_object_id", "extra_json"][..]),
+        ("board_connections", &["id", "board_id", "source_card_id", "target_card_id", "connection_type", "label"][..]),
+        ("story_variables", &["id", "board_id", "name", "value_type", "initial_value", "description"][..]),
+        ("page_formats", &["page_id", "format_index"][..]),
+        ("manuscript_ink", &["page_id", "layer"][..]),
+    ];
+    // A generic pages table and a coincidentally named version setting are not
+    // sufficient identity. Require a distinctive, coherent World or board pair;
+    // unversioned projects still need both of those older core subsystems.
+    let world_identity = is_table("world_categories")? && is_table("world_objects")?;
+    let board_identity = is_table("boards")? && is_table("board_cards")? && is_table("board_connections")?;
+    if !(world_identity || board_identity) { return Err(not_project()); }
+    for (name, columns) in required {
+        if !is_table(name)? {
+            // Old identifiable projects may omit a lazily created table. A
+            // versionless generic database, however, must match the old core.
+            if name == "pages" || (version.is_none() && matches!(name,
+                "world_categories" | "world_objects" | "boards" | "board_cards" | "board_connections")) {
+                return Err(not_project());
+            }
+        } else {
+            let actual = table_columns(conn, name)?;
+            if columns.iter().any(|column| !actual.iter().any(|name| name.as_str() == *column)) {
+                return Err(not_project());
+            }
+        }
+    }
+    // Decode rows through the same parser as the application's subsequent
+    // list_pages call, without collecting another full manuscript into memory.
+    let mut stmt = conn.prepare("SELECT * FROM pages")?;
+    let mut has_page = false;
+    for row in stmt.query_map([], page_from_row)? {
+        let page = row?;
+        has_page |= page.node_type == "page" && !page.content.starts_with("ww:");
+    }
+    if !has_page { return Err(Error::validation("В проекте нет страниц")); }
+    Ok(())
+}
+
+/// No WAL/shm file is created by the clean-file preflight. If SQLite already
+/// has an active journal, a normal read-only connection observes committed WAL
+/// pages instead of pretending that the main file is immutable.
+fn existing_manuscript_preflight(path: &Path) -> Result<()> {
+    let mut has_sidecar = false;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        match fs::symlink_metadata(PathBuf::from(sidecar)) {
+            Ok(_) => has_sidecar = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let conn = if has_sidecar {
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+    } else {
+        // Percent-encode the entire absolute filename, including '?' and '#'.
+        // After URI decoding SQLite receives the native absolute path unchanged.
+        let mut uri = String::from("file:");
+        use std::fmt::Write as _;
+        for byte in path.as_os_str().as_encoded_bytes() {
+            let _ = write!(&mut uri, "%{byte:02X}");
+        }
+        uri.push_str("?mode=ro&immutable=1");
+        Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)?
+    };
+    conn.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
+    validate_existing_manuscript(&conn)
+}
+
 fn page_from_row(row: &Row<'_>) -> rusqlite::Result<Page> {
     Ok(Page {
         id: row.get("id")?,
@@ -395,7 +687,22 @@ impl ProjectDatabase {
         let conn = Connection::open(&path)?;
         let db = ProjectDatabase { path, conn, active_board: Default::default(), active_map: Default::default() };
         db.conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
-        db.initialize()?;
+        db.initialize(false)?;
+        Ok(db)
+    }
+
+    /// Existing project selected by the user, never a create-if-missing path.
+    pub fn open_existing_manuscript(path: impl AsRef<Path>) -> Result<Self> {
+        let path = absolute_path(path.as_ref())?;
+        existing_manuscript_preflight(&path)?;
+        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let db = ProjectDatabase { path, conn, active_board: Default::default(), active_map: Default::default() };
+        db.conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        // The first read and migration share one transaction. If a different
+        // connection changed the schema between the preflight and this opening,
+        // reject it; if it changes after the read, SQLite will reject the write.
+        db.initialize(true)?;
+        db.conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         Ok(db)
     }
 
@@ -416,8 +723,9 @@ impl ProjectDatabase {
         &self.conn
     }
 
-    fn initialize(&self) -> Result<()> {
+    fn initialize(&self, validate_existing: bool) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
+        if validate_existing { validate_existing_manuscript(&tx)?; }
         tx.execute_batch(SCHEMA)?;
         // Миграция проектов ранних прототипов: старые стрелки получают точки привязки.
         let columns = table_columns(&tx, "board_connections")?;
@@ -1044,6 +1352,21 @@ impl ProjectDatabase {
         world_delete_scope(&self.conn,id,category)
     }
 
+    /// Read a consistent dependency preflight without writing anything.
+    pub fn check_world_delete(&self, expected:&WorldDeleteScope)->Result<()> {
+        let (id,category)=match expected {
+            WorldDeleteScope::Category{id,..}=>(*id,true),
+            WorldDeleteScope::Object{entry,..}=>(entry.id,false),
+        };
+        let tx=self.conn.unchecked_transaction()?;
+        if world_delete_scope(&tx,id,category)?.as_ref()!=Some(expected) {
+            return Err(Error::validation("Объект, категория или её состав изменились. Подтвердите удаление заново."));
+        }
+        require_no_world_dependencies(&tx,expected)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// The confirmed World scope is compared inside the deletion transaction.
     /// No trigger can silently delete or edit additional records.
     pub fn delete_world_confirmed(&self, expected: &WorldDeleteScope) -> Result<()> {
@@ -1058,6 +1381,9 @@ impl ProjectDatabase {
         if world_delete_scope(&tx,id,category)?.as_ref()!=Some(expected) {
             return Err(Error::validation("Объект, категория или её состав изменились. Подтвердите удаление заново."));
         }
+        // A new reference may have appeared after confirmation was opened.
+        // Scan in this very transaction so no stale result can authorize removal.
+        require_no_world_dependencies(&tx,expected)?;
         let before=tx.total_changes();
         let wanted=if let WorldDeleteScope::Category{objects,..}=expected {
             // Explicitly remove the exact confirmed member set even when a
@@ -1129,6 +1455,82 @@ impl ProjectDatabase {
         set.text("image_path", &patch.image_path);
         set.text("extra_json", &patch.extra_json);
         set.run(&self.conn, "world_objects", object_id, true)
+    }
+
+    /// Atomically duplicate the exact persisted source without an intermediate
+    /// empty object. A delayed or concurrent edit invalidates the snapshot.
+    pub fn duplicate_world_object_verified(&self, source: &WorldObject) -> Result<WorldObject> {
+        let tx = self.conn.unchecked_transaction()?;
+        let original = tx.query_row("SELECT * FROM world_objects WHERE id=?1", [source.id], world_object_from_row).optional()?;
+        if original.as_ref() != Some(source) {
+            return Err(Error::validation("Исходный объект изменился. Откройте его заново."));
+        }
+        let next: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM world_objects WHERE category_id = ?1",
+            [source.category_id], |r| r.get(0))?;
+        let name = format!("{} — копия", source.name);
+        let before = tx.total_changes();
+        if tx.execute("INSERT INTO world_objects(category_id,name,short_description,description,image_path,extra_json,sort_order) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![source.category_id, name, source.short_description, source.description,
+                source.image_path, source.extra_json, next])? != 1 {
+            return Err(Error::validation("Создание копии объекта отклонено"));
+        }
+        let id = tx.last_insert_rowid();
+        let actual = tx.query_row("SELECT * FROM world_objects WHERE id=?1", [id], world_object_from_row)
+            .optional()?.ok_or_else(|| Error::validation("Копия объекта исчезла во время создания"))?;
+        let mut expected = source.clone();
+        expected.id = id;
+        expected.name = name;
+        expected.sort_order = next;
+        expected.created_at = actual.created_at.clone();
+        expected.updated_at = actual.updated_at.clone();
+        if id == source.id || actual != expected || tx.total_changes().checked_sub(before) != Some(1) {
+            return Err(Error::validation("Не удалось проверить точную копию объекта"));
+        }
+        tx.commit()?;
+        Ok(actual)
+    }
+
+    /// Check the exact row the form was opened from, write only the changed
+    /// fields, then verify the committed payload and number of affected rows.
+    pub fn update_world_object_verified(&self, source: &WorldObject, patch: &WorldObjectPatch) -> Result<(WorldObject, bool)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let original = tx.query_row("SELECT * FROM world_objects WHERE id=?1", [source.id], world_object_from_row).optional()?;
+        if original.as_ref() != Some(source) {
+            return Err(Error::validation("Объект изменился или удалён. Черновик не перезаписан."));
+        }
+        let mut expected = source.clone();
+        let mut set = SetClause::default();
+        for (column, field, proposed) in [
+            ("name", &mut expected.name, &patch.name),
+            ("short_description", &mut expected.short_description, &patch.short_description),
+            ("description", &mut expected.description, &patch.description),
+            ("image_path", &mut expected.image_path, &patch.image_path),
+            ("extra_json", &mut expected.extra_json, &patch.extra_json),
+        ] {
+            if let Some(value) = proposed {
+                if field.as_str() != value.as_str() {
+                    *field = value.clone();
+                    set.push(column, Value::Text(value.clone()));
+                }
+            }
+        }
+        if set.sets.is_empty() {
+            tx.commit()?;
+            return Ok((expected, false));
+        }
+        let before = tx.total_changes();
+        if set.run_affected(&tx, "world_objects", source.id, true)? != 1 {
+            return Err(Error::validation("Сохранение объекта отклонено"));
+        }
+        let updated = tx.query_row("SELECT * FROM world_objects WHERE id=?1", [source.id], world_object_from_row)
+            .optional()?.ok_or_else(|| Error::validation("Объект исчез во время сохранения"))?;
+        expected.updated_at = updated.updated_at.clone();
+        if updated != expected || tx.total_changes().checked_sub(before) != Some(1) {
+            return Err(Error::validation("Не удалось проверить сохранение объекта"));
+        }
+        tx.commit()?;
+        Ok((updated, true))
     }
 
     /// Commit only the deliberately edited name. A stale rename prompt must
@@ -1267,14 +1669,18 @@ impl ProjectDatabase {
     // ---- Настройки проекта (JSON в project_meta) ----------------------------------
 
     pub fn get_project_setting(&self, key: &str) -> Result<Option<serde_json::Value>> {
-        let raw: Option<String> = self
-            .conn
-            .query_row("SELECT value FROM project_meta WHERE key = ?1", params![key], |r| r.get(0))
-            .optional()?;
+        let raw = self.get_project_setting_raw(key)?;
         Ok(raw.map(|raw| match serde_json::from_str::<serde_json::Value>(&raw) {
             Ok(value) => value,
             Err(_) => serde_json::Value::String(raw),
         }))
+    }
+
+    /// Exact database bytes for an optimistic editor snapshot, including
+    /// absent records and legacy JSON whitespace/unknown extensions.
+    pub fn get_project_setting_raw(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT value FROM project_meta WHERE key = ?1", [key],
+            |r| r.get(0)).optional()?)
     }
 
     /// Commit the map workspace and optional exact file binding atomically.
@@ -1301,17 +1707,17 @@ impl ProjectDatabase {
         &self, file_id: Option<i64>, legacy: bool, value: serde_json::Value,
         merge: impl FnOnce(serde_json::Value, Option<&serde_json::Value>) -> Result<serde_json::Value>,
     ) -> Result<()> {
-        self.write_bound_map_workspace_encoded(file_id, legacy, |previous| {
+        self.write_bound_map_workspace_encoded(file_id, legacy, |previous, _| {
             Ok(serde_json::to_string(&merge(value, previous)?)?)
-        })
+        }).map(|_| ())
     }
 
     /// Internal encoder boundary: both map representations use the same verified
     /// transaction, previous-value parser, file identity, and exact SQL check.
     pub(crate) fn write_bound_map_workspace_encoded(
         &self, file_id: Option<i64>, legacy: bool,
-        encode: impl FnOnce(Option<&serde_json::Value>) -> Result<String>,
-    ) -> Result<()> {
+        encode: impl FnOnce(Option<&serde_json::Value>, Option<&str>) -> Result<String>,
+    ) -> Result<(Option<String>, String)> {
         let suffix = self.map_suffix();
         let key = format!("{}{}", crate::map_model::SETTING_KEY, suffix);
         let tx = self.conn.unchecked_transaction()?;
@@ -1341,8 +1747,9 @@ impl ProjectDatabase {
         if legacy && previous_raw.is_none() {
             return Err(Error::validation("Исходный атлас удалён. Откройте карту снова."));
         }
-        let previous = previous_raw.map(|raw| serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::Value::String(raw)));
-        let encoded = encode(previous.as_ref())?;
+        let previous = previous_raw.as_ref().map(|raw| serde_json::from_str(raw)
+            .unwrap_or_else(|_| serde_json::Value::String(raw.clone())));
+        let encoded = encode(previous.as_ref(), previous_raw.as_deref())?;
         let before = tx.total_changes();
         let affected = tx.execute(
             "INSERT INTO project_meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1354,7 +1761,7 @@ impl ProjectDatabase {
             return Err(Error::validation("Запись карты не сохранена: изменение отклонено"));
         }
         tx.commit()?;
-        Ok(())
+        Ok((previous_raw, encoded))
     }
 
     /// Atomically create a tree space, its standalone board (if needed) and
@@ -1362,6 +1769,12 @@ impl ProjectDatabase {
     /// registered as owned; existing project boards are not retroactively marked.
     pub fn create_space_file_verified(&self, parent_id: Option<i64>) -> Result<i64> {
         let tx = self.conn.unchecked_transaction()?;
+        let (id, _) = Self::create_space_file_in_transaction(&tx, parent_id)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    fn create_space_file_in_transaction(tx: &Connection, parent_id: Option<i64>) -> Result<(i64, i64)> {
         let flag: Option<String> = tx.query_row("SELECT value FROM project_meta WHERE key = 'ww_first_space'", [], |r| r.get(0)).optional()?;
         let retired = match flag.as_deref() {
             None => false,
@@ -1410,7 +1823,8 @@ impl ProjectDatabase {
             owner = Some((key, value));
         }
         let page = tx.query_row("SELECT * FROM pages WHERE id = ?1", [id], page_from_row).optional()?;
-        let exact_board = tx.query_row("SELECT * FROM boards WHERE id = ?1", [board.id], board_from_row).optional()? == Some(board);
+        let board_id = board.id;
+        let exact_board = tx.query_row("SELECT * FROM boards WHERE id = ?1", [board_id], board_from_row).optional()? == Some(board);
         let flag: Option<String> = tx.query_row("SELECT value FROM project_meta WHERE key = 'ww_first_space'", [], |r| r.get(0)).optional()?;
         let exact_owner = match owner {
             Some((key, value)) => tx.query_row("SELECT value FROM project_meta WHERE key = ?1", [&key],
@@ -1424,8 +1838,7 @@ impl ProjectDatabase {
         {
             return Err(Error::validation("Не удалось проверить создание пространства"));
         }
-        tx.commit()?;
-        Ok(id)
+        Ok((id, board_id))
     }
 
     /// Create a map file and retirement flag atomically. An optional initial
@@ -1520,6 +1933,12 @@ impl ProjectDatabase {
         Ok(rows)
     }
 
+    pub fn list_world_linked_cards(&self, object_id: i64) -> Result<Vec<BoardCard>> {
+        let mut stmt = self.conn.prepare("SELECT * FROM board_cards WHERE linked_object_type='world' AND linked_object_id=?1 AND EXISTS(SELECT 1 FROM boards WHERE boards.id=board_cards.board_id) ORDER BY board_id,id")?;
+        let rows = stmt.query_map([object_id], card_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn create_board_card(&self, board_id: i64, title: &str, card_type: &str, x: f64, y: f64) -> Result<i64> {
         self.conn.execute(
             "INSERT INTO board_cards(board_id, card_type, title, x, y, width, height) \
@@ -1534,10 +1953,46 @@ impl ProjectDatabase {
     pub fn create_world_linked_card_verified(&self, space: i64, board: i64,
         object: &WorldObject, category: &str, kind: &str, x: f64, y: f64,
         content: &str, extra_json: &str) -> Result<i64> {
+        let tx = self.conn.unchecked_transaction()?;
+        let id = Self::create_world_linked_card_in_transaction(&tx, space, board, object, category, kind, x, y, content, extra_json)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Context-menu insertion shares the drag/drop transaction. If no space
+    /// has yet been opened, create the initial space and its card together;
+    /// if a space appeared elsewhere, never silently choose another board.
+    pub fn create_world_linked_card_at_end_verified(&self, target: Option<(i64, i64)>,
+        object: &WorldObject, category: &str, kind: &str, content: &str,
+        extra_json: &str) -> Result<(i64, i64, i64)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let (space, board) = match target {
+            Some(target) => target,
+            None => {
+                let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pages WHERE substr(content, 1, 9) = 'ww:space:')", [], |r|r.get(0))?;
+                if existing { return Err(Error::validation("Пространство изменилось. Откройте его заново.")); }
+                Self::create_space_file_in_transaction(&tx, None)?
+            }
+        };
+        let cards = self.list_board_cards(board)?;
+        let mut x = 80.0_f64;
+        for card in &cards {
+            let end = card.x + if card.width > 80.0 { card.width } else { 360.0 } + 110.0;
+            if !end.is_finite() { return Err(Error::validation("Некорректное положение карточки доски")); }
+            x = x.max(end);
+        }
+        let y = if cards.is_empty() { 80.0 } else { 100.0 };
+        let id = Self::create_world_linked_card_in_transaction(&tx, space, board, object, category, kind, x, y, content, extra_json)?;
+        tx.commit()?;
+        Ok((space, board, id))
+    }
+
+    fn create_world_linked_card_in_transaction(tx: &Connection, space: i64, board: i64,
+        object: &WorldObject, category: &str, kind: &str, x: f64, y: f64,
+        content: &str, extra_json: &str) -> Result<i64> {
         if !x.is_finite() || !y.is_finite() || object.id <= 0 {
             return Err(Error::validation("Некорректное положение карточки"));
         }
-        let tx = self.conn.unchecked_transaction()?;
         let binding = tx.query_row("SELECT node_type,content FROM pages WHERE id=?1", [space],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()?;
         let board_exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM boards WHERE id=?1)", [board], |r| r.get(0))?;
@@ -1562,7 +2017,6 @@ impl ProjectDatabase {
             || tx.total_changes().checked_sub(before) != Some(1) {
             return Err(Error::validation("Не удалось проверить создание связанной карточки"));
         }
-        tx.commit()?;
         Ok(id)
     }
 
@@ -1739,6 +2193,82 @@ impl ProjectDatabase {
         // modifies any row/metadata/relationship during this drag.
         if tx.total_changes().checked_sub(before) != Some(writes) {
             return Err(Error::validation("Перемещение изменило посторонние данные"));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically arrange only narrative cards from the exact visible board.
+    /// A size, edge, atlas position or space change invalidates this plan.
+    pub fn layout_board_cards_verified(&self, space: &Page, board: &Board,
+        cards: &[BoardCard], edges: &[BoardConnection],
+        positions: &std::collections::HashMap<i64, (f64, f64)>) -> Result<usize>
+    {
+        let tx = self.conn.unchecked_transaction()?;
+        let actual_space = || tx.query_row("SELECT * FROM pages WHERE id=?1", [space.id], page_from_row).optional();
+        let actual_board = || tx.query_row("SELECT * FROM boards WHERE id=?1", [board.id], board_from_row).optional();
+        if space.node_type != "page" || space_file_board(&space.content) != Some(board.id)
+            || actual_space()?.as_ref() != Some(space) || actual_board()?.as_ref() != Some(board)
+            || self.list_board_cards(board.id)? != cards || self.list_board_connections(board.id)? != edges
+        {
+            return Err(Error::validation("Доска изменилась. Откройте пространство заново и повторите расстановку."));
+        }
+        let mut expected = cards.to_vec();
+        let mut writes = 0usize;
+        let story_count = expected.iter().filter(|card| crate::story_graph::is_story_node_type(&card.card_type)).count();
+        if positions.len() != story_count {
+            return Err(Error::validation("Состав сюжетных карточек изменился"));
+        }
+        let before = tx.total_changes();
+        for card in &mut expected {
+            if !crate::story_graph::is_story_node_type(&card.card_type) { continue; }
+            let &(x,y) = positions.get(&card.id).ok_or_else(|| Error::validation("Сюжетная карточка не найдена"))?;
+            if !x.is_finite() || !y.is_finite() { return Err(Error::validation("Некорректные координаты карточек")); }
+            if (card.x, card.y) == (x,y) { continue; }
+            if tx.execute("UPDATE board_cards SET x=?3,y=?4 WHERE id=?1 AND board_id=?2",
+                params![card.id, board.id, x, y])? != 1
+            {
+                return Err(Error::validation("Расстановка карточки отклонена"));
+            }
+            (card.x,card.y) = (x,y);
+            writes += 1;
+        }
+        if self.list_board_cards(board.id)? != expected || self.list_board_connections(board.id)? != edges
+            || actual_space()?.as_ref() != Some(space) || actual_board()?.as_ref() != Some(board)
+            || tx.total_changes().checked_sub(before) != Some(writes as u64)
+        {
+            return Err(Error::validation("Не удалось подтвердить расстановку. Изменения отменены."));
+        }
+        tx.commit()?;
+        Ok(writes)
+    }
+
+    /// Capture the precise cards and incident connections bound to this space.
+    pub fn board_delete_scope(&self, space: i64, board: i64, ids: &[i64]) -> Result<BoardDeleteScope> {
+        board_delete_scope(&self.conn, space, board, ids)
+    }
+
+    /// Validate the same scope inside one transaction, including legacy schemas
+    /// without foreign key cascades. Any failure rolls back the entire batch.
+    pub fn delete_board_confirmed(&self, expected: &BoardDeleteScope) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let ids: Vec<_> = expected.cards.iter().map(|card| card.id).collect();
+        if board_delete_scope(&tx, expected.space, expected.board.id, &ids)? != *expected {
+            return Err(Error::validation("Карточки или связи изменились. Подтвердите удаление заново."));
+        }
+        let before = tx.total_changes();
+        for edge in &expected.connections {
+            if tx.execute("DELETE FROM board_connections WHERE id=?1 AND board_id=?2", params![edge.id, expected.board.id])? != 1 {
+                return Err(Error::validation("Удаление связи отклонено"));
+            }
+        }
+        for card in &expected.cards {
+            if tx.execute("DELETE FROM board_cards WHERE id=?1 AND board_id=?2", params![card.id, expected.board.id])? != 1 {
+                return Err(Error::validation("Удаление карточки отклонено"));
+            }
+        }
+        if tx.total_changes().checked_sub(before) != Some((expected.cards.len() + expected.connections.len()) as u64) {
+            return Err(Error::validation("Удаление изменило непредусмотренные записи"));
         }
         tx.commit()?;
         Ok(())

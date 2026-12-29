@@ -139,7 +139,8 @@ fn row_has_physical_socket(row:&Answer,outgoing:&[&BoardConnection])->bool {
 pub(super) fn control_at(card:&BoardCard,m:Point,z:f32,outgoing:&[&BoardConnection],cards:&HashMap<i64,&BoardCard>) -> Option<CardControl> {
     if z<0.44 { return None; }
     match card.card_type.as_str() {
-        "jump" if !is_answer_card(card) && z>=0.58 && action_rect(card).contains(m) => Some(CardControl::AddOption),
+        "jump" if !is_answer_card(card) && z>=0.58 && action_rect(card).contains(m)
+            && card_answers(card,&card_field_values(&card.extra_json),outgoing,cards).len()<MAX_AUTHORED_ANSWERS => Some(CardControl::AddOption),
         "scene" if z>=0.58 && action_rect(card).contains(m) => Some(CardControl::SceneText),
         "note" if z>=0.58 && action_rect(card).contains(m) => Some(CardControl::NoteText),
         "ending" if z>=0.58 && action_rect(card).contains(m) => Some(CardControl::EndingTest),
@@ -633,7 +634,13 @@ pub(super) fn draw_card(
                         p.text(frame,speaker,x,y,w-x-12.,11.,9.,p.muted,true);
                         p.passage(frame,preview,x,y+18.,w-x-14.,2);
                     } else {p.passage(frame,preview,x,y,w-x-14.,if card.card_type=="jump"{2}else{3});}
-                    if card.card_type=="jump" {local_action(frame,"Добавить выбор");}
+                    if card.card_type=="jump" {
+                        if card_answers(card,&values,outgoing,cards).len()<MAX_AUTHORED_ANSWERS {local_action(frame,"Добавить выбор");}
+                        else{
+                            let zone=action_rect(card);
+                            p.text(frame,"10 / 10 вариантов",zone.x-card.x as f32+9.,zone.y-card.y as f32+4.,zone.width-12.,12.,9.,p.muted,true);
+                        }
+                    }
                 }
             }
         }

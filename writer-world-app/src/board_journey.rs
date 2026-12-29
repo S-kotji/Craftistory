@@ -71,6 +71,28 @@ fn same_answer(x: &str, y: &str) -> bool {
     x.trim().to_lowercase() == y.trim().to_lowercase()
 }
 
+// Use the same effective labels in the quick-add handler and its buttons.
+// Existing declared answers may still be linked at the ten-answer limit.
+fn answer_taken<'a>(
+    cards: &[BoardCard], mut outgoing: impl Iterator<Item=&'a BoardConnection>, name: &str,
+) -> bool {
+    outgoing.any(|edge| {
+        let target = cards.iter().find(|c| c.id == edge.target_card_id);
+        target.map_or_else(||same_answer(&edge.label,name),
+            |destination|same_answer(&board_workspace::effective_choice_label(edge,destination),name))
+    })
+}
+
+fn can_append_answer(card:&BoardCard,cards:&[BoardCard],edges:&[BoardConnection],outgoing:&[&BoardConnection])->bool {
+    board_options::can_grow(card,cards,edges).is_ok() ||
+        normalize_choice_options(card_field_values(&card.extra_json).get("choice_options").unwrap_or(&Value::Null))
+            .iter().any(|name| !answer_taken(cards,outgoing.iter().copied(),name))
+}
+
+fn answer_append_button(label:&str,message:Message,primary:bool,enabled:bool)->button::Button<'static,Message> {
+    story_btn(label,message.clone(),primary&&enabled).on_press_maybe(enabled.then_some(message))
+}
+
 /// Existing routes can come from older editors using an ordinary arrow with a
 /// title-derived label. Do not silently rebind or duplicate those routes.
 fn named_choice_routes<'a>(
@@ -84,6 +106,96 @@ fn named_choice_routes<'a>(
         same_answer(&board_workspace::effective_choice_label(edge, target), label)
             .then_some((edge.id, target.id))
     })
+}
+
+/// Keep ordinary arrows independent of declared story answers. For authored
+/// choices use the same effective label as the card row, including legacy
+/// title-derived (unlabelled) connections.
+fn named_answer_edge(edge: &BoardConnection, source: &BoardCard, target: &BoardCard) -> bool {
+    is_answer_card(source) && story_node_type(&target.card_type).is_some()
+        && (source.card_type != "jump" || matches!(edge.connection_type.as_str(), "jump" | "choice"))
+}
+
+pub(super) fn edge_label_for_edit(edge: &BoardConnection, source: &BoardCard, target: &BoardCard) -> String {
+    if named_answer_edge(edge, source, target) {
+        board_workspace::effective_choice_label(edge, target)
+    } else {
+        edge.label.clone()
+    }
+}
+
+/// Caller owns the transaction (the footer may also save a card title).
+/// Re-read the exact edge and its related rows inside that transaction rather
+/// than overwriting stale cached metadata. Return false for an unchanged draft.
+pub(super) fn persist_edge_label(
+    db: &ProjectDatabase, original: &BoardConnection, cached_source: &BoardCard,
+    cached_target: &BoardCard, initial_label: &str, answer: &str,
+) -> Result<bool, String> {
+    let stale = || "Связь или варианты изменились. Откройте подпись заново.".to_owned();
+    if db.get_default_board().map_err(|e| e.to_string())?.map(|b| b.id) != Some(original.board_id) {
+        return Err(stale());
+    }
+    let edges = db.list_board_connections(original.board_id).map_err(|e| e.to_string())?;
+    let edge = edges.iter().find(|e| e.id == original.id && *e == original).ok_or_else(stale)?;
+    let cards = db.list_board_cards(edge.board_id).map_err(|e| e.to_string())?;
+    let source = cards.iter().find(|c| c.id == edge.source_card_id && c.card_type == cached_source.card_type).ok_or_else(stale)?;
+    let target = cards.iter().find(|c| c.id == edge.target_card_id && c.card_type == cached_target.card_type).ok_or_else(stale)?;
+    let named = named_answer_edge(edge, source, target);
+    let was_named = named_answer_edge(original, cached_source, cached_target);
+    if named != was_named || (named && source.extra_json != cached_source.extra_json) {
+        return Err(stale());
+    }
+    let old_label = edge_label_for_edit(edge, source, target);
+    if old_label != initial_label { return Err(stale()); }
+    let answer = answer.trim();
+    if answer == initial_label.trim() { return Ok(false); }
+
+    let mut expected_json = None;
+    if named {
+        if answer.is_empty() { return Err("Введите текст ответа".into()); }
+        if named_choice_routes(&cards, &edges, source, answer).any(|(id, _)| id != edge.id) {
+            return Err("Такой ответ уже есть у этого выбора".into());
+        }
+        let mut values = card_field_values(&source.extra_json);
+        let options = normalize_choice_options(values.get("choice_options").unwrap_or(&Value::Null));
+        if !same_answer(&old_label, answer) && options.iter().any(|option| same_answer(option, answer)) {
+            return Err("Такой ответ уже указан в вариантах этого выбора".into());
+        }
+        let declared = options.iter().any(|option| same_answer(option, &old_label));
+        if declared && named_choice_routes(&cards, &edges, source, &old_label).any(|(id, _)| id != edge.id) {
+            return Err("У этого ответа несколько связей. Сначала устраните неоднозначность.".into());
+        }
+        let before = values.clone();
+        let revised = revise_declared_answer(&mut values, Some(&old_label), answer);
+        if declared && !revised {
+            return Err("Старый формат варианта нельзя безопасно переименовать".into());
+        }
+        // revise_declared_answer also edits the ordering tail; preserve the
+        // change even for standalone legacy edges absent from choice_options.
+        if values != before {
+            let raw = Value::Object(values).to_string();
+            db.update_board_card(source.id, &BoardCardPatch {
+                extra_json: Some(raw.clone()), ..Default::default()
+            }).map_err(|e| e.to_string())?;
+            expected_json = Some(raw);
+        }
+    }
+    db.update_board_connection(edge.id, &ConnectionPatch {
+        label: Some(answer.to_owned()), ..Default::default()
+    }).map_err(|e| e.to_string())?;
+
+    // UPDATE reporting success alone is insufficient (e.g. IGNORE trigger).
+    let mut expected_edge = edge.clone();
+    expected_edge.label = answer.to_owned();
+    if !db.list_board_connections(edge.board_id).map_err(|e| e.to_string())?
+        .iter().any(|row| row == &expected_edge)
+        || expected_json.as_ref().is_some_and(|raw| {
+            !db.list_board_cards(edge.board_id).is_ok_and(|rows| rows.iter().any(|row| row.id == source.id && row.extra_json == *raw))
+        })
+    {
+        return Err("Не удалось подтвердить сохранение подписи и варианта".into());
+    }
+    Ok(true)
 }
 
 /// Resolve an unlinked row using the exact spelling already stored in the list.
@@ -220,8 +332,9 @@ impl App {
     pub(super) fn edit_story_answer(&mut self, id: i64) -> Task<Message> {
         if !self.persist_board_quick() { return Task::none(); }
         if let Some(e) = self.graph_edges.iter().find(|e| e.id == id && self.is_choice_edge(e)) {
-            let target = self.graph_cards.iter().find(|c| c.id == e.target_card_id);
-            self.board_author.quick = Some(QuickEdit { title: None, answer: Some((id, answer_text(e, target).to_string())), rename_request:None });
+            let Some(source) = self.graph_cards.iter().find(|c| c.id == e.source_card_id) else { return Task::none() };
+            let Some(target) = self.graph_cards.iter().find(|c| c.id == e.target_card_id) else { return Task::none() };
+            self.board_author.quick = Some(QuickEdit { title: None, answer: Some((id, edge_label_for_edit(e, source, target))), rename_request:None });
             return focus_quick_answer();
         }
         Task::none()
@@ -390,11 +503,7 @@ impl App {
             } else if kind == "choice" {
                 let mut values = card_field_values(&card.extra_json);
                 let options = normalize_choice_options(values.get("choice_options").unwrap_or(&Value::Null));
-                let answer_taken = |name: &str| outgoing.iter().any(|e| {
-                    let target = self.graph_cards.iter().find(|c| c.id == e.target_card_id);
-                    target.map_or_else(||same_answer(&e.label,name),
-                        |destination|same_answer(&board_workspace::effective_choice_label(e,destination),name))
-                });
+                let answer_taken = |name: &str| answer_taken(&self.graph_cards,outgoing.iter(),name);
                 if let Some(option) = options.iter().find(|o| !answer_taken(o)) {
                     label = option.clone();
                 } else {
@@ -529,11 +638,18 @@ impl App {
     }
 
     fn is_choice_edge(&self, edge: &BoardConnection) -> bool {
-        self.graph_cards.iter().any(|c| c.id == edge.source_card_id && is_answer_card(c)) &&
-            self.story_outgoing(edge.source_card_id).any(|e| e.id == edge.id)
+        self.graph_cards.iter().find(|c| c.id == edge.source_card_id && c.board_id == edge.board_id)
+            .zip(self.graph_cards.iter().find(|c| c.id == edge.target_card_id && c.board_id == edge.board_id))
+            .is_some_and(|(source, target)| named_answer_edge(edge, source, target))
     }
 
     pub(super) fn persist_board_quick(&mut self) -> bool {
+        // Navigation, project save and unrelated clicks must never implicitly
+        // confirm a new answer. Existing answer edits retain their old autosave.
+        if self.board_author.option.as_ref().is_some_and(|draft|draft.is_new()) {
+            self.status="Завершите добавление варианта: «Готово» или «Отмена».".into();
+            return false;
+        }
         if self.board_author.option.is_some() && !self.save_board_option() {return false;}
         let Some(draft) = self.board_author.quick.as_ref() else { return true; };
         let Some(project) = &self.project else { return false; };
@@ -559,11 +675,16 @@ impl App {
             let title = title.trim();
             (!title.is_empty() && title != card.title).then(|| (*id, title.to_string()))
         });
-        let answer = draft.answer.as_ref().and_then(|(id, answer)| {
-            let row = self.graph_edges.iter().find(|e| e.id == *id)?;
-            let answer = answer.trim();
-            (!answer.is_empty() && answer != row.label).then(|| (row, answer.to_string()))
-        });
+        let answer = if let Some((id, answer)) = draft.answer.as_ref() {
+            let Some(edge) = self.graph_edges.iter().find(|e| e.id == *id) else {
+                self.status = "Связь больше не существует".into();
+                return false;
+            };
+            let Some(source) = self.graph_cards.iter().find(|c| c.id == edge.source_card_id) else { return false };
+            let Some(target) = self.graph_cards.iter().find(|c| c.id == edge.target_card_id) else { return false };
+            let initial = edge_label_for_edit(edge, source, target);
+            (answer.trim() != initial.trim()).then(|| (edge, source, target, initial, answer.clone()))
+        } else { None };
         if title.is_none() && answer.is_none() {
             self.board_author.quick = None;
             return true;
@@ -573,23 +694,8 @@ impl App {
             if let Some((id, title)) = title {
                 project.db.update_board_card(id, &BoardCardPatch { title: Some(title), ..Default::default() }).map_err(|e| e.to_string())?;
             }
-            if let Some((edge, answer)) = answer {
-                if self.story_outgoing(edge.source_card_id).any(|e| {
-                    let target = self.graph_cards.iter().find(|c| c.id == e.target_card_id);
-                    e.id != edge.id && same_answer(answer_text(e,target), &answer)
-                }) {
-                    return Err("Такой ответ уже есть у этого выбора".into());
-                }
-                if let Some(card) = self.graph_cards.iter().find(|c| c.id == edge.source_card_id) {
-                    let mut values = card_field_values(&card.extra_json);
-                    if !same_answer(&edge.label,&answer) && normalize_choice_options(values.get("choice_options").unwrap_or(&Value::Null)).iter().any(|s| same_answer(s,&answer)) {
-                        return Err("Такой ответ уже указан в вариантах этого выбора".into());
-                    }
-                    if !edge.label.trim().is_empty() && revise_declared_answer(&mut values, Some(&edge.label), &answer) {
-                        project.db.update_board_card(card.id, &BoardCardPatch { extra_json: Some(Value::Object(values).to_string()), ..Default::default() }).map_err(|e| e.to_string())?;
-                    }
-                }
-                project.db.update_board_connection(edge.id, &ConnectionPatch { label: Some(answer), ..Default::default() }).map_err(|e| e.to_string())?;
+            if let Some((edge, source, target, initial, answer)) = answer {
+                persist_edge_label(&project.db, edge, source, target, &initial, &answer)?;
             }
             tx.commit().map_err(|e| e.to_string())
         })();
@@ -671,11 +777,13 @@ impl App {
                     if outgoing.len() > 6 { answers = answers.push(story_hint("Остальные подписи можно открыть на стрелках")); }
                     content = content.push(answers.align_y(iced::alignment::Vertical::Center).wrap());
                 }
-                let mut actions = row![
-                    story_btn("+ Вариант",Message::BoardAddOption(card.id),false),
-                    story_btn("+ Ответ со сценой", next("scene"), true),
-                    story_btn("+ Ответ с финалом", next("ending"), false),
-                ].spacing(6);
+                let mut actions = Row::new().spacing(6);
+                if board_options::can_grow(card,&self.graph_cards,&self.graph_edges).is_ok() {
+                    actions=actions.push(story_btn("+ Вариант",Message::BoardAddOption(card.id),false));
+                }else{actions=actions.push(story_hint("10 / 10 вариантов"));}
+                let append_enabled=can_append_answer(card,&self.graph_cards,&self.graph_edges,&outgoing);
+                actions=actions.push(answer_append_button("+ Ответ со сценой", next("scene"), true,append_enabled))
+                    .push(answer_append_button("+ Ответ с финалом", next("ending"), false,append_enabled));
                 // Starting a cable selects its source. Keep selection-specific
                 // tools here, below the canvas, so the top bar cannot move its
                 // origin (and every socket) halfway through a drag.
@@ -759,6 +867,64 @@ mod tests {
         if let Some(answer)=answer { send(app,Message::BoardQuickAnswer(answer.into())); }
         send(app,Message::BoardQuickSave);
         assert!(!app.quick_edit_open());
+    }
+
+    #[test]
+    fn append_answer_buttons_disable_only_after_all_ten_answers_are_connected() {
+        use iced::advanced::{layout,widget::Tree};
+        for kind in ["scene","ending"] {
+            let (_dir,mut app,b)=fixture();
+            let db=&app.project.as_ref().unwrap().db;
+            let source=db.create_board_card(b,"Выбор","choice",0.,0.).unwrap();
+            let labels=(1..=10).map(|i|format!("Ответ {i}")).collect::<Vec<_>>();
+            db.update_board_card(source,&BoardCardPatch{
+                extra_json:Some(json!({"choice_options":labels}).to_string()),..Default::default()
+            }).unwrap();
+            for (i,label) in labels.iter().take(9).enumerate() {
+                let target=db.create_board_card(b,&format!("Сцена {i}"),"scene",1000.,i as f64*300.).unwrap();
+                db.create_board_connection(b,source,target,&ConnectionSpec{
+                    connection_type:"choice".into(),label:label.clone(),..Default::default()
+                }).unwrap();
+            }
+            app.load_graph();
+            let can_append=|a:&App| {
+                let card=a.graph_cards.iter().find(|c|c.id==source).unwrap();
+                let outgoing=a.story_outgoing(source).collect::<Vec<_>>();
+                assert!(board_options::can_grow(card,&a.graph_cards,&a.graph_edges).is_err());
+                can_append_answer(card,&a.graph_cards,&a.graph_edges,&outgoing)
+            };
+            let mouse_message=|enabled:bool| {
+                let renderer=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                let mut widget:Element<'_,Message>=answer_append_button(
+                    "+ Ответ",Message::BoardQuickAdd{from:Some(source),kind},kind=="scene",enabled).into();
+                let mut tree=Tree::new(widget.as_widget());
+                let size=Size::new(500.,100.);
+                let node=widget.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(Size::ZERO,size));
+                let cursor=mouse::Cursor::Available(iced::advanced::Layout::new(&node).bounds().center());
+                let mut clipboard=iced::advanced::clipboard::Null;
+                let mut messages=Vec::new();
+                let mut shell=iced::advanced::Shell::new(&mut messages);
+                for event in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)] {
+                    let _=widget.as_widget_mut().on_event(&mut tree,Event::Mouse(event),iced::advanced::Layout::new(&node),
+                        cursor,&renderer,&mut clipboard,&mut shell,&Rectangle::with_size(size));
+                }
+                drop(shell);
+                assert_eq!(messages.len(),usize::from(enabled));
+                messages.pop()
+            };
+            let message=mouse_message(can_append(&app)).expect("the tenth declared answer may be linked");
+            send(&mut app,message);assert_eq!(app.graph_edges.len(),10);
+            assert!(app.graph_edges.iter().any(|e|e.source_card_id==source&&e.label==labels[9]));
+            send(&mut app,Message::BoardQuickCancel);
+            assert!(mouse_message(can_append(&app)).is_none());
+            let original_cards=app.graph_cards.clone();let original_edges=app.graph_edges.clone();
+            for kind in ["scene","ending"] {
+                send(&mut app,Message::BoardQuickAdd{from:Some(source),kind});
+                assert_eq!(app.graph_cards,original_cards);
+                assert_eq!(app.graph_edges,original_edges);
+                assert!(app.status.contains("десять"));
+            }
+        }
     }
 
     #[test]

@@ -114,9 +114,20 @@ impl App {
         if self.map_drag.is_some()||self.map_studio.needs_file{return self.map_save_failed("Исходная карта недоступна");}
         let Some(next)=change.planned(&self.map.drawings,undo)else{return self.map_save_failed("История рисунка устарела. Откройте карту снова.");};
         let Some(project)=&self.project else{return false;};
-        let result=self.map.save_drawings_verified(&project.db,self.active_map_file,&next);
+        let result=self.map.save_drawings_verified_snapshot(&project.db,self.active_map_file,&next);
         match result {
-            Ok(())=>{change.apply_local(&mut self.map.drawings,undo);self.map_studio.save_error=None;self.invalidate_map_removal();true}
+            Ok((previous,committed))=>{
+                // Ink operations may merge an external marker/route edit.
+                // Only advance the full-model snapshot when the exact old
+                // bytes matched; otherwise the local non-ink model is stale.
+                let current=self.current_map_target();
+                if let Some((epoch,target,expected))=self.map_studio.save_snapshot.as_mut() {
+                    if *epoch==self.image_project_epoch && current.as_ref()==Some(target) && *expected==previous {
+                        *expected=Some(committed);
+                    }
+                }
+                change.apply_local(&mut self.map.drawings,undo);self.map_studio.save_error=None;self.invalidate_map_removal();true
+            }
             Err(error)=>self.map_save_failed(error)
         }
     }

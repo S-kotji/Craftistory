@@ -64,8 +64,8 @@ use writer_world_core::document::{Align, Block, Document, ListKind};
 use writer_world_core::editor::{CaretAffinity, CellPos, Editor, Position as EditorPosition, VisualCaret};
 use writer_world_core::models::{BoardCard, BoardCardPatch, BoardPositionChange, BoardConnection, Category, ConnectionPatch, ConnectionSpec, Page, PageKind, PagePatch, StoryVariable, StoryVariablePatch, WorldObject, WorldObjectPatch};
 use writer_world_core::map_model::{drawing_color, drawing_points, drawing_width, MapData};
-use writer_world_core::story_graph::{calculate_flow_layout, missing_choice_options, parse_dialogue_script, story_node_type, validate_story_flow, FlowLayoutOptions, Level, STORY_NODE_TYPES};
-use writer_world_core::storage::{PageDeleteEntry, ProjectDatabase, TextPageSource, WorldDeleteScope};
+use writer_world_core::story_graph::{calculate_flow_layout_with_sizes, missing_choice_options, parse_dialogue_script, story_node_type, validate_story_flow, FlowLayoutOptions, Level, STORY_NODE_TYPES};
+use writer_world_core::storage::{BoardDeleteScope, PageDeleteEntry, ProjectDatabase, TextPageSource, WorldDeleteScope};
 use writer_world_core::layout::{image_dims, line_atom_offsets, line_segments, CaretRect, DocumentLayout, LayoutConfig, LineSegment, PlacedItem, TextMeasurer};
 
 const SCREEN_PAD: f32 = 20.0;
@@ -313,6 +313,16 @@ fn normalize_world_extra_json(raw: &str) -> Result<String, String> {
     serde_json::to_string(&value).map_err(|error| format!("Не удалось подготовить JSON: {error}"))
 }
 
+/// Keep imported non-object/malformed data visible and preserve exact bytes
+/// when only another field is edited. The user may explicitly replace it.
+fn world_extra_form_text(raw: &str) -> String {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(value) if value.is_object() => serde_json::to_string_pretty(&value).unwrap_or_else(|_| raw.to_string()),
+        _ if raw.trim().is_empty() => "{}".to_string(),
+        _ => raw.to_string(),
+    }
+}
+
 /// Типизированные поля дополнительных вкладок Python-редактора «Мир».
 /// Возвращаем стабильный набор ключей; неизвестные ключи JSON не затрагиваются.
 fn world_typed_field_schema(category: &str) -> &'static [(&'static str, &'static str)] {
@@ -327,7 +337,7 @@ fn world_typed_field_schema(category: &str) -> &'static [(&'static str, &'static
         &[("item_type", "Тип предмета"), ("rarity", "Редкость"), ("properties", "Свойства"), ("origin", "Происхождение"), ("owner", "Владелец"), ("related_items", "Связанные предметы")]
     } else if name.contains("организац") || name.contains("фракц") || name.contains("organization") || name.contains("faction") {
         &[("organization_type", "Тип организации"), ("territory", "Территория"), ("leadership", "Руководство"), ("departments", "Отделы"), ("groups", "Группы"), ("goals", "Цели"), ("resources", "Ресурсы"), ("relationships", "Отношения")]
-    } else if name.contains("крафт") || name.contains("рецепт") || name.contains("craft") {
+    } else if writer_world_core::recipe::recipe_category(&name) {
         &[("result_name", "Результат"), ("ingredients", "Ингредиенты"), ("station", "Станция / место"), ("requirements", "Условия открытия"), ("craft_time", "Время изготовления")]
     } else {
         &[]
@@ -854,17 +864,40 @@ fn zoom_controls(
     reset_hint: &'static str,
     placement: tooltip::Position,
 ) -> [Element<'static, Message>; 3] {
+    zoom_controls_enabled(percent, actions, reset_hint, placement, true)
+}
+
+fn zoom_controls_enabled(
+    percent: i32,
+    actions: [Message; 3],
+    reset_hint: &'static str,
+    placement: tooltip::Position,
+    enabled: bool,
+) -> [Element<'static, Message>; 3] {
     let [out, reset, inward] = actions;
+    let unavailable = "Масштаб недоступен во время прохождения";
+    let icon = |bytes, action| {
+        if enabled {
+            compact_icon_button(bytes, action, false)
+        } else {
+            button(container(svg(toolbar_icon_handle(bytes,false,is_dark()))
+                .width(Length::Fixed(ICON_PX)).height(Length::Fixed(ICON_PX))
+                .content_fit(iced::ContentFit::Contain)
+                .style(|_,_| svg::Style{color:Some(pal_muted())})).center(Length::Fill))
+                .width(Length::Fixed(TOOL_BTN)).height(Length::Fixed(TOOL_BTN))
+                .padding(4).style(ui_btn_style(false))
+        }
+    };
     let value = button(container(text(format!("{percent}%")).size(FONT_UI)).center(Length::Fill))
         .width(Length::Fixed(toolbar_slots(2)))
         .height(Length::Fixed(TOOL_BTN))
         .padding([4, 10])
         .style(ui_btn_style(false))
-        .on_press(reset);
+        .on_press_maybe(enabled.then_some(reset));
     [
-        tip(compact_icon_button(ICON_ZOOM_OUT, out, false), "Отдалить", placement).into(),
-        tip(value, reset_hint, placement).into(),
-        tip(compact_icon_button(ICON_ZOOM_IN, inward, false), "Приблизить", placement).into(),
+        tip(icon(ICON_ZOOM_OUT, out), if enabled {"Отдалить"} else {unavailable}, placement).into(),
+        tip(value, if enabled {reset_hint} else {unavailable}, placement).into(),
+        tip(icon(ICON_ZOOM_IN, inward), if enabled {"Приблизить"} else {unavailable}, placement).into(),
     ]
 }
 
@@ -992,6 +1025,60 @@ fn combo_style(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
         },
         ..pick_list::default(theme, status)
     }
+}
+
+// Iced 0.13 PickList has no disabled state. Preserve its exact layout and
+// draw, but put the child in a separate widget tree and never route events,
+// operations or overlays to it. Switching focus also discards its old menu.
+struct DisabledParagraphCombo<'a> { child: Element<'a, Message> }
+impl iced::advanced::Widget<Message, Theme, Renderer> for DisabledParagraphCombo<'_> {
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::of::<DisabledParagraphCombo<'static>>()
+    }
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        vec![iced::advanced::widget::Tree::new(self.child.as_widget())]
+    }
+    fn diff(&self, tree: &mut iced::advanced::widget::Tree) {
+        tree.children[0].diff(self.child.as_widget());
+    }
+    fn size(&self) -> Size<Length> { self.child.as_widget().size() }
+    fn size_hint(&self) -> Size<Length> { self.child.as_widget().size_hint() }
+    fn layout(&self, tree: &mut iced::advanced::widget::Tree, renderer: &Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {
+        self.child.as_widget().layout(&mut tree.children[0], renderer, limits)
+    }
+    fn draw(&self, tree: &iced::advanced::widget::Tree, renderer: &mut Renderer, theme: &Theme,
+            style: &iced::advanced::renderer::Style, layout: iced::advanced::Layout<'_>, _cursor: mouse::Cursor, viewport: &Rectangle) {
+        self.child.as_widget().draw(&tree.children[0], renderer, theme, style, layout, mouse::Cursor::Unavailable, viewport);
+    }
+}
+
+const CELL_PARAGRAPH_HINT: &str = "Форматирование абзаца доступно вне таблицы";
+fn paragraph_combo_style(theme: &Theme, status: pick_list::Status, disabled: bool) -> pick_list::Style {
+    let mut result = combo_style(theme, if disabled { pick_list::Status::Active } else { status });
+    if disabled {
+        result.text_color = pal_muted();
+        result.placeholder_color = pal_muted();
+        result.handle_color = pal_muted();
+    }
+    result
+}
+fn paragraph_combo<'a>(content: impl Into<Element<'a, Message>>, hint: &'static str, disabled: bool) -> Element<'a, Message> {
+    let content = content.into();
+    if disabled {
+        tip(Element::new(DisabledParagraphCombo { child: content }), CELL_PARAGRAPH_HINT, tooltip::Position::Bottom).into()
+    } else {
+        tooltip_body(content, hint, tooltip::Position::Bottom).into()
+    }
+}
+fn disabled_editor_tool(tool: Tool, hint: &'static str) -> Element<'static, Message> {
+    let bytes = tool_icon(tool).expect("disabled editor tools have icons");
+    let icon = svg(toolbar_icon_handle(bytes, false, is_dark()))
+        .width(Length::Fixed(ICON_PX)).height(Length::Fixed(ICON_PX))
+        .content_fit(iced::ContentFit::Contain)
+        .style(|_,_| svg::Style { color: Some(pal_muted()) });
+    tip(button(container(icon).center(Length::Fill))
+        .width(Length::Fixed(TOOL_BTN)).height(Length::Fixed(TOOL_BTN))
+        .padding(4).style(ui_btn_style(false)), hint, tooltip::Position::Bottom).into()
 }
 
 /// Подсказка с фоном и обводкой, чтобы не сливалась с тем, что под ней.
@@ -1296,6 +1383,14 @@ enum Tool {
 /// Черновик редактирования карточки доски.
 struct CardEdit {
     id: i64,
+    epoch: u64,
+    space: Option<i64>,
+    original: BoardCard,
+    initial_title: String,
+    initial_content: String,
+    initial_choice_lines: Option<String>,
+    initial_fields: Vec<(String, String, String)>,
+    save_failed: bool,
     title: String,
     content: text_editor::Content,
     choice_lines: Option<text_editor::Content>,
@@ -1303,6 +1398,9 @@ struct CardEdit {
     fields: Vec<(String, String, String)>,
     /// Пользовательские поля: подпись и значение.
     custom: Vec<(String, String)>,
+    // Each existing row keeps its raw payload; rows added by the user have
+    // None until committed. Removal and insertion move both vectors together.
+    custom_raw: Vec<Option<Value>>,
 }
 
 /// Separate name-only draft; never shares the autosaved full object fields.
@@ -1342,6 +1440,17 @@ struct WorldDeleteDraft {
     project_epoch: u64,
     path: PathBuf,
     scope: WorldDeleteScope,
+    blocked_reason: Option<String>,
+}
+
+struct BoardDeleteDraft {
+    request: u64,
+    project_epoch: u64,
+    path: PathBuf,
+    selection: HashSet<i64>,
+    primary: Option<i64>,
+    edge: Option<i64>,
+    scope: BoardDeleteScope,
 }
 
 const DELETE_DIALOG_W: f32 = 420.0;
@@ -1362,6 +1471,7 @@ enum Message {
     TableWindowClose,
     TableSize(usize, usize),
     TableInsert(usize, usize),
+    TableFloatInsert(u64, usize, usize),
     FloatGrab(FloatKind),
     ToggleStartGuide(TabKind),
     MapBrushPalette,
@@ -1381,6 +1491,8 @@ enum Message {
     CreationCancel(u64),
     TreeDeleteAccept(u64),
     TreeDeleteCancel(u64),
+    BoardDeleteAccept(u64),
+    BoardDeleteCancel(u64),
     WorldDeleteAccept(u64),
     WorldDeleteCancel(u64),
     GraphPress { id: i64, dx: f32, dy: f32 },
@@ -1430,6 +1542,7 @@ enum Message {
     CardEditAction(text_editor::Action),
     CardEditSave,
     CardEditCancel,
+    CardEditDiscard,
     BoardSetCardType { id: i64, key: String },
     BoardSetEdgeType { id: i64, kind: String },
     BoardSetEdgeAnchors { id: i64, source: String, target: String },
@@ -1447,6 +1560,7 @@ enum Message {
     FlowReportClose,
     GraphDrop { x: f32, y: f32 },
     MapPress { id: String, dx: f32, dy: f32 },
+    MapScopedAction { token: map_workspace::MapContextToken, menu: Option<CtxMenu>, selected: Option<String>, route: Option<String>, action: Box<Message> },
     MapContextSelect(String),
     MapContextSelectConnection(String),
     MapContextStartLink(String),
@@ -1455,15 +1569,16 @@ enum Message {
     MapContextSetKind { id: String, kind: String },
     MapRemovalPropose{token:map_workspace::MapContextToken,removal:MapRemoval},
     MapContextUnlinkWorldObject(String),
-    MapConnectionTitleInput(String),
-    MapConnectionSource(String),
-    MapConnectionTarget(String),
-    MapConnectionWorldObject(String),
-    MapConnectionRename,
-    MapConnectionColorInput(String),
-    MapConnectionColorApply,
-    MapConnectionColorPreset(String),
-    MapConnectionColorReset,
+    MapConnectionTitleInput { value: String, scope: MapRouteNameScope },
+    MapConnectionSource { marker_id: String, scope: MapEndpointScope },
+    MapConnectionTarget { marker_id: String, scope: MapEndpointScope },
+    MapConnectionWorldObject { value: String, scope: MapEndpointScope },
+    MapConnectionRename(MapRouteNameScope),
+    MapConnectionNameCancel(MapRouteNameScope),
+    MapConnectionColorInput { value: String, scope: MapRouteColorScope },
+    MapConnectionColorApply(MapRouteColorScope),
+    MapConnectionColorPreset { color: String, scope: MapRouteColorScope },
+    MapConnectionColorReset(MapRouteColorScope),
     MapConnectionDelete,
     MapOpenWorldObject(i64),
     MapAddMarkerAt { x: f64, y: f64 },
@@ -1534,6 +1649,7 @@ enum Message {
     ObjectSearchInput(String),
     OpenRecent(usize),
     StylePicked(String),
+    ScopedParagraph(EditorPickContext, ParagraphPick),
     FontPicked(String),
     ToggleFontGrid,
     CloseFontGrid,
@@ -1567,7 +1683,11 @@ enum Message {
     DropLink { page: usize, x: f32, y: f32 },
     LinkHover(Option<String>),
     LinkInput(String),
+    LinkFloatInput(u64, String),
+    LinkFloatInsert(u64),
+    LinkFloatClose(u64),
     CtxOpen(CtxMenu),
+    DetachedContextOpen { owner: iced::window::Id, epoch: u64, menu: CtxMenu },
     BoardContextAt { menu: CtxMenu, screen: Point },
     EditorCopy,
     EditorCut,
@@ -1581,6 +1701,8 @@ enum Message {
     CtxAction(CtxAction, i64),
     CtxClose,
     EditorMenu,
+    EditorMenuAt { image: Option<EditorPosition>, revision: u64 },
+    EditorImageAction { request: u64, replace: bool },
     ToggleWorldSearch,
     SetWorldView(bool),
     WorldCategoryNameInput(String),
@@ -1606,7 +1728,7 @@ enum Message {
     SplitCancel,
     WindowResized(iced::window::Id, f32, f32),
     WindowMoved(iced::window::Id, f32, f32),
-    LinkPagePicked { page_id: i64, project_epoch: u64, editor_instance: u64 },
+    LinkPagePicked { page_id: i64, project_epoch: u64, editor_instance: u64, request: u64 },
     VarsToggle,
     DialogueImportToggle,
     DialogueImportTitleInput(String),
@@ -1659,7 +1781,7 @@ struct ImagePickContext {
     target: ImagePickTarget,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct EditorPickContext {
     project_epoch: u64,
     path: PathBuf,
@@ -1669,6 +1791,14 @@ struct EditorPickContext {
     cursor: VisualCaret<EditorPosition>,
     cell: Option<VisualCaret<CellPos>>,
     selection: Option<(EditorPosition, EditorPosition)>,
+}
+
+#[derive(Debug, Clone)]
+enum ParagraphPick {
+    Style(String),
+    Align(String),
+    List(String),
+    Quote,
 }
 
 /// Открытый проект и страница, которую редактор сейчас показывает.
@@ -1704,6 +1834,41 @@ struct MapWorkspaceTarget {
     file: Option<i64>,
     suffix: String,
     creating: bool,
+}
+
+/// Bind an endpoint menu to its exact map and selected route, not a mutable label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MapEndpointScope {
+    project_epoch: u64,
+    workspace: Option<MapWorkspaceTarget>,
+    route_id: Option<String>,
+    data_version: Option<i64>,
+    context_revision: u64,
+}
+
+/// A text field can emit a queued callback after another selection or reload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MapRouteNameScope {
+    epoch: u64,
+    workspace: Option<MapWorkspaceTarget>,
+    route: Option<String>,
+    revision: u64,
+}
+
+/// A route inspector callback must still refer to the same selection and
+/// loaded database version, including after applying a previous color edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MapRouteColorScope {
+    selection: MapRouteNameScope,
+    context_revision: u64,
+    color_revision: u64,
+    data_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MapMarkerOption { id: String, label: String }
+impl std::fmt::Display for MapMarkerOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.label) }
 }
 
 enum MapMutationResult { Saved, Rejected, Failed }
@@ -1819,6 +1984,9 @@ enum WorldAction {
     DeleteObject,
     SaveObject,
     PickImage,
+    RequestDiscardObject(u64),
+    CancelDiscardObject(u64),
+    ConfirmDiscardObject(u64),
 }
 
 /// Разделители между панелями.
@@ -2195,6 +2363,12 @@ fn visible_card_fields(card: &BoardCard) -> Vec<(String, String)> {
 struct EdgeEdit {
     id: i64,
     label: String,
+    initial_label: String,
+    epoch: u64,
+    space: Option<i64>,
+    edge: BoardConnection,
+    source: BoardCard,
+    target: BoardCard,
 }
 
 /// Действия контекстных меню.
@@ -2209,16 +2383,16 @@ enum CtxAction {
     Delete { project_epoch: u64 },
     ObjOpen,
     ObjRename,
-    ObjDuplicate,
+    ObjDuplicate { project_epoch: u64, category_id: i64 },
     ObjDelete { project_epoch: u64 },
-    ObjAddToBoard,
+    ObjAddToBoard { project_epoch: u64, category_id: i64, target: Option<(i64, i64)> },
     CategoryCreateObject,
     CategoryRename,
     CategoryDelete { project_epoch: u64 },
     BoardLinkSelectedWorld,
-    BoardOpenWorld,
+    BoardOpenWorld { project_epoch: u64, board_id: i64, object_id: i64 },
     BoardUnlinkWorld,
-    BoardDelete,
+    BoardDelete { project_epoch: u64, board_id: i64 },
     EditorUndo,
     EditorRedo,
     EditorPageBreak,
@@ -2331,6 +2505,7 @@ struct App {
     window_w: f32,
     window_h: f32,
     drag_split: Option<Split>,
+    panel_resize_origin: Option<(f32, f32, Option<Value>)>,
     /// Поиск по страницам и по объектам мира.
     search: String,
     object_search: String,
@@ -2374,6 +2549,10 @@ struct App {
     next_object_rename: u64,
     object_window_pos: (f32, f32),
     table_window: bool,
+    table_float_origin: Option<(u64, EditorPickContext)>,
+    link_float_origin: Option<(u64, EditorPickContext)>,
+    image_menu_origin: Option<(u64, EditorPickContext)>,
+    next_editor_float_request: u64,
     color_window: bool,
     color_accent: bool,
     hover_page: Option<i64>,
@@ -2385,6 +2564,8 @@ struct App {
     next_creation_request: u64,
     pending_tree_delete: Option<TreeDeleteDraft>,
     pending_world_delete: Option<WorldDeleteDraft>,
+    pending_board_delete: Option<BoardDeleteDraft>,
+    next_board_delete_request: u64,
     next_world_delete_request: u64,
     tree_delete_pos: (f32, f32),
     next_tree_delete_request: u64,
@@ -2481,6 +2662,10 @@ struct App {
     page_recovery_needed: bool,
     page_conflict_needed: bool,
     object_dirty_since: Option<Instant>,
+    // Exact row captured by the form; refreshing its list cannot bless a stale draft.
+    object_form_original: Option<WorldObject>,
+    // Only shown after failed form save. Confirmation has a per-form nonce.
+    object_discard: Option<(u64,bool)>,
     card_dirty_since: Option<Instant>,
     layout: DocumentLayout,
     layout_revision: u64,
@@ -2556,7 +2741,33 @@ impl App {
         let panes = pane_grid::State::with_configuration(pane_configuration);
         let (main_window_id, open_main_window) = iced::window::open(main_window_settings());
         let world_gallery = initial_settings.world_gallery;
-        (App { publication: publication_ui::State::default(), ink: ink_annotations::State::default(), board_preview: None, board_cable_menu: None, choice_cable_label: None, board_author: BoardAuthor::default(), board_viewport: std::cell::Cell::new(None), board_port_anchor: None, editor, graph_view: false, graph_cards: Vec::new(), graph_edges: Vec::new(), graph_image_handles: HashMap::new(), drag: None, port_from: None, port_pointer: None, font_grid_open: false, object_window: false, object_rename: None, next_object_rename: 0, object_window_pos: (360.0, 90.0), table_window: false, color_window: false, color_accent: false, dialog_task: None, project_creation: None, project_creation_format: 0, creation_draft: None, creation_window_pos: (480.0, 90.0), next_creation_request: 0, pending_tree_delete: None, pending_world_delete: None, next_world_delete_request: 0, tree_delete_pos: (480.0, 90.0), next_tree_delete_request: 0, picked_image: None, image_project_epoch: 0, next_export_request: 0, pending_export: None, next_image_pick: 0, pending_image_pick: None, pending_paste_pick: None, font_preview: None, format_window: false, format_window_pos: (480.0, 140.0), hover_page: None, over_pages: false, drag_page: None, link_window_pos: (380.0, 160.0), hover_item: None, drag_link: None, world_drag: None, next_world_drag: 0, link_hover: None, color_hsv: (0.0, 0.8, 0.9), table_window_pos: (420.0, 140.0), table_size: (3, 3), float_drag: None, float_metrics: std::cell::RefCell::new(HashMap::new()), inline_name:None, next_inline_name:0, inline_name_pos:(480.,90.), board_rename_pos:(480.,90.), map_removal_pos:(480.,90.), shortcuts_pos:(480.,90.), shortcuts_open:false, tool_guide_open:false, tool_guide_pos:(480.,90.), font_pos: (0.0, 0.0), selected_edge: None, card_edit: None, edge_edit: None, flow_report: None, board_ux: board_ux::BoardUx::default(), modifiers: iced::keyboard::Modifiers::default(), board_multi: HashSet::new(), board_band: None, map_multi: HashSet::new(), cursor_pos: (0.0, 0.0), ctx_pos: (0.0, 0.0), selected: None, link_mode: false, link_from: None, layout, layout_revision, layout_instance, layout_is_placeholder: true, paragraph_layout_cache, goal_x: None, image_handles, map_view: false, map: MapData::default(), map_drag: None, map_selected: None, map_connection_selected: None, map_connection_title: String::new(), map_connection_source: String::new(), map_connection_target: String::new(), map_connection_world_object: String::new(), map_connection_color_input: String::new(), map_world_object_names: HashMap::new(), map_marker_color_input: String::new(), map_offset: (0.0, 0.0), map_link_mode: false, map_link_from: None, map_studio: MapStudio::default(), map_drawing_mode: false, map_drawing_points: Vec::new(), pending_map_stroke: None, map_rename_text: String::new(), map_image_handles: HashMap::new(), map_image_sizes: HashMap::new(), pages: Vec::new(), page_rows_version: None, expanded: HashSet::new(), tree_motion: None, tree_workspace:tree_workspace::State::default(), popup_motion:popup_motion::State::default(), tree_selected: None, rename_target: None, rename_text: String::new(), menu_open: None, settings: initial_settings, show_pages, show_world, ctx: None, board_zoom: 1.0, graph_offset: (0.0, 0.0), graph_pan_last: None, map_zoom: 1.0, link_input: String::new(), link_open: false, open_tabs: Vec::new(), tab_overflow: None, active_space: None, active_map_file: None, page_search_open: false, world_search_open: false, world_category_prompt: false, world_category_name: String::new(), world_category_edit_id: None, world_object_prompt: false, world_create_object_origin: None, world_create_object_name: String::new(), world_list_view: world_gallery, pages_w, world_w, window_w: MAIN_WINDOW_MIN_W, window_h: 900.0, drag_split: None, panes, main_window_id: None, main_window_opening: Some(main_window_id), shutdown: ShutdownState::Running, detached_windows: HashMap::new(), detached_kinds: HashSet::new(), saved_panel_layout: None, pending_detach: None, pending_detach_queue: VecDeque::new(), detached_position_dirty_since: None, vars_open: false, dialogue_import_open: false, dialogue_import_title: String::from("Новый диалог"), dialogue_import_purpose: String::new(), dialogue_import_script: text_editor::Content::new(), browser_open: false, map_marker_search: String::new(), map_labels_visible: true, variables: Vec::new(), var_name: String::new(), var_type: String::from("boolean"), var_initial: String::new(), var_description: String::new(), var_edit_id: None, search: String::new(), object_search: String::new(), world_mode: false, categories: Vec::new(), selected_category: None, objects: Vec::new(), selected_object: None, object_name: String::new(), object_short: String::new(), object_desc: String::new(), object_extra_json: text_editor::Content::with_text("{}"), world_form:world_form::State::default(), world_crafting:world_crafting::State::new(), object_typed_values: HashMap::new(), object_images: HashMap::new(), project: None, status, editor_dirty_since: None, editor_dirty_started_at: None, editor_saved_html: None, editor_saved_raw: None, page_recovery_needed: false, page_conflict_needed: false, object_dirty_since: None, card_dirty_since: None }, open_main_window.map(Message::MainWindowOpened))
+        (App { publication: publication_ui::State::default(), ink: ink_annotations::State::default(), board_preview: None, board_cable_menu: None, choice_cable_label: None, board_author: BoardAuthor::default(), board_viewport: std::cell::Cell::new(None), board_port_anchor: None, editor, graph_view: false, graph_cards: Vec::new(), graph_edges: Vec::new(), graph_image_handles: HashMap::new(), drag: None, port_from: None, port_pointer: None, font_grid_open: false, object_window: false, object_rename: None, next_object_rename: 0, object_window_pos: (360.0, 90.0), table_window: false, table_float_origin: None, link_float_origin: None, image_menu_origin: None, next_editor_float_request: 0, color_window: false, color_accent: false, dialog_task: None, project_creation: None, project_creation_format: 0, creation_draft: None, creation_window_pos: (480.0, 90.0), next_creation_request: 0, pending_tree_delete: None, pending_world_delete: None, pending_board_delete: None, next_board_delete_request: 0, next_world_delete_request: 0, tree_delete_pos: (480.0, 90.0), next_tree_delete_request: 0, picked_image: None, image_project_epoch: 0, next_export_request: 0, pending_export: None, next_image_pick: 0, pending_image_pick: None, pending_paste_pick: None, font_preview: None, format_window: false, format_window_pos: (480.0, 140.0), hover_page: None, over_pages: false, drag_page: None, link_window_pos: (380.0, 160.0), hover_item: None, drag_link: None, world_drag: None, next_world_drag: 0, link_hover: None, color_hsv: (0.0, 0.8, 0.9), table_window_pos: (420.0, 140.0), table_size: (3, 3), float_drag: None, float_metrics: std::cell::RefCell::new(HashMap::new()), inline_name:None, next_inline_name:0, inline_name_pos:(480.,90.), board_rename_pos:(480.,90.), map_removal_pos:(480.,90.), shortcuts_pos:(480.,90.), shortcuts_open:false, tool_guide_open:false, tool_guide_pos:(480.,90.), font_pos: (0.0, 0.0), selected_edge: None, card_edit: None, edge_edit: None, flow_report: None, board_ux: board_ux::BoardUx::default(), modifiers: iced::keyboard::Modifiers::default(), board_multi: HashSet::new(), board_band: None, map_multi: HashSet::new(), cursor_pos: (0.0, 0.0), ctx_pos: (0.0, 0.0), selected: None, link_mode: false, link_from: None, layout, layout_revision, layout_instance, layout_is_placeholder: true, paragraph_layout_cache, goal_x: None, image_handles, map_view: false, map: MapData::default(), map_drag: None, map_selected: None, map_connection_selected: None, map_connection_title: String::new(), map_connection_source: String::new(), map_connection_target: String::new(), map_connection_world_object: String::new(), map_connection_color_input: String::new(), map_world_object_names: HashMap::new(), map_marker_color_input: String::new(), map_offset: (0.0, 0.0), map_link_mode: false, map_link_from: None, map_studio: MapStudio::default(), map_drawing_mode: false, map_drawing_points: Vec::new(), pending_map_stroke: None, map_rename_text: String::new(), map_image_handles: HashMap::new(), map_image_sizes: HashMap::new(), pages: Vec::new(), page_rows_version: None, expanded: HashSet::new(), tree_motion: None, tree_workspace:tree_workspace::State::default(), popup_motion:popup_motion::State::default(), tree_selected: None, rename_target: None, rename_text: String::new(), menu_open: None, settings: initial_settings, show_pages, show_world, ctx: None, board_zoom: 1.0, graph_offset: (0.0, 0.0), graph_pan_last: None, map_zoom: 1.0, link_input: String::new(), link_open: false, open_tabs: Vec::new(), tab_overflow: None, active_space: None, active_map_file: None, page_search_open: false, world_search_open: false, world_category_prompt: false, world_category_name: String::new(), world_category_edit_id: None, world_object_prompt: false, world_create_object_origin: None, world_create_object_name: String::new(), world_list_view: world_gallery, pages_w, world_w, window_w: MAIN_WINDOW_MIN_W, window_h: 900.0, drag_split: None, panel_resize_origin: None, panes, main_window_id: None, main_window_opening: Some(main_window_id), shutdown: ShutdownState::Running, detached_windows: HashMap::new(), detached_kinds: HashSet::new(), saved_panel_layout: None, pending_detach: None, pending_detach_queue: VecDeque::new(), detached_position_dirty_since: None, vars_open: false, dialogue_import_open: false, dialogue_import_title: String::from("Новый диалог"), dialogue_import_purpose: String::new(), dialogue_import_script: text_editor::Content::new(), browser_open: false, map_marker_search: String::new(), map_labels_visible: true, variables: Vec::new(), var_name: String::new(), var_type: String::from("boolean"), var_initial: String::new(), var_description: String::new(), var_edit_id: None, search: String::new(), object_search: String::new(), world_mode: false, categories: Vec::new(), selected_category: None, objects: Vec::new(), selected_object: None, object_name: String::new(), object_short: String::new(), object_desc: String::new(), object_extra_json: text_editor::Content::with_text("{}"), world_form:world_form::State::default(), world_crafting:world_crafting::State::new(), object_typed_values: HashMap::new(), object_images: HashMap::new(), project: None, status, editor_dirty_since: None, editor_dirty_started_at: None, editor_saved_html: None, editor_saved_raw: None, page_recovery_needed: false, page_conflict_needed: false, object_dirty_since: None, object_form_original: None, object_discard: None, card_dirty_since: None }, open_main_window.map(Message::MainWindowOpened))
+    }
+
+    fn panel_resize_signature(&self) -> (f32, f32, Option<Value>) {
+        (self.pages_w, self.world_w, pane_layout_to_json(&self.panes))
+    }
+
+    fn begin_panel_resize(&mut self) {
+        if self.panel_resize_origin.is_none() {
+            self.panel_resize_origin = Some(self.panel_resize_signature());
+        }
+    }
+
+    fn finish_panel_resize(&mut self) {
+        let compact = self.drag_split.take().is_some();
+        if let Some(before) = self.panel_resize_origin.take() {
+            let after = self.panel_resize_signature();
+            if !compact && before.2 == after.2 {
+                // A native drag returning exactly to its initial pane tree
+                // should not commit an incidental change of preferred width.
+                self.world_w = before.1;
+                return;
+            }
+            if before != after {
+                self.persist_panel_layout();
+            }
+        }
     }
 
     /// Сохраняет только итоговое состояние панелей, а не каждый кадр перетаскивания.
@@ -2773,6 +2984,15 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        // A native picker completion is lifecycle, not modal input. Clear only
+        // its exact request even when another modal or pending ink owns input.
+        let message = match message {
+            Message::ExportGamePicked(request, path) => {
+                self.finish_export_game_pick(request, path);
+                return Task::none();
+            }
+            other => other,
+        };
         if self.ink.has_pending() && !matches!(&message,
             Message::Ink(ink_annotations::Action::Retry | ink_annotations::Action::Discard)
             | Message::Publication(publication_ui::Action::Close | publication_ui::Action::CancelWork | publication_ui::Action::Completed(..))
@@ -2803,6 +3023,20 @@ impl App {
         } else {
             Task::none()
         };
+        // Dialogs target the exact document and caret at opening. Mode/page
+        // changes, including switching away and back to the same manuscript,
+        // invalidate them before later callbacks can address another target.
+        if self.table_float_origin.is_some() || self.link_float_origin.is_some() || self.image_menu_origin.is_some() {
+            if self.table_float_origin.as_ref().is_some_and(|(_,origin)| !self.editor_scope_matches(origin)) {
+                self.close_table_float();
+            }
+            if self.link_float_origin.as_ref().is_some_and(|(_,origin)| !self.editor_scope_matches(origin)) {
+                self.close_link_float();
+            }
+            if self.image_menu_origin.as_ref().is_some_and(|(_,origin)| !self.editor_scope_matches(origin)) || !matches!(self.ctx,Some(CtxMenu::Editor)) {
+                self.image_menu_origin = None;
+            }
+        }
         self.refresh_ink();
         if self.world_drag.as_ref().is_some_and(|g| !g.same_view(self)) { self.world_drag = None; }
         self.sync_popup_motion(epoch,old_ctx,old_pos,old_entries,old_menu,old_quick,old_cable,old_tabs,old_surface,old_file);
@@ -2840,13 +3074,78 @@ impl App {
             "SELECT EXISTS(SELECT 1 FROM pages WHERE id = ?1 AND node_type = 'page' AND substr(content, 1, 3) <> 'ww:')",
             [project.page_id], |row| row.get(0),
         ).ok()?;
-        if self.active_tab() != TabKind::Editor || !ordinary_page { return None; }
+        if !ordinary_page { return None; }
+        self.editor_view_scope()
+    }
+
+    // No DB query while building a toolbar. The submit verifies an ordinary
+    // persistent page and the full context before applying formatting.
+    fn editor_view_scope(&self) -> Option<EditorPickContext> {
+        let project = self.project.as_ref()?;
+        if self.active_tab() != TabKind::Editor { return None; }
         Some(EditorPickContext {
             project_epoch: self.image_project_epoch, path: project.db.path().to_path_buf(),
             page_id: project.page_id, instance: self.editor.document_instance(),
             revision: self.editor.document_revision(), cursor: self.editor.visual_cursor(),
             cell: self.editor.visual_cell(), selection: self.editor.selection_range(),
         })
+    }
+
+    /// Cheap invalidation for pointer/layout events; the actual submit still
+    /// calls editor_pick_context to verify the persistent ordinary page row.
+    fn editor_scope_matches(&self, origin:&EditorPickContext)->bool {
+        self.active_tab()==TabKind::Editor && self.image_project_epoch==origin.project_epoch
+            && self.project.as_ref().is_some_and(|project|project.db.path()==origin.path && project.page_id==origin.page_id)
+            && self.editor.document_instance()==origin.instance && self.editor.document_revision()==origin.revision
+            && self.editor.visual_cursor()==origin.cursor && self.editor.visual_cell()==origin.cell
+            && self.editor.selection_range()==origin.selection
+    }
+
+    fn next_editor_float(&mut self) -> Option<(u64,EditorPickContext)> {
+        let origin = self.editor_pick_context()?;
+        self.next_editor_float_request = self.next_editor_float_request.wrapping_add(1);
+        Some((self.next_editor_float_request,origin))
+    }
+
+    fn close_table_float(&mut self) {
+        self.table_window=false;
+        self.table_float_origin=None;
+    }
+
+    fn close_link_float(&mut self) {
+        self.link_open=false;
+        self.link_float_origin=None;
+    }
+
+    fn valid_editor_float(&self, origin: Option<&(u64,EditorPickContext)>, request:u64) -> bool {
+        origin.is_some_and(|(id,target)| *id == request && self.editor_pick_context().as_ref() == Some(target))
+    }
+
+    fn finish_table_float(&mut self, request:u64, rows:usize,cols:usize) {
+        if !self.table_window || !self.valid_editor_float(self.table_float_origin.as_ref(),request) {
+            self.status="Таблица не добавлена: открытый редактор изменился. Откройте инструмент снова.".into();
+            return;
+        }
+        if self.editor.in_cell() {
+            self.status="Для вставки таблицы поставьте курсор вне ячейки".into();
+        } else {
+            self.editor.insert_table(rows,cols);
+        }
+        self.close_table_float();
+    }
+
+    fn finish_link_float(&mut self, request:u64) {
+        if !self.link_open || !self.valid_editor_float(self.link_float_origin.as_ref(),request) {
+            self.status="Ссылка не добавлена: открытый редактор изменился. Откройте инструмент снова.".into();
+            return;
+        }
+        let url=self.link_input.trim().to_owned();
+        if url.is_empty() {
+            self.status="Введите адрес ссылки в поле рядом с кнопкой «Ссылка»".into();
+            return;
+        }
+        self.editor.insert_link(&url,&url);
+        self.close_link_float();
     }
 
     fn begin_paste_request(&mut self) -> Option<u64> {
@@ -2944,9 +3243,11 @@ impl App {
         self.invalidate_map_removal();self.shortcuts_open=false;self.close_tool_guide();
         self.clear_tree_delete();
         self.clear_world_delete();
+        self.clear_board_delete();
         self.image_project_epoch = self.image_project_epoch.wrapping_add(1);
         self.pending_image_pick = None;
         self.pending_paste_pick = None;
+        self.pending_export = None;
     }
 
     fn finish_image_pick(&mut self, id: u64, retry: Message, path: Option<PathBuf>) -> Task<Message> {
@@ -2987,7 +3288,92 @@ impl App {
         None
     }
 
+    /// Detached panels share project-level commands, never the main canvas's
+    /// keyboard editing operations. Route search to the panel that has focus.
+    fn detached_shortcut(&mut self, owner: iced::window::Id, key: &Key, modifiers: Modifiers) -> Task<Message> {
+        let Some(active) = self.detached_windows.get(&owner).map(|w| w.active) else {return Task::none();};
+        if !matches!(active, PaneKind::Pages | PaneKind::World) || !(modifiers.command() || modifiers.control()) || modifiers.alt() {
+            return Task::none();
+        }
+        let Key::Character(c) = key else {return Task::none();};
+        // A popup on the main surface cannot be operated through another
+        // window. Its guarded inputs still take precedence over shortcuts.
+        if self.ctx.is_some() || self.menu_open.is_some() || self.tab_overflow.is_some() || self.board_cable_menu.is_some() {
+            return Task::none();
+        }
+        let focus_main = |id: Option<iced::window::Id>| id.map(iced::window::gain_focus).unwrap_or_else(Task::none);
+        match c.to_lowercase().as_str() {
+            "s" => {let _ = self.save_all_now(); Task::none()}
+            "f" if self.project.is_some() && active == PaneKind::Pages => {
+                self.toggle_page_search();
+                if self.page_search_open {text_input::focus(text_input::Id::new("page-search"))} else {Task::none()}
+            }
+            "f" if self.project.is_some() && active == PaneKind::World => {
+                self.world_search_open = !self.world_search_open;
+                if self.world_search_open {text_input::focus(text_input::Id::new("world-search"))}
+                else {self.object_search.clear(); Task::none()}
+            }
+            "n" => {
+                if self.project.is_some() && !modifiers.shift() {self.tree_create(false);} else {self.new_project();}
+                if self.creation_draft.is_some() {focus_main(self.main_window_id)} else {Task::none()}
+            }
+            "o" => {
+                // The native picker belongs to the main window. Focus it before
+                // delivering the same existing Open command, not the editor key.
+                focus_main(self.main_window_id).chain(Task::done(Message::Tool(Tool::Open)))
+            }
+            "q" => {self.request_shutdown(); Task::none()}
+            _ => Task::none(),
+        }
+    }
+
+    fn detached_context_valid(&self, owner: iced::window::Id, epoch: u64, menu: &CtxMenu) -> bool {
+        if self.project.is_none() || self.main_window_id.is_none() || epoch != self.image_project_epoch {return false;}
+        let Some(window) = self.detached_windows.get(&owner) else {return false;};
+        match (window.active, menu) {
+            (PaneKind::Pages, CtxMenu::Page(id)) => self.pages.iter().any(|row| row.id == *id),
+            (PaneKind::Pages, CtxMenu::PagesEmpty) => true,
+            (PaneKind::World, CtxMenu::Category(id)) => self.categories.iter().any(|row| row.id == *id),
+            (PaneKind::World, CtxMenu::Object(id)) => self.objects.iter().any(|row| row.id == *id && Some(row.category_id) == self.selected_category),
+            (PaneKind::World, CtxMenu::WorldEmpty) => true,
+            _ => false,
+        }
+    }
+
     fn update_message(&mut self, message: Message) -> Task<Message> {
+        // Detached context commands use the same guarded main-window popup and
+        // forms, but explicitly focus that host and anchor locally. Never use
+        // the cursor cache of a different window. Normalize before all guards.
+        let (message, detached_context) = match message {
+            Message::DetachedContextOpen { owner, epoch, menu } => {
+                if !self.detached_context_valid(owner, epoch, &menu) {return Task::none();}
+                (Message::CtxOpen(menu), true)
+            }
+            other => (other, false),
+        };
+        // Confirmation owns all input, including stale canvas and detached
+        // pane events. Only its controls, display/lifecycle events and normal
+        // persistence timers are permitted; no background editing actions.
+        if let Some(request) = self.pending_board_delete.as_ref().map(|d| d.request) {
+            if let Message::Key(_, key, _, _) = &message {
+                if *key == Key::Named(Named::Escape) { self.cancel_board_delete(request); }
+                return Task::none();
+            }
+            if matches!(&message, Message::OpenRecent(_) | Message::NewProjectPath(_) | Message::NewProjectPrepared(_)) {
+                self.clear_board_delete();
+            } else if !matches!(&message,
+                Message::BoardDeleteAccept(_) | Message::BoardDeleteCancel(_)
+                | Message::FloatGrab(FloatKind::TreeDelete) | Message::FloatMove(_) | Message::FloatDrop
+                | Message::PointerMoved{..} | Message::ModifiersChanged(..) | Message::HeaderInputLost(_)
+                | Message::WindowResized(..) | Message::WindowMoved(..)
+                | Message::WindowCloseRequested(_) | Message::WindowClosed(_)
+                | Message::MainWindowOpened(_) | Message::DetachedWindowOpened(..)
+                | Message::AutosaveTick(_) | Message::TreeMotionTick(_) | Message::TreeMotionCancel
+                | Message::PopupMotionTick(_) | Message::SplitEnd(..) | Message::SplitCancel | Message::Noop) {
+                return Task::none();
+            }
+        }
+
         let message=match message{
             Message::Publication(action)=>return self.publication_action(action),
             other=>other,
@@ -3028,11 +3414,11 @@ impl App {
             if matches!(&message,Message::CtxOpen(_) | Message::MapContextAt{..} | Message::CtxAction(..)
                 | Message::TreePress(..) | Message::TreeWorkspaceChild(..) | Message::ToggleMenu(_) | Message::MenuHover(_) | Message::Click{..}
                 | Message::MapPress{..} | Message::MapClusterPress{..} | Message::MapDrawStart{..}
-                | Message::MapAddMarkerAt{..} | Message::MapRemovalPropose{..} | Message::CategorySelect(_) | Message::ObjectSelect(_)) {
+                | Message::MapAddMarkerAt{..} | Message::MapRemovalPropose{..} | Message::MapScopedAction{..} | Message::CategorySelect(_) | Message::ObjectSelect(_)) {
                 return Task::none();
             }
         }
-        if self.inline_name_open() && matches!(&message,Message::CtxOpen(_) | Message::CtxAction(..)
+        if self.inline_name_open() && matches!(&message,Message::CtxOpen(_) | Message::CtxAction(..) | Message::MapScopedAction{..}
             | Message::TreeSelect(_) | Message::TreeWorkspaceChild(..) | Message::TreePress(..) | Message::CategorySelect(_) | Message::ObjectSelect(_)
             | Message::ToggleMenu(_) | Message::MenuHover(_) | Message::SelectTab(_) | Message::CloseTab(_) | Message::Tab(_)
             | Message::Click{..} | Message::WorldAction(_)) {return Task::none();}
@@ -3044,7 +3430,7 @@ impl App {
             }
             // Menus and tree navigation in another detached panel must not
             // open additional popups over the confirmation.
-            if matches!(&message, Message::CtxOpen(_) | Message::CtxAction(..)
+            if matches!(&message, Message::CtxOpen(_) | Message::CtxAction(..) | Message::MapScopedAction{..}
                 | Message::TreeSelect(_) | Message::TreeWorkspaceChild(..) | Message::TreeAction(_) | Message::ToggleMenu(_)
                 | Message::MenuHover(_) | Message::SelectTab(_) | Message::CloseTab(_)
                 | Message::TreePress(..) | Message::Tab(_)) {
@@ -3056,7 +3442,7 @@ impl App {
                 if *key == Key::Named(Named::Escape) { self.cancel_world_delete(request); }
                 return Task::none();
             }
-            if matches!(&message, Message::CtxOpen(_) | Message::CtxAction(..)
+            if matches!(&message, Message::CtxOpen(_) | Message::CtxAction(..) | Message::MapScopedAction{..}
                 | Message::TreeSelect(_) | Message::TreeWorkspaceChild(..) | Message::TreeAction(_) | Message::ToggleMenu(_)
                 | Message::MenuHover(_) | Message::SelectTab(_) | Message::CloseTab(_)
                 | Message::TreePress(..) | Message::Tab(_) | Message::CategorySelect(_)
@@ -3070,6 +3456,24 @@ impl App {
             Message::ImagePicked(id, retry, path) => return self.finish_image_pick(id, *retry, path),
             other => other,
         };
+        // Validate the captured menu/workspace before name-edit handling or
+        // selecting a different marker. A delayed command must not commit an
+        // unrelated draft, initialize a picker, or mutate the current selection.
+        let message = match message {
+            Message::MapScopedAction { token, menu, selected, route, action } => {
+                if !self.map_view || token != self.map_context_token()
+                    || menu.as_ref().is_some_and(|origin| self.ctx.as_ref()!=Some(origin))
+                    || (menu.is_none() && (selected!=self.map_selected || route!=self.map_connection_selected))
+                    || !self.map_reselect_is_current()
+                    || !self.map_action_target_exists(&action)
+                {
+                    self.status = "Карта или выбранный элемент изменились. Откройте карту и выберите действие заново.".into();
+                    return Task::none();
+                }
+                *action
+            }
+            other => other,
+        };
         if self.board_preview.is_some() && self.active_tab() == TabKind::Board && board_workspace::is_edit(&message) {
             self.status = "В режиме прохождения доска доступна только для чтения".into();
             return Task::none();
@@ -3079,6 +3483,11 @@ impl App {
         }
         if self.map_studio.renaming.is_some() && map_workspace::leaves_name_edit(&message)
             && !self.finish_marker_rename(true)
+        {
+            return Task::none();
+        }
+        if self.map_view && map_workspace::leaves_route_name_edit(&message)
+            && !self.rename_selected_map_connection()
         {
             return Task::none();
         }
@@ -3122,6 +3531,21 @@ impl App {
                 self.goal_x = None;
             }
             Message::Key(window_id, key, modifiers, text) => {
+                // A live popup owns the main-window keyboard. This must precede
+                // clipboard shortcuts, inline board Tab navigation and all canvas
+                // editing/cancellation. Iced also relays some captured shortcuts.
+                if self.main_window_id == Some(window_id) && self.tab_overflow.is_none()
+                    && (self.ctx.is_some() || self.menu_open.is_some())
+                {
+                    if key == Key::Named(Named::Escape) {
+                        if self.ctx.is_some() { self.ctx = None; }
+                        else {
+                            self.menu_open = None;
+                            if self.color_accent { self.color_window = false; self.color_accent = false; }
+                        }
+                    }
+                    return Task::none();
+                }
                 if key == Key::Named(Named::Escape) && self.world_drag.take().is_some() { return Task::none(); }
                 if self.main_window_id==Some(window_id) && self.tab_overflow.is_some(){
                     if key==Key::Named(Named::Escape){self.tab_overflow=None;}
@@ -3130,6 +3554,10 @@ impl App {
                 if self.main_window_id == Some(window_id) && key == Key::Named(Named::Escape)
                     && self.float_drag.take().is_some()
                 {
+                    return Task::none();
+                }
+                if self.main_window_id==Some(window_id) && self.table_window && key==Key::Named(Named::Escape) && !self.link_open && !self.format_window && !self.color_window {
+                    self.close_table_float();
                     return Task::none();
                 }
                 if let Some(request) = self.creation_draft.as_ref().map(|d| d.request) {
@@ -3192,6 +3620,8 @@ impl App {
                         self.show_pages = true;
                         clip_task = text_input::focus(text_input::Id::new("page-search"));
                     }
+                } else {
+                    clip_task = self.detached_shortcut(window_id, &key, modifiers);
                 }
             }
             Message::Tool(tool) => self.apply_tool(tool),
@@ -3211,6 +3641,8 @@ impl App {
             Message::CreationCancel(request) => self.cancel_creation(request),
             Message::TreeDeleteAccept(request) => self.accept_tree_delete(request),
             Message::TreeDeleteCancel(request) => self.cancel_tree_delete(request),
+            Message::BoardDeleteAccept(request) => self.accept_board_delete(request),
+            Message::BoardDeleteCancel(request) => self.cancel_board_delete(request),
             Message::WorldDeleteAccept(request) => self.accept_world_delete(request),
             Message::WorldDeleteCancel(request) => self.cancel_world_delete(request),
             Message::GraphPress { id, dx, dy } => self.graph_press(id, dx, dy),
@@ -3263,7 +3695,10 @@ impl App {
             Message::BoardAddOption(id) => { self.ctx=None; clip_task=self.start_board_option(id,None); }
             Message::BoardEditOption(id,label) => { self.ctx=None; clip_task=self.start_board_option(id,Some(label)); }
             Message::BoardQuickAnswer(value) => self.change_quick_answer(value),
-            Message::BoardQuickSave => { let _ = self.persist_board_quick(); }
+            Message::BoardQuickSave => {
+                if self.board_author.option.is_some() { let _=self.save_board_option(); }
+                else { let _=self.persist_board_quick(); }
+            }
             Message::BoardQuickCancel => self.cancel_board_quick(),
             Message::BoardPlayOpen => self.open_board_preview(),
             Message::BoardPlayStart(id) => self.start_board_preview(id),
@@ -3359,20 +3794,26 @@ impl App {
             }
             Message::CardEditSave => self.save_card_edit(),
             Message::CardEditCancel => { let _ = self.persist_card_edit(true); },
+            Message::CardEditDiscard => {
+                if self.card_edit.as_ref().is_some_and(|edit|edit.save_failed) {
+                    self.card_edit = None;
+                    self.card_dirty_since = None;
+                    self.status = "Несохранённые изменения карточки отброшены".into();
+                }
+            },
             Message::BoardSetCardType { id, key } => self.set_card_type(id, &key),
             Message::BoardSetEdgeType { id, kind } => self.set_edge_type(id, &kind),
             Message::BoardSetEdgeAnchors { id, source, target } => self.set_edge_anchors(id, &source, &target),
             Message::BoardEdgeLabelOpen(id) => {
                 self.ctx = None;
-                let label = self.graph_edges.iter().find(|e| e.id == id).map(|e| e.label.clone()).unwrap_or_default();
-                self.edge_edit = Some(EdgeEdit { id, label });
+                self.open_edge_label(id);
             }
             Message::EdgeLabelInput(value) => {
                 if let Some(edit) = self.edge_edit.as_mut() {
                     edit.label = value;
                 }
             }
-            Message::EdgeLabelSave => self.save_edge_label(),
+            Message::EdgeLabelSave => { let _ = self.save_edge_label(); },
             Message::EdgeLabelCancel => self.edge_edit = None,
             Message::BoardAddCard(key) => self.add_card_of_type(&key),
             Message::Noop => {}
@@ -3410,6 +3851,7 @@ impl App {
             Message::CustomFieldAdd => {
                 if let Some(edit) = self.card_edit.as_mut() {
                     edit.custom.push((String::new(), String::new()));
+                    edit.custom_raw.push(None);
                 }
             }
             Message::CustomFieldLabel { index, value } => {
@@ -3426,49 +3868,78 @@ impl App {
                 if let Some(edit) = self.card_edit.as_mut() {
                     if index < edit.custom.len() {
                         edit.custom.remove(index);
+                        edit.custom_raw.remove(index);
                     }
                 }
             }
+            Message::MapScopedAction { .. } => unreachable!("map action scope intercepted above"),
             Message::MapPress { id, dx, dy } => self.map_press(id, dx, dy),
             Message::MapContextSelect(id) => { self.ctx = None; self.map_context_select(id); }
             Message::MapContextSelectConnection(id) => { self.ctx = None; self.map_context_select_connection(id); }
             Message::MapContextStartLink(id) => {
                 self.ctx = None;
-                self.map_context_select(id.clone());
-                self.start_map_route(Some(id));
+                if self.map_context_select(id.clone()) {
+                    self.start_map_route(Some(id));
+                }
             }
             Message::MapContextSelectAndImage(id) => {
                 self.ctx = None;
-                self.map_context_select(id);
-                self.choose_selected_marker_image();
+                if self.map_context_select(id) {
+                    self.choose_selected_marker_image();
+                }
             }
             Message::MapContextSelectAndClearImage(id) => {
                 self.ctx = None;
-                self.map_context_select(id);
-                self.clear_selected_marker_image();
+                if self.map_context_select(id) {
+                    self.clear_selected_marker_image();
+                }
             }
             Message::MapContextSetKind { id, kind } => {
                 self.ctx = None;
-                self.map_context_select(id);
-                self.set_selected_marker_kind(&kind);
+                if self.map_context_select(id) {
+                    self.set_selected_marker_kind(&kind);
+                }
             }
             Message::MapRemovalPropose{token,removal}=>{
                 if self.map_view&&token==self.map_context_token(){self.ctx=None;self.propose_map_removal(removal);}
             }
             Message::MapContextUnlinkWorldObject(id) => {
                 self.ctx = None;
-                self.map_context_select_connection(id);
-                self.set_map_connection_world_object("Без привязки");
+                if self.map_context_select_connection(id) {
+                    self.set_map_connection_world_object("Без привязки");
+                }
             }
-            Message::MapConnectionTitleInput(value) => self.map_connection_title = value,
-            Message::MapConnectionSource(value) => self.set_map_connection_endpoint(true, &value),
-            Message::MapConnectionTarget(value) => self.set_map_connection_endpoint(false, &value),
-            Message::MapConnectionWorldObject(value) => self.set_map_connection_world_object(&value),
-            Message::MapConnectionRename => self.rename_selected_map_connection(),
-            Message::MapConnectionColorInput(value) => self.map_connection_color_input = value,
-            Message::MapConnectionColorApply => self.apply_selected_map_connection_color(),
-            Message::MapConnectionColorPreset(color) => { self.map_connection_color_input = color; self.apply_selected_map_connection_color(); },
-            Message::MapConnectionColorReset => self.reset_selected_map_connection_color(),
+            Message::MapConnectionTitleInput { value, scope } => {
+                if self.map_route_name_scope_current(&scope) { self.map_connection_title = value; }
+            },
+            Message::MapConnectionSource { marker_id, scope } => self.set_map_connection_endpoint(true, &marker_id, &scope),
+            Message::MapConnectionTarget { marker_id, scope } => self.set_map_connection_endpoint(false, &marker_id, &scope),
+            Message::MapConnectionWorldObject { value, scope } => {
+                if self.map_endpoint_context_current(&scope) {
+                    self.set_map_connection_world_object(&value);
+                }
+            }
+            Message::MapConnectionRename(scope) => {
+                if self.map_route_name_scope_current(&scope) { self.rename_selected_map_connection(); }
+            }
+            Message::MapConnectionNameCancel(scope) => {
+                if self.map_route_name_scope_current(&scope) { self.cancel_map_connection_name(); }
+            }
+            Message::MapConnectionColorInput { value, scope } => {
+                if self.map_route_color_scope_current(&scope) { self.map_connection_color_input = value; }
+            }
+            Message::MapConnectionColorApply(scope) => {
+                if self.map_route_color_scope_current(&scope) { self.apply_selected_map_connection_color(); }
+            }
+            Message::MapConnectionColorPreset { color, scope } => {
+                if self.map_route_color_scope_current(&scope) {
+                    self.map_connection_color_input = color;
+                    self.apply_selected_map_connection_color();
+                }
+            }
+            Message::MapConnectionColorReset(scope) => {
+                if self.map_route_color_scope_current(&scope) { self.reset_selected_map_connection_color(); }
+            }
             Message::MapConnectionDelete => { if let Some(id) = self.map_connection_selected.clone() { self.propose_map_removal(MapRemoval::Route(id)); } },
             Message::MapOpenWorldObject(id) => { self.ctx = None; self.open_world_object_from_map(id); },
             Message::MapContextAt { menu, screen } => {
@@ -3476,8 +3947,8 @@ impl App {
                 self.ctx_pos = (screen.x, screen.y);
                 self.rename_target = None;
                 match &menu {
-                    CtxMenu::MapMarker(id) => self.map_context_select_with_group(id.clone(), true),
-                    CtxMenu::MapConnection(id) => self.map_context_select_connection(id.clone()),
+                    CtxMenu::MapMarker(id) => { self.map_context_select_with_group(id.clone(), true); }
+                    CtxMenu::MapConnection(id) => { self.map_context_select_connection(id.clone()); }
                     _ => {}
                 }
                 self.ctx = Some(menu);
@@ -3496,8 +3967,15 @@ impl App {
                 let (zoom, offset) = map_zoom_at(self.map_zoom, self.map_offset, (x, y), factor);
                 self.map_zoom = zoom; self.map_offset = offset;
             },
-            Message::MapFoldInspector => { self.map_studio.folded = !self.map_studio.folded; if self.map_studio.folded { self.browser_open = false; } },
-            Message::MapToggleDetails => self.map_studio.details = !self.map_studio.details,
+            Message::MapFoldInspector => {
+                self.map_studio.route_color_revision = self.map_studio.route_color_revision.wrapping_add(1);
+                self.map_studio.folded = !self.map_studio.folded;
+                if self.map_studio.folded { self.browser_open = false; }
+            }
+            Message::MapToggleDetails => {
+                self.map_studio.route_color_revision = self.map_studio.route_color_revision.wrapping_add(1);
+                self.map_studio.details = !self.map_studio.details;
+            }
             Message::MapReload => self.load_map(),
             Message::MapTrySave => {
                 if self.finish_pending_map_work() { self.finish_marker_rename(false); }
@@ -3576,12 +4054,12 @@ impl App {
             }
             Message::ObjectRenameSave(request) => self.commit_object_rename(request),
             Message::ObjectRenameCancel(request) => self.cancel_object_rename(request),
-            Message::TableWindowClose => self.table_window = false,
+            Message::TableWindowClose => self.close_table_float(),
             Message::TableSize(rows, cols) => self.table_size = (rows.clamp(1, 30), cols.clamp(1, 20)),
-            Message::TableInsert(rows, cols) => {
-                self.editor.insert_table(rows, cols);
-                self.table_window = false;
+            Message::TableInsert(..) => {
+                self.status="Таблица не добавлена: откройте инструмент снова.".into();
             }
+            Message::TableFloatInsert(request,rows,cols) => self.finish_table_float(request,rows,cols),
             Message::ToggleStartGuide(tab) => self.board_ux.toggle_guide(tab),
             Message::FloatGrab(kind) => {
                 if self.float_kind_open(kind) {
@@ -3593,6 +4071,7 @@ impl App {
                 self.world_drag = None;
                 if self.main_window_id == Some(window_id) {
                     self.float_drag = None;
+                    self.finish_panel_resize();
                     self.ink.cancel();self.cancel_map_drawing_gesture();
                 }
             }
@@ -3663,8 +4142,10 @@ impl App {
                 }
             }
             Message::ObjectExtraEdit(action) => {
+                let previous=self.object_extra_json.text();
                 self.object_extra_json.perform(action);
                 let raw = self.object_extra_json.text();
+                if raw==previous {return Task::none();}
                 if let Ok(value) = serde_json::from_str::<Value>(&raw) {
                     if value.is_object() {
                         let category = self.categories.iter().find(|c| Some(c.id) == self.selected_category).map(|c| c.name.as_str()).unwrap_or("");
@@ -3691,38 +4172,35 @@ impl App {
                         .add_filter("Игровые данные JSON",&["json"]).set_file_name("WorldWriter.json")
                 }).map(move |path|Message::ExportGamePicked(request,path)));
             }
-            Message::ExportGamePicked(request,path) => {
-                if !self.pending_export.is_some_and(|(r,_)|r==request) {return Task::none();}
-                let (_,epoch)=self.pending_export.take().unwrap();
-                if let Some(path)=path {
-                    if epoch!=self.image_project_epoch || self.project.is_none() {
-                        self.status="Экспорт отменён: проект изменился".into();
-                    } else if let Err(e)=self.export_game(&path) {
-                        self.status=format!("Экспорт не выполнен: {e}");
-                    } else {
-                        self.status="Экспорт JSON завершён".into();
-                    }
-                }
-            }
+            Message::ExportGamePicked(..) => unreachable!("export picker completion intercepted above"),
             Message::ToggleMenu(menu) => {
                 self.menu_open = if self.menu_open == Some(menu) { None } else { Some(menu) };
             }
             Message::MenuItem(tool) => {
                 self.menu_open = None;
-                self.apply_tool(tool);
-            }
-            Message::Tab(kind) => self.show_tab(kind),
-            Message::SearchInput(value) => { self.search = value; self.tree_motion = None; },
-            Message::StylePicked(name) => {
-                let level = match name.as_str() {
-                    "Заголовок 1" => Some(1),
-                    "Заголовок 2" => Some(2),
-                    "Заголовок 3" => Some(3),
-                    "Заголовок 4" => Some(4),
+                // The radio-style View entries select a mode, not a toggle.
+                // Re-selecting the active mode leaves its viewport/draft intact.
+                // Switching runs the same persistence guards as the actual tabs.
+                let mode = match tool {
+                    Tool::Editor => Some(TabKind::Editor),
+                    Tool::Graph => Some(TabKind::Board),
+                    Tool::MapView => Some(TabKind::Map),
                     _ => None,
                 };
-                self.editor.set_heading(level);
+                if let Some(kind) = mode {
+                    if kind != self.active_tab() { self.show_tab(kind); }
+                } else { self.apply_tool(tool); }
             }
+            Message::Tab(kind) => self.select_mode_from_ui(kind),
+            Message::SearchInput(value) => { self.search = value; self.tree_motion = None; },
+            Message::ScopedParagraph(origin, action) => {
+                if self.editor.in_cell() || origin.cell.is_some() {
+                    self.status = CELL_PARAGRAPH_HINT.into();
+                } else if self.editor_pick_context().as_ref() != Some(&origin) {
+                    self.status = "Форматирование отменено: открытый редактор изменился.".into();
+                } else { self.apply_paragraph_pick(action); }
+            }
+            Message::StylePicked(name) => self.apply_paragraph_pick(ParagraphPick::Style(name)),
             Message::FontPicked(name) => self.editor.set_font_family(Some(name.as_str())),
             Message::ToggleFontGrid => {
                 self.font_grid_open = !self.font_grid_open;
@@ -3740,30 +4218,26 @@ impl App {
                     self.editor.set_font_size(size);
                 }
             }
-            Message::AlignPicked(name) => {
-                let align = match name.as_str() {
-                    "По центру" => Align::Center,
-                    "Справа" => Align::Right,
-                    "По ширине" => Align::Justify,
-                    _ => Align::Left,
-                };
-                self.editor.set_alignment(align);
+            Message::AlignPicked(name) => self.apply_paragraph_pick(ParagraphPick::Align(name)),
+            Message::ListPicked(name) => self.apply_paragraph_pick(ParagraphPick::List(name)),
+            Message::LinkInput(value) => {if self.link_open{self.link_input=value;}},
+            Message::LinkFloatInput(request,value) => {
+                if self.link_open && self.valid_editor_float(self.link_float_origin.as_ref(),request){self.link_input=value;}
             }
-            Message::ListPicked(name) => {
-                let kind = LIST_CHOICES
-                    .iter()
-                    .find(|(label, _)| *label == name.as_str())
-                    .and_then(|(_, value)| *value);
-                self.editor.set_list(kind);
+            Message::LinkFloatInsert(request) => self.finish_link_float(request),
+            Message::LinkFloatClose(request) => {
+                if self.link_float_origin.as_ref().is_some_and(|(id,_)|*id==request){self.close_link_float();}
             }
-            Message::LinkInput(value) => self.link_input = value,
             m @ (Message::CtxOpen(_) | Message::BoardContextAt { .. }) => {
                 let (menu, position) = match m {
-                    Message::CtxOpen(menu) => (menu, self.cursor_pos),
+                    Message::CtxOpen(menu) => (menu, if detached_context {
+                        (((self.window_w - 300.0) * 0.5).max(0.0), 90.0)
+                    } else {self.cursor_pos}),
                     Message::BoardContextAt { menu, screen } => (menu, (screen.x, screen.y)),
                     _ => unreachable!(),
                 };
                 self.ctx_pos = position;
+                self.image_menu_origin=None;
                 if matches!(&menu,CtxMenu::MapMarker(_)|CtxMenu::MapConnection(_)|CtxMenu::MapCluster(_)|CtxMenu::MapEmpty{..}){self.map_studio.context_revision=self.map_studio.context_revision.wrapping_add(1);}
                 self.rename_target = None;
                 match &menu {
@@ -3774,7 +4248,13 @@ impl App {
                             return Task::none();
                         }
                     }
-                    CtxMenu::Category(id) => self.select_category(*id),
+                    CtxMenu::Category(id) => {
+                        self.select_category(*id);
+                        if self.selected_category != Some(*id) || self.object_dirty_since.is_some() {
+                            self.ctx = None;
+                            return Task::none();
+                        }
+                    },
                     CtxMenu::BoardCard(id) => {
                         self.selected_edge = None;
                         // A context click within an explicit group keeps that group.
@@ -3793,7 +4273,11 @@ impl App {
                     CtxMenu::MapConnection(id) => { self.map_context_select_connection(id.clone()); }
                 }
                 self.ctx = Some(menu);
+                if detached_context {
+                    if let Some(main) = self.main_window_id {clip_task = iced::window::gain_focus(main);}
+                }
             }
+            Message::DetachedContextOpen { .. } => unreachable!("detached context normalized before guards"),
             Message::CtxAction(action, id) => {
                 self.ctx_action(action, id);
                 if matches!(action, CtxAction::Rename) && self.rename_target == Some(id) {
@@ -3813,7 +4297,7 @@ impl App {
             Message::MenuClose => { self.menu_open=None;if self.color_accent {self.color_window=false;self.color_accent=false;} },
             Message::EditorSelectAll => {
                 self.ctx = None;
-                self.editor.select_all();
+                self.select_all_manuscript();
             }
             Message::EditorCopy => {
                 self.ctx = None;
@@ -3838,8 +4322,33 @@ impl App {
             Message::RecoverDeletedPage => self.recover_deleted_page(),
             Message::RecoverConflictedPage => self.recover_conflicted_page(),
             Message::EditorMenu => {
+                self.image_menu_origin=None;
                 self.ctx_pos = self.cursor_pos;
                 self.ctx = Some(CtxMenu::Editor);
+            }
+            Message::EditorMenuAt { image,revision } => {
+                self.image_menu_origin=None;
+                if self.active_tab()!=TabKind::Editor || self.editor.document_revision()!=revision {
+                    self.status="Меню редактора отменено: документ изменился".into();
+                } else {
+                    self.ctx_pos=self.cursor_pos;
+                    self.ctx=Some(CtxMenu::Editor);
+                    // A right click on an image is explicit targeting, not the
+                    // old text caret or previously selected picture.
+                    if let Some(position)=image.filter(|_| !(self.font_grid_open && self.font_preview.is_some())) {
+                        self.editor.set_cursor(position,false);
+                        if self.editor.image_before_cursor().is_some(){self.image_menu_origin=self.next_editor_float();}
+                    }
+                }
+            }
+            Message::EditorImageAction{request,replace} => {
+                if !matches!(self.ctx,Some(CtxMenu::Editor)) || !self.valid_editor_float(self.image_menu_origin.as_ref(),request) || self.editor.image_before_cursor().is_none() {
+                    self.status="Изображение не изменено: цель меню изменилась".into();
+                } else {
+                    self.ctx=None;
+                    self.image_menu_origin=None;
+                    if replace { self.replace_image(); } else {self.editor.delete_backward_unit();}
+                }
             }
             Message::ToggleWorldSearch => {
                 self.world_search_open = !self.world_search_open;
@@ -4030,17 +4539,20 @@ impl App {
             }
             Message::PaneResized(event) => {
                 self.tab_overflow=None;
+                if !event.ratio.is_finite() { return Task::none(); }
+                // Lazy origin also covers native PaneGrid resize (which does
+                // not send SplitStart). Intermediate frames never save.
+                self.begin_panel_resize();
+                let before = pane_layout_to_json(&self.panes);
                 self.panes.resize(event.split, event.ratio);
                 self.fix_pane_sizes(self.window_w);
-                if let Some(width) = self.pane_width(PaneKind::World) {
-                    self.world_w = width.clamp(WORLD_MIN_W, WORLD_START_W);
-                }
-                if self.detached_kinds.is_empty() {
-                    self.settings.panel_layout = pane_layout_to_json(&self.panes);
-                    self.settings.save();
+                if before != pane_layout_to_json(&self.panes) {
+                    if let Some(width) = self.pane_width(PaneKind::World) {
+                        self.world_w = width.clamp(WORLD_MIN_W, WORLD_START_W);
+                    }
                 }
             }
-            Message::SplitStart(which) => {self.tab_overflow=None;self.drag_split = Some(which);},
+            Message::SplitStart(which) => {self.tab_overflow=None;self.begin_panel_resize();self.drag_split = Some(which);},
             Message::SplitEnd(window_id) => {
                 // Global release may be delivered in either order with a
                 // canvas's release. Cancel only this request after widget messages.
@@ -4051,17 +4563,16 @@ impl App {
                 self.drag_link = None;
                 self.drop_page();
                 if self.main_window_id == Some(window_id) {
-                    self.drag_split = None;
                     // The global release is delivered even if the drag's
-                    // floating MouseArea did not receive it.
+                    // floating MouseArea did not receive it. A regular click
+                    // must not persist panel/layout settings.
                     self.float_drag = None;
-                    self.persist_panel_layout();
+                    self.finish_panel_resize();
                 }
             },
             Message::SplitCancel => {
                 if let Some(motion) = &mut self.tree_motion { motion.resume(Instant::now()); }
-                self.drag_split = None;
-                self.persist_panel_layout();
+                self.finish_panel_resize();
             }
             Message::WindowMoved(window_id, x, y) => {
                 if let Some(key) = self.detached_windows.get(&window_id).and_then(|window| detached_window_key(&window.panes)) {
@@ -4114,7 +4625,15 @@ impl App {
                     clip_task = text_input::focus(text_input::Id::new("page-search"));
                 }
             }
-            Message::SelectTab(id) => { self.tab_overflow=None; self.select_page(id); }
+            Message::SelectTab(id) => {
+                self.tab_overflow=None;
+                // Clicking the already open atlas is navigation, not a reload.
+                // Tree/file selection of another map must still take open_file.
+                if !(self.map_view && self.active_map_file == Some(id)
+                    && self.open_tabs.contains(&id) && self.map_reselect_is_current()) {
+                    self.select_page(id);
+                }
+            }
             Message::TabOverflowOpen(width) => {
                 if width.is_finite() && !self.tab_partition(width).hidden.is_empty() {
                     self.ctx=None;self.menu_open=None;self.tab_overflow=Some((width,self.cursor_pos));
@@ -4122,7 +4641,9 @@ impl App {
             }
             Message::TabOverflowClose => self.tab_overflow=None,
             Message::CloseTab(id) => {
-                if self.graph_view && self.active_space == Some(id) && !self.drag_release() { return Task::none(); }
+                if self.graph_view && self.active_space == Some(id) {
+                    if !self.drag_release() || !self.finish_board_property_drafts() { return Task::none(); }
+                }
                 if self.map_view && self.active_map_file == Some(id) && !self.finish_pending_map_work() { return Task::none(); }
                 let was_active = self.active_file() == Some(id);
                 if was_active {
@@ -4168,6 +4689,7 @@ impl App {
                 self.dialogue_import_script = text_editor::Content::new();
             }
             Message::MarkerBrowserToggle => {
+                self.map_studio.route_color_revision = self.map_studio.route_color_revision.wrapping_add(1);
                 self.browser_open = !self.browser_open;
                 self.map_studio.folded = false;
                 if !self.browser_open { self.map_marker_search.clear(); }
@@ -4203,8 +4725,9 @@ impl App {
                 }
                 self.load_vars();
             }
-            Message::LinkPagePicked { page_id, project_epoch, editor_instance } => {
-                if project_epoch != self.image_project_epoch
+            Message::LinkPagePicked { page_id, project_epoch, editor_instance, request } => {
+                if !self.link_open || !self.valid_editor_float(self.link_float_origin.as_ref(),request)
+                    || project_epoch != self.image_project_epoch
                     || editor_instance != self.editor.document_instance()
                     || self.active_tab() != TabKind::Editor
                 {
@@ -4221,7 +4744,7 @@ impl App {
                     });
                     if let Some(title) = title {
                         self.editor.insert_link(&format!("writerworld-page://{page_id}"), &title);
-                        self.link_open = false;
+                        self.close_link_float();
                     } else {
                         self.status = "Ссылка не добавлена: выбранная страница недоступна.".into();
                     }
@@ -4424,6 +4947,9 @@ impl App {
             }
         }
         self.relayout();
+        if let Some(notice) = self.settings.take_notice() {
+            self.status = notice;
+        }
         if let Some(panes) = self.pending_detach.take() {
             let key = detached_window_key(&panes).unwrap_or("pages");
             let (width, height) = detached_size_for_key(&self.settings, key);
@@ -4463,7 +4989,46 @@ impl App {
         self.image_handles = collect_image_handles_reusing(self.editor.document(), base, previous);
     }
 
+    fn apply_paragraph_pick(&mut self, action: ParagraphPick) {
+        // Even old queued direct messages must not reach the remembered body
+        // paragraph while a cell or another surface is active.
+        if self.editor.in_cell() {
+            self.status = CELL_PARAGRAPH_HINT.into();
+            return;
+        }
+        if self.active_tab() != TabKind::Editor { return; }
+        match action {
+            ParagraphPick::Style(name) => {
+                let level = match name.as_str() {
+                    "Заголовок 1" => Some(1), "Заголовок 2" => Some(2),
+                    "Заголовок 3" => Some(3), "Заголовок 4" => Some(4), _ => None,
+                };
+                self.editor.set_heading(level);
+            }
+            ParagraphPick::Align(name) => {
+                let align = match name.as_str() {
+                    "По центру" => Align::Center, "Справа" => Align::Right,
+                    "По ширине" => Align::Justify, _ => Align::Left,
+                };
+                self.editor.set_alignment(align);
+            }
+            ParagraphPick::List(name) => {
+                let kind = LIST_CHOICES.iter().find(|(label, _)| *label == name.as_str()).and_then(|(_, value)| *value);
+                self.editor.set_list(kind);
+            }
+            ParagraphPick::Quote => self.editor.set_quote(true),
+        }
+    }
+
     fn apply_tool(&mut self, tool: Tool) {
+        if matches!(tool, Tool::Bullet | Tool::Numbered | Tool::AlignLeft | Tool::AlignCenter | Tool::AlignRight | Tool::Quote)
+            && (self.editor.in_cell() || self.active_tab() != TabKind::Editor) {
+            if self.editor.in_cell() { self.status = CELL_PARAGRAPH_HINT.into(); }
+            return;
+        }
+        if self.map_view && matches!(tool, Tool::Graph | Tool::MapView | Tool::Editor | Tool::MapSelect |
+            Tool::AddMarker | Tool::MapLink | Tool::MapDraw | Tool::DeleteMarker)
+            && !self.rename_selected_map_connection() { return; }
         match tool {
             Tool::Undo => {
                 if self.active_tab()==TabKind::Editor && self.ink.mode() {self.ink_action(ink_annotations::Action::Undo);}
@@ -4490,12 +5055,26 @@ impl App {
                 let size = self.editor.cursor_font_size() - 2.0;
                 self.editor.set_font_size(size);
             }
-            Tool::PageBreak => self.editor.insert_page_break(),
-            Tool::Table => self.table_window = true,
+            Tool::PageBreak => {
+                if self.editor.in_cell() {
+                    self.status = "Для разрыва страницы поставьте курсор вне таблицы".into();
+                } else {
+                    self.editor.insert_page_break();
+                }
+            }
+            Tool::Table => {
+                if self.editor.in_cell() {
+                    self.status = "Для вставки таблицы поставьте курсор вне ячейки".into();
+                } else if let Some(origin)=self.next_editor_float() {
+                    self.table_window=true;
+                    self.table_float_origin=Some(origin);
+                }
+            }
             Tool::New => self.new_project(),
             Tool::Open => self.open_project(),
             Tool::Save => { let _ = self.save_all_now(); },
             Tool::Graph => {
+                if self.graph_view && !self.finish_board_property_drafts() { return; }
                 if !self.drag_release() { return; }
                 self.board_preview = None;
                 self.board_author.more = false;
@@ -4519,6 +5098,7 @@ impl App {
             }
             Tool::DeleteNode => self.delete_selected(),
             Tool::MapView => {
+                if self.graph_view && !self.finish_board_property_drafts() { return; }
                 if !self.drag_release() { return; }
                 self.board_preview = None;
                 self.board_author.more = false;
@@ -4561,27 +5141,7 @@ impl App {
             Tool::CloseProject => {
                 if !self.save_all_now() { return; }
                 if self.remember_project_context() { self.settings.save(); }
-                if self.object_rename.take().is_some() { self.object_window = false; }
-                self.card_edit = None;
-                self.board_preview = None;
-                self.cancel_map_tool();
-                self.project = None;
-                self.tab_overflow=None;
-                self.creation_draft = None;
-                self.editor_saved_html = None;
-                self.editor_saved_raw = None;
-                self.page_conflict_needed = false;
-                self.page_recovery_needed = false;
-                self.page_rows_version = None;
-                self.reset_project_image_pick();
-                self.rename_target = None;
-                self.pages.clear();
-                self.editor = Editor::new(Document::empty());
-                self.image_handles.clear();
-                self.tree_selected = None;
-                self.graph_view = false;
-                self.map_view = false;
-                self.map = MapData::default();
+                self.clear_closed_project();
                 self.status = "Проект закрыт".to_string();
             }
             Tool::Quit => { self.request_shutdown(); },
@@ -4609,17 +5169,13 @@ impl App {
                 self.status = format!("Листов A4 в документе: {pages}. Ручных разрывов страниц: {breaks}");
             }
             Tool::Shortcuts => { self.shortcuts_open=true;self.shortcuts_pos=(480.,90.); }
-            Tool::InsertLink => self.link_open = !self.link_open,
-            Tool::LinkInsertNow => {
-                let url = self.link_input.trim().to_string();
-                if url.is_empty() {
-                    self.status = "Введите адрес ссылки в поле рядом с кнопкой «Ссылка»".to_string();
-                } else {
-                    self.editor.insert_link(&url, &url);
-                }
+            Tool::InsertLink => {
+                if self.link_open {self.close_link_float();}
+                else if let Some(origin)=self.next_editor_float(){self.link_open=true;self.link_float_origin=Some(origin);}
             }
-            Tool::BoardZoomIn => self.board_zoom = (self.board_zoom * 1.25).min(3.0),
-            Tool::BoardZoomOut => self.board_zoom = (self.board_zoom / 1.25).max(0.3),
+            Tool::LinkInsertNow => {self.status="Ссылка не добавлена: откройте инструмент снова.".into();}
+            Tool::BoardZoomIn => self.board_zoom = clamp_board_zoom(self.board_zoom * 1.25),
+            Tool::BoardZoomOut => self.board_zoom = clamp_board_zoom(self.board_zoom / 1.25),
             Tool::BoardZoomReset => self.board_zoom = 1.0,
             Tool::MapZoomIn | Tool::MapZoomOut | Tool::MapZoomReset => {
                 let viewport = self.map_viewport_size();
@@ -4689,10 +5245,18 @@ impl App {
         self.goal_x = None;
     }
 
+    fn select_all_manuscript(&mut self) {
+        if self.editor.in_cell() {
+            self.status = "Для выделения всей страницы поставьте курсор вне таблицы".into();
+        } else {
+            self.editor.select_all();
+        }
+    }
+
     /// Ctrl+C / Ctrl+X / Ctrl+V в редакторе: буфер обмена системы. None — клавиша не наша.
     fn clipboard_shortcut(&mut self, key: &Key, modifiers: &Modifiers) -> Option<Task<Message>> {
         let ctrl = modifiers.command() || modifiers.control();
-        if !ctrl || self.project.is_none() || modifiers.alt() || self.active_tab() != TabKind::Editor || self.editor.in_cell() {
+        if !ctrl || self.project.is_none() || modifiers.alt() || self.active_tab() != TabKind::Editor {
             return None;
         }
         let Key::Character(c) = key else { return None };
@@ -4716,6 +5280,10 @@ impl App {
     }
 
     fn on_key(&mut self, key: Key, modifiers: Modifiers, text: Option<String>) {
+        if let Some(request) = self.pending_board_delete.as_ref().map(|d| d.request) {
+            if key == Key::Named(Named::Escape) { self.cancel_board_delete(request); }
+            return;
+        }
         if self.tool_guide_open {if key==Key::Named(Named::Escape){self.close_tool_guide();}return;}
         if self.shortcuts_open {if key==Key::Named(Named::Escape){self.shortcuts_open=false;}return;}
         if self.tab_overflow.is_some(){if key==Key::Named(Named::Escape){self.tab_overflow=None;}return;}
@@ -4732,7 +5300,7 @@ impl App {
         if key == Key::Named(Named::Escape) && self.link_open
             && self.ctx.is_none() && self.menu_open.is_none() && !self.format_window
         {
-            self.link_open = false;
+            self.close_link_float();
             return;
         }
         if self.active_tab()==TabKind::Editor && self.ink.mode() {
@@ -4817,6 +5385,11 @@ impl App {
             if !self.finish_marker_rename(false) { return; }
         }
 
+        if self.map_view && self.route_name_dirty() && key == Key::Named(Named::Escape) {
+            self.cancel_map_connection_name();
+            return;
+        }
+
         if self.map_view && matches!(key, Key::Named(Named::Escape)) {
             let status = if self.map_studio.confirm.is_some() { Some("Удаление отменено") }
                 else if self.map_link_mode { Some("Создание маршрута отменено") }
@@ -4863,7 +5436,10 @@ impl App {
                     "n" if self.project.is_some() && !shift => { self.tree_create(false); true }
                     "n" => { self.new_project(); true }
                     "o" => { self.open_project(); true }
-                    "f" if self.project.is_some() && self.map_view => { self.browser_open = true; self.map_studio.folded = false; true }
+                    "f" if self.project.is_some() && self.map_view => {
+                        if self.rename_selected_map_connection() { self.browser_open = true; self.map_studio.folded = false; }
+                        true
+                    }
                     "f" if self.project.is_some() => { self.toggle_page_search(); true }
                     "q" => { self.apply_tool(Tool::Quit); true }
                     _ => false,
@@ -4884,7 +5460,20 @@ impl App {
                     self.selected_edge = None;
                     self.sync_primary();
                 } else {
+                    if !self.rename_selected_map_connection() { return; }
+                    self.cancel_map_tool();
+                    self.map_connection_selected = None;
+                    self.map_connection_title.clear();
+                    self.map_connection_source.clear();
+                    self.map_connection_target.clear();
+                    self.map_connection_world_object.clear();
+                    self.map_connection_color_input.clear();
                     self.map_multi = self.map.markers.iter().map(|m| m.id.clone()).collect();
+                    self.map_selected = self.map_selected.take().filter(|id| self.map_multi.contains(id))
+                        .or_else(|| self.map.markers.first().map(|marker| marker.id.clone()));
+                    self.map_marker_color_input = self.map_selected.as_deref().and_then(|id| self.map.marker(id))
+                        .map(|marker| marker.color.clone()).unwrap_or_default();
+                    self.status = format!("Выбрано меток: {}", self.map_multi.len());
                 }
             }
             return;
@@ -4894,26 +5483,24 @@ impl App {
             match &key {
                 Key::Named(Named::ArrowLeft) => self.editor.move_word_left(shift),
                 Key::Named(Named::ArrowRight) => self.editor.move_word_right(shift),
-                Key::Named(Named::Home) => self.editor.move_to_document_start(shift),
-                Key::Named(Named::End) => self.editor.move_to_document_end(shift),
+                Key::Named(Named::Home) => {
+                    if self.editor.in_cell() {
+                        if !shift { self.editor.move_to_paragraph_start(false); }
+                    } else { self.editor.move_to_document_start(shift); }
+                }
+                Key::Named(Named::End) => {
+                    if self.editor.in_cell() {
+                        if !shift { self.editor.move_to_paragraph_end(false); }
+                    } else { self.editor.move_to_document_end(shift); }
+                }
                 // Ctrl+Backspace / Ctrl+Delete: удалить слово слева / справа (или выделенное).
-                Key::Named(Named::Backspace) => {
-                    if self.editor.selection_range().is_none() {
-                        self.editor.move_word_left(true);
-                    }
-                    self.editor.delete_selection();
-                }
-                Key::Named(Named::Delete) => {
-                    if self.editor.selection_range().is_none() {
-                        self.editor.move_word_right(true);
-                    }
-                    self.editor.delete_selection();
-                }
+                Key::Named(Named::Backspace) => self.editor.delete_word(true),
+                Key::Named(Named::Delete) => self.editor.delete_word(false),
                 Key::Character(c) => match c.to_lowercase().as_str() {
                     "b" => self.editor.toggle_bold(),
                     "i" => self.editor.toggle_italic(),
                     "u" => self.editor.toggle_underline(),
-                    "a" => self.editor.select_all(),
+                    "a" => self.select_all_manuscript(),
                     "z" if shift => {
                         self.restore_editor_history(true);
                     }
@@ -5042,12 +5629,12 @@ impl App {
     fn open_path(&mut self, path: PathBuf) {
         if self.project_creation.is_some() { return; }
         if !self.save_all_now() { return; }
-        // SQLite's create-if-missing mode must not recreate a removed recent project.
+        // An existing project must pass read-only validation before any migration.
         if !path.is_file() {
             self.status = format!("Файл проекта не найден: {}", path.display());
             return;
         }
-        let db = match ProjectDatabase::open(&path) {
+        let db = match ProjectDatabase::open_existing_manuscript(&path) {
             Ok(db) => db,
             Err(e) => {
                 self.status = format!("Не удалось открыть проект: {e}");
@@ -5123,6 +5710,47 @@ impl App {
     }
 
     // A project opens on the manuscript, never on a previous project's filter or stale tab.
+    /// Called only after a successful flush and project-context persistence.
+    /// Keep detached window IDs, active panels and user's geometry/preferences;
+    /// remove all project-owned display state before the next view is rendered.
+    fn clear_closed_project(&mut self) {
+        self.cancel_map_tool(); self.cancel_marker_rename(); self.cancel_board_link();
+        self.reset_project_image_pick();
+        self.project = None;
+        self.creation_draft = None;
+        self.ctx = None; self.menu_open = None; self.tab_overflow = None;
+        self.float_drag = None; self.font_grid_open = false; self.font_preview = None;
+        self.close_table_float(); self.close_link_float();
+        self.format_window = false; self.color_window = false; self.color_accent = false;
+        self.pages.clear(); self.page_rows_version = None; self.open_tabs.clear(); self.expanded.clear();
+        self.tree_selected = None; self.rename_target = None; self.rename_text.clear();
+        self.page_search_open = false; self.search.clear(); self.tree_motion = None;
+        self.tree_workspace = tree_workspace::State::default(); self.drag_page = None; self.hover_page = None;
+        self.over_pages = false; self.hover_item = None; self.drag_link = None; self.link_hover = None; self.world_drag = None;
+        self.editor = Editor::new(Document::empty()); self.clear_editor_dirty();
+        self.editor_saved_html = None; self.editor_saved_raw = None; self.page_conflict_needed = false; self.page_recovery_needed = false;
+        self.image_handles.clear(); self.goal_x = None;
+        self.object_window = false; self.object_rename = None; self.clear_object_fields(); self.clear_world_object_prompt();
+        self.world_category_prompt = false; self.world_category_edit_id = None; self.world_category_name.clear();
+        self.selected_object = None; self.selected_category = None; self.categories.clear(); self.objects.clear(); self.object_images.clear();
+        self.world_search_open = false; self.object_search.clear(); self.world_mode = false;
+        self.card_edit = None; self.card_dirty_since = None; self.edge_edit = None; self.board_preview = None;
+        self.board_author = BoardAuthor::default(); self.flow_report = None; self.vars_open = false; self.variables.clear();
+        self.var_edit_id = None; self.var_name.clear(); self.var_initial.clear(); self.var_description.clear();
+        self.dialogue_import_open = false; self.dialogue_import_title.clear(); self.dialogue_import_purpose.clear();
+        self.dialogue_import_script = text_editor::Content::new();
+        self.graph_view = false; self.active_space = None; self.graph_cards.clear(); self.graph_edges.clear(); self.graph_image_handles.clear();
+        self.selected = None; self.selected_edge = None; self.board_multi.clear(); self.board_band = None; self.drag = None; self.graph_pan_last = None;
+        self.map_view = false; self.active_map_file = None; self.map = MapData::default(); self.map_multi.clear();
+        self.map_selected = None; self.map_connection_selected = None; self.map_rename_text.clear();
+        self.map_connection_title.clear(); self.map_connection_source.clear(); self.map_connection_target.clear();
+        self.map_connection_world_object.clear(); self.map_connection_color_input.clear(); self.map_marker_color_input.clear();
+        self.map_image_handles.clear(); self.map_image_sizes.clear(); self.map_world_object_names.clear();
+        self.map_studio.loaded_workspace = None; self.map_studio.save_snapshot = None; self.map_studio.read_error = None; self.map_studio.save_error = None;
+        self.map_studio.ink_history = map_ink::History::default(); self.map_studio.details = false; self.map_studio.needs_file = false;
+        self.browser_open = false; self.map_marker_search.clear();
+    }
+
     fn activate_project_page(&mut self, id: i64) {
         self.object_rename = None;
         self.object_window = false;
@@ -5435,6 +6063,24 @@ impl App {
     }
 
     /// Сохраняет все активные редакторы перед ручной командой, сменой проекта или закрытием.
+    fn finish_export_game_pick(&mut self, request: u64, path: Option<PathBuf>) {
+        if !self.pending_export.is_some_and(|(r,_)|r==request) {return;}
+        let (_,epoch)=self.pending_export.take().unwrap();
+        let Some(path)=path else{return;};
+        if epoch!=self.image_project_epoch || self.project.is_none() || self.shutdown!=ShutdownState::Running {
+            self.status="Экспорт отменён: проект изменился".into();
+        } else if self.publication.open() || self.pending_board_delete.is_some() || self.pending_tree_delete.is_some()
+            || self.pending_world_delete.is_some() || self.creation_draft.is_some() || self.object_rename.is_some()
+            || self.inline_name_open() || self.tool_guide_open || self.shortcuts_open || self.map_studio.removal_guard.is_some()
+            || self.ink.has_pending() {
+            self.status="Экспорт отменён: сначала завершите открытое действие, затем повторите экспорт.".into();
+        } else if let Err(e)=self.export_game(&path) {
+            self.status=format!("Экспорт не выполнен: {e}");
+        } else {
+            self.status="Экспорт JSON завершён".into();
+        }
+    }
+
     fn export_game(&mut self, path: &std::path::Path) -> Result<(),String> {
         use std::io::Write;
         if !path.is_absolute() || !path.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("json")) {
@@ -5466,6 +6112,7 @@ impl App {
         if self.project.is_some() && !self.save_project() { errors.push(self.status.clone()); }
         if self.object_dirty_since.is_some() && !self.save_world_object_now(false) { errors.push(self.status.clone()); }
         if self.card_edit.is_some() && !self.persist_card_edit(false) { errors.push(self.status.clone()); }
+        if self.edge_edit.is_some() && !self.save_edge_label() { errors.push(self.status.clone()); }
         // Изменения карты уже фиксируются её обработчиками при каждой операции;
         // не записываем пустую модель, если пользователь ещё не открывал карту.
         if errors.is_empty() {
@@ -5489,9 +6136,13 @@ impl App {
         if self.object_rename.take().is_some() { self.object_window = false; }
         self.clear_tree_delete();
         self.clear_world_delete();
+        self.clear_board_delete();
+        self.finish_panel_resize();
         let context_changed = self.remember_project_context();
         if self.detached_position_dirty_since.take().is_some() || context_changed {
             self.settings.save();
+        } else {
+            self.settings.retry_pending_now();
         }
         self.publication.reset();
         self.shutdown = ShutdownState::Approved;
@@ -5519,6 +6170,11 @@ impl App {
 
     /// Выполняет отложенное сохранение документа, объекта Мира и открытой карточки.
     fn run_autosave(&mut self, now: Instant) {
+        // Retry only after the configured delay, not for each click/frame.
+        // Never save geometry from the middle of a resize gesture.
+        if self.panel_resize_origin.is_none() {
+            self.settings.retry_due(now);
+        }
         if self.detached_position_dirty_since.is_some_and(|t| now.duration_since(t) >= Duration::from_millis(350)) {
             self.settings.save();
             self.detached_position_dirty_since = None;
@@ -5546,42 +6202,80 @@ impl App {
 
     fn save_world_object_now(&mut self, automatic: bool) -> bool {
         let Some(id) = self.selected_object else { self.object_dirty_since = None; return true; };
-        let Some(project) = &self.project else { self.object_dirty_since = None; return false; };
-        let extra_json = match normalize_world_extra_json(&self.object_extra_json.text()) {
-            Ok(value) => value,
-            Err(error) => {
-                self.object_dirty_since = Some(Instant::now());
-                self.status = format!("Дополнительные данные не сохранены: {error}");
-                return false;
+        let Some(project) = &self.project else {self.note_world_save_failure();return false;};
+        let Some(original) = self.object_form_original.as_ref().filter(|row| row.id == id && Some(row.category_id)==self.selected_category) else {
+            self.status = "Цель редактирования изменилась. Черновик оставлен открытым.".into();
+            self.note_world_save_failure();
+            return false;
+        };
+        let raw = self.object_extra_json.text();
+        let original_display = world_extra_form_text(&original.extra_json);
+        let extra_json = if raw.trim_end_matches('\n') == original_display.trim_end_matches('\n') {
+            original.extra_json.clone()
+        } else {
+            match normalize_world_extra_json(&raw) {
+                Ok(value) => {
+                    // Merely changing whitespace of an existing JSON object
+                    // does not rewrite the imported payload.
+                    if normalize_world_extra_json(&original.extra_json).ok().as_ref()==Some(&value) {
+                        original.extra_json.clone()
+                    } else { value }
+                }
+                Err(error) => {
+                    self.object_dirty_since = Some(Instant::now());
+                    self.status = format!("Дополнительные данные не сохранены: {error}");
+                    self.note_world_save_failure();
+                    return false;
+                }
             }
         };
+        let name = if self.object_name==original.name {original.name.clone()}
+            else if self.object_name.trim().is_empty() {"Без названия".into()}
+            else {self.object_name.trim().to_string()};
         let patch = WorldObjectPatch {
-            name: Some(if self.object_name.trim().is_empty() { "Без названия".to_string() } else { self.object_name.trim().to_string() }),
+            name: Some(name),
             short_description: Some(self.object_short.clone()),
             description: Some(self.object_desc.clone()),
-            extra_json: Some(extra_json.clone()),
+            extra_json: Some(extra_json),
             ..Default::default()
         };
-        match project.db.update_world_object(id, &patch) {
-            Ok(()) => {
+        match project.db.update_world_object_verified(original, &patch) {
+            Ok((object, changed)) => {
                 self.object_dirty_since = None;
-                if let Some(object) = self.objects.iter_mut().find(|object| object.id == id) {
-                    object.name = patch.name.clone().unwrap_or_default();
-                    object.short_description = patch.short_description.clone().unwrap_or_default();
-                    object.description = patch.description.clone().unwrap_or_default();
-                    object.extra_json = extra_json;
+                self.object_discard = None;
+                if let Some(cached) = self.objects.iter_mut().find(|row| row.id == id) { *cached=object.clone(); }
+                self.object_form_original=Some(object.clone());
+                self.map_world_object_names.insert(id, object.name.clone());
+                if changed || !automatic {
+                    // An explicit retry also repairs mirrors after a previous
+                    // failed refresh without rewriting an unchanged source.
+                    if !self.sync_linked_board_objects(id,false) {
+                        self.status = format!("Объект сохранён. {}",self.status);
+                        return true;
+                    }
                 }
-                self.refresh_linked_board_objects(id);
-                self.map_world_object_names.insert(id, patch.name.clone().unwrap_or_default());
-                if automatic { self.status = "Изменения объекта Мира сохранены автоматически".to_string(); }
+                self.status = if automatic {"Изменения объекта Мира сохранены автоматически"}
+                    else if changed {"Объект сохранён; связанные карточки доски обновлены"}
+                    else {"Объект не изменился"}.into();
                 true
             }
             Err(e) => {
                 self.object_dirty_since = Some(Instant::now());
                 self.status = format!("Ошибка автосохранения объекта: {e}");
+                self.note_world_save_failure();
                 false
             },
         }
+    }
+
+    fn note_world_save_failure(&mut self) {
+        if self.object_discard.is_none() {
+            self.next_object_rename=self.next_object_rename.wrapping_add(1);
+            self.object_discard=Some((self.next_object_rename,false));
+        }
+        // Keep the draft and controls accessible even if failure occurred
+        // during navigation outside the World panel.
+        if self.selected_object.is_some() {self.object_window=true;}
     }
 
     fn card_edit_fingerprint(&self) -> Option<String> {
@@ -5707,30 +6401,48 @@ impl App {
 
     /// Расставляет сюжетные узлы слева направо по связям и сохраняет позиции (карточки атласа не трогаются).
     fn flow_layout(&mut self) {
-        let Some(project) = &self.project else {
-            self.status = "Сначала откройте или создайте проект".to_string();
+        if self.active_tab() != TabKind::Board { return; }
+        if self.drag.is_some() {
+            self.status = "Завершите перемещение карточки перед расстановкой".into();
             return;
-        };
-        let Ok(Some(board)) = project.db.get_default_board() else {
-            self.status = "В проекте нет доски".to_string();
-            return;
-        };
-        let (Ok(cards), Ok(edges)) = (project.db.list_board_cards(board.id), project.db.list_board_connections(board.id))
-        else {
-            self.status = "Ошибка чтения доски".to_string();
-            return;
-        };
-        let options = FlowLayoutOptions { start_x: 80.0, start_y: 80.0, ..Default::default() };
-        let positions = calculate_flow_layout(&cards, &edges, options);
-        let mut moved = 0usize;
-        for (id, (x, y)) in &positions {
-            let patch = BoardCardPatch { x: Some(*x), y: Some(*y), ..Default::default() };
-            if project.db.update_board_card(*id, &patch).is_ok() {
-                moved += 1;
-            }
         }
-        self.load_graph();
-        self.status = format!("Авторасположено сюжетных узлов: {moved}");
+        let (Some(project), Some(space_id)) = (&self.project,self.active_space) else {
+            self.status = "Сначала откройте пространство".into();
+            return;
+        };
+        let (Ok(Some(board)), Ok(Some(space))) = (project.db.get_default_board(),project.db.get_page(space_id)) else {
+            self.status = "Не удалось прочитать пространство. Откройте его заново.".into();
+            return;
+        };
+        // Plan against the actual displayed snapshot; a concurrent edit must
+        // not silently rearrange another board or use stale dimensions/edges.
+        if self.graph_cards.iter().any(|card| {
+            let size = card_size(card);
+            !size.width.is_finite() || !size.height.is_finite() || !card.x.is_finite() || !card.y.is_finite()
+        }) {
+            self.status = "Некорректные размеры карточек. Расстановка отменена.".into();
+            return;
+        }
+        let options = FlowLayoutOptions { start_x: 80.0, start_y: 80.0, ..Default::default() };
+        let positions = calculate_flow_layout_with_sizes(&self.graph_cards, &self.graph_edges, options, |card| {
+            let size = card_size(card);
+            (size.width as f64,size.height as f64)
+        });
+        if positions.is_empty() {
+            self.status = "Нет сюжетных узлов для расстановки".into();
+            return;
+        }
+        match project.db.layout_board_cards_verified(&space, &board, &self.graph_cards, &self.graph_edges, &positions) {
+            Ok(moved) => {
+                // No graph reload or new file creation: update only the saved
+                // positions and keep open card/edge drafts and selection intact.
+                for card in &mut self.graph_cards {
+                    if let Some(position) = positions.get(&card.id) { (card.x,card.y) = *position; }
+                }
+                self.status = format!("Авторасположено сюжетных узлов: {moved}");
+            }
+            Err(error) => self.status = format!("Не удалось расставить узлы: {error}"),
+        }
     }
 
     /// Читает переменные сюжета выбранной доски.
@@ -5993,12 +6705,13 @@ impl App {
         markers.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()).then_with(|| a.id.cmp(&b.id)));
         let visible_count = markers.len();
         let total_count = self.map.markers.len();
+        let labels = self.map_marker_display_labels();
         let mut list = Column::new().spacing(3);
         for marker in markers {
             let selected = self.map_selected.as_deref() == Some(marker.id.as_str());
             let color = map_marker_display_color(marker);
             let kind = map_marker_kind_label(&marker.kind);
-            let title = text(marker.title.clone()).size(FONT_UI);
+            let title = text(labels.get(&marker.id).cloned().unwrap_or_else(||marker.title.clone())).size(FONT_UI);
             let details = text(if marker.image_path.is_empty() { kind.to_string() } else { format!("{} · Изображение", kind) })
                 .size(FONT_SMALL);
             // Inherit text_color from the button for the active row, including hover.
@@ -6136,15 +6849,54 @@ impl App {
         }
     }
 
-    fn save_edge_label(&mut self) {
-        let Some(edit) = self.edge_edit.take() else { return };
-        let Some(project) = &self.project else { return };
-        let patch = ConnectionPatch { label: Some(edit.label.trim().to_string()), ..Default::default() };
-        match project.db.update_board_connection(edit.id, &patch) {
-            Ok(()) => self.load_graph(),
+    fn open_edge_label(&mut self, id: i64) {
+        if !self.graph_view || self.project.is_none() || self.edge_edit.is_some() {
+            return;
+        }
+        let Some(edge) = self.graph_edges.iter().find(|e| e.id == id) else {
+            self.status = "Связь больше не существует".into();
+            return;
+        };
+        let Some(source) = self.graph_cards.iter().find(|c| c.id == edge.source_card_id && c.board_id == edge.board_id) else { return };
+        let Some(target) = self.graph_cards.iter().find(|c| c.id == edge.target_card_id && c.board_id == edge.board_id) else { return };
+        let label = board_journey::edge_label_for_edit(edge, source, target);
+        self.edge_edit = Some(EdgeEdit {
+            id, initial_label: label.clone(), label,
+            epoch: self.image_project_epoch, space: self.active_space,
+            edge: edge.clone(), source: source.clone(), target: target.clone(),
+        });
+    }
+
+    fn save_edge_label(&mut self) -> bool {
+        let Some(edit) = self.edge_edit.take() else { return true };
+        // Closing or saving an untouched field needs no DB access, even if
+        // another instance has since changed the edge.
+        if edit.label == edit.initial_label { return true; }
+        let result = (|| -> Result<bool, String> {
+            let project = self.project.as_ref().ok_or("Проект закрыт")?;
+            if !self.graph_view || self.image_project_epoch != edit.epoch || self.active_space != edit.space {
+                return Err("Доска изменилась. Откройте подпись заново.".into());
+            }
+            let tx = project.db.connection().unchecked_transaction().map_err(|e| e.to_string())?;
+            if let Some(space) = edit.space {
+                if !project.db.get_page(space).map_err(|e|e.to_string())?
+                    .is_some_and(|page|page.node_type == "page" && page.content == format!("{SPACE_MARK}{}", edit.edge.board_id))
+                { return Err("Пространство изменилось. Откройте подпись заново.".into()); }
+            }
+            let changed = board_journey::persist_edge_label(
+                &project.db, &edit.edge, &edit.source, &edit.target,
+                &edit.initial_label, &edit.label,
+            )?;
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(changed)
+        })();
+        match result {
+            Ok(true) => { self.load_graph(); self.status = "Подпись сохранена".into(); true }
+            Ok(false) => true,
             Err(e) => {
                 self.status = format!("Не удалось сохранить подпись: {e}");
                 self.edge_edit = Some(edit);
+                false
             }
         }
     }
@@ -6245,14 +6997,15 @@ impl App {
 
     /// Открывает редактор выбранной карточки с её текущим названием и текстом.
     fn open_card_edit(&mut self) {
-        if self.card_edit.is_some() { self.persist_card_edit(false); }
+        if self.card_edit.as_ref().is_some_and(|edit| Some(edit.id) == self.selected) { return; }
+        if !self.persist_card_edit(true) { return; }
         let Some(id) = self.selected else {
             self.status = "Сначала выберите карточку".to_string();
             return;
         };
         let Some(card) = self.graph_cards.iter().find(|c| c.id == id) else { return };
         let values = card_field_values(&card.extra_json);
-        let fields = story_field_specs(&card.card_type)
+        let fields: Vec<_> = story_field_specs(&card.card_type)
             .iter()
             .filter(|(key, _)| *key != "choice_options")
             .map(|(key, label)| {
@@ -6272,14 +7025,18 @@ impl App {
                 .collect(),
             _ => Vec::new(),
         };
+        let content = text_editor::Content::with_text(&card.content);
+        let choice_lines = (card.card_type == "choice").then(|| text_editor::Content::with_text(
+            &writer_world_core::story_graph::normalize_choice_options(values.get("choice_options").unwrap_or(&Value::Null)).join("\n")));
+        let custom_raw = values.get("custom_fields").and_then(Value::as_array)
+            .map(|items| items.iter().cloned().map(Some).collect()).unwrap_or_default();
         self.card_edit = Some(CardEdit {
-            id,
-            title: card.title.clone(),
-            content: text_editor::Content::with_text(&card.content),
-            choice_lines: (card.card_type == "choice").then(|| text_editor::Content::with_text(
-                &writer_world_core::story_graph::normalize_choice_options(values.get("choice_options").unwrap_or(&Value::Null)).join("\n"))),
-            fields,
-            custom,
+            id, epoch: self.image_project_epoch, space: self.active_space, original: card.clone(),
+            initial_title: card.title.clone(), initial_content: content.text(),
+            initial_choice_lines: choice_lines.as_ref().map(|lines| lines.text()),
+            initial_fields: fields.clone(),
+            save_failed: false,
+            title: card.title.clone(), content, choice_lines, fields, custom, custom_raw,
         });
         self.card_dirty_since = None;
     }
@@ -6291,62 +7048,152 @@ impl App {
     /// Сохраняет текущую карточку; при автосохранении оставляет редактор открытым.
     fn persist_card_edit(&mut self, close_after: bool) -> bool {
         let Some(edit) = self.card_edit.as_ref() else { return true; };
-        let id = edit.id;
-        let title = edit.title.trim().to_string();
-        let content = edit.content.text().trim_end().to_string();
-        let fields = edit.fields.clone();
-        let custom_fields = edit.custom.clone();
-        let Some(project) = &self.project else { return false; };
-        let current = self.graph_cards.iter().find(|c| c.id == id).map(|c| c.extra_json.clone()).unwrap_or_default();
-        let mut values = card_field_values(&current);
-        if let Some(lines) = &edit.choice_lines {
-            use writer_world_core::story_graph::normalize_choice_options;
-            let before = normalize_choice_options(values.get("choice_options").unwrap_or(&Value::Null));
-            let after = normalize_choice_options(&Value::String(lines.text()));
-            if before != after {
-                let Some(card)=self.graph_cards.iter().find(|c|c.id==id) else { self.status="Карточка больше не существует".into(); return false; };
-                let old=board_cards::answer_entries(card,&self.graph_cards,&self.graph_edges).len();
-                let mut next=card.clone(); let mut proposed=values.clone();
-                proposed.insert("choice_options".into(),json!(&after));
-                next.extra_json=Value::Object(proposed).to_string();
-                let count=board_cards::answer_entries(&next,&self.graph_cards,&self.graph_edges).len();
-                if count > MAX_AUTHORED_ANSWERS && count > old {
-                    self.status="У карточки не может быть больше десяти новых вариантов".into();
-                    return false;
-                }
-                values.insert("choice_options".into(), json!(after));
+        let result = (|| -> Result<(BoardCard, Vec<Option<Value>>, bool), String> {
+            let original = &edit.original;
+            let draft_content = edit.content.text();
+            let draft_choices = edit.choice_lines.as_ref().map(|lines| lines.text());
+            let mut expected = original.clone();
+            let mut patch = BoardCardPatch::default();
+            if edit.title != edit.initial_title {
+                expected.title = edit.title.trim().to_owned();
+                if expected.title != original.title { patch.title = Some(expected.title.clone()); }
             }
-        }
-        for (key, _label, value) in &fields {
-            if value.trim().is_empty() { values.remove(key); }
-            else { values.insert(key.clone(), serde_json::Value::String(value.trim().to_string())); }
-        }
-        let custom: Vec<serde_json::Value> = custom_fields.iter()
-            .filter(|(label, value)| !label.trim().is_empty() && !value.trim().is_empty())
-            .map(|(label, value)| serde_json::json!({ "label": label.trim(), "value": value.trim() }))
-            .collect();
-        if custom.is_empty() { values.remove("custom_fields"); }
-        else { values.insert("custom_fields".to_string(), serde_json::Value::Array(custom)); }
-        let patch = BoardCardPatch {
-            title: Some(title),
-            content: Some(content),
-            extra_json: Some(serde_json::Value::Object(values).to_string()),
-            ..Default::default()
-        };
-        match project.db.update_board_card(id, &patch) {
-            Ok(()) => {
+            if draft_content != edit.initial_content {
+                expected.content = draft_content.trim_end().to_owned();
+                if expected.content != original.content { patch.content = Some(expected.content.clone()); }
+            }
+            let mut values = card_field_values(&original.extra_json);
+            let before = values.clone();
+            if let Some(lines) = draft_choices.as_ref().filter(|_| draft_choices != edit.initial_choice_lines) {
+                use writer_world_core::story_graph::normalize_choice_options;
+                let old_options = normalize_choice_options(values.get("choice_options").unwrap_or(&Value::Null));
+                let options = normalize_choice_options(&Value::String(lines.clone()));
+                if old_options != options {
+                    let old = board_cards::answer_entries(original, &self.graph_cards, &self.graph_edges).len();
+                    let mut next = original.clone();
+                    let mut proposed = values.clone();
+                    proposed.insert("choice_options".into(), json!(&options));
+                    next.extra_json = Value::Object(proposed).to_string();
+                    let count = board_cards::answer_entries(&next, &self.graph_cards, &self.graph_edges).len();
+                    if count > MAX_AUTHORED_ANSWERS && count > old {
+                        return Err("У карточки не может быть больше десяти новых вариантов".into());
+                    }
+                    values.insert("choice_options".into(), json!(options));
+                }
+            }
+            for ((key, _label, value), (_, _, initial)) in edit.fields.iter().zip(&edit.initial_fields) {
+                if value == initial { continue; }
+                if value.trim().is_empty() { values.remove(key); }
+                else { values.insert(key.clone(), Value::String(value.trim().to_owned())); }
+            }
+            let mut raw_slots = Vec::with_capacity(edit.custom.len());
+            for ((label, value), raw) in edit.custom.iter().zip(&edit.custom_raw) {
+                let next = if let Some(old) = raw {
+                    let old_label = old.get("label").and_then(Value::as_str).unwrap_or("");
+                    let old_value = old.get("value").and_then(Value::as_str).unwrap_or("");
+                    if label == old_label && value == old_value { Some(old.clone()) }
+                    else {
+                        // Updating a recognized field retains every unrelated
+                        // typed key, even incomplete or non-string siblings.
+                        let mut updated = old.as_object().cloned()
+                            .ok_or("Старое пользовательское поле нельзя безопасно изменить")?;
+                        if label != old_label { updated.insert("label".into(), json!(label)); }
+                        if value != old_value { updated.insert("value".into(), json!(value)); }
+                        Some(Value::Object(updated))
+                    }
+                } else if !label.trim().is_empty() && !value.trim().is_empty() {
+                    Some(json!({"label": label.trim(), "value": value.trim()}))
+                } else { None };
+                raw_slots.push(next);
+            }
+            let custom: Vec<Value> = raw_slots.iter().flatten().cloned().collect();
+            let old_custom = before.get("custom_fields");
+            if let Some(old) = old_custom.and_then(Value::as_array) {
+                if &custom != old {
+                    if custom.is_empty() { values.remove("custom_fields"); }
+                    else { values.insert("custom_fields".into(), Value::Array(custom)); }
+                }
+            } else if !custom.is_empty() {
+                if old_custom.is_some() {
+                    return Err("Старые пользовательские поля нельзя безопасно заменить".into());
+                }
+                values.insert("custom_fields".into(), Value::Array(custom));
+            }
+            if before != values {
+                if !serde_json::from_str::<Value>(&original.extra_json).is_ok_and(|v|v.is_object()) {
+                    return Err("Дополнительные данные карточки имеют неизвестный формат. Текст и название можно сохранить отдельно.".into());
+                }
+                expected.extra_json = Value::Object(values).to_string();
+                patch.extra_json = Some(expected.extra_json.clone());
+            }
+            // Do not touch the database, rewrite JSON, trim existing text, or
+            // even open a transaction when every visible value is unchanged.
+            if expected == *original { return Ok((expected, raw_slots, false)); }
+
+            let project = self.project.as_ref().ok_or("Проект закрыт")?;
+            if !self.graph_view || self.image_project_epoch != edit.epoch || self.active_space != edit.space {
+                return Err("Доска изменилась. Откройте карточку заново.".into());
+            }
+            let db = &project.db;
+            let tx = db.connection().unchecked_transaction().map_err(|e|e.to_string())?;
+            if let Some(space) = edit.space {
+                if !db.get_page(space).map_err(|e|e.to_string())?
+                    .is_some_and(|page|page.node_type == "page" && page.content == format!("{SPACE_MARK}{}", original.board_id))
+                { return Err("Пространство изменилось. Откройте карточку заново.".into()); }
+            }
+            if db.get_default_board().map_err(|e|e.to_string())?.map(|b|b.id) != Some(original.board_id)
+                || !db.list_board_cards(original.board_id).map_err(|e|e.to_string())?.iter().any(|row|row == original)
+            {
+                return Err("Карточка изменилась. Черновик оставлен открытым.".into());
+            }
+            let writes = db.connection().total_changes();
+            db.update_board_card(edit.id, &patch).map_err(|e|e.to_string())?;
+            if db.connection().total_changes().saturating_sub(writes) != 1
+                || !db.list_board_cards(original.board_id).map_err(|e|e.to_string())?.iter().any(|row|row == &expected)
+            {
+                return Err("Не удалось подтвердить сохранение карточки".into());
+            }
+            tx.commit().map_err(|e|e.to_string())?;
+            Ok((expected, raw_slots, true))
+        })();
+        match result {
+            Ok((saved, raw_slots, changed)) => {
                 self.card_dirty_since = None;
-                self.status = if close_after { "Карточка сохранена" } else { "Изменения карточки сохранены автоматически" }.to_string();
                 if close_after { self.card_edit = None; }
-                self.load_graph();
+                else if let Some(edit) = self.card_edit.as_mut() {
+                    edit.original = saved;
+                    edit.save_failed = false;
+                    edit.initial_title = edit.title.clone();
+                    edit.initial_content = edit.content.text();
+                    edit.initial_choice_lines = edit.choice_lines.as_ref().map(|lines|lines.text());
+                    edit.initial_fields = edit.fields.clone();
+                    // Keep the display value in sync with the new raw baseline,
+                    // while retaining a partly typed, uncommitted new field.
+                    for ((label, value), raw) in edit.custom.iter_mut().zip(&raw_slots) {
+                        if let Some(raw) = raw {
+                            *label = raw.get("label").and_then(Value::as_str).unwrap_or("").to_owned();
+                            *value = raw.get("value").and_then(Value::as_str).unwrap_or("").to_owned();
+                        }
+                    }
+                    edit.custom_raw = raw_slots;
+                }
+                if changed {
+                    self.status = if close_after { "Карточка сохранена" } else { "Изменения карточки сохранены автоматически" }.to_owned();
+                    self.load_graph();
+                }
                 true
             }
-            Err(e) => {
+            Err(error) => {
                 self.card_dirty_since = Some(Instant::now());
-                self.status = format!("Не удалось сохранить карточку: {e}");
+                if let Some(edit) = self.card_edit.as_mut() { edit.save_failed = true; }
+                self.status = format!("Не удалось сохранить карточку: {error}");
                 false
-            },
+            }
         }
+    }
+
+    fn finish_board_property_drafts(&mut self) -> bool {
+        self.persist_card_edit(true) && self.save_edge_label()
     }
 
     /// Отпускание: если тянулась связь — соединяет источник с карточкой под указателем.
@@ -6496,27 +7343,71 @@ impl App {
             self.delete_selected_edge();
             return;
         }
-        let Some(project) = &self.project else { return };
-        let mut removed_cards = 0;
-        let mut failed = None;
-        if matches!(self.ctx, Some(CtxMenu::BoardCard(_))) { self.ctx = None; }
-        for id in self.board_multi.drain() {
-            match project.db.delete_board_card(id) {
-                Ok(()) => removed_cards += 1,
-                Err(e) => failed = Some(e.to_string()),
-            }
+        let ids: Vec<_> = self.board_multi.iter().copied().collect();
+        self.propose_board_delete(&ids);
+    }
+
+    fn propose_board_delete(&mut self, ids: &[i64]) {
+        if self.pending_board_delete.is_some() || self.pending_tree_delete.is_some()
+            || self.pending_world_delete.is_some() || self.creation_draft.is_some()
+            || self.active_tab() != TabKind::Board || self.board_preview.is_some() { return; }
+        let Some(space) = self.active_space else { return; };
+        let Some(project) = &self.project else { return; };
+        let Ok(Some(board)) = project.db.get_default_board() else { return; };
+        if ids.is_empty() || ids.iter().any(|id| !self.graph_cards.iter().any(|c| c.id == *id && c.board_id == board.id)) {
+            self.status = "Выбранные карточки изменились".into();
+            return;
         }
-        if let Some(edit) = &self.card_edit {
-            if self.graph_cards.iter().all(|c| c.id != edit.id) {
-                self.card_edit = None;
-            }
-        }
-        self.selected = None;
-        self.load_graph();
-        self.status = match failed {
-            Some(error) => format!("Не всё удалено: {error}"),
-            None => format!("Удалено карточек: {removed_cards}"),
+        let scope = match project.db.board_delete_scope(space, board.id, ids) {
+            Ok(scope) => scope,
+            Err(error) => { self.status = format!("Не удалось проверить удаление: {error}"); return; }
         };
+        self.next_board_delete_request = self.next_board_delete_request.wrapping_add(1);
+        self.pending_board_delete = Some(BoardDeleteDraft {
+            request: self.next_board_delete_request, project_epoch: self.image_project_epoch,
+            path: project.db.path().to_path_buf(), selection: self.board_multi.clone(),
+            primary: self.selected, edge: self.selected_edge, scope,
+        });
+        self.tree_delete_pos = (((self.window_w-DELETE_DIALOG_W)*0.5).max(0.0),90.0);
+        self.ctx = None; self.menu_open = None; self.tab_overflow = None; self.font_grid_open = false; self.float_drag = None;
+        self.finish_panel_resize(); self.graph_pan_last = None; self.board_band = None; self.world_drag = None;
+    }
+
+    fn clear_board_delete(&mut self) {
+        self.pending_board_delete = None;
+        if matches!(self.float_drag, Some((FloatKind::TreeDelete, _))) { self.float_drag = None; }
+    }
+
+    fn cancel_board_delete(&mut self, request: u64) {
+        if self.pending_board_delete.as_ref().is_some_and(|d| d.request == request) {
+            self.clear_board_delete(); self.status = "Удаление отменено".into();
+        }
+    }
+
+    fn accept_board_delete(&mut self, request: u64) {
+        if !self.pending_board_delete.as_ref().is_some_and(|d| d.request == request) { return; }
+        let draft = self.pending_board_delete.take().unwrap();
+        self.clear_board_delete();
+        if self.image_project_epoch != draft.project_epoch || self.active_tab() != TabKind::Board
+            || self.active_space != Some(draft.scope.space) || self.board_multi != draft.selection
+            || self.selected != draft.primary || self.selected_edge != draft.edge
+            || !self.project.as_ref().is_some_and(|p| p.db.path() == draft.path &&
+                p.db.get_default_board().ok().flatten().is_some_and(|board| board.id == draft.scope.board.id)) {
+            self.status = "Удаление отменено: проект, доска или выделение изменились.".into(); return;
+        }
+        if self.card_edit.is_some() || self.quick_edit_open() {
+            self.status = "Сначала завершите редактирование карточки.".into(); return;
+        }
+        if let Err(error) = self.project.as_ref().unwrap().db.delete_board_confirmed(&draft.scope) {
+            self.status = format!("Не удалось удалить карточки: {error}"); return;
+        }
+        let removed: HashSet<_> = draft.scope.cards.iter().map(|c| c.id).collect();
+        self.board_multi.retain(|id| !removed.contains(id));
+        if self.selected_edge.is_some_and(|id| draft.scope.connections.iter().any(|e| e.id == id)) { self.selected_edge = None; }
+        self.sync_primary();
+        self.cancel_board_link();
+        self.load_graph();
+        self.status = format!("Удалено карточек: {} · связей: {}", draft.scope.cards.len(), draft.scope.connections.len());
     }
 
     /// Нажатие на узел: выделяет его; в режиме связи соединяет два узла, иначе начинает перетаскивание.
@@ -6577,29 +7468,23 @@ impl App {
 
     fn delete_selected(&mut self) {
         self.cancel_graph_drag();
-        let Some(id) = self.selected.take() else {
-            self.status = "Сначала выберите узел".to_string();
-            return;
+        let Some(id) = self.selected else {
+            self.status = "Сначала выберите узел".into(); return;
         };
-        let Some(project) = &self.project else {
-            return;
-        };
-        match project.db.delete_board_card(id) {
-            Ok(()) => {
-                self.link_from = None;
-                self.load_graph();
-            }
-            Err(e) => self.status = format!("Не удалось удалить узел: {e}"),
-        }
+        self.propose_board_delete(&[id]);
     }
 
     fn load_map(&mut self) {
         if !self.finish_pending_map_work() || !self.finish_marker_rename(true) { return; }
+        self.map_studio.loaded_workspace = None;
+        self.map_studio.save_snapshot = None;
         self.tree_map_before_load();
         self.refresh_pages_if_changed();
         self.cancel_map_tool();
         self.map_studio.ink_history=map_ink::History::default();
         self.map_selected = None; self.map_connection_selected = None; self.map_multi.clear();
+        self.map_connection_title.clear();
+        self.map_studio.route_name_revision = self.map_studio.route_name_revision.wrapping_add(1);
         self.map_studio.details = false; self.browser_open = false; self.map_marker_search.clear();
         let has_file = self.pages.iter().any(|row| row.kind == RowKind::Map);
         if has_file { self.ensure_file(RowKind::Map); } else { self.active_map_file = None; }
@@ -6607,6 +7492,9 @@ impl App {
             self.status = "Сначала откройте или создайте проект".to_string();
             return;
         };
+        // This connection-local version detects writes from other connections.
+        // Capture again after the read; never bless a racing external update.
+        let read_version = project.db.connection().query_row("PRAGMA data_version", [], |row| row.get::<_,i64>(0)).ok();
         self.map_studio.needs_file = false;
         if !has_file {
             project.db.set_active_map("");
@@ -6617,16 +7505,24 @@ impl App {
                 self.map_studio.read_error = None; self.map_studio.save_error = None;
                 self.map = MapData::default(); self.refresh_map_image_handles(); self.refresh_map_world_object_names();
                 self.map_offset=(0.,0.); self.map_zoom=1.;
+                self.remember_loaded_map(read_version);
                 return;
             }
         }
         let key = format!("{}{}", writer_world_core::map_model::SETTING_KEY, project.db.map_suffix());
         self.map_studio.read_error = None; self.map_studio.save_error = None;
-        match project.db.get_project_setting(&key) {
-            Ok(value) if map_workspace::readable(value.as_ref()) => {
+        let loaded = project.db.get_project_setting_raw(&key).map(|raw| {
+            let value = raw.as_ref().map(|raw| serde_json::from_str(raw)
+                .unwrap_or_else(|_| Value::String(raw.clone())));
+            (raw,value)
+        });
+        match loaded {
+            Ok((raw,value)) if map_workspace::readable(value.as_ref()) => {
                 self.map = MapData::from_value(value);
                 self.tree_map_loaded();
                 self.refresh_map_image_handles(); self.refresh_map_world_object_names();
+                self.remember_map_save_snapshot(raw);
+                self.remember_loaded_map(read_version);
             }
             result => {
                 self.map_studio.read_error = Some(result.err().map(|e| e.to_string()).unwrap_or_else(|| "Данные карты имеют неизвестный формат.".into()));
@@ -6677,6 +7573,12 @@ impl App {
     fn choose_map_background(&mut self) {
         let Some(path) = self.ask_image(Message::MapChooseBackground) else { return; };
         if !self.map_mutation_allowed() || self.map_drag.is_some() { return; }
+        // Validate the actual image payload before copying anything or changing
+        // the map. A readable header alone can belong to a truncated image.
+        if let Err(error) = manuscript_import_dimensions(&path) {
+            self.status = format!("Фон карты не изменён. {error}");
+            return;
+        }
         let stored = match self.project.as_ref().map(|p| p.db.add_asset(&path)) {
             Some(Ok(value)) => value,
             Some(Err(e)) => { self.status = format!("Не удалось добавить фон карты: {e}"); return; },
@@ -6800,7 +7702,13 @@ impl App {
             if self.active_map_file.is_some() {
                 return self.map_save_failed("Исходная карта изменилась. Откройте её снова.");
             }
-            return match project.db.create_map_file_verified(None, Some(self.map.to_value())) {
+            let read_version = project.db.connection().query_row("PRAGMA data_version", [], |row| row.get::<_,i64>(0)).ok();
+            let initial = self.map.to_value();
+            let raw = match serde_json::to_string(&initial) {
+                Ok(raw) => raw,
+                Err(error) => return self.map_save_failed(error),
+            };
+            return match project.db.create_map_file_verified(None, Some(initial)) {
                 Ok((id, suffix)) => {
                     project.db.set_active_map(&suffix);
                     self.active_map_file = Some(id);
@@ -6809,16 +7717,29 @@ impl App {
                     self.map_studio.save_error = None;
                     self.refresh_pages();
                     if !self.open_tabs.contains(&id) { self.open_tabs.push(id); }
+                    self.remember_map_save_snapshot(Some(raw));
+                    self.remember_loaded_map(read_version);
                     true
                 }
                 Err(error) => self.map_save_failed(error),
             };
         }
-        let result = self.map.save_preserving_legacy(&project.db, self.active_map_file);
+        let Some((epoch,target,expected)) = self.map_studio.save_snapshot.as_ref() else {
+            return self.map_save_failed("Исходная карта недоступна. Откройте её снова.");
+        };
+        if *epoch != self.image_project_epoch || self.current_map_target().as_ref() != Some(target) {
+            return self.map_save_failed("Исходная карта изменилась. Откройте её снова.");
+        }
+        let result = self.map.save_preserving_legacy_checked(&project.db, self.active_map_file, expected.as_deref());
         match result {
-            Ok(()) => { self.map_studio.save_error = None; true }
+            Ok(committed) => { self.remember_map_save_snapshot(Some(committed)); self.map_studio.save_error = None; true }
             Err(error) => self.map_save_failed(error),
         }
+    }
+
+    fn remember_map_save_snapshot(&mut self, raw: Option<String>) {
+        self.map_studio.save_snapshot = self.current_map_target()
+            .map(|target| (self.image_project_epoch,target,raw));
     }
 
     /// Keep only the changed record, not the entire map (drawings can be huge).
@@ -6854,7 +7775,7 @@ impl App {
             self.status = "Сначала откройте или создайте проект".to_string();
             return None;
         }
-        if !self.map_mutation_allowed() || !self.finish_marker_rename(true) { return None; }
+        if !self.rename_selected_map_connection() || !self.map_mutation_allowed() || !self.finish_marker_rename(true) { return None; }
         let mut number = self.map.markers.len() + 1;
         let title = loop {
             let candidate = format!("Место {number}");
@@ -6882,12 +7803,16 @@ impl App {
     }
 
     /// Контекстный выбор не запускает перетаскивание: открывает панель действий метки.
-    fn map_context_select(&mut self, id: String) {
-        self.map_context_select_with_group(id, false);
+    fn map_context_select(&mut self, id: String) -> bool {
+        self.map_context_select_with_group(id, false)
     }
 
-    fn map_context_select_with_group(&mut self, id: String, keep_group: bool) {
-        if self.map.marker(&id).is_none() { return; }
+    fn map_context_select_with_group(&mut self, id: String, keep_group: bool) -> bool {
+        if !self.map_view || self.map.marker(&id).is_none() {
+            self.status = "Метка больше не существует или карта изменилась.".into();
+            return false;
+        }
+        if !self.rename_selected_map_connection() { return false; }
         self.cancel_map_tool(); self.browser_open = false; self.map_studio.folded = false;
         self.map_selected = Some(id.clone());
         self.map_connection_selected = None;
@@ -6902,6 +7827,7 @@ impl App {
         self.map_link_mode = false;
         self.map_link_from = None;
         self.status = "Метка выбрана: действия доступны на панели карты".to_string();
+        true
     }
 
     /// Обновляет кэш имён объектов, на которые могут ссылаться связи карты.
@@ -6920,36 +7846,26 @@ impl App {
 
     /// Открывает связанный объект в панели «Мир», не создавая копию объекта.
     fn open_world_object_from_map(&mut self, id: i64) {
-        if self.object_dirty_since.is_some() && !self.save_world_object_now(false) { return; }
-        let Some(project) = &self.project else { return; };
-        let object = match project.db.get_world_object(id) {
-            Ok(Some(object)) => object,
-            _ => { self.status = format!("Связанный объект Мира #{id} не найден"); return; }
-        };
-        self.refresh_world();
-        if self.selected_category != Some(object.category_id) {
-            self.select_category(object.category_id);
-        }
-        self.world_mode = true;
-        self.select_object(id);
-        self.status = format!("Открыт объект Мира: {}", object.name);
+        self.reveal_linked_world_object(id);
     }
 
     /// Выбирает связь по контекстному нажатию на её линию.
-    fn map_context_select_connection(&mut self, id: String) {
+    fn map_context_select_connection(&mut self, id: String) -> bool {
+        if !self.map_view || self.map.connection(&id).is_none() {
+            self.status = "Маршрут больше не существует или карта изменилась.".into();
+            return false;
+        }
+        if !self.rename_selected_map_connection() { return false; }
         self.cancel_map_tool(); self.browser_open = false; self.map_studio.folded = false;
-        let Some(connection) = self.map.connection(&id) else { return; };
+        self.map_studio.route_name_revision = self.map_studio.route_name_revision.wrapping_add(1);
+        let Some(connection) = self.map.connection(&id) else { return false; };
         self.map_connection_title = connection.get("title").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
         self.map_connection_color_input = connection.get("color").and_then(serde_json::Value::as_str).unwrap_or("#4C91C7").to_ascii_uppercase();
         let source = connection.get("source_id").and_then(Value::as_str).unwrap_or("");
         let target = connection.get("target_id").and_then(Value::as_str).unwrap_or("");
-        let visible_label = |id: &str| {
-            if self.map.marker(id).is_some() { self.map_marker_label(id) }
-            else { "Метка не найдена".to_string() }
-        };
-        let (source_label,target_label) = (visible_label(source),visible_label(target));
-        self.map_connection_source = source_label;
-        self.map_connection_target = target_label;
+        // Keep stable IDs, including orphan IDs. The picker derives display text.
+        self.map_connection_source = source.to_string();
+        self.map_connection_target = target.to_string();
         self.map_connection_world_object = self.map_connection_world_object_label(connection.get("world_object_id").and_then(serde_json::Value::as_i64));
         self.map_connection_selected = Some(id);
         self.map_selected = None;
@@ -6957,42 +7873,108 @@ impl App {
         self.map_link_mode = false;
         self.map_link_from = None;
         self.status = "Связь выбрана: можно изменить концы, подпись, цвет или удалить её".to_string();
+        true
     }
 
-    fn map_marker_label(&self, id: &str) -> String {
-        self.map.marker(id).map(|marker| {
-            let same_title: Vec<_> = self.map.markers.iter().filter(|m| m.title == marker.title).collect();
-            if same_title.len() == 1 { return marker.title.clone(); }
-            let suffix = id.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<String>();
-            let suffix = if same_title.iter().any(|m| m.id != id && m.id.ends_with(&suffix)) { id } else { &suffix };
-            format!("{} ({})", marker.title, suffix)
-        }).unwrap_or_default()
+    fn map_marker_options(&self) -> Vec<MapMarkerOption> {
+        let mut counts = HashMap::new();
+        let mut used = HashSet::new();
+        for marker in &self.map.markers {
+            *counts.entry(marker.title.as_str()).or_insert(0usize) += 1;
+            // Reserve every literal title even if that marker is not unique.
+            used.insert(marker.title.clone());
+        }
+        used.insert("Метка не найдена".to_string());
+        self.map.markers.iter().map(|marker| {
+            let label = if counts[marker.title.as_str()] == 1 && marker.title != "Метка не найдена" {
+                marker.title.clone()
+            } else {
+                let suffix: String = marker.id.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
+                let short = format!("{} ({suffix})", marker.title);
+                if used.insert(short.clone()) { short }
+                else {
+                    let full = format!("{} ({})", marker.title, marker.id);
+                    let mut label = full.clone();
+                    let mut ordinal = 2usize;
+                    // A literal title can itself look like an ID-qualified label.
+                    while !used.insert(label.clone()) {
+                        label = format!("{full} · {ordinal}");
+                        ordinal += 1;
+                    }
+                    label
+                }
+            };
+            MapMarkerOption { id: marker.id.clone(), label }
+        }).collect()
     }
 
-    fn map_marker_options(&self) -> Vec<String> {
-        self.map.markers.iter().map(|marker| self.map_marker_label(&marker.id)).collect()
+    fn map_marker_display_labels(&self) -> HashMap<String,String> {
+        self.map_marker_options().into_iter().map(|option|(option.id,option.label)).collect()
     }
 
-    fn map_marker_id_from_label(&self, label: &str) -> Option<String> {
-        self.map.markers.iter().find(|marker| self.map_marker_label(&marker.id) == label).map(|marker| marker.id.clone())
+    fn map_endpoint_scope(&self) -> MapEndpointScope {
+        MapEndpointScope {
+            project_epoch: self.image_project_epoch,
+            workspace: self.current_map_target(),
+            route_id: self.map_connection_selected.clone(),
+            context_revision: self.map_studio.context_revision,
+            data_version: self.project.as_ref().and_then(|project| {
+                project.db.connection().query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0)).ok()
+            }),
+        }
+    }
+
+    fn map_endpoint_picker(&self, options: Vec<MapMarkerOption>, source_end: bool) -> Element<'_, Message> {
+        let scope = self.map_endpoint_scope();
+        let selected_id = if source_end { &self.map_connection_source } else { &self.map_connection_target };
+        let selected = options.iter().find(|option| &option.id == selected_id).cloned();
+        pick_list(options, selected, move |choice| {
+            let marker_id = choice.id;
+            if source_end { Message::MapConnectionSource { marker_id, scope: scope.clone() } }
+            else { Message::MapConnectionTarget { marker_id, scope: scope.clone() } }
+        }).placeholder("Метка не найдена").width(Length::Fill).style(combo_style).menu_style(combo_menu_style).into()
+    }
+
+    fn map_endpoint_context_current(&mut self, scope: &MapEndpointScope) -> bool {
+        if !self.map_view || scope.workspace.is_none() || scope.data_version.is_none()
+            || &self.map_endpoint_scope() != scope || !self.map_reselect_is_current()
+            || !scope.route_id.as_deref().is_some_and(|id| self.map.connection(id).is_some()) {
+            self.status = "Карта или выбранный маршрут изменились. Откройте карту и список снова.".into();
+            return false;
+        }
+        true
     }
 
     /// Переназначает один конец выбранной связи; второй конец и метаданные сохраняются.
-    fn set_map_connection_endpoint(&mut self, source_end: bool, label: &str) {
+    fn set_map_connection_endpoint(&mut self, source_end: bool, marker_id: &str, scope: &MapEndpointScope) {
+        if !self.map_endpoint_context_current(scope) { return; }
         let Some(connection_id) = self.map_connection_selected.clone() else { return; };
-        let Some(new_marker_id) = self.map_marker_id_from_label(label) else { return; };
-        let Some(connection) = self.map.connection(&connection_id) else { return; };
+        if self.map.marker(marker_id).is_none() {
+            self.status = "Метка больше не существует. Выберите другую метку.".into();
+            return;
+        }
+        let Some(connection) = self.map.connection(&connection_id) else {
+            self.status = "Маршрут больше не существует.".into();
+            return;
+        };
         let old_source = connection.get("source_id").and_then(Value::as_str).unwrap_or("").to_string();
         let old_target = connection.get("target_id").and_then(Value::as_str).unwrap_or("").to_string();
+        let new_marker_id = marker_id.to_string();
         let (source, target) = if source_end { (new_marker_id, old_target) } else { (old_source, new_marker_id) };
         if source == target {
             self.status = "Нельзя соединить метку саму с собой".to_string();
             return;
         }
+        if self.map.marker(&source).is_none() || self.map.marker(&target).is_none() {
+            self.status = "Другой конец маршрута отсутствует; нужны две существующие метки.".into();
+            return;
+        }
+        if connection.get("source_id").and_then(Value::as_str) == Some(source.as_str()) &&
+            connection.get("target_id").and_then(Value::as_str) == Some(target.as_str()) { return; }
         match self.commit_map_connection(&connection_id, |map| map.retarget_connection(&connection_id,&source,&target)) {
             MapMutationResult::Saved => {
-                if source_end { self.map_connection_source = label.to_string(); }
-                else { self.map_connection_target = label.to_string(); }
+                self.map_connection_source = source;
+                self.map_connection_target = target;
                 self.status = "Конец связи переназначен".into();
             }
             MapMutationResult::Rejected => self.status = "Другой конец маршрута отсутствует; нужны две существующие метки.".into(),
@@ -7048,14 +8030,90 @@ impl App {
         }
     }
 
-    fn rename_selected_map_connection(&mut self) {
-        let Some(id) = self.map_connection_selected.clone() else { return; };
-        let title = self.map_connection_title.clone();
-        match self.commit_map_connection(&id, |map| map.rename_connection(&id,&title)) {
-            MapMutationResult::Saved => self.status = "Подпись связи обновлена".into(),
-            MapMutationResult::Rejected => self.status = "Введите непустую подпись связи".into(),
-            MapMutationResult::Failed => {}
+    fn map_route_name_scope(&self) -> MapRouteNameScope {
+        MapRouteNameScope {
+            epoch: self.image_project_epoch, workspace: self.current_map_target(),
+            route: self.map_connection_selected.clone(), revision: self.map_studio.route_name_revision,
         }
+    }
+
+    fn map_route_name_scope_current(&mut self, scope: &MapRouteNameScope) -> bool {
+        if !self.map_view || scope.workspace.is_none() || *scope != self.map_route_name_scope()
+            || !scope.route.as_deref().is_some_and(|id| self.map.connection(id).is_some())
+        {
+            self.status = "Карта или маршрут изменились. Выберите маршрут заново.".into();
+            return false;
+        }
+        true
+    }
+
+    fn route_name_dirty(&self) -> bool {
+        self.map_connection_selected.as_deref().and_then(|id| self.map.connection(id))
+            .is_some_and(|route| route.get("title").and_then(Value::as_str).unwrap_or("") != self.map_connection_title)
+    }
+
+    fn cancel_map_connection_name(&mut self) {
+        if !self.route_name_dirty() { return; }
+        if let Some(route) = self.map_connection_selected.as_deref().and_then(|id| self.map.connection(id)) {
+            self.map_connection_title = route.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+        }
+        self.map_studio.route_name_revision = self.map_studio.route_name_revision.wrapping_add(1);
+        self.status = "Несохранённое название маршрута отменено.".into();
+    }
+
+    /// The inspector keeps the draft separate from persisted map data.
+    /// Save before leaving; on an error keep the selection and text intact.
+    fn rename_selected_map_connection(&mut self) -> bool {
+        if !self.route_name_dirty() { return true; }
+        let Some(id) = self.map_connection_selected.clone() else { return true; };
+        if !self.map_view { return false; }
+        let title = self.map_connection_title.trim().to_owned();
+        if self.map.connection(&id).and_then(|route| route.get("title")).and_then(Value::as_str).unwrap_or("") == title {
+            self.map_connection_title = title;
+            // Normalization alone must not rewrite the map.
+            self.map_studio.route_name_revision = self.map_studio.route_name_revision.wrapping_add(1);
+            return true;
+        }
+        match self.commit_map_connection(&id, |map| map.rename_connection(&id,&title)) {
+            MapMutationResult::Saved => {
+                self.map_connection_title = title;
+                self.map_studio.route_name_revision = self.map_studio.route_name_revision.wrapping_add(1);
+                self.status = "Подпись связи обновлена".into();
+                true
+            }
+            MapMutationResult::Rejected | MapMutationResult::Failed => {
+                self.map_studio.folded = false;
+                self.browser_open = false;
+                self.status = format!("Не удалось сохранить название маршрута: {}. Черновик оставлен; сохраните или отмените имя.", self.status);
+                false
+            }
+        }
+    }
+
+    fn map_route_color_scope(&self) -> MapRouteColorScope {
+        MapRouteColorScope {
+            selection: self.map_route_name_scope(),
+            context_revision: self.map_studio.context_revision,
+            color_revision: self.map_studio.route_color_revision,
+            data_version: self.map_studio.loaded_workspace.as_ref().map(|(_,_,version)|*version),
+        }
+    }
+
+    fn map_route_color_scope_current(&mut self, scope: &MapRouteColorScope) -> bool {
+        // Check before touching even the text draft: a queued callback may
+        // have been painted by another route, map, project or earlier edit.
+        // The actual save also compares the exact persisted raw workspace in
+        // its transaction, covering a race after this inexpensive preflight.
+        if !self.map_view || scope.selection.workspace.is_none() || scope.data_version.is_none()
+            || *scope != self.map_route_color_scope()
+            || !scope.selection.route.as_deref().is_some_and(|id|
+                self.map.connections.iter().filter(|r|r.get("id").and_then(Value::as_str)==Some(id)).take(2).count()==1)
+            || !self.map_reselect_is_current()
+        {
+            self.status = "Карта или маршрут изменились. Откройте карту и выберите маршрут заново; цвет не сохранён.".into();
+            return false;
+        }
+        true
     }
 
     fn color_selected_map_connection(&mut self, color: &str) {
@@ -7065,8 +8123,16 @@ impl App {
             return;
         }
         let color = color.to_ascii_uppercase();
+        if self.map.connection(&id).and_then(|r|r.get("color")).and_then(Value::as_str)
+            .is_some_and(|old|old.eq_ignore_ascii_case(&color)) {
+            self.map_connection_color_input = color;
+            self.map_studio.route_color_revision = self.map_studio.route_color_revision.wrapping_add(1);
+            self.status = "Цвет связи не изменился".into();
+            return;
+        }
         if matches!(self.commit_map_connection(&id, |map| map.set_connection_color(&id,&color)),MapMutationResult::Saved) {
             self.map_connection_color_input = color;
+            self.map_studio.route_color_revision = self.map_studio.route_color_revision.wrapping_add(1);
             self.status = "Цвет связи изменён".into();
         }
     }
@@ -7098,6 +8164,10 @@ impl App {
     /// Кластер не объединяет записи: клик раскрывает одну метку для редактирования.
     /// Выбранная метка исключается из следующей группировки, поэтому кластер постепенно раскрывается.
     fn map_cluster_press(&mut self, ids: Vec<String>) {
+        if !self.map_view || !self.rename_selected_map_connection() { return; }
+        // A cluster press captured before the linking view was drawn can
+        // arrive during route creation. It is camera-only, never an endpoint.
+        if self.map_link_mode && !self.map_route_context_current() { return; }
         let members: Vec<_> = ids.iter().filter_map(|id| self.map.marker(id)).collect();
         if members.len() < 2 { return; }
         let center_x = members.iter().map(|m| m.x as f32).sum::<f32>() / members.len() as f32;
@@ -7115,7 +8185,13 @@ impl App {
         let viewport = self.map_viewport_size();
         let (viewport_w, viewport_h) = (viewport.width, viewport.height);
         self.map_offset = (viewport_w * 0.5 - center_x * self.map_zoom, viewport_h * 0.5 - center_y * self.map_zoom);
+        if self.map_link_mode {
+            self.status = format!("Приближение группы: {} меток. Выберите место на карте или через поиск.", members.len());
+            return;
+        }
         let Some(id) = ids.into_iter().find(|id| self.map.marker(id).is_some()) else { return; };
+        let member_count = members.len();
+        self.invalidate_map_removal();
         self.map_selected = Some(id.clone());
         self.map_multi.clear();
         self.map_multi.insert(id.clone());
@@ -7128,7 +8204,7 @@ impl App {
         self.map_link_mode = false;
         self.map_link_from = None;
         self.map_marker_color_input = self.map.marker(&id).map(|marker| marker.color.clone()).unwrap_or_default();
-        self.status = format!("Приближение группы: {} меток", members.len());
+        self.status = format!("Приближение группы: {} меток", member_count);
     }
 
     /// Удаляет выделенные метки карты (Ctrl+клик или Ctrl+A) и сохраняет карту.
@@ -7171,7 +8247,7 @@ impl App {
     }
 
     fn map_press(&mut self, id: String, dx: f32, dy: f32) {
-        if !self.map_mutation_allowed() || !self.finish_map_drag() { return; }
+        if !self.rename_selected_map_connection() || !self.map_mutation_allowed() || !self.finish_map_drag() { return; }
         if self.map_link_mode { self.select_map_route_end(id); return; }
         self.invalidate_map_removal(); self.browser_open = false; self.map_studio.folded = false;
         if self.modifiers.control() {
@@ -7255,6 +8331,37 @@ impl App {
             file: self.active_map_file, suffix: project.db.map_suffix(), creating: self.map_studio.needs_file })
     }
 
+    /// Only reuse a loaded atlas with the same project epoch, exact file and
+    /// suffix, and unchanged SQLite data_version. This never runs on pointer
+    /// movement, never copies a potentially huge map, and does not suppress
+    /// a subsequent reload if another connection changed the database.
+    fn map_reselect_stamp(&self) -> Option<(u64, MapWorkspaceTarget, i64)> {
+        let target = self.current_map_target()?;
+        let project = self.project.as_ref()?;
+        let version = project.db.connection().query_row("PRAGMA data_version", [], |row| row.get(0)).ok()?;
+        if let Some(id) = target.file {
+            let page = project.db.get_page(id).ok()??;
+            if page.node_type != "page" || page.content != format!("{MAP_MARK}{}", target.suffix) || target.creating {
+                return None;
+            }
+        } else if !target.suffix.is_empty() {
+            return None;
+        }
+        let after = project.db.connection().query_row("PRAGMA data_version", [], |row| row.get::<_,i64>(0)).ok()?;
+        (version == after).then_some((self.image_project_epoch, target, version))
+    }
+
+    fn remember_loaded_map(&mut self, version: Option<i64>) {
+        self.map_studio.loaded_workspace = self.map_reselect_stamp()
+            .filter(|(_,_,observed)| Some(*observed) == version);
+    }
+
+    fn map_reselect_is_current(&self) -> bool {
+        self.map_studio.read_error.is_none()
+            && self.map_studio.loaded_workspace.as_ref()
+                .is_some_and(|loaded| self.map_reselect_stamp().as_ref() == Some(loaded))
+    }
+
     fn cancel_map_drag(&mut self) {
         if let Some(drag) = self.map_drag.take() {
             if self.current_map_target() == drag.target {
@@ -7300,7 +8407,8 @@ impl App {
 
     fn finish_pending_map_work(&mut self) -> bool {
         self.finish_map_drag() &&
-            (self.pending_map_stroke.is_none() || self.finish_map_drawing())
+            (self.pending_map_stroke.is_none() || self.finish_map_drawing()) &&
+            self.rename_selected_map_connection()
     }
 
     /// Применяет пользовательский цвет метки. Принимается только полный HEX #RRGGBB.
@@ -7496,7 +8604,7 @@ impl App {
     fn ctx_action(&mut self, action: CtxAction, id: i64) {
         self.ctx = None;
         if self.object_rename.is_some() && matches!(action,
-            CtxAction::ObjDuplicate | CtxAction::ObjDelete{..} | CtxAction::ObjAddToBoard
+            CtxAction::ObjDuplicate{..} | CtxAction::ObjDelete{..} | CtxAction::ObjAddToBoard{..}
             | CtxAction::CategoryCreateObject | CtxAction::CategoryRename | CtxAction::CategoryDelete{..})
         {
             self.status = "Сначала сохраните или отмените переименование объекта.".into();
@@ -7533,11 +8641,23 @@ impl App {
             }
             CtxAction::ObjOpen => self.open_object_editor(id),
             CtxAction::ObjRename => self.begin_object_rename(id),
-            CtxAction::ObjDuplicate => self.object_duplicate(id),
+            CtxAction::ObjDuplicate { project_epoch, category_id } => {
+                if project_epoch == self.image_project_epoch && self.selected_category == Some(category_id) {
+                    self.object_duplicate(id);
+                } else {
+                    self.status = "Проект или категория изменились. Откройте меню объекта заново.".into();
+                }
+            },
             CtxAction::ObjDelete{project_epoch} => {
                 if project_epoch == self.image_project_epoch { self.propose_world_delete(id,false); }
             }
-            CtxAction::ObjAddToBoard => self.add_world_object_to_board(id),
+            CtxAction::ObjAddToBoard { project_epoch, category_id, target } => {
+                if project_epoch == self.image_project_epoch && self.selected_category == Some(category_id) {
+                    self.add_world_object_to_board(id, target);
+                } else {
+                    self.status = "Проект или категория изменились. Откройте меню объекта заново.".into();
+                }
+            },
             CtxAction::CategoryCreateObject => {
                 self.select_category(id);
                 // A failed save can leave the prior category selected. Never
@@ -7557,9 +8677,18 @@ impl App {
                     self.status = "Сначала выберите объект в панели «Мир».".to_string();
                 }
             }
-            CtxAction::BoardOpenWorld => self.open_linked_world_object(id),
+            CtxAction::BoardOpenWorld { project_epoch, board_id, object_id } => {
+                if project_epoch == self.image_project_epoch {
+                    self.open_linked_world_object(id, board_id, object_id);
+                }
+            },
             CtxAction::BoardUnlinkWorld => self.unlink_board_card(id),
-            CtxAction::BoardDelete => self.delete_board_card_from_context(id),
+            CtxAction::BoardDelete { project_epoch, board_id } => {
+                if project_epoch == self.image_project_epoch && self.project.as_ref().is_some_and(|p|
+                    p.db.get_default_board().ok().flatten().is_some_and(|board| board.id == board_id)) {
+                    self.delete_board_card_from_context(id);
+                }
+            }
             CtxAction::EditorUndo => {
                 self.apply_tool(Tool::Undo);
             }
@@ -7582,35 +8711,48 @@ impl App {
                 self.apply_tool(Tool::TableDelCol);
             }
             CtxAction::ImageDelete => {
-                self.editor.delete_backward_unit();
+                // User-facing image actions carry a clicked target token.
+                self.status="Изображение не изменено: откройте его контекстное меню".into();
             }
-            CtxAction::ImageReplace => self.replace_image(),
+            CtxAction::ImageReplace => {
+                // Only the already verified file-picker callback uses this
+                // internal retry. Opening a picker requires a scoped hit.
+                if self.picked_image.is_some(){self.replace_image();}
+                else {self.status="Изображение не изменено: откройте его контекстное меню".into();}
+            }
         }
     }
 
-    /// Копия объекта мира: название, описания, картинка.
+    /// Clone a verified persisted row, never the stale list snapshot or
+    /// a half-created row. Commit an open form before inserting anything.
     fn object_duplicate(&mut self, id: i64) {
-        let Some(object) = self.objects.iter().find(|o| o.id == id).cloned() else {
-            return;
+        let Some(cached) = self.objects.iter().find(|o| o.id == id && Some(o.category_id)==self.selected_category).cloned() else {
+            self.status="Объект больше не находится в выбранной категории.".into();return;
         };
-        let Some(project) = &self.project else {
-            return;
-        };
-        let created = project.db.create_world_object(object.category_id, &format!("{} — копия", object.name));
-        match created {
-            Ok(new_id) => {
-                let patch = WorldObjectPatch {
-                    short_description: Some(object.short_description.clone()),
-                    description: Some(object.description.clone()),
-                    image_path: Some(object.image_path.clone()),
-                    extra_json: Some(object.extra_json.clone()),
-                    ..Default::default()
-                };
-                let _ = project.db.update_world_object(new_id, &patch);
-                self.load_objects(object.category_id);
-                self.select_object(new_id);
+        let Some(project)=&self.project else{return;};
+        if !matches!(project.db.get_world_object(id),Ok(Some(actual)) if actual==cached) {
+            self.status="Исходный объект изменился. Откройте его заново.".into();return;
+        }
+        let saving_source=self.object_dirty_since.is_some()&&self.selected_object==Some(id);
+        if self.object_dirty_since.is_some() && !self.save_world_object_now(false) {return;}
+        // If the edited source was just saved, use its exact committed row.
+        // Another source edit during this save is rejected by the DB guard.
+        let expected=if saving_source {
+            let Some(row)=self.object_form_original.as_ref().filter(|row|row.id==id) else{return;};
+            row.clone()
+        } else {cached};
+        let Some(project)=&self.project else{return;};
+        match project.db.duplicate_world_object_verified(&expected) {
+            Ok(copy)=>{
+                self.load_objects(copy.category_id);
+                if self.objects.iter().any(|row|row.id==copy.id) {
+                    self.select_object(copy.id);
+                    self.status=format!("Создана копия объекта: {}",copy.name);
+                } else {
+                    self.status=format!("Копия создана, но не удалось открыть: {}",copy.name);
+                }
             }
-            Err(e) => self.status = format!("Не удалось создать копию объекта: {e}"),
+            Err(error)=>self.status=format!("Не удалось создать копию объекта: {error}"),
         }
     }
 
@@ -8058,6 +9200,7 @@ impl App {
 
     /// Сохраняет текущую страницу и открывает выбранную.
     fn select_page(&mut self, id: i64) {
+        if self.graph_view && !self.finish_board_property_drafts() { return; }
         self.tab_overflow=None;
         if !self.drag_release() { return; }
         if self.map_view && !self.finish_pending_map_work() { return; }
@@ -8108,6 +9251,8 @@ impl App {
     fn clear_object_fields(&mut self) {
         if self.object_rename.take().is_some() { self.object_window = false; }
         self.object_dirty_since = None;
+        self.object_form_original = None;
+        self.object_discard = None;
         self.object_name.clear();
         self.object_short.clear();
         self.object_desc.clear();
@@ -8208,7 +9353,40 @@ impl App {
         }
     }
 
+    // Only the three mode buttons use this guard. open_file must still load a
+    // different space/atlas even when its mode itself did not change.
+    fn select_mode_from_ui(&mut self, kind: TabKind) {
+        if kind != self.active_tab() {
+            self.show_tab(kind);
+            return;
+        }
+        match kind {
+            TabKind::Map => {
+                if !self.map_reselect_is_current() { self.show_tab(kind); }
+            }
+            TabKind::Editor => {
+                // A clean changed document is still reloaded, without
+                // resetting the selection/history on an unchanged page.
+                if self.project.is_some() { let _ = self.check_current_editor_source(false); }
+            }
+            TabKind::Board => {
+                // Avoid resetting the live workspace if its stored data is
+                // unchanged. A genuine externally changed board still loads.
+                let current = self.project.as_ref().and_then(|p| {
+                    let board = p.db.get_default_board().ok()??;
+                    let file = p.db.get_page(self.active_space?).ok()??;
+                    if file.node_type != "page" || file.content != format!("{SPACE_MARK}{}", board.id) { return None; }
+                    Some(p.db.list_board_cards(board.id).ok()? == self.graph_cards
+                        && p.db.list_board_connections(board.id).ok()? == self.graph_edges
+                        && p.db.list_story_variables(board.id).ok()? == self.variables)
+                }) == Some(true);
+                if !current { self.show_tab(kind); }
+            }
+        }
+    }
+
     fn show_tab(&mut self, kind: TabKind) {
+        if self.graph_view && kind != TabKind::Board && !self.finish_board_property_drafts() { return; }
         self.close_tool_guide();
         self.tab_overflow=None;
         if !self.drag_release() { return; }
@@ -8529,8 +9707,9 @@ impl App {
         // message is delivered after another chapter or project is opened.
         let project_epoch = self.image_project_epoch;
         let editor_instance = self.editor.document_instance();
+        let request=self.link_float_origin.as_ref().map_or(0,|(id,_)|*id);
         pick_list(self.page_options(), None::<PageLinkOption>, move |choice| Message::LinkPagePicked {
-            page_id: choice.id, project_epoch, editor_instance,
+            page_id: choice.id, project_epoch, editor_instance, request,
         }).width(Length::Fill).style(combo_style).menu_style(combo_menu_style).text_size(FONT_UI).into()
     }
 
@@ -8565,10 +9744,16 @@ impl App {
             }
             CtxMenu::Object(id) => {
                 entries.push(("Открыть".into(), act(CtxAction::ObjOpen, id)));
-                entries.push(("Добавить связанную карточку на доску".into(), act(CtxAction::ObjAddToBoard, id)));
+                if let (Some(category_id), Ok(target)) = (self.selected_category, self.world_context_board_target()) {
+                    entries.push(("Добавить связанную карточку на доску".into(), act(CtxAction::ObjAddToBoard {
+                        project_epoch: self.image_project_epoch, category_id, target }, id)));
+                }
                 entries.push(("---".into(), Message::Noop));
                 entries.push(("Переименовать".into(), act(CtxAction::ObjRename, id)));
-                entries.push(("Дублировать".into(), act(CtxAction::ObjDuplicate, id)));
+                if let Some(category_id)=self.selected_category {
+                    entries.push(("Дублировать".into(), act(CtxAction::ObjDuplicate {
+                        project_epoch:self.image_project_epoch,category_id }, id)));
+                }
                 entries.push(("---".into(), Message::Noop));
                 entries.push(("Удалить".into(), act(CtxAction::ObjDelete{project_epoch:self.image_project_epoch}, id)));
             }
@@ -8582,16 +9767,22 @@ impl App {
             }
             CtxMenu::BoardCard(id) => {
                 let card = self.graph_cards.iter().find(|card| card.id == id)?;
-                if matches!(card.card_type.as_str(),"jump"|"choice") {
+                if matches!(card.card_type.as_str(),"jump"|"choice") &&
+                    board_options::can_grow(card,&self.graph_cards,&self.graph_edges).is_ok() {
                     entries.push(("Добавить выбор".into(),Message::BoardAddOption(id)));
                 }
-                if let Some(object_id) = self.selected_object {
-                    let object_name = self.objects.iter().find(|object| object.id == object_id)
-                        .map(|object| object.name.clone()).unwrap_or_else(|| "выбранным объектом".into());
-                    entries.push((format!("Связать с объектом: {object_name}"), act(CtxAction::BoardLinkSelectedWorld, id)));
+                // Linking mirrors an atlas card's source fields; it is not a
+                // narrative association and would overwrite a story node.
+                if story_node_type(&card.card_type).is_none() {
+                    if let Some(object_id) = self.selected_object {
+                        let object_name = self.objects.iter().find(|object| object.id == object_id)
+                            .map(|object| object.name.clone()).unwrap_or_else(|| "выбранным объектом".into());
+                        entries.push((format!("Связать с объектом: {object_name}"), act(CtxAction::BoardLinkSelectedWorld, id)));
+                    }
                 }
-                if card.linked_object_type == "world" && card.linked_object_id.is_some() {
-                    entries.push(("Открыть исходный объект в «Мире»".into(), act(CtxAction::BoardOpenWorld, id)));
+                if let Some(object_id) = card.linked_object_id.filter(|_| card.linked_object_type == "world") {
+                    entries.push(("Открыть исходный объект в «Мире»".into(), act(CtxAction::BoardOpenWorld {
+                        project_epoch:self.image_project_epoch,board_id:card.board_id,object_id }, id)));
                     entries.push(("Отвязать от объекта «Мира»".into(), act(CtxAction::BoardUnlinkWorld, id)));
                 }
                 entries.push(("---".into(), Message::Noop));
@@ -8601,11 +9792,11 @@ impl App {
                     entries.push((format!("{mark}{}", info.title), Message::BoardSetCardType { id, key: info.key.to_string() }));
                 }
                 entries.push(("---".into(), Message::Noop));
-                entries.push(("Удалить карточку".into(), act(CtxAction::BoardDelete, id)));
+                entries.push(("Удалить карточку".into(), act(CtxAction::BoardDelete { project_epoch: self.image_project_epoch, board_id: card.board_id }, id)));
             }
             CtxMenu::BoardEdge(id) => {
                 let current = self.graph_edges.iter().find(|e| e.id == id).map(|e| e.connection_type.clone()).unwrap_or_default();
-                for (kind, label) in [("next", "Далее"), ("true", "Да"), ("false", "Нет"), ("choice", "Вариант")] {
+                for (kind, label) in [("next", "Далее"), ("true", "Да"), ("false", "Нет"), ("choice", "Вариант"), ("jump", "Переход")] {
                     let mark = if current == kind { "● " } else { "    " };
                     entries.push((format!("{mark}{label}"), Message::BoardSetEdgeType { id, kind: kind.to_string() }));
                 }
@@ -8668,9 +9859,10 @@ impl App {
             CtxMenu::MapCluster(ids) => {
                 entries.push((format!("Удалить группу меток ({})", ids.len()), self.map_removal_message(MapRemoval::Markers(ids.clone()))));
                 entries.push(("---".into(), Message::Noop));
+                let labels = self.map_marker_display_labels();
                 for id in ids {
-                    if let Some(marker) = self.map.marker(&id) {
-                        entries.push((marker.title.clone(), Message::MapContextSelect(id)));
+                    if let Some(label) = labels.get(&id) {
+                        entries.push((label.clone(), Message::MapContextSelect(id)));
                     }
                 }
             }
@@ -8705,21 +9897,32 @@ impl App {
                 }
                 entries.push(("Вставить".into(), Message::EditorPaste));
                 entries.push(if has_selection { ("Удалить".into(), Message::EditorDelete) } else { ("~Удалить".into(), Message::Noop) });
-                entries.push(("Выделить всё".into(), Message::EditorSelectAll));
+                entries.push(if self.editor.in_cell() {
+                    ("~Выделить всю страницу (курсор вне таблицы)".into(), Message::Noop)
+                } else { ("Выделить всё".into(), Message::EditorSelectAll) });
                 entries.push(("---".into(), Message::Noop));
                 entries.push(("Отменить".into(), act(CtxAction::EditorUndo, 0)));
                 entries.push(("Повторить".into(), act(CtxAction::EditorRedo, 0)));
                 entries.push(("---".into(), Message::Noop));
-                entries.push(("Разрыв страницы".into(), act(CtxAction::EditorPageBreak, 0)));
+                entries.push(if self.editor.in_cell() {
+                    ("~Разрыв страницы".into(), Message::Noop)
+                } else { ("Разрыв страницы".into(), act(CtxAction::EditorPageBreak, 0)) });
                 if self.editor.in_cell() {
                     entries.push(("Строка +".into(), act(CtxAction::TableAddRow, 0)));
                     entries.push(("Столбец +".into(), act(CtxAction::TableAddCol, 0)));
                     entries.push(("Строка −".into(), act(CtxAction::TableDelRow, 0)));
                     entries.push(("Столбец −".into(), act(CtxAction::TableDelCol, 0)));
                 }
-                if self.editor.image_before_cursor().is_some() {
-                    entries.push(("Поменять изображение".into(), act(CtxAction::ImageReplace, 0)));
-                    entries.push(("Удалить изображение".into(), act(CtxAction::ImageDelete, 0)));
+                if let Some((request,_))=self.image_menu_origin.as_ref().filter(|(_,origin)| self.editor_scope_matches(origin)) {
+                    entries.push(("Поменять изображение".into(), Message::EditorImageAction{request:*request,replace:true}));
+                    entries.push(("Удалить изображение".into(), Message::EditorImageAction{request:*request,replace:false}));
+                }
+            }
+        }
+        if let Some(menu @ (CtxMenu::MapMarker(_) | CtxMenu::MapConnection(_) | CtxMenu::MapCluster(_) | CtxMenu::MapEmpty{..})) = self.ctx.as_ref() {
+            for (_, message) in &mut entries {
+                if !matches!(message, Message::Noop | Message::MapRemovalPropose{..}) {
+                    *message = self.map_scoped_action(Some(menu.clone()), message.clone());
                 }
             }
         }
@@ -8821,7 +10024,7 @@ impl App {
         let menu = container(items)
             .width(Length::Fixed(width))
             .style(popup_box_style);
-        let panel=popup_motion::panel(menu.into(),self.popup_motion.context_paint(live));
+        let panel=popup_motion::menu_panel(menu.into(),self.popup_motion.context_paint(live));
         if live{self.overlay_at(base,panel,(x,y),Message::CtxClose)}else{
             let placed=container(panel).width(Length::Fill).height(Length::Fill)
                 .padding(iced::Padding{top:y,left:x,right:0.,bottom:0.});
@@ -8969,7 +10172,7 @@ impl App {
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(iced::Padding { top: MENU_BAR_H, left: 0.0, right: 0.0, bottom: 0.0 });
-        let panel=popup_motion::panel(panel.into(),self.popup_motion.menu_paint(menu,live));
+        let panel=popup_motion::menu_panel(panel.into(),self.popup_motion.menu_paint(menu,live));
         let placed = container(panel)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -8977,98 +10180,115 @@ impl App {
         if live{Stack::with_children(vec![base, backdrop.into(), placed.into()]).into()}else{Stack::with_children(vec![base,placed.into()]).into()}
     }
 
-    /// Создаёт на доске карточку-ссылку на объект «Мира» (эквивалент Python dropEvent).
-    fn add_world_object_to_board(&mut self, object_id: i64) {
-        let Some(project) = &self.project else {
-            self.status = "Сначала откройте или создайте проект".to_string();
-            return;
-        };
-        let board = match project.db.get_default_board() {
-            Ok(Some(board)) => board,
-            Ok(None) => {
-                self.status = "В проекте нет доски".to_string();
-                return;
-            }
-            Err(error) => {
-                self.status = format!("Не удалось открыть доску: {error}");
-                return;
-            }
-        };
-        let x = self.graph_cards.iter()
-            .map(|card| card.x + if card.width > 80.0 { card.width } else { 360.0 } + 110.0)
-            .fold(80.0_f64, f64::max);
-        let y = if self.graph_cards.is_empty() { 80.0 } else { 100.0 };
-        let object = match project.db.get_world_object(object_id) {
-            Ok(Some(object)) => object,
-            Ok(None) => {
-                self.status = "Объект больше не существует в «Мире».".to_string();
-                return;
-            }
-            Err(error) => {
-                self.status = format!("Не удалось прочитать объект: {error}");
-                return;
-            }
-        };
-        let card_id = match project.db.create_board_card(board.id, &object.name, "note", x, y) {
-            Ok(id) => id,
-            Err(error) => {
-                self.status = format!("Не удалось создать карточку: {error}");
-                return;
-            }
-        };
-        // В случае ошибки привязки удаляем пустую карточку, чтобы не оставлять мусор.
-        if let Err(error) = self.apply_world_link(card_id, object_id) {
-            let _ = project.db.delete_board_card(card_id);
-            self.status = format!("Не удалось связать карточку с объектом: {error}");
-            return;
-        }
-        self.load_graph();
-        self.selected = Some(card_id);
-        self.ctx = None;
-        self.status = format!("На доску добавлена связанная карточка: {}", object.name);
+    /// Bind the context action to the active or first displayed space. A
+    /// stale binding must not silently fall back to another board.
+    fn world_context_board_target(&self) -> Result<Option<(i64, i64)>, String> {
+        let project = self.project.as_ref().ok_or("Проект не открыт")?;
+        let chosen = self.active_space.or_else(|| self.pages.iter().find(|row| row.kind == RowKind::Space).map(|row| row.id));
+        let Some(space) = chosen else { return Ok(None); };
+        let page = project.db.get_page(space).map_err(|e|e.to_string())?.ok_or("Пространство больше не существует")?;
+        let board = page.content.strip_prefix(SPACE_MARK).and_then(|v|v.parse::<i64>().ok()).filter(|v|*v>0);
+        if page.node_type != "page" { return Err("Пространство изменилось".into()); }
+        Ok(Some((space, board.ok_or("Пространство изменилось")?)))
     }
 
-    /// Обновляет источник и поля карточки, не затирая локальные заметки доски.
+    /// Load only a verified existing space, never ensure/create another one.
+    fn reload_existing_world_board(&mut self, space: i64, board: i64) -> bool {
+        let Some(project) = &self.project else { return false; };
+        let valid = project.db.get_page(space).ok().flatten().is_some_and(|p|
+            p.node_type == "page" && p.content == format!("{SPACE_MARK}{board}"));
+        let board_exists=project.db.connection().query_row("SELECT EXISTS(SELECT 1 FROM boards WHERE id=?1)",[board],|r|r.get::<_,bool>(0)).unwrap_or(false);
+        if !valid || !board_exists { return false; }
+        let (Ok(cards), Ok(edges), Ok(variables)) = (project.db.list_board_cards(board),
+            project.db.list_board_connections(board),project.db.list_story_variables(board)) else { return false; };
+        project.db.set_active_board(board);
+        self.tree_board_before_load();
+        self.active_space = Some(space);
+        if !self.open_tabs.contains(&space) { self.open_tabs.push(space); }
+        self.cancel_graph_drag();
+        self.graph_image_handles = self.collect_graph_image_handles(&cards);
+        self.graph_cards = cards;
+        self.graph_edges = edges;
+        self.variables = variables;
+        self.tree_board_loaded();
+        true
+    }
+
+    /// Create a World-linked atlas card through the same verified insertion as
+    /// drag/drop; the optional initial space is in that very transaction.
+    fn add_world_object_to_board(&mut self, object_id: i64, target: Option<(i64, i64)>) {
+        if self.selected_object!=Some(object_id) || !matches!(self.world_context_board_target(), Ok(actual) if actual == target) {
+            self.status = "Объект или пространство изменились. Откройте меню заново.".into(); return;
+        }
+        let Some(cached) = self.objects.iter().find(|o|o.id==object_id && Some(o.category_id)==self.selected_category).cloned() else {
+            self.status = "Объект больше не находится в выбранной категории.".into(); return;
+        };
+        let Some(project) = &self.project else { return; };
+        if !matches!(project.db.get_world_object(object_id),Ok(Some(actual)) if actual==cached) {
+            self.status = "Исходный объект изменился. Откройте его заново.".into(); return;
+        }
+        // Finish a pending card draft/drag before a reload can replace its
+        // cache. A failed World save keeps its editor and inserts nothing.
+        if self.graph_view && (self.board_preview.is_some() || self.port_from.is_some()) {
+            self.status = "Сначала завершите действие на доске.".into(); return;
+        }
+        if !self.drag_release() || (self.quick_edit_open() && !self.persist_board_quick())
+            || !self.finish_board_property_drafts() { return; }
+        let saving_source = self.object_dirty_since.is_some() && self.selected_object == Some(object_id);
+        if self.object_dirty_since.is_some() && !self.save_world_object_now(false) { return; }
+        let object = if saving_source {
+            let Some(row) = self.object_form_original.as_ref().filter(|row|row.id==object_id) else { return; };
+            row.clone()
+        } else { cached };
+        if !matches!(self.world_context_board_target(), Ok(actual) if actual == target) {
+            self.status = "Пространство изменилось. Откройте меню заново.".into(); return;
+        }
+        let Some(project) = &self.project else { return; };
+        let categories = match project.db.list_categories() {
+            Ok(categories)=>categories, Err(e)=>{self.status=format!("Не удалось прочитать категории: {e}");return;}
+        };
+        let Some(category) = categories.iter().find(|c|c.id==object.category_id) else {
+            self.status="Категория объекта больше не существует.".into();return;
+        };
+        let (kind, content, extra) = world_mirror_fields(&object, &category.name, None);
+        match project.db.create_world_linked_card_at_end_verified(target, &object, &category.name, kind, &content, &extra) {
+            Ok((space, board, card_id)) => {
+                if target.is_none() { self.refresh_pages(); }
+                if !self.reload_existing_world_board(space,board) {
+                    self.status="Связанная карточка сохранена, но не удалось обновить доску.".into();return;
+                }
+                self.selected=Some(card_id);
+                self.board_multi.clear(); self.selected_edge=None;
+                self.status=format!("На доску добавлена связанная карточка: {}", object.name);
+            }
+            Err(e)=>self.status=format!("Не удалось создать связанную карточку: {e}"),
+        }
+    }
+
+    /// Обновляет источник и поля карточки атласа, не затирая локальные заметки доски.
     fn apply_world_link(&self, card_id: i64, object_id: i64) -> Result<(), String> {
         let project = self.project.as_ref().ok_or_else(|| "Проект не открыт".to_string())?;
+        // A menu message may outlive its painted card type. Check the stored
+        // row in the same SQLite transaction as the update, not the UI cache.
+        let tx = project.db.connection().unchecked_transaction().map_err(|error| error.to_string())?;
         let object = project.db.get_world_object(object_id)
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "Объект не найден".to_string())?;
         let categories = project.db.list_categories().map_err(|error| error.to_string())?;
         let category_name = categories.iter().find(|category| category.id == object.category_id)
             .map(|category| category.name.as_str()).unwrap_or("");
-        let card_type = world_category_card_type(category_name);
         let current_card = project.db.list_board_cards(
             project.db.get_default_board().map_err(|error| error.to_string())?
                 .ok_or_else(|| "Доска не найдена".to_string())?.id
         ).map_err(|error| error.to_string())?
-            .into_iter().find(|card| card.id == card_id);
-        let mut extra = serde_json::from_str::<serde_json::Value>(&object.extra_json)
-            .unwrap_or_else(|_| serde_json::json!({}));
-        if !extra.is_object() { extra = serde_json::json!({}); }
-        if let Some(old) = current_card {
-            if let Ok(old_extra) = serde_json::from_str::<serde_json::Value>(&old.extra_json) {
-                preserve_board_local_fields(&mut extra, &old_extra);
-            }
+            .into_iter().find(|card| card.id == card_id)
+            .ok_or_else(|| "Карточка больше не находится на этой доске".to_string())?;
+        if story_node_type(&current_card.card_type).is_some() {
+            return Err("Сюжетная карточка защищена от замены полей. Добавьте отдельную связанную карточку из панели «Мир».".into());
         }
-        extra["short_description"] = serde_json::Value::String(object.short_description.clone());
-        extra["description"] = serde_json::Value::String(object.description.clone());
-        extra["image_path"] = serde_json::Value::String(object.image_path.clone());
-        if !category_name.is_empty() {
-            extra["world_category"] = serde_json::Value::String(category_name.to_string());
-        }
-        let patch = BoardCardPatch {
-            card_type: Some(card_type.to_string()),
-            title: Some(object.name.clone()),
-            content: Some(if object.short_description.trim().is_empty() {
-                object.description.clone()
-            } else { object.short_description.clone() }),
-            linked_object_type: Some("world".to_string()),
-            linked_object_id: Some(Some(object_id)),
-            extra_json: Some(extra.to_string()),
-            ..Default::default()
-        };
-        project.db.update_board_card(card_id, &patch).map_err(|error| error.to_string())
+        let expected = world_mirror_card(&current_card, &object, category_name);
+        write_world_mirror_card_verified(&project.db, &current_card, &expected)?;
+        tx.commit().map_err(|error| error.to_string())
     }
 
     fn link_board_card_to_world(&mut self, card_id: i64, object_id: i64) {
@@ -9100,73 +10320,136 @@ impl App {
         }
     }
 
-    fn open_linked_world_object(&mut self, card_id: i64) {
-        let object_id = self.graph_cards.iter().find(|card| card.id == card_id)
-            .filter(|card| card.linked_object_type == "world")
-            .and_then(|card| card.linked_object_id);
-        let Some(object_id) = object_id else {
-            self.status = "У карточки нет связанного объекта «Мира».".to_string();
+    fn open_linked_world_object(&mut self, card_id: i64, board_id: i64, object_id: i64) {
+        let valid = self.graph_view && self.graph_cards.iter().any(|card|
+            card.id == card_id && card.board_id == board_id && card.linked_object_type == "world"
+                && card.linked_object_id == Some(object_id))
+            && self.project.as_ref().is_some_and(|p|
+                p.db.get_default_board().ok().flatten().is_some_and(|board| board.id==board_id)
+                && p.db.list_board_cards(board_id).ok().is_some_and(|cards|cards.iter().any(|card|
+                    card.id==card_id && card.linked_object_type=="world" && card.linked_object_id==Some(object_id))));
+        if !valid {
+            self.status="Связь карточки изменилась. Откройте её меню заново.".into();
             return;
+        }
+        self.reveal_linked_world_object(object_id);
+    }
+
+    /// A link is a request to reveal, not discard, the exact source form.
+    /// Check the destination before attempting to save a different draft.
+    fn reveal_linked_world_object(&mut self, id: i64) {
+        if self.object_rename.is_some() {
+            self.status="Сначала сохраните или отмените переименование объекта.".into();
+            return;
+        }
+        let Some(project)=&self.project else{return;};
+        let object=match project.db.get_world_object(id) {
+            Ok(Some(object))=>object,
+            Ok(None)=>{self.status="Связанный объект больше не существует в «Мире».".into();return;}
+            Err(error)=>{self.status=format!("Не удалось открыть объект: {error}");return;}
         };
-        let Some(project) = &self.project else { return; };
-        let object = match project.db.get_world_object(object_id) {
-            Ok(Some(object)) => object,
-            Ok(None) => {
-                self.status = "Связанный объект больше не существует в «Мире».".to_string();
+        if self.selected_object==Some(id) && self.object_dirty_since.is_some() {
+            if self.selected_category!=Some(object.category_id) {
+                self.status="Категория объекта изменилась. Черновик оставлен открытым.".into();
                 return;
             }
-            Err(error) => {
-                self.status = format!("Не удалось открыть объект: {error}");
-                return;
+            // Avoid select_category/refresh/select_object: any reset of form
+            // contents or its baseline here would lose uncommitted edits.
+            self.world_mode=true;
+            self.show_world=true;
+            self.object_window=true;
+            if !matches_query(&object.name,&self.object_search) && !matches_query(&object.short_description,&self.object_search) {
+                self.object_search.clear();
             }
+            self.status=format!("Открыт черновик объекта Мира: {}",object.name);
+            return;
+        }
+        if self.object_dirty_since.is_some() && !self.save_world_object_now(false) {return;}
+        // Read both target and category after the previous draft commits;
+        // never change category or clear the form until the new selection is known.
+        let Some(project)=&self.project else{return;};
+        let categories=match project.db.list_categories() {
+            Ok(categories)=>categories,
+            Err(error)=>{self.status=format!("Не удалось открыть категории: {error}");return;}
         };
-        self.refresh_world();
-        self.world_mode = true;
-        self.show_world = true;
-        self.selected_category = Some(object.category_id);
-        self.load_objects(object.category_id);
-        self.select_object(object_id);
-        self.ctx = None;
+        let objects=match project.db.list_world_objects(object.category_id) {
+            Ok(objects)=>objects,
+            Err(error)=>{self.status=format!("Не удалось открыть объекты: {error}");return;}
+        };
+        let Some(row)=objects.iter().find(|row|row.id==id).cloned() else {
+            self.status="Связанный объект изменился. Откройте его заново.".into();return;
+        };
+        let Some(category)=categories.iter().find(|cat| cat.id==row.category_id) else {
+            self.status="Категория объекта больше не существует.".into();return;
+        };
+        if self.selected_category!=Some(row.category_id) {
+            self.clear_world_object_prompt();
+            self.settings.last_category=category.name.clone();
+            self.settings.save();
+        }
+        self.categories=categories;
+        self.selected_category=Some(row.category_id);
+        self.install_world_objects(objects);
+        self.world_mode=true;
+        self.show_world=true;
+        self.select_object(id);
+        self.object_window=true;
+        if !matches_query(&row.name,&self.object_search) && !matches_query(&row.short_description,&self.object_search) {
+            self.object_search.clear();
+        }
+        self.status=format!("Открыт объект Мира: {}",row.name);
     }
 
     fn delete_board_card_from_context(&mut self, card_id: i64) {
-        let Some(project) = &self.project else { return; };
-        match project.db.delete_board_card(card_id) {
-            Ok(()) => {
-                if self.selected == Some(card_id) { self.selected = None; }
-                self.ctx = None;
-                self.load_graph();
-                self.status = "Карточка удалена вместе со связанными стрелками.".to_string();
-            }
-            Err(error) => self.status = format!("Не удалось удалить карточку: {error}"),
-        }
+        self.cancel_graph_drag();
+        self.propose_board_delete(&[card_id]);
     }
 
-    /// Подтягивает имя, описания и категорию источника во все связанные карточки.
-    fn refresh_linked_board_objects(&mut self, object_id: i64) {
-        let _ = self.sync_linked_board_objects(object_id, true);
-    }
-
-    fn sync_linked_board_objects(&mut self, object_id: i64, open_graph: bool) -> bool {
-        let cards = match self.project.as_ref().and_then(|project| {
-            project.db.get_default_board().ok().flatten()
-                .and_then(|board| project.db.list_board_cards(board.id).ok())
-        }) {
-            Some(cards) => cards,
-            None => return true,
-        };
-        let linked_ids: Vec<i64> = cards.into_iter()
-            .filter(|card| card.linked_object_type == "world" && card.linked_object_id == Some(object_id))
-            .map(|card| card.id).collect();
-        let has_links = !linked_ids.is_empty();
-        for card_id in linked_ids {
-            if let Err(error) = self.apply_world_link(card_id, object_id) {
-                self.status = format!("Не удалось обновить связанную карточку: {error}");
-                return false;
+    /// Update atlas mirrors across every existing board in one transaction.
+    /// Story cards retain associations but never have their fields replaced.
+    fn sync_linked_board_objects(&mut self, object_id: i64, _open_graph: bool) -> bool {
+        let result = (|| -> Result<Vec<BoardCard>, String> {
+            let project = self.project.as_ref().ok_or("Проект не открыт")?;
+            let tx = project.db.connection().unchecked_transaction().map_err(|e|e.to_string())?;
+            let object = project.db.get_world_object(object_id).map_err(|e|e.to_string())?.ok_or("Объект не найден")?;
+            let categories = project.db.list_categories().map_err(|e|e.to_string())?;
+            let category = categories.iter().find(|c| c.id == object.category_id).ok_or("Категория не найдена")?;
+            let cards = project.db.list_world_linked_cards(object_id).map_err(|e|e.to_string())?;
+            let mut changed = Vec::new();
+            for current in cards.into_iter().filter(|c|story_node_type(&c.card_type).is_none()) {
+                let expected = world_mirror_card(&current, &object, &category.name);
+                if expected != current {
+                    write_world_mirror_card_verified(&project.db,&current,&expected)?;
+                    changed.push(expected);
+                }
             }
+            tx.commit().map_err(|e|e.to_string())?;
+            Ok(changed)
+        })();
+        match result {
+            Ok(changed) => {
+                // Replace only the rows actually committed, never reload or
+                // ensure an unrelated board (including a hidden editor tab).
+                // An in-progress board form keeps its draft and conflict baseline.
+                for updated in &changed {
+                    if let Some(cached)=self.graph_cards.iter_mut().find(|c|c.id==updated.id && c.board_id==updated.board_id) {
+                        // Preserve in-flight geometry (drag preview) and
+                        // unrelated locally cached fields. Only mirror data
+                        // changed in the verified transaction.
+                        cached.card_type=updated.card_type.clone();
+                        cached.title=updated.title.clone();
+                        cached.content=updated.content.clone();
+                        cached.extra_json=updated.extra_json.clone();
+                    }
+                }
+                if !changed.is_empty() {
+                    self.graph_image_handles=self.collect_graph_image_handles(&self.graph_cards);
+                    self.tree_refresh_world_mirror_titles(&changed);
+                }
+                true
+            }
+            Err(e)=>{self.status=format!("Не удалось обновить связанные карточки: {e}");false}
         }
-        if open_graph || (self.graph_view && has_links) { self.load_graph(); }
-        true
     }
 
     fn toggle_world(&mut self) {
@@ -9210,17 +10493,22 @@ impl App {
             return;
         };
         if let Ok(list) = project.db.list_world_objects(category_id) {
-            self.object_images.clear();
-            for object in &list {
-                if !object.image_path.is_empty() {
-                    let path = project.db.resolve_asset_path(&object.image_path);
-                    if path.exists() {
-                        self.object_images.insert(object.id, ImageHandle::from_path(path));
-                    }
+            self.install_world_objects(list);
+        }
+    }
+
+    fn install_world_objects(&mut self, list: Vec<WorldObject>) {
+        let Some(project) = &self.project else {return;};
+        self.object_images.clear();
+        for object in &list {
+            if !object.image_path.is_empty() {
+                let path = project.db.resolve_asset_path(&object.image_path);
+                if path.exists() {
+                    self.object_images.insert(object.id, ImageHandle::from_path(path));
                 }
             }
-            self.objects = list;
         }
+        self.objects = list;
     }
 
     fn select_category(&mut self, id: i64) {
@@ -9375,27 +10663,23 @@ impl App {
     }
 
     fn select_object(&mut self, id: i64) {
-        if self.selected_object != Some(id) && self.object_dirty_since.is_some()
-            && !self.save_world_object_now(false)
-        {
-            return;
+        if self.object_dirty_since.is_some() {
+            if self.selected_object == Some(id) || !self.save_world_object_now(false) {return;}
         }
+        let Some(object)=self.objects.iter().find(|o| o.id==id) else {return;};
         self.selected_object = Some(id);
         self.object_dirty_since = None;
+        self.object_form_original = Some(object.clone());
+        self.object_discard = None;
         self.object_typed_values.clear();
-        if let Some(object) = self.objects.iter().find(|o| o.id == id) {
+        {
             self.object_name = object.name.clone();
             self.object_short = object.short_description.clone();
             self.object_desc = object.description.clone();
             self.world_form=world_form::State::default();
             self.world_crafting=world_crafting::State::new();
             self.world_form.set_description(&self.object_desc);
-            let extra = match serde_json::from_str::<Value>(&object.extra_json) {
-                Ok(value) if value.is_object() => serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string()),
-                Ok(_) => "{}".to_string(),
-                Err(_) if object.extra_json.trim().is_empty() => "{}".to_string(),
-                Err(_) => object.extra_json.clone(),
-            };
+            let extra = world_extra_form_text(&object.extra_json);
             self.object_extra_json = text_editor::Content::with_text(&extra);
             for (key, _) in world_typed_field_schema(self.categories.iter().find(|c| Some(c.id) == self.selected_category).map(|c| c.name.as_str()).unwrap_or("")) {
                 self.object_typed_values.insert((*key).to_string(), world_extra_field_value(&extra, key));
@@ -9486,6 +10770,35 @@ impl App {
         }
     }
 
+    /// Do not save unrelated buffers merely to decide whether deletion is
+    /// safe. Persisted dependencies are rechecked transactionally on accept;
+    /// also protect an unsaved link in the currently edited manuscript/recipe.
+    fn world_delete_preflight(&self,scope:&WorldDeleteScope)->Result<(),String> {
+        let project=self.project.as_ref().ok_or("Нет открытого проекта")?;
+        project.db.check_world_delete(scope).map_err(|e|e.to_string())?;
+        if self.editor_dirty_since.is_some() {
+            let targets=scope.manuscript_dependencies(self.editor.document());
+            if !targets.is_empty(){
+                let links=targets.iter().map(|id|format!("#{id}")).collect::<Vec<_>>().join(", ");
+                return Err(format!("Несохранённая страница #{} содержит ссылки на объекты {links}. Удалите или замените ссылки и сохраните страницу.",project.page_id));
+            }
+        }
+        if self.object_dirty_since.is_some() {
+            if let Some(original)=self.object_form_original.as_ref().filter(|o|!scope.contains_object(o.id)) {
+                let categories=project.db.list_categories().map_err(|e|e.to_string())?;
+                if categories.iter().any(|c|c.id==original.category_id && writer_world_core::recipe::recipe_category(&c.name)) {
+                    let targets=scope.recipe_dependencies(&self.object_extra_json.text()).map_err(|e|
+                        format!("Не удалось проверить черновик рецепта «{}» (#{}) : {e}. Исправьте ингредиенты перед удалением.",original.name,original.id))?;
+                    if !targets.is_empty() {
+                        let links=targets.iter().map(|id|format!("#{id}")).collect::<Vec<_>>().join(", ");
+                        return Err(format!("Черновик рецепта «{}» (#{}) использует ресурсы {links}. Удалите или замените ингредиенты и сохраните рецепт.",original.name,original.id));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn propose_world_delete(&mut self, id: i64, category: bool) {
         if self.pending_world_delete.is_some() || self.pending_tree_delete.is_some()
             || self.creation_draft.is_some() || self.object_rename.is_some() { return; }
@@ -9498,10 +10811,12 @@ impl App {
         if matches!(&scope,WorldDeleteScope::Category{is_default:true,..}) {
             self.status="Встроенные категории нельзя удалять".into();return;
         }
+        let blocked_reason=self.world_delete_preflight(&scope).err();
+        if blocked_reason.is_some(){self.status="Удаление недоступно: проверьте связи в открытом окне.".into();}
         self.next_world_delete_request=self.next_world_delete_request.wrapping_add(1);
         self.pending_world_delete=Some(WorldDeleteDraft {
             request:self.next_world_delete_request,project_epoch:self.image_project_epoch,
-            path:project.db.path().to_path_buf(),scope,
+            path:project.db.path().to_path_buf(),scope,blocked_reason,
         });
         self.tree_delete_pos=(((self.window_w-DELETE_DIALOG_W)*0.5).max(0.0),90.0);
         self.ctx=None;self.menu_open=None;self.tab_overflow=None;self.font_grid_open=false;self.float_drag=None;
@@ -9519,8 +10834,8 @@ impl App {
     }
 
     fn accept_world_delete(&mut self,request:u64) {
-        if !self.pending_world_delete.as_ref().is_some_and(|d|d.request==request) {return;}
-        let Some(draft)=self.pending_world_delete.take() else{return;};
+        if !self.pending_world_delete.as_ref().is_some_and(|d|d.request==request && d.blocked_reason.is_none()) {return;}
+        let Some(mut draft)=self.pending_world_delete.take() else{return;};
         self.clear_world_delete();
         if draft.project_epoch != self.image_project_epoch
             || !self.project.as_ref().is_some_and(|p|p.db.path()==draft.path) {
@@ -9537,6 +10852,12 @@ impl App {
             Ok(Some(scope)) if scope==draft.scope=>{}
             Ok(_)=>{self.status="Удаление отменено: элемент или состав категории изменились. Подтвердите заново.".into();return;}
             Err(error)=>{self.status=format!("Не удалось проверить удаляемый элемент: {error}");return;}
+        }
+        if let Err(reason)=self.world_delete_preflight(&draft.scope) {
+            draft.blocked_reason=Some(reason);
+            self.status="Удаление недоступно: проверьте связи в открытом окне.".into();
+            self.pending_world_delete=Some(draft);
+            return;
         }
         if self.object_rename.is_some() {
             self.status="Сначала сохраните или отмените переименование объекта.".into();return;
@@ -9681,9 +11002,7 @@ impl App {
                 if self.selected_object.is_none() {
                     self.status = "Сначала выберите объект".to_string();
                 } else {
-                    if self.save_world_object_now(false) {
-                        self.status = "Объект сохранён; связанные карточки доски обновлены".to_string();
-                    }
+                    self.save_world_object_now(false);
                 }
             }
             WorldAction::PickImage => {
@@ -9698,6 +11017,12 @@ impl App {
                 let Some(project) = &self.project else {
                     return;
                 };
+                let Some(original)=self.object_form_original.as_ref().filter(|row|row.id==id) else {
+                    self.status="Цель изображения изменилась. Откройте объект заново.".into();return;
+                };
+                if !matches!(project.db.get_world_object(id),Ok(Some(row)) if row==*original) {
+                    self.status="Объект изменился. Изображение не заменено.".into();return;
+                }
                 let stored = match project.db.add_asset(&path) {
                     Ok(stored) => stored,
                     Err(e) => {
@@ -9706,16 +11031,41 @@ impl App {
                     }
                 };
                 let patch = WorldObjectPatch { image_path: Some(stored), ..Default::default() };
-                let result = project.db.update_world_object(id, &patch);
+                let result = project.db.update_world_object_verified(original, &patch);
                 match result {
-                    Ok(()) => {
+                    Ok((saved, changed)) => {
+                        self.object_form_original=Some(saved);
                         if let Some(category) = self.selected_category {
                             self.load_objects(category);
                         }
-                        self.refresh_linked_board_objects(id);
-                        self.status = "Картинка добавлена; связанные карточки доски обновлены".to_string();
+                        if !changed || self.sync_linked_board_objects(id,false) {
+                            self.status = "Картинка добавлена; связанные карточки доски обновлены".to_string();
+                        } else { self.status=format!("Картинка добавлена. {}",self.status); }
                     }
                     Err(e) => self.status = format!("Не удалось сохранить картинку: {e}"),
+                }
+            }
+            WorldAction::RequestDiscardObject(request) => {
+                if self.object_dirty_since.is_some() && self.object_window && self.object_discard==Some((request,false)) {
+                    self.object_discard=Some((request,true));
+                }
+            }
+            WorldAction::CancelDiscardObject(request) => {
+                if self.object_discard==Some((request,true)) {
+                    // Invalidate a queued confirmation from the prior click.
+                    self.next_object_rename=self.next_object_rename.wrapping_add(1);
+                    self.object_discard=Some((self.next_object_rename,false));
+                }
+            }
+            WorldAction::ConfirmDiscardObject(request) => {
+                if self.object_window && self.object_dirty_since.is_some() && self.object_discard==Some((request,true)) {
+                    // Explicitly discard only this failed draft. No DB writes
+                    // or attempt to recreate a missing external object.
+                    self.object_window=false;
+                    self.selected_object=None;
+                    self.clear_object_fields();
+                    self.refresh_world();
+                    self.status="Черновик отброшен. Откройте актуальный объект из списка.".into();
                 }
             }
             WorldAction::DeleteObject => {
@@ -9908,7 +11258,7 @@ impl App {
         let mut objects_column = column![object_bar].spacing(8);
         if self.world_search_open {
             objects_column = objects_column.push(
-                text_input("Поиск объектов в выбранной категории…", &self.object_search).padding([6.5, 8.0]).style(input_style)
+                text_input("Поиск объектов в выбранной категории…", &self.object_search).id(text_input::Id::new("world-search")).padding([6.5, 8.0]).style(input_style)
                     .on_input(Message::ObjectSearchInput)
                     .width(Length::Fill),
             );
@@ -10143,12 +11493,12 @@ impl App {
                 .align_y(iced::alignment::Vertical::Center),
             );
         }
-        let actions = row![
-            text_btn("+ Поле", Message::CustomFieldAdd),
-            horizontal_space(),
-            text_btn("Закрыть", Message::CardEditCancel),
-            text_btn("Сохранить", Message::CardEditSave).style(ui_btn_style(true)),
-        ].spacing(4);
+        let mut actions = row![text_btn("+ Поле", Message::CustomFieldAdd),horizontal_space()].spacing(4);
+        if edit.save_failed {
+            actions = actions.push(text_btn("Отбросить черновик",Message::CardEditDiscard));
+        }
+        let actions = actions.push(text_btn("Закрыть", Message::CardEditCancel))
+            .push(text_btn("Сохранить", Message::CardEditSave).style(ui_btn_style(true)));
         let details_height = (self.window_h * 0.27).clamp(112.0, 265.0);
         container(column![scrollable(body).height(Length::Fixed(details_height)),actions].spacing(6))
             .padding(10)
@@ -10231,16 +11581,23 @@ impl App {
 
     fn toolbar(&self) -> Element<'_, Message> {
         // Строка инструментов: одна строка внутри редактора, над листом.
+        let in_cell = self.editor.in_cell();
+        let style_scope = self.editor_view_scope();
+        let align_scope = style_scope.clone();
+        let list_scope = style_scope.clone();
+        let quote_scope = style_scope.clone();
         let group_history: Vec<Element<'_, Message>> = vec![
             tool_button("", Tool::Undo).into(),
             tool_button("", Tool::Redo).into(),
         ];
         let group_style: Vec<Element<'_, Message>> = vec![
-            tooltip_body(
-                pick_list(style_options(), Some(style_name(self.editor.cursor_heading())), Message::StylePicked)
-                    .width(Length::Fixed(toolbar_slots(4))).style(combo_style).menu_style(combo_menu_style).text_size(FONT_UI).padding([5.5, 8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) }),
-                "Стиль абзаца", tooltip::Position::Bottom,
-            ).into(),
+            paragraph_combo(
+                pick_list(style_options(), (!in_cell).then(|| style_name(self.editor.cursor_heading())), move |name| {
+                    style_scope.clone().map_or_else(|| Message::StylePicked(name.clone()), |origin| Message::ScopedParagraph(origin, ParagraphPick::Style(name.clone())))
+                }).placeholder("Стиль абзаца")
+                    .width(Length::Fixed(toolbar_slots(4))).style(move |theme, status| paragraph_combo_style(theme, status, in_cell)).menu_style(combo_menu_style).text_size(FONT_UI).padding([5.5, 8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) }),
+                "Стиль абзаца", in_cell,
+            ),
             font_button(self.editor.cursor_font_family(), self.font_grid_open),
             tooltip_body(
                 pick_list(size_options(), Some(format!("{:.0}", self.editor.cursor_font_size())), Message::SizePicked)
@@ -10271,24 +11628,33 @@ impl App {
             ).into(),||self.color_form(),240.,Message::ColorWindow(false)),
         ];
         let group_paragraph: Vec<Element<'_, Message>> = vec![
-            tooltip_body(
-                pick_list(align_options(), Some(align_name(self.editor.cursor_align())), Message::AlignPicked)
-                    .width(Length::Fixed(toolbar_slots(4)-32.)).style(combo_style).menu_style(combo_menu_style).text_size(FONT_UI).padding([5.5, 8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) }),
-                "Выравнивание абзаца", tooltip::Position::Bottom,
-            ).into(),
-            tooltip_body(
-                pick_list(list_options(), Some(list_name(self.editor.cursor_list())), Message::ListPicked)
-                    .width(Length::Fixed(toolbar_slots(2))).style(combo_style).menu_style(combo_menu_style).text_size(FONT_UI).padding([5.5, 8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) }),
-                "Тип списка", tooltip::Position::Bottom,
-            ).into(),
+            paragraph_combo(
+                pick_list(align_options(), (!in_cell).then(|| align_name(self.editor.cursor_align())), move |name| {
+                    align_scope.clone().map_or_else(|| Message::AlignPicked(name.clone()), |origin| Message::ScopedParagraph(origin, ParagraphPick::Align(name.clone())))
+                }).placeholder("Выравнивание")
+                    .width(Length::Fixed(toolbar_slots(4)-32.)).style(move |theme, status| paragraph_combo_style(theme, status, in_cell)).menu_style(combo_menu_style).text_size(FONT_UI).padding([5.5, 8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) }),
+                "Выравнивание абзаца", in_cell,
+            ),
+            paragraph_combo(
+                pick_list(list_options(), (!in_cell).then(|| list_name(self.editor.cursor_list())), move |name| {
+                    list_scope.clone().map_or_else(|| Message::ListPicked(name.clone()), |origin| Message::ScopedParagraph(origin, ParagraphPick::List(name.clone())))
+                }).placeholder("Списки")
+                    .width(Length::Fixed(toolbar_slots(2))).style(move |theme, status| paragraph_combo_style(theme, status, in_cell)).menu_style(combo_menu_style).text_size(FONT_UI).padding([5.5, 8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) }),
+                "Тип списка", in_cell,
+            ),
         ];
         let group_insert: Vec<Element<'_, Message>> = vec![
-            tool_button("", Tool::Quote).into(),
+            if in_cell { disabled_editor_tool(Tool::Quote, CELL_PARAGRAPH_HINT) }
+            else if let Some(origin) = quote_scope {
+                tip(compact_icon_button(ICON_QUOTE, Message::ScopedParagraph(origin, ParagraphPick::Quote), false),
+                    tool_hint(Tool::Quote), tooltip::Position::Bottom).into()
+            } else { tool_button("", Tool::Quote) },
             tool_button("Ссылка", Tool::InsertLink).into(),
         ];
         let group_media: Vec<Element<'_, Message>> = vec![
             tool_button("", Tool::Image).into(),
-            tool_button("", Tool::Table).into(),
+            if in_cell { disabled_editor_tool(Tool::Table, "Для вставки таблицы поставьте курсор вне ячейки") }
+            else { tool_button("", Tool::Table) },
             self.ink_pencil_button(),
             self.ink_eraser_button(),
         ];
@@ -10367,9 +11733,9 @@ impl App {
             TabKind::Editor => zoom_controls(page_zoom_percent(),
                 [Message::PageZoom(-10), Message::PageZoom(0), Message::PageZoom(10)],
                 "Масштаб листа: Ctrl + колесо. Нажатие вернёт 100%", tooltip::Position::Top),
-            TabKind::Board => zoom_controls((self.board_zoom * 100.).round() as i32,
+            TabKind::Board => zoom_controls_enabled((self.board_zoom * 100.).round() as i32,
                 [Message::Tool(Tool::BoardZoomOut), Message::Tool(Tool::BoardZoomReset), Message::Tool(Tool::BoardZoomIn)],
-                "Масштаб доски. Нажатие вернёт 100%", tooltip::Position::Top),
+                "Масштаб доски. Нажатие вернёт 100%", tooltip::Position::Top, self.board_preview.is_none()),
             TabKind::Map => zoom_controls((self.map_zoom * 100.).round() as i32,
                 [Message::Tool(Tool::MapZoomOut), Message::Tool(Tool::MapZoomReset), Message::Tool(Tool::MapZoomIn)],
                 "Масштаб карты. Нажатие вернёт 100%", tooltip::Position::Top),
@@ -10755,7 +12121,7 @@ impl App {
             FloatKind::Link => self.link_open,
             FloatKind::Format => self.format_window,
             FloatKind::Creation => self.creation_draft.is_some(),
-            FloatKind::TreeDelete => self.pending_tree_delete.is_some() || self.pending_world_delete.is_some(),
+            FloatKind::TreeDelete => self.pending_tree_delete.is_some() || self.pending_world_delete.is_some() || self.pending_board_delete.is_some(),
             FloatKind::BoardCard => self.graph_view && self.card_edit.is_some(),
             FloatKind::BoardEdge => self.graph_view && self.edge_edit.is_some(),
             FloatKind::BoardDialogue => self.graph_view && self.dialogue_import_open,
@@ -10831,10 +12197,17 @@ impl App {
             WorldDeleteScope::Object{entry,category_name}=>("Удалить объект?",entry.name.as_str(),format!("{category_name} · #{}",entry.id),None),
         };
         let label=if title.trim().is_empty(){"Без названия"}else{title};
-        let details=column![
+        let mut details=column![
             text(label).size(FONT_UI).wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill),
             text(path).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill),
         ].spacing(3);
+        if let Some(reason)=&draft.blocked_reason {
+            details=details.push(text(reason.as_str()).size(FONT_UI).wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill));
+            let cancel=Message::WorldDeleteCancel(draft.request);
+            let form=column![hline(),scrollable(details).height(Length::Fixed(180.0)).width(Length::Fill),
+                row![horizontal_space(),text_btn("Закрыть",cancel.clone()).style(ui_btn_style(true))].spacing(6)].spacing(8);
+            return self.float_window(FloatKind::TreeDelete,"Удаление недоступно",DELETE_DIALOG_W,self.tree_delete_pos,cancel,form.into());
+        }
         let mut form=column![hline(),scrollable(details).height(Length::Fixed(80.0)).width(Length::Fill)].spacing(8);
         if let Some(count)=count {
             form=form.push(text(format!("Будут удалены все объекты категории ({count}).")).size(FONT_UI));
@@ -10844,6 +12217,25 @@ impl App {
         form=form.push(row![horizontal_space(),text_btn("Отмена",cancel.clone()).style(ui_btn_style(true)),
             text_btn("Удалить",Message::WorldDeleteAccept(draft.request))].spacing(6));
         self.float_window(FloatKind::TreeDelete,heading,DELETE_DIALOG_W,self.tree_delete_pos,cancel,form.into())
+    }
+
+    fn board_delete_window<'a>(&'a self, draft: &'a BoardDeleteDraft) -> Element<'a, Message> {
+        let scope = &draft.scope;
+        let heading = if scope.cards.len() == 1 { "Удалить карточку?" } else { "Удалить карточки?" };
+        let mut details = column![text(format!("Доска: {}", scope.space_title)).size(FONT_SMALL).color(pal_muted())].spacing(3);
+        for card in &scope.cards {
+            let title = if card.title.trim().is_empty() { "Без названия" } else { card.title.as_str() };
+            details = details.push(text(title).size(FONT_UI).wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill));
+        }
+        let cancel = Message::BoardDeleteCancel(draft.request);
+        let form = column![
+            hline(), scrollable(details).height(Length::Fixed(80.0)).width(Length::Fill),
+            text(format!("Карточек: {} · связанных стрелок: {}", scope.cards.len(), scope.connections.len())).size(FONT_UI),
+            text("Это действие нельзя отменить.").size(FONT_SMALL).color(pal_muted()),
+            row![horizontal_space(), text_btn("Отмена", cancel.clone()).style(ui_btn_style(true)),
+                text_btn("Удалить", Message::BoardDeleteAccept(draft.request))].spacing(6),
+        ].spacing(8);
+        self.float_window(FloatKind::TreeDelete, heading, DELETE_DIALOG_W, self.tree_delete_pos, cancel, form.into())
     }
 
     /// Плавающие окна поверх основного вида: персонаж/объект и новая таблица.
@@ -10876,15 +12268,16 @@ impl App {
             layers.push(self.float_window(FloatKind::Table, "Новая таблица", 260.0, self.table_window_pos, Message::TableWindowClose, self.table_form()));
         }
         if self.link_open {
+            let request=self.link_float_origin.as_ref().map_or(0,|(id,_)|*id);
             let form = column![
                 text("Страница проекта").size(FONT_SMALL),
                 self.page_link_picker(),
                 text("или адрес").size(FONT_SMALL),
                 text_input("Адрес ссылки", &self.link_input).padding([6.5, 8.0]).style(input_style)
-                    .on_input(Message::LinkInput).on_submit(Message::Tool(Tool::LinkInsertNow)),
-                text_btn("Вставить", Message::Tool(Tool::LinkInsertNow)),
+                    .on_input(move |value|Message::LinkFloatInput(request,value)).on_submit(Message::LinkFloatInsert(request)),
+                text_btn("Вставить", Message::LinkFloatInsert(request)),
             ].spacing(6);
-            layers.push(self.float_window(FloatKind::Link, "Гиперссылка", 320.0, self.link_window_pos, Message::Tool(Tool::InsertLink), form.into()));
+            layers.push(self.float_window(FloatKind::Link, "Гиперссылка", 320.0, self.link_window_pos, Message::LinkFloatClose(request), form.into()));
         }
         if self.format_window {
             let mut list = Column::new().spacing(4);
@@ -10924,7 +12317,7 @@ impl App {
         // normally still collects overlays from every background layer.
         // Leave the active dialogue's own overlays intact.
         if self.creation_draft.is_some() || self.pending_tree_delete.is_some()
-            || self.pending_world_delete.is_some() || self.float_kind_open(FloatKind::MapRemoval)
+            || self.pending_world_delete.is_some() || self.pending_board_delete.is_some() || self.float_kind_open(FloatKind::MapRemoval)
             || self.tool_guide_open || self.shortcuts_open || self.publication.open() {
             for layer in &mut layers {
                 let child=std::mem::replace(layer,text("").into());
@@ -10949,6 +12342,12 @@ impl App {
             layers.push(mouse_area(container(text("")).width(Length::Fill).height(Length::Fill))
                 .on_press(close.clone()).on_right_press(close).into());
             layers.push(self.world_delete_window(draft));
+        }
+        if let Some(draft) = &self.pending_board_delete {
+            let close = Message::BoardDeleteCancel(draft.request);
+            layers.push(mouse_area(container(text("")).width(Length::Fill).height(Length::Fill))
+                .on_press(Message::Noop).on_release(close.clone()).on_right_press(Message::Noop).on_right_release(close).into());
+            layers.push(self.board_delete_window(draft));
         }
         if self.float_kind_open(FloatKind::MapRemoval) {
             let request=self.map_studio.removal_guard.as_ref().unwrap().request;
@@ -11014,6 +12413,17 @@ impl App {
         let body=if full_object{body.id(scrollable::Id::new("world-object-scroll"))}else{body};
         let mut content=column![header,body].spacing(8);
         if full_object {
+            if let Some((request,confirm))=self.object_discard.filter(|_|self.object_dirty_since.is_some()) {
+                let recovery=if confirm {
+                    row![text("Отбросить несохранённые изменения?").size(FONT_SMALL),horizontal_space(),
+                        text_btn("Нет",Message::WorldAction(WorldAction::CancelDiscardObject(request))),
+                        text_btn("Да, отбросить",Message::WorldAction(WorldAction::ConfirmDiscardObject(request)))]
+                } else {
+                    row![text("Не удалось сохранить черновик").size(FONT_SMALL).color(pal_muted()),horizontal_space(),
+                        text_btn("Отбросить черновик…",Message::WorldAction(WorldAction::RequestDiscardObject(request)))]
+                };
+                content=content.push(recovery.spacing(6).align_y(iced::Alignment::Center));
+            }
             content=content.push(hline()).push(row![
                 text(if self.object_dirty_since.is_some(){"Изменения не сохранены"}else{"Автосохранение включено"}).size(FONT_SMALL).color(pal_muted()),
                 horizontal_space(),
@@ -11123,6 +12533,7 @@ impl App {
     /// Выбор размера: наведение на сетку, щелчок вставляет; «+/−» для больших таблиц.
     fn table_form(&self) -> Element<'_, Message> {
         let (rows, cols) = self.table_size;
+        let request=self.table_float_origin.as_ref().map_or(0,|(id,_)|*id);
         let mut grid = Column::new().spacing(2);
         for r in 1..=8 {
             let mut line = Row::new().spacing(2);
@@ -11134,7 +12545,7 @@ impl App {
                         border: Border { color: pal_border(), width: 1.0, radius: 2.0.into() },
                         ..Default::default()
                     });
-                line = line.push(mouse_area(cell).on_enter(Message::TableSize(r, c)).on_press(Message::TableInsert(r, c)));
+                line = line.push(mouse_area(cell).on_enter(Message::TableSize(r, c)).on_press(Message::TableFloatInsert(request,r,c)));
             }
             grid = grid.push(line);
         }
@@ -11146,7 +12557,7 @@ impl App {
             row![text(format!("Столбцов: {cols}")).size(FONT_UI).width(Length::Fill),
                 outlined_icon_button(ICON_MINUS, "Уменьшить число столбцов", Message::TableSize(rows, cols.saturating_sub(1)), false, TOOL_BTN, TOOL_BTN),
                 outlined_icon_button(ICON_PLUS, "Увеличить число столбцов", Message::TableSize(rows, cols + 1), false, TOOL_BTN, TOOL_BTN)].spacing(TOOL_GAP).align_y(iced::Alignment::Center),
-            text_btn("Вставить", Message::TableInsert(rows, cols)),
+            text_btn("Вставить", Message::TableFloatInsert(request,rows,cols)),
         ]
         .spacing(6)
         .into()
@@ -11157,10 +12568,21 @@ impl App {
             return self.main_view();
         };
         let active = window.active;
-        let panel: Element<'_, Message> = match active {
-            PaneKind::Pages => self.sidebar(),
-            PaneKind::World => self.world_panel(),
-            PaneKind::Editor => self.editor_column(),
+        let panel: Element<'_, Message> = if self.project.is_none() {
+            container(text("Откройте или создайте проект в основном окне").size(FONT_UI).color(pal_muted()))
+                .center_x(Length::Fill).center_y(Length::Fill).into()
+        } else {
+            let panel = match active {
+                PaneKind::Pages => self.sidebar(),
+                PaneKind::World => self.world_panel(),
+                PaneKind::Editor => self.editor_column(),
+            };
+            let epoch = self.image_project_epoch;
+            panel.map(move |message| match message {
+                Message::CtxOpen(menu) => Message::DetachedContextOpen {owner:id, epoch, menu},
+                Message::PagesPlus => Message::DetachedContextOpen {owner:id, epoch, menu:CtxMenu::PagesEmpty},
+                other => other,
+            })
         };
         let mut tabs = Row::new().spacing(4).padding([6, 8]);
         for kind in &window.panes {
@@ -11326,6 +12748,32 @@ impl<'a> PageCanvas<'a> {
         (page, (p.x - left) / s, (document_y - page as f32 * stride) / s)
     }
 
+    fn image_hit(&self,page:usize,x:f32,y:f32)->Option<EditorPosition> {
+        let m=measurer();
+        for item in &self.layout.pages.get(page)?.items {
+            let PlacedItem::Lines{block,lines}=item else{continue};
+            let Some(Block::Paragraph(paragraph))=self.doc.blocks.get(*block) else{continue};
+            for line in lines {
+                if y<line.y || y>=line.y+line.height {continue;}
+                let mut left=line.x;
+                let mut offset=line.start;
+                for segment in line_segments(paragraph,line.start,line.end) {
+                    match segment {
+                        LineSegment::Text{text,style}=>{left+=m.text_width(&text,&style);offset+=text.chars().count();}
+                        LineSegment::Image{width,height,..}=>{
+                            let(w,h)=image_dims(width,height,line.avail);
+                            if x>=left&&x<left+w&&y<line.y+h {
+                                return Some(EditorPosition{block:*block,offset:offset+1});
+                            }
+                            left+=w;offset+=1;
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn link_at(&self, page: usize, x: f32, y: f32) -> Option<String> {
         let m = measurer();
         let position = self.layout.visual_position_at(self.doc, &m, page, x, y)?;
@@ -11397,6 +12845,14 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for ViewportPageCanvas<'_>
             if let Some(msg) = msg { shell.publish(msg); }
             return status;
         } }
+        if !ink_active && matches!(event,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))) {
+            if let Some(p)=cursor.position_in(layout.bounds()) {
+                let (page,x,y)=self.program.locate(p,layout.bounds().width);
+                let image=if p.y>=PAGE_TOP_GAP {self.program.image_hit(page,x,y)}else{None};
+                shell.publish(Message::EditorMenuAt{image,revision:self.revision});
+                return event::Status::Captured;
+            }
+        }
         let event = match event {
             Event::Mouse(event) => canvas::Event::Mouse(event),
             Event::Touch(event) => canvas::Event::Touch(event),
@@ -11809,10 +13265,17 @@ fn graph_model_to_screen(point: Point, zoom: f32, offset: (f32, f32)) -> Point {
     Point::new(point.x * scale + offset.0, point.y * scale + offset.1)
 }
 
+// All board camera controls share a range, including the small scales
+// reached while fitting a large story. Map and manuscript keep their own scales.
+const BOARD_ZOOM_MIN: f32 = 0.12;
+const BOARD_ZOOM_MAX: f32 = 3.0;
+
+fn clamp_board_zoom(zoom: f32) -> f32 { zoom.clamp(BOARD_ZOOM_MIN, BOARD_ZOOM_MAX) }
+
 /// Масштабирует граф вокруг экранной точки, сохраняя под ней ту же точку модели.
 fn graph_zoom_at(zoom: f32, offset: (f32, f32), anchor: Point, factor: f32) -> (f32, (f32, f32)) {
-    let old_zoom = zoom.clamp(0.3, 3.0);
-    let new_zoom = (old_zoom * factor.clamp(0.1, 10.0)).clamp(0.3, 3.0);
+    let old_zoom = clamp_board_zoom(zoom);
+    let new_zoom = clamp_board_zoom(old_zoom * factor.clamp(0.1, 10.0));
     let model_anchor = graph_screen_to_model(anchor, old_zoom, offset);
     let new_offset = (
         anchor.x - model_anchor.x * new_zoom,
@@ -11852,6 +13315,48 @@ struct GraphCanvas<'a> {
     selected_edge: Option<i64>,
     multi: &'a HashSet<i64>,
     band: Option<(Point, Point)>,
+}
+
+/// The same mirror payload is used for menu insert, drag/drop, and
+/// refresh. For existing mirrors only the board-local reserved fields win.
+fn world_mirror_fields(object: &WorldObject, category: &str, old: Option<&str>) -> (&'static str, String, String) {
+    let mut extra=serde_json::from_str::<Value>(&object.extra_json).unwrap_or_else(|_|json!({}));
+    if !extra.is_object() { extra=json!({}); }
+    if let Some(old)=old.and_then(|raw|serde_json::from_str::<Value>(raw).ok()) { preserve_board_local_fields(&mut extra,&old); }
+    extra["short_description"]=Value::String(object.short_description.clone());
+    extra["description"]=Value::String(object.description.clone());
+    extra["image_path"]=Value::String(object.image_path.clone());
+    if !category.is_empty() { extra["world_category"]=Value::String(category.to_owned()); }
+    let content=if object.short_description.trim().is_empty(){object.description.clone()}else{object.short_description.clone()};
+    (world_category_card_type(category),content,extra.to_string())
+}
+
+fn world_mirror_card(current:&BoardCard,object:&WorldObject,category:&str)->BoardCard {
+    let (kind,content,extra)=world_mirror_fields(object,category,Some(&current.extra_json));
+    let mut expected=current.clone();
+    expected.card_type=kind.to_owned(); expected.title=object.name.clone(); expected.content=content;
+    expected.linked_object_type="world".into();expected.linked_object_id=Some(object.id);expected.extra_json=extra;
+    expected
+}
+
+/// Must be called under the caller's transaction. Any trigger or side effect
+/// other than the intended single row rolls back the full operation.
+fn write_world_mirror_card_verified(db:&ProjectDatabase, current:&BoardCard,expected:&BoardCard)->Result<(),String>{
+    let tx=db.connection();
+    if current==expected {return Ok(());}
+    let patch=BoardCardPatch{card_type:Some(expected.card_type.clone()),title:Some(expected.title.clone()),content:Some(expected.content.clone()),
+        linked_object_type:Some(expected.linked_object_type.clone()),linked_object_id:Some(expected.linked_object_id),extra_json:Some(expected.extra_json.clone()),..Default::default()};
+    let before=tx.total_changes();
+    db.update_board_card(current.id,&patch).map_err(|e|e.to_string())?;
+    let actual=tx.query_row("SELECT * FROM board_cards WHERE id=?1",[current.id],|r|Ok(BoardCard{
+        id:r.get("id")?,board_id:r.get("board_id")?,card_type:r.get("card_type")?,title:r.get("title")?,content:r.get("content")?,
+        x:r.get("x")?,y:r.get("y")?,width:r.get("width")?,height:r.get("height")?,color:r.get("color")?,
+        linked_object_type:r.get("linked_object_type")?,linked_object_id:r.get("linked_object_id")?,extra_json:r.get("extra_json")?,
+    })).map_err(|e|e.to_string())?;
+    if &actual!=expected || tx.total_changes().checked_sub(before)!=Some(1) {
+        return Err("Не удалось подтвердить обновление связанной карточки. Изменения отменены.".into());
+    }
+    Ok(())
 }
 
 /// Переносит локальные данные карточки поверх данных объекта-источника.
@@ -13692,6 +15197,42 @@ mod manuscript_saving_tests {
     }
 
     #[test]
+    fn opening_rejected_project_keeps_current_manuscript_and_candidate_bytes() {
+        let settings_dir = tempfile::tempdir().unwrap();
+        crate::settings::with_test_file(settings_dir.path().join("open-invalid-settings.json"), || {
+            let (dir, mut app, first, _) = project_app();
+            let original = app.project.as_ref().unwrap().db.path().to_path_buf();
+            let before_editor = app.editor.document().to_html();
+            let candidate=dir.path().join("Новая схема.nw");
+            {
+                let db=ProjectDatabase::open(&candidate).unwrap();
+                db.create_page("Чужая новая схема", PageKind::Page, None).unwrap();
+                db.connection().execute("UPDATE project_meta SET value='99' WHERE key='schema_version'", []).unwrap();
+                db.close().unwrap();
+            }
+            let bytes=std::fs::read(&candidate).unwrap();
+            app.open_path(candidate.clone());
+            assert!(app.status.contains("99") && app.status.contains("не поддерживается"), "{}", app.status);
+            let current=app.project.as_ref().unwrap();
+            assert_eq!(current.db.path(), original);
+            assert_eq!(current.page_id, first);
+            assert_eq!(app.editor.document().to_html(), before_editor);
+            assert_eq!(std::fs::read(&candidate).unwrap(), bytes);
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let mut sidecar=candidate.as_os_str().to_os_string(); sidecar.push(suffix);
+                assert!(!PathBuf::from(sidecar).exists());
+            }
+            let valid=dir.path().join("Совместимый.nw");
+            let id={let db=ProjectDatabase::open(&valid).unwrap();
+                let id=db.create_page("Совместимая глава", PageKind::Page, None).unwrap();
+                db.close().unwrap(); id};
+            app.open_path(valid.clone());
+            assert_eq!(app.project.as_ref().unwrap().db.path(), valid);
+            assert_eq!(app.project.as_ref().unwrap().page_id, id);
+        });
+    }
+
+    #[test]
     fn project_activation_forgets_old_tabs_filters_and_rename_target() {
         let (_dir, mut app, first, second) = project_app();
         app.open_tabs = vec![second];
@@ -13870,51 +15411,28 @@ mod map_connection_tooltip_tests {
     use std::collections::HashMap;
 
     #[test]
-    fn map_marker_color_accepts_full_hex() {
-        assert!(is_valid_map_hex_color("#4C91C7"));
-        assert!(is_valid_map_hex_color("#abcdef"));
-    }
-
-    #[test]
-    fn map_marker_color_rejects_incomplete_or_invalid_values() {
+    fn map_marker_hex_color_acceptance_and_rejection() {
+        for value in ["#4C91C7", "#abcdef", "#aBcDeF"] {
+            assert!(is_valid_map_hex_color(value), "rejected {value:?}");
+        }
         for value in ["", "4C91C7", "#123", "#GG91C7", "#12345678", " #123456 "] {
             assert!(!is_valid_map_hex_color(value), "accepted {value:?}");
         }
     }
 
     #[test]
-    fn map_marker_color_is_case_insensitive() {
-        assert!(is_valid_map_hex_color("#aBcDeF"));
-    }
-
-    #[test]
-    fn connection_tooltip_shows_custom_color() {
-        let names = HashMap::new();
-        assert_eq!(map_connection_hover_label("Мост", Some("#ABCDEF"), None, &names), "Мост · #ABCDEF");
-    }
-
-    #[test]
-    fn connection_tooltip_falls_back_for_invalid_color() {
-        let names = HashMap::new();
-        assert_eq!(map_connection_hover_label("Мост", Some("red"), None, &names), "Мост · #4C91C7");
-    }
-
-    #[test]
-    fn linked_connection_tooltip_uses_world_object_name() {
-        let names = HashMap::from([(42, "Старая башня".to_string())]);
-        assert_eq!(map_connection_hover_label("Дорога", Some("#4C91C7"), Some(42), &names), "Дорога · #4C91C7 · Объект Мира: Старая башня");
-    }
-
-    #[test]
-    fn missing_linked_object_has_explicit_fallback() {
-        let names = HashMap::new();
-        assert_eq!(map_connection_hover_label("Связь", Some("#4C91C7"), Some(404), &names), "Связь · #4C91C7 · Объект Мира: объект не найден");
-    }
-
-    #[test]
-    fn unlinked_connection_tooltip_keeps_original_label() {
-        let names = HashMap::new();
-        assert_eq!(map_connection_hover_label("Переход", None, None, &names), "Переход · #4C91C7");
+    fn connection_tooltip_color_and_link_cases() {
+        let empty = HashMap::new();
+        let linked = HashMap::from([(42, "Старая башня".to_string())]);
+        for (label, color, object_id, names, expected) in [
+            ("Мост", Some("#ABCDEF"), None, &empty, "Мост · #ABCDEF"),
+            ("Мост", Some("red"), None, &empty, "Мост · #4C91C7"),
+            ("Дорога", Some("#4C91C7"), Some(42), &linked, "Дорога · #4C91C7 · Объект Мира: Старая башня"),
+            ("Связь", Some("#4C91C7"), Some(404), &empty, "Связь · #4C91C7 · Объект Мира: объект не найден"),
+            ("Переход", None, None, &empty, "Переход · #4C91C7"),
+        ] {
+            assert_eq!(map_connection_hover_label(label, color, object_id, names), expected, "case {label:?} / {color:?} / {object_id:?}");
+        }
     }
 }
 
@@ -14411,15 +15929,12 @@ mod world_extra_json_tests {
     }
 
     #[test]
-    fn structured_field_rejects_malformed_json() {
-        let result = update_world_extra_field(r#"{"participants":["А"]}"#, "participants", "А, Б");
-        assert!(result.unwrap_err().contains("корректный JSON"));
-    }
-
-    #[test]
-    fn structured_field_rejects_wrong_json_type() {
-        let result = update_world_extra_field(r#"{"participants":["А"]}"#, "participants", r#"{"name":"Б"}"#);
-        assert!(result.unwrap_err().contains("Тип значения не совпадает"));
+    fn structured_field_rejects_invalid_json_and_wrong_type() {
+        for (input, message) in [("А, Б", "корректный JSON"), (r#"{"name":"Б"}"#, "Тип значения не совпадает")] {
+            let result = update_world_extra_field(r#"{"participants":["А"]}"#, "participants", input);
+            let error = result.unwrap_err();
+            assert!(error.contains(message), "input {input:?}: {error}");
+        }
     }
 
     #[test]
@@ -14472,8 +15987,20 @@ mod world_extra_json_tests {
     #[test]
     fn graph_zoom_respects_minimum_and_maximum_scale() {
         let anchor = Point::new(100.0, 80.0);
-        assert_eq!(graph_zoom_at(1.0, (0.0, 0.0), anchor, 0.001).0, 0.3);
-        assert_eq!(graph_zoom_at(2.9, (0.0, 0.0), anchor, 5.0).0, 3.0);
+        assert_eq!(graph_zoom_at(1.0, (0.0, 0.0), anchor, 0.001).0, BOARD_ZOOM_MIN);
+        assert_eq!(graph_zoom_at(2.9, (0.0, 0.0), anchor, 5.0).0, BOARD_ZOOM_MAX);
+        for old in [BOARD_ZOOM_MIN, 0.14, 0.22, 0.29, 0.3, 1.0, BOARD_ZOOM_MAX] {
+            let offset = (-170.0, 45.0);
+            let before = graph_screen_to_model(anchor, old, offset);
+            for factor in [0.1, 0.8, 1.0, 1.25, 10.0] {
+                let (new, next_offset) = graph_zoom_at(old, offset, anchor, factor);
+                assert!((BOARD_ZOOM_MIN..=BOARD_ZOOM_MAX).contains(&new));
+                if factor < 1.0 { assert!(new <= old); }
+                if factor > 1.0 { assert!(new >= old); }
+                let after = graph_model_to_screen(before, new, next_offset);
+                assert!((after.x-anchor.x).abs() < 0.002 && (after.y-anchor.y).abs() < 0.002);
+            }
+        }
     }
 
     #[test]
@@ -14871,7 +16398,9 @@ mod beta8_stage2_tests {
         let _ = app.update(Message::FontPicked("Arial".into()));
         assert_fresh(&app);
         app.editor.move_to_document_end(false);
-        let _ = app.update(Message::TableInsert(2, 2));
+        let _ = app.update(Message::Tool(Tool::Table));
+        let request=app.table_float_origin.as_ref().unwrap().0;
+        let _ = app.update(Message::TableFloatInsert(request,2, 2));
         let table = app.editor.document().blocks.iter().position(|b| matches!(b, Block::Table(_))).unwrap();
         app.editor.enter_cell(CellPos { block: table, row: 0, col: 0, offset: 0 });
         let request = app.begin_paste_request().unwrap();
@@ -14980,6 +16509,185 @@ mod beta8_stage3_tests {
     fn paste(app: &mut App, text: &str) {
         let id = app.begin_paste_request().unwrap();
         let _ = app.update(Message::EditorPasteText(id, Some(text.into())));
+    }
+
+    #[test]
+    fn editor_float_callbacks_are_bound_to_origin_and_escape_closes_table() {
+        let (_dir,mut app,a,b)=fixture();
+        let send=|app:&mut App,m|{let _=app.update(m);};
+        let win=app.main_window_id.unwrap();
+        let before=app.editor.document().to_html();
+        send(&mut app,Message::Tool(Tool::InsertLink));
+        let old=app.link_float_origin.as_ref().unwrap().0;
+        send(&mut app,Message::LinkFloatInput(old,"https://origin.invalid".into()));
+        send(&mut app,Message::TreeSelect(b));
+        assert!(!app.link_open);
+        let b_html=app.editor.document().to_html();
+        send(&mut app,Message::Tool(Tool::InsertLink));
+        let new=app.link_float_origin.as_ref().unwrap().0;
+        assert_ne!(old,new);
+        send(&mut app,Message::LinkFloatInput(new,"https://new.invalid".into()));
+        send(&mut app,Message::LinkFloatInput(old,"https://stale.invalid".into()));
+        send(&mut app,Message::LinkFloatInsert(old));
+        assert_eq!(app.editor.document().to_html(),b_html);
+        assert!(app.link_open);
+        assert_eq!(app.link_input,"https://new.invalid");
+        send(&mut app,Message::LinkFloatInsert(new));
+        assert!(!app.link_open);
+        assert!(app.editor.document().to_html().contains("https://new.invalid"));
+        send(&mut app,Message::TreeSelect(a));
+        assert_eq!(app.editor.document().to_html(),before);
+        assert_eq!(app.project.as_ref().unwrap().db.get_page(a).unwrap().unwrap().content,"<p>Рукопись</p>");
+
+        send(&mut app,Message::Tool(Tool::Table));
+        let first=app.table_float_origin.as_ref().unwrap().0;
+        send(&mut app,Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None));
+        assert!(!app.table_window);
+        assert_eq!(app.editor.document().to_html(),before);
+        send(&mut app,Message::Tool(Tool::Table));
+        let second=app.table_float_origin.as_ref().unwrap().0;
+        send(&mut app,Message::Tab(TabKind::Map));
+        assert!(!app.table_window);
+        send(&mut app,Message::TableFloatInsert(second,2,3));
+        assert_eq!(app.editor.document().to_html(),before);
+        send(&mut app,Message::Tab(TabKind::Editor));
+        send(&mut app,Message::Tool(Tool::Table));
+        let current=app.table_float_origin.as_ref().unwrap().0;
+        send(&mut app,Message::TableFloatInsert(first,2,3));
+        send(&mut app,Message::TableFloatInsert(second,2,3));
+        assert_eq!(app.editor.document().to_html(),before);
+        assert!(app.table_window);
+        send(&mut app,Message::TableFloatInsert(current,2,3));
+        assert!(!app.table_window);
+        assert!(app.editor.document().blocks.iter().any(|b|matches!(b,Block::Table(_))));
+        send(&mut app,Message::Tool(Tool::Undo));
+        assert_eq!(app.editor.document().to_html(),before);
+
+        // Same page but another caret is also a stale target.
+        send(&mut app,Message::Tool(Tool::InsertLink));
+        let request=app.link_float_origin.as_ref().unwrap().0;
+        app.editor.set_cursor(Position{block:0,offset:3},false);
+        send(&mut app,Message::LinkFloatInsert(request));
+        assert_eq!(app.editor.document().to_html(),before);
+        assert!(!app.link_open);
+    }
+
+    #[test]
+    fn actual_right_click_image_uses_hit_not_previous_caret_and_rejects_stale_action() {
+        use iced::advanced::{layout,widget::Tree,Widget};
+        let (_dir,mut app,_,b)=fixture();
+        app.editor=Editor::new(Document::from_html("<p><img src='first.png' width='40' height='30'></p><p><img src='second.png' width='60' height='45'></p>"));
+        app.relayout();
+        let original=app.editor.document().to_html();
+        let target=Position{block:1,offset:1};
+        app.editor.set_cursor(Position{block:0,offset:1},false);
+        assert_eq!(app.editor.image_before_cursor().unwrap().0,"first.png");
+        let click=|app:&App,block:usize,inside:bool|{
+            let (page,line)=app.layout.pages.iter().enumerate().find_map(|(page,p)|p.items.iter().find_map(|item|if let PlacedItem::Lines{block:id,lines}=item {(*id==block).then(|| (page,&lines[0]))}else{None})).unwrap();
+            let width=1000.;let (scale,left)=page_geometry(width,app.layout.config.page_width);
+            let stride=app.layout.config.page_height*scale+SCREEN_GAP;
+            let x=left+(line.x+if inside{10.}else{100.})*scale;
+            let y=PAGE_TOP_GAP+page as f32*stride+(line.y+5.)*scale;
+            let size=Size::new(width,2000.);
+            let renderer=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+            let mut canvas=ViewportPageCanvas{revision:app.editor.document_revision(),program:PageCanvas{doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,dragging:false,ctrl:false,hover:None,ink:None},width:Length::Fixed(size.width),height:Length::Fixed(size.height)};
+            let mut tree=Tree::new(&canvas as &dyn Widget<Message,Theme,Renderer>);
+            let node=canvas.layout(&mut tree,&renderer,&layout::Limits::new(size,size));
+            let mut clipboard=iced::advanced::clipboard::Null;
+            let mut messages=vec![];let mut shell=iced::advanced::Shell::new(&mut messages);
+            let status=canvas.on_event(&mut tree,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),iced::advanced::Layout::new(&node),mouse::Cursor::Available(Point::new(x,y)),&renderer,&mut clipboard,&mut shell,&Rectangle::with_size(size));
+            drop(shell);assert_eq!(status,event::Status::Captured);assert_eq!(messages.len(),1);
+            messages.remove(0)
+        };
+        let blank=click(&app,1,false);
+        let _=app.update(blank);
+        assert!(!app.context_entries().unwrap().iter().any(|(title,_)|title=="Удалить изображение"));
+        let action=click(&app,1,true);
+        assert!(matches!(action,Message::EditorMenuAt{image:Some(position),..} if position==target));
+        let _=app.update(action);
+        assert_eq!(app.editor.cursor(),target);
+        let delete=app.context_entries().unwrap().into_iter().find(|(title,_)|title=="Удалить изображение").unwrap().1;
+        app.editor.set_cursor(Position{block:0,offset:1},false);
+        let _=app.update(delete);
+        assert_eq!(app.editor.document().to_html(),original);
+        let action=click(&app,1,true);let _=app.update(action);
+        let delete=app.context_entries().unwrap().into_iter().find(|(title,_)|title=="Удалить изображение").unwrap().1;
+        let _=app.update(delete);
+        assert!(app.editor.document().to_html().contains("first.png"));
+        assert!(!app.editor.document().to_html().contains("second.png"));
+        let _=app.update(Message::Tool(Tool::Undo));
+        assert_eq!(app.editor.document().to_html(),original);
+        let action=click(&app,1,true);let _=app.update(action);
+        let replace=app.context_entries().unwrap().into_iter().find(|(title,_)|title=="Поменять изображение").unwrap().1;
+        let _=app.update(replace.clone());
+        assert!(app.pending_image_pick.is_some());
+        let _=app.update(Message::TreeSelect(b));
+        let after=app.editor.document().to_html();
+        let _=app.update(replace);
+        assert_eq!(app.editor.document().to_html(),after);
+    }
+
+    #[test]
+    fn table_cell_shortcuts_and_link_do_not_touch_previous_paragraph() {
+        let (_dir, mut app, _, _) = fixture();
+        app.editor = Editor::new(Document::from_html("<p>KEEP THIS</p><table><tr><td><p>one two three</p></td><td><p>KEEP SIBLING</p></td></tr></table><p>KEEP BOTTOM</p>"));
+        app.relayout();
+        app.editor.set_cursor(Position { block: 0, offset: 5 }, false);
+        let before = app.editor.document().clone();
+        let block = before.blocks.iter().position(|b| matches!(b, Block::Table(_))).unwrap();
+        let caret = |offset| CellPos { block, row: 0, col: 0, offset };
+        app.editor.enter_cell(caret(7));
+        let win = app.main_window_id.unwrap();
+        let key = |app: &mut App, key, mods| {
+            let _ = app.update(Message::Key(win, key, mods, None));
+        };
+        let unchanged_outer = |app: &App| {
+            for (i, b) in before.blocks.iter().enumerate() {
+                if i != block { assert_eq!(&app.editor.document().blocks[i], b); }
+            }
+            let Block::Table(new) = &app.editor.document().blocks[block] else { panic!() };
+            let Block::Table(old) = &before.blocks[block] else { panic!() };
+            assert_eq!(new.rows[0][1], old.rows[0][1]);
+        };
+        let text = |app: &App| {
+            let Block::Table(t) = &app.editor.document().blocks[block] else { panic!() };
+            let Block::Paragraph(p) = &t.rows[0][0].blocks[0] else { panic!() };
+            p.inlines.iter().filter_map(|i| match i {
+                writer_world_core::document::Inline::Text { text, .. } => Some(text.as_str()), _ => None,
+            }).collect::<String>()
+        };
+
+        key(&mut app, Key::Character("a".into()), Modifiers::CTRL);
+        assert!(app.status.contains("вне таблицы"));
+        assert_eq!(app.editor.cell(), Some(caret(7)));
+        let _ = app.update(Message::EditorDelete);
+        let _ = app.update(Message::EditorCut);
+        let _ = app.update(Message::Tool(Tool::PageBreak));
+        let _ = app.update(Message::Tool(Tool::Table));
+        assert!(!app.table_window);
+        let _ = app.update(Message::TableInsert(2,2));
+        assert_eq!(app.editor.document(), &before);
+        key(&mut app, Key::Named(Named::Backspace), Modifiers::CTRL);
+        assert_eq!(text(&app), "one  three");
+        unchanged_outer(&app);
+        let _ = app.update(Message::Tool(Tool::Undo));
+        assert_eq!(app.editor.document(), &before);
+        app.editor.enter_cell(caret(4));
+        key(&mut app, Key::Named(Named::Delete), Modifiers::CTRL);
+        assert_eq!(text(&app), "one three");
+        unchanged_outer(&app);
+        key(&mut app, Key::Character("v".into()), Modifiers::CTRL);
+        let request = app.pending_paste_pick.as_ref().expect("Ctrl+V requested clipboard in cell").0;
+        let _ = app.update(Message::EditorPasteText(request, Some("Ж ".into())));
+        assert_eq!(text(&app), "one Ж three");
+        unchanged_outer(&app);
+        let _ = app.update(Message::Tool(Tool::InsertLink));
+        let request=app.link_float_origin.as_ref().unwrap().0;
+        let _ = app.update(Message::LinkFloatInput(request,"https://example.invalid".into()));
+        let _ = app.update(Message::LinkFloatInsert(request));
+        assert!(text(&app).contains("https://example.invalid"));
+        unchanged_outer(&app);
+        assert!(app.editor.in_cell());
     }
 
     #[test]
@@ -15407,11 +17115,12 @@ mod beta8_stage4_tests {
         let mut old=raw(&app);
         let a=app.map.markers[0].id.clone();
         old["future"]=json!({"z": [null,-0.0,18446744073709551615u64],"a":"العربية 👩‍💻\n\t"});
-        let mut duplicate=old["markers"][0].clone();duplicate["future_marker"]=json!({"z":1,"a":2});
-        duplicate["title"]=json!("obsolete");duplicate["coordinate_anchor"]=json!("old");
-        old["markers"].as_array_mut().unwrap().push(duplicate);
+        old["markers"][1]["future_marker"]=json!({"z":1,"a":2});
+        old["markers"][1]["title"]=json!("legacy marker");
+        old["markers"][1].as_object_mut().unwrap().remove("coordinate_anchor");
         let original=format!(" \n{} \n",serde_json::to_string(&old).unwrap());
         external.connection().execute("UPDATE project_meta SET value=?2 WHERE key=?1",[key,&original]).unwrap();
+        update(&mut app,Message::MapReload);
         update(&mut app,Message::MapContextSelect(a.clone()));
         for mode in ["abort","ignore","rewrite"] {
             reject(&app,mode);let before=app.map.clone();
@@ -15440,12 +17149,246 @@ mod beta8_stage4_tests {
     }
 
     #[test]
+    fn route_name_draft_preserves_on_failed_navigation_and_cancel() {
+        let (_dir,mut app,Some(file),Some(other))=fixture(true) else {panic!()};
+        let route=app.map.connections[0]["id"].as_str().unwrap().to_string();
+        let other_route=app.map.connections[1]["id"].as_str().unwrap().to_string();
+        let marker=app.map.markers[0].id.clone();
+        let original=raw(&app);
+        update(&mut app,Message::MapContextSelectConnection(route.clone()));
+        let scope=app.map_route_name_scope();
+        update(&mut app,Message::MapConnectionTitleInput{value:"Черновик".into(),scope:scope.clone()});
+        assert!(app.route_name_dirty());assert_eq!(raw(&app),original);
+        reject(&app,"abort");
+        update(&mut app,Message::MapContextSelect(marker.clone()));
+        assert_eq!(app.map_connection_selected.as_deref(),Some(route.as_str()));
+        assert_eq!(app.map_connection_title,"Черновик");assert!(app.map_selected.is_none());
+        assert_eq!(raw(&app),original);
+        update(&mut app,Message::MapContextSelectConnection(other_route));
+        assert_eq!(app.map_connection_selected.as_deref(),Some(route.as_str()));
+        update(&mut app,Message::Tab(TabKind::Editor));
+        assert!(app.map_view);assert_eq!(app.active_map_file,Some(file));
+        update(&mut app,Message::SelectPage(other));
+        assert_eq!(app.active_map_file,Some(file));assert_eq!(app.map_connection_title,"Черновик");
+        assert_eq!(raw(&app),original);
+        // Escape cancels the unsaved title, not a map row. Later callbacks
+        // from the discarded field cannot revive the draft.
+        app.on_key(Key::Named(Named::Escape),Modifiers::empty(),None);
+        assert_eq!(app.map_connection_title,"Route");assert!(!app.route_name_dirty());
+        update(&mut app,Message::MapConnectionTitleInput{value:"Старый callback".into(),scope:scope.clone()});
+        update(&mut app,Message::MapConnectionRename(scope));
+        assert_eq!(app.map_connection_title,"Route");assert_eq!(raw(&app),original);
+        allow(&app);
+        let scope=app.map_route_name_scope();
+        update(&mut app,Message::MapConnectionTitleInput{value:"Новый маршрут".into(),scope:scope.clone()});
+        update(&mut app,Message::MapConnectionRename(scope));
+        assert_eq!(app.map.connection(&route).unwrap()["title"],"Новый маршрут");
+        let saved=raw(&app);
+        assert_eq!(saved["connections"][0]["future_route"],23);
+        update(&mut app,Message::MapContextSelect(marker));
+        assert!(app.map_connection_selected.is_none());
+        assert_eq!(raw(&app),saved);
+    }
+
+    #[test]
+    fn route_name_scoped_clear_noop_and_stale_map_callbacks() {
+        let (_dir,mut app,Some(file),Some(other))=fixture(true) else {panic!()};
+        let route=app.map.connections[0]["id"].as_str().unwrap().to_string();
+        let second=app.map.connections[1]["id"].as_str().unwrap().to_string();
+        update(&mut app,Message::MapContextSelectConnection(route.clone()));
+        let first_scope=app.map_route_name_scope();
+        // Submit unchanged and whitespace-normalized unchanged title, no write.
+        let writes=app.project.as_ref().unwrap().db.connection().total_changes();
+        update(&mut app,Message::MapConnectionRename(first_scope.clone()));
+        update(&mut app,Message::MapConnectionTitleInput{value:" Route  ".into(),scope:first_scope.clone()});
+        update(&mut app,Message::MapConnectionRename(first_scope));
+        assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),writes);
+        let scope=app.map_route_name_scope();
+        update(&mut app,Message::MapConnectionTitleInput{value:String::new(),scope:scope.clone()});
+        // Leaving without pressing Save commits to the original route only.
+        update(&mut app,Message::MapContextSelectConnection(second.clone()));
+        assert_eq!(app.map.connection(&route).unwrap()["title"],"");
+        assert_eq!(app.map.connection(&second).unwrap()["title"],"Reverse");
+        let saved=raw(&app);
+        update(&mut app,Message::MapConnectionTitleInput{value:"Позднее имя".into(),scope:scope.clone()});
+        update(&mut app,Message::MapConnectionRename(scope.clone()));
+        assert_eq!(app.map_connection_title,"Reverse");assert_eq!(raw(&app),saved);
+        // Both maps intentionally share identical IDs, so route ID alone
+        // cannot be the callback scope.
+        app.select_page(other);
+        assert_eq!(app.active_map_file,Some(other));
+        update(&mut app,Message::MapContextSelectConnection(route.clone()));
+        let second_map=raw(&app);
+        update(&mut app,Message::MapConnectionTitleInput{value:"Чужая карта".into(),scope:scope.clone()});
+        update(&mut app,Message::MapConnectionRename(scope));
+        assert_eq!(app.map_connection_title,"Route");assert_eq!(raw(&app),second_map);
+        app.select_page(file);
+        assert_eq!(app.map.connection(&route).unwrap()["title"],"");
+        assert_eq!(app.map.connection(&second).unwrap()["title"],"Reverse");
+    }
+
+    #[test]
+    fn route_name_external_conflict_keeps_draft_until_cancel_and_reload() {
+        let (_dir,mut app,_,_)=fixture(true);
+        let route=app.map.connections[0]["id"].as_str().unwrap().to_string();
+        update(&mut app,Message::MapContextSelectConnection(route.clone()));
+        let scope=app.map_route_name_scope();
+        update(&mut app,Message::MapConnectionTitleInput{value:"Мой текст".into(),scope:scope.clone()});
+        let external=ProjectDatabase::open(app.project.as_ref().unwrap().db.path()).unwrap();
+        let mut changed=raw(&app);changed["connections"][0]["title"]=json!("Внешний текст");
+        external.set_project_setting(SETTING_KEY,&changed).unwrap();
+        update(&mut app,Message::MapConnectionRename(scope.clone()));
+        assert_eq!(app.map_connection_title,"Мой текст");
+        assert_eq!(app.map.connection(&route).unwrap()["title"],"Route");
+        assert_eq!(raw(&app),changed);
+        update(&mut app,Message::MapReload);
+        assert_eq!(app.map_connection_title,"Мой текст");assert!(app.route_name_dirty());
+        update(&mut app,Message::MapConnectionNameCancel(scope));
+        assert!(!app.route_name_dirty());assert_eq!(raw(&app),changed);
+        update(&mut app,Message::MapReload);
+        assert_eq!(app.map.connection(&route).unwrap()["title"],"Внешний текст");
+        assert_eq!(raw(&app),changed);
+    }
+
+    #[test]
+    fn route_color_callbacks_are_bound_to_selection_map_and_project_and_edits() {
+        let (dir,mut app,Some(file),Some(other))=fixture(true) else {panic!()};
+        let route=app.map.connections[0]["id"].as_str().unwrap().to_string();
+        let second=app.map.connections[1]["id"].as_str().unwrap().to_string();
+        update(&mut app,Message::MapContextSelectConnection(route.clone()));
+        let initial=raw(&app);
+        let scope=app.map_route_color_scope();
+        let writes=app.project.as_ref().unwrap().db.connection().total_changes();
+        update(&mut app,Message::MapConnectionColorInput{value:" #12aBcF ".into(),scope:scope.clone()});
+        assert_eq!(app.map_connection_color_input," #12aBcF ");
+        assert_eq!(raw(&app),initial);
+        assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),writes);
+        update(&mut app,Message::MapConnectionColorApply(scope.clone()));
+        let mut expected=initial.clone();expected["connections"][0]["color"]=json!("#12ABCF");
+        assert_eq!(raw(&app),expected);
+        assert_eq!(app.map_connection_color_input,"#12ABCF");
+        // Apply invalidates delayed callbacks from the previously painted field.
+        let stale=|app:&mut App,scope:&MapRouteColorScope|{
+            update(app,Message::MapConnectionColorInput{value:"#010203".into(),scope:scope.clone()});
+            update(app,Message::MapConnectionColorApply(scope.clone()));
+            update(app,Message::MapConnectionColorPreset{color:"#FF0102".into(),scope:scope.clone()});
+            update(app,Message::MapConnectionColorReset(scope.clone()));
+        };
+        let writes=app.project.as_ref().unwrap().db.connection().total_changes();
+        stale(&mut app,&scope);
+        assert_eq!(raw(&app),expected);
+        assert_eq!(app.map_connection_color_input,"#12ABCF");
+        assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),writes);
+
+        // A no-op submit normalizes the draft without rewriting the map.
+        let no_op=app.map_route_color_scope();
+        update(&mut app,Message::MapConnectionColorInput{value:" #12abcf ".into(),scope:no_op.clone()});
+        update(&mut app,Message::MapConnectionColorApply(no_op));
+        assert_eq!(app.map_connection_color_input,"#12ABCF");
+        assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),writes);
+        let route_scope=app.map_route_color_scope();
+
+        update(&mut app,Message::MapContextSelectConnection(second.clone()));
+        stale(&mut app,&route_scope);
+        assert_eq!(raw(&app),expected);
+        assert_eq!(app.map_connection_color_input,"#4C91C7");
+        let second_scope=app.map_route_color_scope();
+        update(&mut app,Message::MapConnectionColorPreset{color:"#C0FFEE".into(),scope:second_scope});
+        expected["connections"][1]["color"]=json!("#C0FFEE");
+        assert_eq!(raw(&app),expected);
+        let scope=app.map_route_color_scope();
+        update(&mut app,Message::MapConnectionColorReset(scope));
+        expected["connections"][1]["color"]=json!("#4C91C7");
+        assert_eq!(raw(&app),expected);
+
+        // Returning to the original route is a new selection, not the old field.
+        update(&mut app,Message::MapContextSelectConnection(route.clone()));
+        stale(&mut app,&route_scope);
+        assert_eq!(raw(&app),expected);
+        let previous_map_scope=app.map_route_color_scope();
+        app.select_page(other);
+        update(&mut app,Message::MapContextSelectConnection(route.clone()));
+        let other_raw=raw(&app);
+        stale(&mut app,&previous_map_scope);
+        assert_eq!(raw(&app),other_raw);
+        assert_eq!(app.map_connection_color_input,"#4C91C7");
+        app.select_page(file);
+        assert_eq!(raw(&app),expected);
+        update(&mut app,Message::MapContextSelectConnection(route.clone()));
+        let previous_project_scope=app.map_route_color_scope();
+
+        // Separate project deliberately uses the same legacy map/route IDs.
+        let path=dir.path().join("another.nw");
+        let db=ProjectDatabase::open(&path).unwrap();
+        db.create_page("Text",PageKind::Page,None).unwrap();
+        let f=db.create_page("Map",PageKind::Page,None).unwrap();
+        db.update_page(f,&PagePatch{content:Some("ww:map:".into()),..Default::default()}).unwrap();
+        db.set_project_setting("ww_first_map",&json!(true)).unwrap();
+        db.set_project_setting(SETTING_KEY,&initial).unwrap();
+        drop(db);
+        app.open_path(path);
+        app.show_tab(TabKind::Map);
+        update(&mut app,Message::MapContextSelectConnection(route));
+        assert_eq!(raw(&app),initial);
+        let writes=app.project.as_ref().unwrap().db.connection().total_changes();
+        stale(&mut app,&previous_project_scope);
+        assert_eq!(raw(&app),initial);
+        assert_eq!(app.map_connection_color_input,"#4C91C7");
+        assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),writes);
+    }
+
+    #[test]
+    fn route_color_external_change_rejects_all_late_callbacks_until_reload() {
+        let (_dir,mut app,_,_)=fixture(true);
+        let route=app.map.connections[0]["id"].as_str().unwrap().to_string();
+        update(&mut app,Message::MapContextSelectConnection(route.clone()));
+        let scope=app.map_route_color_scope();
+        update(&mut app,Message::MapConnectionColorInput{value:"#ABCDEF".into(),scope:scope.clone()});
+        let model=app.map.to_value();
+        let external=ProjectDatabase::open(app.project.as_ref().unwrap().db.path()).unwrap();
+        let mut changed=raw(&app);
+        changed["connections"][0]["color"]=json!("#102030");
+        external.set_project_setting(SETTING_KEY,&changed).unwrap();
+        let writes=app.project.as_ref().unwrap().db.connection().total_changes();
+        // Even a freshly painted callback keeps the originally loaded version;
+        // it must not bless the stale local route after an external write.
+        let fresh=app.map_route_color_scope();
+        for token in [scope,fresh] {
+            update(&mut app,Message::MapConnectionColorInput{value:"#BADBAD".into(),scope:token.clone()});
+            update(&mut app,Message::MapConnectionColorApply(token.clone()));
+            update(&mut app,Message::MapConnectionColorPreset{color:"#123456".into(),scope:token.clone()});
+            update(&mut app,Message::MapConnectionColorReset(token));
+            assert_eq!(app.map_connection_color_input,"#ABCDEF");
+            assert_eq!(app.map.to_value(),model);
+            assert_eq!(raw(&app),changed);
+            assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),writes);
+            assert!(app.status.contains("не сохранён"));
+        }
+        update(&mut app,Message::MapReload);
+        update(&mut app,Message::MapContextSelectConnection(route.clone()));
+        assert_eq!(app.map_connection_color_input,"#102030");
+        let scope=app.map_route_color_scope();
+        update(&mut app,Message::MapConnectionColorInput{value:"#INVALID".into(),scope:scope.clone()});
+        update(&mut app,Message::MapConnectionColorApply(scope.clone()));
+        assert_eq!(raw(&app),changed);
+        assert!(app.status.contains("#RRGGBB"));
+        update(&mut app,Message::MapConnectionColorPreset{color:"#C0FFEE".into(),scope});
+        changed["connections"][0]["color"]=json!("#C0FFEE");
+        assert_eq!(raw(&app),changed);
+    }
+
+    #[test]
     fn plain_map_actions_roll_back_exactly_on_abort_ignore_and_rewrite() {
         for mode in ["abort","ignore","rewrite"] {
             let (_dir,mut app,_,Some(other))=fixture(true) else {panic!()};
-            let original=raw(&app);let model=app.map.to_value();
             let a=app.map.markers[0].id.clone();let b=app.map.markers[1].id.clone();
             let route=app.map.connections[0]["id"].as_str().unwrap().to_string();
+            // The reset must be a real recolor to exercise rollback rather
+            // than an intentional no-op on a route already using the default.
+            let original_other=raw(&app);
+            assert!(app.map.set_connection_color(&route,"#112233"));
+            assert!(app.save_map());
+            let original=raw(&app);let model=app.map.to_value();
             reject(&app,mode);
             update(&mut app,Message::Tool(Tool::MapUndoDrawing));unchanged(&app,&model,&original);
             update(&mut app,Message::Tool(Tool::MapClearDrawings));app.apply_map_removal();
@@ -15459,14 +17402,20 @@ mod beta8_stage4_tests {
             assert_eq!(app.map_selected.as_deref(),Some(a.as_str()));
             update(&mut app,Message::MapContextSelectConnection(route.clone()));
             let target=app.map_connection_target.clone();
-            update(&mut app,Message::MapConnectionTarget("C".into()));unchanged(&app,&model,&original);
+            let marker_id=app.map.markers.iter().find(|m|m.title=="C").unwrap().id.clone();
+            let scope=app.map_endpoint_scope();
+            update(&mut app,Message::MapConnectionTarget{marker_id,scope});unchanged(&app,&model,&original);
             assert_eq!(app.map_connection_target,target);
-            update(&mut app,Message::MapConnectionTitleInput("Draft route name".into()));
-            update(&mut app,Message::MapConnectionRename);unchanged(&app,&model,&original);
+            let scope=app.map_route_name_scope();
+            update(&mut app,Message::MapConnectionTitleInput{value:"Draft route name".into(),scope:scope.clone()});
+            update(&mut app,Message::MapConnectionRename(scope.clone()));unchanged(&app,&model,&original);
             assert_eq!(app.map_connection_title,"Draft route name");
-            update(&mut app,Message::MapConnectionColorPreset("#FF0102".into()));unchanged(&app,&model,&original);
-            update(&mut app,Message::MapConnectionColorReset);unchanged(&app,&model,&original);
-            update(&mut app,Message::MapConnectionWorldObject("Без привязки".into()));unchanged(&app,&model,&original);
+            update(&mut app,Message::MapConnectionNameCancel(scope));
+            let scope=app.map_route_color_scope();
+            update(&mut app,Message::MapConnectionColorPreset{color:"#FF0102".into(),scope:scope.clone()});unchanged(&app,&model,&original);
+            update(&mut app,Message::MapConnectionColorReset(scope));unchanged(&app,&model,&original);
+            let scope=app.map_endpoint_scope();
+            update(&mut app,Message::MapConnectionWorldObject{value:"Без привязки".into(),scope});unchanged(&app,&model,&original);
             update(&mut app,Message::MapConnectionDelete);app.apply_map_removal();
             unchanged(&app,&model,&original);assert_eq!(app.map_connection_selected.as_deref(),Some(route.as_str()));cancel(&mut app);
             update(&mut app,Message::Tool(Tool::MapLink));
@@ -15494,7 +17443,7 @@ mod beta8_stage4_tests {
             let db=&app.project.as_ref().unwrap().db;
             let reopen=ProjectDatabase::open(db.path()).unwrap();
             assert_eq!(reopen.get_project_setting(SETTING_KEY).unwrap(),Some(saved));
-            assert_eq!(reopen.get_project_setting(&format!("{SETTING_KEY}:{other}")).unwrap(),Some(original));
+            assert_eq!(reopen.get_project_setting(&format!("{SETTING_KEY}:{other}")).unwrap(),Some(original_other));
         }
     }
 
@@ -15628,6 +17577,103 @@ mod beta8_stage4_tests {
         assert_eq!(app.map.background_asset,stored);assert!(app.map_image_handles.contains_key(&stored));
         assert_eq!(raw(&app)["background_asset"],stored);
     }
+    #[test]
+    fn background_picker_rejects_invalid_payload_before_copy_or_map_write() {
+        for existing in [false,true] {
+            let (dir,mut app,_,_)=fixture(existing);
+            let valid=dir.path().join("good.png");
+            image::RgbaImage::from_pixel(19,11,image::Rgba([90,30,220,110])).save(&valid).unwrap();
+            let payload=std::fs::read(&valid).unwrap();
+            let invalid=dir.path().join("corrupt.png");
+            std::fs::write(&invalid,b"not an image").unwrap();
+            let truncated=dir.path().join("truncated.png");
+            assert!((33..payload.len()).any(|n| {
+                std::fs::write(&truncated,&payload[..n]).unwrap();
+                image::image_dimensions(&truncated).is_ok() && image::open(&truncated).is_err()
+            }),"fixture must have a readable header and invalid image payload");
+            let unsupported=dir.path().join("unsupported.txt");
+            std::fs::write(&unsupported,b"text").unwrap();
+            let missing=dir.path().join("missing.png");
+            let pick=|app:&mut App,path:Option<PathBuf>| {
+                let retry=Message::MapChooseBackground;
+                let request=app.begin_image_pick(&retry).unwrap();
+                update(app,Message::ImagePicked(request,Box::new(retry),path));
+                assert!(app.pending_image_pick.is_none() && app.picked_image.is_none());
+            };
+            if existing {
+                pick(&mut app,Some(valid.clone()));
+                assert_eq!(app.status,"Фоновое изображение карты добавлено в проект");
+                assert_eq!(app.map_image_sizes.get(&app.map.background_asset),Some(&(19,11)));
+            }
+            let assets=dir.path().join("map_assets");
+            let asset_snapshot=|| {
+                let files:std::collections::BTreeMap<_,_>=std::fs::read_dir(&assets).ok().into_iter().flatten()
+                    .map(|entry| {let entry=entry.unwrap(); (entry.file_name(),std::fs::read(entry.path()).unwrap())}).collect();
+                (assets.exists(),files)
+            };
+            let snapshot=|app:&App| {
+                let db=&app.project.as_ref().unwrap().db;
+                let raw=db.get_project_setting_raw(&format!("{SETTING_KEY}{}",db.map_suffix())).unwrap();
+                (app.map.clone(),raw,db.list_pages().unwrap().len(),db.connection().total_changes(),
+                    app.active_map_file,app.map_studio.needs_file,app.map_studio.save_snapshot.clone(),
+                    app.map_studio.save_error.clone(),app.map_image_sizes.clone(),
+                    app.map_image_handles.keys().cloned().collect::<HashSet<_>>(),asset_snapshot())
+            };
+            let before=snapshot(&app);
+            assert_eq!(before.10.0,existing);
+            for (file,notice) in [(&invalid,"повреждён"),(&truncated,"повреждён"),
+                (&unsupported,"неподдерживаемый формат"),(&missing,"недоступен для чтения")] {
+                pick(&mut app,Some(file.clone()));
+                assert!(app.status.starts_with("Фон карты не изменён."),"{}",app.status);
+                assert!(app.status.contains(notice),"{}",app.status);
+                assert!(snapshot(&app)==before,"invalid background changed state: {}",file.display());
+            }
+            let error=app.status.clone();pick(&mut app,None);
+            assert_eq!(app.status,error);assert!(snapshot(&app)==before);
+            // A successful retry after the invalid selection either creates the
+            // lazy map or replaces the prior image, retaining all other data.
+            let replacement=dir.path().join("new.png");
+            image::RgbaImage::from_pixel(9,7,image::Rgba([22,77,101,255])).save(&replacement).unwrap();
+            pick(&mut app,Some(replacement.clone()));
+            assert_eq!(app.status,"Фоновое изображение карты добавлено в проект");
+            let stored=app.map.background_asset.clone();
+            assert_ne!(stored,before.0.background_asset);
+            let mut expected=before.0.clone();expected.set_background_asset(&stored);
+            assert_eq!(app.map,expected);
+            assert_eq!(app.map_image_sizes.get(&stored),Some(&(9,7)));
+            assert!(app.map_image_handles.contains_key(&stored));
+            let db=&app.project.as_ref().unwrap().db;
+            assert_eq!(std::fs::read(db.resolve_asset_path(&stored)).unwrap(),std::fs::read(replacement).unwrap());
+            let persisted=raw(&app);assert_eq!(persisted["background_asset"],stored);
+            let reopened=ProjectDatabase::open(db.path()).unwrap();
+            assert_eq!(reopened.get_project_setting(&format!("{SETTING_KEY}{}",db.map_suffix())).unwrap(),Some(persisted));
+            if existing {assert_eq!(std::fs::read(db.resolve_asset_path(&before.0.background_asset)).unwrap(),payload);}
+        }
+    }
+
+    #[test]
+    fn map_background_picker_preserves_all_supported_image_formats() {
+        let (dir,mut app,_,_)=fixture(false);
+        let rgba=image::RgbaImage::from_pixel(13,9,image::Rgba([80,20,190,154]));
+        for (ext,format) in [("png",image::ImageFormat::Png),("jpg",image::ImageFormat::Jpeg),("jpeg",image::ImageFormat::Jpeg),
+            ("bmp",image::ImageFormat::Bmp),("gif",image::ImageFormat::Gif),("webp",image::ImageFormat::WebP)] {
+            let path=dir.path().join(format!("map.{ext}"));
+            let im=image::DynamicImage::ImageRgba8(rgba.clone());
+            if format==image::ImageFormat::Jpeg { im.to_rgb8().save_with_format(&path,format).unwrap(); }
+            else {im.save_with_format(&path,format).unwrap();}
+            let retry=Message::MapChooseBackground;
+            let request=app.begin_image_pick(&retry).unwrap();
+            update(&mut app,Message::ImagePicked(request,Box::new(retry),Some(path.clone())));
+            assert_eq!(app.status,"Фоновое изображение карты добавлено в проект","{ext}");
+            let stored=&app.map.background_asset;
+            assert_eq!(app.map_image_sizes.get(stored),Some(&(13,9)));
+            assert!(app.map_image_handles.contains_key(stored));
+            assert_eq!(raw(&app)["background_asset"],stored.as_str());
+            let db=&app.project.as_ref().unwrap().db;
+            assert_eq!(std::fs::read(db.resolve_asset_path(stored)).unwrap(),std::fs::read(path).unwrap());
+        }
+    }
+
     #[test]
     fn unfinished_stroke_is_cancelled_on_tab_switch_and_late_finish_cannot_target_other_view() {
         let (_dir,mut app,_,_)=fixture(false);
@@ -15888,6 +17934,111 @@ mod beta9_responsive_format_toolbar_tests {
                 let Renderer::Secondary(mut renderer)=renderer else{panic!()};for layer in renderer.layers(){for(q,_)in &layer.quads{assert!(q.bounds.width.is_normal()&&q.bounds.height.is_normal()&&q.bounds.width>0.&&q.bounds.height>0.);}}
             }
         }
+    }
+
+    #[test]
+    fn actual_table_toolbar_disables_only_unsupported_paragraph_controls_without_geometry_changes() {
+        let td = tempfile::tempdir().unwrap();
+        let db = ProjectDatabase::open(td.path().join("cell-toolbar.nw")).unwrap();
+        let page = db.create_page("Глава", PageKind::Page, None).unwrap();
+        let (mut app, _) = App::new();
+        app.project = Some(OpenProject { db, page_id: page });
+        let win = app.main_window_opening.unwrap();
+        let _ = app.update(Message::MainWindowOpened(win));
+        app.editor = Editor::new(Document::from_html(
+            "<p>Body</p><table><tr><td><p>Cell</p></td><td><p>Sibling</p></td></tr></table><p>Bottom</p>"
+        ));
+        app.editor.set_cursor(Position { block: 0, offset: 2 }, false);
+        app.relayout();
+        let before = app.editor.document().clone();
+        let block = before.blocks.iter().position(|b| matches!(b, Block::Table(_))).unwrap();
+        let cell = CellPos { block, row: 0, col: 0, offset: 4 };
+        let geometries = |app: &App, width: f32| {
+            let renderer = software_renderer();
+            let element = app.toolbar();
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, Size::new(width,320.)));
+            row_children(&node)
+        };
+        let click = |app: &App, width: f32, index: usize| {
+            let size = Size::new(width,320.);
+            let renderer = software_renderer();
+            let mut element = app.toolbar();
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO,size));
+            let bounds = row_children(&node)[index];
+            let cursor = mouse::Cursor::Available(bounds.center());
+            let mut clipboard = iced::advanced::clipboard::Null;
+            let mut messages = Vec::new();
+            let mut shell = iced::advanced::Shell::new(&mut messages);
+            let mut captured = false;
+            for ev in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)] {
+                captured |= element.as_widget_mut().on_event(&mut tree, Event::Mouse(ev),
+                    iced::advanced::Layout::new(&node),cursor,&renderer,&mut clipboard,&mut shell,
+                    &Rectangle::with_size(size)) == event::Status::Captured;
+            }
+            drop(shell);
+            (captured,messages)
+        };
+        let original_scope = app.editor_view_scope().unwrap();
+        let (captured,messages) = click(&app, EDITOR_MIN_W,15);
+        assert!(captured);
+        let queued_quote = messages.into_iter().find(|m| matches!(m, Message::ScopedParagraph(_,ParagraphPick::Quote))).unwrap();
+        for width in [FORMAT_TOOLBAR_WIDTH, EDITOR_MIN_W, 1280.] {
+            app.editor.exit_cell();
+            let body_geometry = geometries(&app,width);
+            for index in [3,12,13,15,19] { assert!(click(&app,width,index).0, "body control {index}"); }
+            app.editor.enter_cell(cell);
+            assert_eq!(geometries(&app,width),body_geometry);
+            for index in [3,12,13,15,19] {
+                let (captured,messages) = click(&app,width,index);
+                assert!(!captured && messages.is_empty(), "disabled control {index}: {messages:?}");
+            }
+            // These still handle typing styles, font/size, link or image insertion.
+            for index in [4,5,7,8,9,10,16,18] {
+                assert!(click(&app,width,index).0, "supported control {index} was disabled");
+            }
+        }
+        let rev = app.editor.document_revision();
+        for message in [
+            queued_quote, Message::ScopedParagraph(original_scope.clone(),ParagraphPick::Style("Заголовок 1".into())),
+            Message::ScopedParagraph(original_scope.clone(),ParagraphPick::Align("Справа".into())),
+            Message::ScopedParagraph(original_scope,ParagraphPick::List("Нет".into())),
+            Message::StylePicked("Заголовок 1".into()), Message::AlignPicked("По центру".into()),
+            Message::ListPicked("Нет".into()), Message::Tool(Tool::Quote), Message::Tool(Tool::Bullet),
+            Message::Tool(Tool::Numbered), Message::Tool(Tool::PageBreak), Message::Tool(Tool::Table),
+        ] {
+            let _ = app.update(message);
+            assert_eq!(app.editor.document(), &before);
+            assert_eq!(app.editor.document_revision(),rev);
+            assert_eq!(app.editor.cell(),Some(cell));
+            assert!(!app.table_window);
+        }
+        // Bold click and Ctrl+I remain cell-scoped; the remembered outside
+        // paragraph and sibling cell must stay byte-for-byte unchanged.
+        let bold = click(&app,EDITOR_MIN_W,7).1.into_iter().find(|m| matches!(m,Message::Tool(Tool::Bold))).unwrap();
+        let _ = app.update(bold);
+        let _ = app.update(Message::Key(win,Key::Character("i".into()),Modifiers::CTRL,None));
+        let _ = app.update(Message::Key(win,Key::Character("X".into()),Modifiers::empty(),Some("X".into())));
+        let Block::Table(now) = &app.editor.document().blocks[block] else { panic!("table") };
+        let Block::Table(old) = &before.blocks[block] else { panic!("table") };
+        assert_eq!(now.rows[0][1],old.rows[0][1]);
+        let Block::Paragraph(p) = &now.rows[0][0].blocks[0] else { panic!("cell paragraph") };
+        assert!(p.inlines.iter().any(|i| matches!(i, writer_world_core::document::Inline::Text{text,style} if text.contains('X') && style.bold && style.italic)));
+        for (index, original) in before.blocks.iter().enumerate() {
+            if index != block { assert_eq!(&app.editor.document().blocks[index],original); }
+        }
+        // A message captured for a cell is rejected even after focus leaves it;
+        // fresh body controls work as before.
+        let cell_scope = app.editor_view_scope().unwrap();
+        app.editor.set_cursor(Position{block:0,offset:2},false);
+        let unchanged = app.editor.document().clone();
+        let _ = app.update(Message::ScopedParagraph(cell_scope,ParagraphPick::Quote));
+        assert_eq!(app.editor.document(),&unchanged);
+        let quote = click(&app,EDITOR_MIN_W,15).1.into_iter().find(|m| matches!(m,Message::ScopedParagraph(_,ParagraphPick::Quote))).unwrap();
+        let _ = app.update(quote);
+        assert_ne!(app.editor.document(),&unchanged);
+        assert_eq!(&app.editor.document().blocks[block],&unchanged.blocks[block]);
     }
 
     #[test]
@@ -16538,6 +18689,7 @@ mod beta9_page_link_picker_tests {
         assert!(app.status.contains("редактор изменился"));
         assert_eq!(app.editor.document().to_html(),before);
         send(&mut app,Message::TreeSelect(a));
+        send(&mut app,Message::Tool(Tool::InsertLink));
         let prior_project=pick(&app,b);
         app.open_path(other_path);
         let before=app.editor.document().to_html();
@@ -16896,7 +19048,8 @@ mod beta9_world_context_tests {
         let(_td,path,cat,a,b,board,_)=fixture();let mut app=open(&path,cat);
         let db=ProjectDatabase::open(&path).unwrap();
         let original_a=db.get_world_object(a).unwrap().unwrap();let original_b=db.get_world_object(b).unwrap().unwrap();
-        context(&mut app,b,CtxAction::ObjDuplicate);
+        let epoch=app.image_project_epoch;
+        context(&mut app,b,CtxAction::ObjDuplicate {project_epoch:epoch,category_id:cat});
         let copy=app.selected_object.unwrap();assert_ne!(copy,a);assert_ne!(copy,b);
         let duplicate=db.get_world_object(copy).unwrap().unwrap();
         assert_eq!(duplicate.name,format!("{} — копия",original_b.name));
@@ -16908,12 +19061,240 @@ mod beta9_world_context_tests {
         let request=app.pending_world_delete.as_ref().unwrap().request;
         update(&mut app,Message::WorldDeleteAccept(request));assert!(db.get_world_object(copy).unwrap().is_none());
         let before=db.list_board_cards(board).unwrap().len();
-        context(&mut app,a,CtxAction::ObjAddToBoard);
+        let action=popup_action(&mut app,CtxMenu::Object(a),"Добавить связанную карточку на доску");update(&mut app,action);
         let cards=db.list_board_cards(board).unwrap();assert_eq!(cards.len(),before+1);
         assert!(cards.iter().any(|c|c.linked_object_type=="world"&&c.linked_object_id==Some(a)&&c.title==original_a.name));
         assert_eq!(db.get_world_object(a).unwrap().unwrap(),original_a);
         assert_eq!(db.get_world_object(b).unwrap().unwrap(),original_b);
         assert!(app.object_rename.is_none());
+    }
+
+
+    fn popup_action(app:&mut App, menu:CtxMenu, label:&str)->Message {
+        update(app,Message::CtxOpen(menu));
+        app.context_entries().unwrap().into_iter()
+            .find(|(name,_)|name==label).expect("popup action").1
+    }
+
+    #[test]
+    fn world_context_add_card_atomic_lazy_space_and_dirty_source() {
+        let(_td,path,cat,a,b,board,_)=fixture();let mut app=open(&path,cat);
+        let db=ProjectDatabase::open(&path).unwrap();
+        let pages=db.list_pages().unwrap();let cards=db.list_board_cards(board).unwrap();
+        update(&mut app,Message::ObjectSelect(b));
+        update(&mut app,Message::ObjectShortInput("Новый черновик".into()));
+        app.object_extra_json=text_editor::Content::with_text("{invalid");
+        let action=popup_action(&mut app,CtxMenu::Object(b),"Добавить связанную карточку на доску");update(&mut app,action);
+        assert_eq!(db.list_pages().unwrap(),pages);assert_eq!(db.list_board_cards(board).unwrap(),cards);
+        assert!(app.object_dirty_since.is_some());assert_eq!(app.object_short,"Новый черновик");
+        let original=db.get_world_object(b).unwrap().unwrap();
+        app.object_extra_json=text_editor::Content::with_text(&original.extra_json);
+        db.connection().execute_batch("CREATE TRIGGER reject_card BEFORE INSERT ON board_cards BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        let action=popup_action(&mut app,CtxMenu::Object(b),"Добавить связанную карточку на доску");update(&mut app,action);
+        assert_eq!(db.list_pages().unwrap(),pages); // no phantom first space
+        let after_source=db.get_world_object(b).unwrap().unwrap();assert_eq!(after_source.short_description,"Новый черновик");
+        let updated_cards=db.list_board_cards(board).unwrap();assert_eq!(updated_cards.len(),cards.len());
+        assert_eq!(updated_cards[0].id,cards[0].id); // explicit source saving may legitimately refresh an existing mirror
+        db.connection().execute_batch("DROP TRIGGER reject_card").unwrap();
+        let action=popup_action(&mut app,CtxMenu::Object(b),"Добавить связанную карточку на доску");update(&mut app,action);
+        let card=db.list_board_cards(board).unwrap().into_iter().find(|c|Some(c.id)==app.selected).unwrap();
+        assert_eq!(card.linked_object_id,Some(b));assert_eq!(card.content,"Новый черновик");
+        assert_eq!(card.title,after_source.name);assert_eq!(db.list_pages().unwrap().len(),pages.len()+1);
+        let first=app.active_space.unwrap();assert_eq!(db.get_page(first).unwrap().unwrap().content,format!("ww:space:{board}"));
+        let next=db.create_space_file_verified(None).unwrap();
+        let board2=db.get_page(next).unwrap().unwrap().content.strip_prefix(SPACE_MARK).unwrap().parse::<i64>().unwrap();
+        let old=popup_action(&mut app,CtxMenu::Object(a),"Добавить связанную карточку на доску");
+        app.refresh_pages();app.open_file(next);
+        let prior=db.list_board_cards(board).unwrap();let prior2=db.list_board_cards(board2).unwrap();
+        update(&mut app,old);assert_eq!(db.list_board_cards(board).unwrap(),prior);assert_eq!(db.list_board_cards(board2).unwrap(),prior2);
+        let action=popup_action(&mut app,CtxMenu::Object(a),"Добавить связанную карточку на доску");
+        db.update_world_object(a,&WorldObjectPatch{description:Some("новая внешняя версия".into()),..Default::default()}).unwrap();
+        update(&mut app,action);assert_eq!(db.list_board_cards(board2).unwrap(),prior2);
+        let action=popup_action(&mut app,CtxMenu::Object(a),"Добавить связанную карточку на доску");update(&mut app,action);
+        assert_eq!(db.list_board_cards(board).unwrap(),prior);assert_eq!(db.list_board_cards(board2).unwrap().len(),prior2.len()+1);
+    }
+
+    #[test]
+    fn world_mirror_refresh_all_boards_atomic_preserves_narrative_and_local_fields() {
+        let(_td,path,cat,_a,b,board,card)=fixture();
+        let db=ProjectDatabase::open(&path).unwrap();
+        let first=db.create_space_file_verified(None).unwrap();let second=db.create_space_file_verified(None).unwrap();
+        let board2=db.get_page(second).unwrap().unwrap().content.strip_prefix(SPACE_MARK).unwrap().parse::<i64>().unwrap();
+        let mirror=db.create_board_card(board2,"отсталое имя","note",400.,250.).unwrap();
+        db.update_board_card(mirror,&BoardCardPatch{linked_object_type:Some("world".into()),linked_object_id:Some(Some(b)),
+            color:Some("#123456".into()),extra_json:Some(r#"{"board_custom":{"n":3},"local_notes":"локальное"}"#.into()),..Default::default()}).unwrap();
+        let narrative=db.create_board_card(board2,"Не переписывать","scene",700.,80.).unwrap();
+        db.update_board_card(narrative,&BoardCardPatch{linked_object_type:Some("world".into()),linked_object_id:Some(Some(b)),
+            content:Some("Текст сцены".into()),extra_json:Some(r#"{"choice_options":["A","B"],"custom_fields":[{"label":"Q","value":1}]}"#.into()),..Default::default()}).unwrap();
+        let pages=db.list_pages().unwrap();let before1=db.list_board_cards(board).unwrap();let before2=db.list_board_cards(board2).unwrap();
+        let mut app=open(&path,cat);app.open_file(first);assert_eq!(app.active_space,Some(first));
+        update(&mut app,Message::ObjectSelect(b));update(&mut app,Message::ObjectShortInput("Новый текст источника".into()));
+        db.connection().execute_batch(&format!("CREATE TRIGGER reject_mirror BEFORE UPDATE ON board_cards WHEN OLD.id={mirror} BEGIN SELECT RAISE(IGNORE); END;")).unwrap();
+        update(&mut app,Message::WorldAction(WorldAction::SaveObject));
+        assert_eq!(db.get_world_object(b).unwrap().unwrap().short_description,"Новый текст источника");
+        assert_eq!(db.list_board_cards(board).unwrap(),before1);assert_eq!(db.list_board_cards(board2).unwrap(),before2);
+        assert!(app.status.contains("Не удалось обновить связанные карточки"));
+        db.connection().execute_batch("DROP TRIGGER reject_mirror").unwrap();
+        update(&mut app,Message::WorldAction(WorldAction::SaveObject)); // explicit no-op source save retries mirrors
+        let after1=db.list_board_cards(board).unwrap();let after2=db.list_board_cards(board2).unwrap();
+        let one=after1.iter().find(|c|c.id==card).unwrap();let two=after2.iter().find(|c|c.id==mirror).unwrap();
+        assert_eq!(one.content,"Новый текст источника");assert_eq!(two.content,"Новый текст источника");
+        assert_eq!(one.title,two.title);assert_eq!((two.x,two.y,two.color.as_str()),(400.,250.,"#123456"));
+        let extra:Value=serde_json::from_str(&two.extra_json).unwrap();assert_eq!(extra["board_custom"]["n"],3);assert_eq!(extra["local_notes"],"локальное");
+        assert_eq!(after2.iter().find(|c|c.id==narrative),before2.iter().find(|c|c.id==narrative));
+        assert_eq!(db.list_pages().unwrap(),pages);assert_eq!(app.active_space,Some(first));
+        assert_eq!(app.graph_cards.iter().find(|c|c.id==card).unwrap().content,"Новый текст источника");
+        let start=writes(&app);update(&mut app,Message::WorldAction(WorldAction::SaveObject));assert_eq!(writes(&app),start);
+        drop(db);let reopened=ProjectDatabase::open(&path).unwrap();
+        assert_eq!(reopened.list_board_cards(board).unwrap(),after1);assert_eq!(reopened.list_board_cards(board2).unwrap(),after2);
+    }
+
+    #[test]
+    fn world_duplicate_commits_dirty_source_before_exact_clone_and_blocks_failed_save() {
+        let(_td,path,cat,a,b,_,_)=fixture();let mut app=open(&path,cat);
+        let db=ProjectDatabase::open(&path).unwrap();
+        let pages=db.list_pages().unwrap();
+        update(&mut app,Message::ObjectSelect(b));
+        update(&mut app,Message::ObjectShortInput("важный черновик".into()));
+        app.object_extra_json=text_editor::Content::with_text("{invalid");
+        let before=db.list_world_objects(cat).unwrap();
+        update(&mut app,Message::CtxOpen(CtxMenu::Object(a)));
+        assert!(app.ctx.is_none());
+        let epoch=app.image_project_epoch;
+        update(&mut app,Message::CtxAction(CtxAction::ObjDuplicate{project_epoch:epoch,category_id:cat},a));
+        assert_eq!(db.list_world_objects(cat).unwrap(),before);
+        assert_eq!(app.selected_object,Some(b));assert!(app.object_window&&app.object_dirty_since.is_some());
+        assert_eq!(app.object_short,"важный черновик");
+        let m=popup_action(&mut app,CtxMenu::Object(b),"Дублировать");update(&mut app,m);
+        assert_eq!(db.list_world_objects(cat).unwrap(),before);
+        app.object_extra_json=text_editor::Content::with_text(&before.iter().find(|row|row.id==b).unwrap().extra_json);
+        db.connection().execute_batch(&format!("CREATE TRIGGER reject_draft BEFORE UPDATE OF short_description ON world_objects WHEN OLD.id={b} BEGIN SELECT RAISE(IGNORE); END;")).unwrap();
+        let m=popup_action(&mut app,CtxMenu::Object(b),"Дублировать");update(&mut app,m);
+        assert_eq!(db.list_world_objects(cat).unwrap(),before);
+        assert_eq!(app.selected_object,Some(b));assert!(app.object_dirty_since.is_some());
+        db.connection().execute_batch("DROP TRIGGER reject_draft").unwrap();
+        let m=popup_action(&mut app,CtxMenu::Object(b),"Дублировать");update(&mut app,m);
+        let copy_id=app.selected_object.unwrap();assert_ne!(copy_id,b);
+        let saved=db.get_world_object(b).unwrap().unwrap();let copy=db.get_world_object(copy_id).unwrap().unwrap();
+        assert_eq!(saved.short_description,"важный черновик");
+        assert_eq!(copy.short_description,saved.short_description);
+        assert_eq!(copy.description,saved.description);assert_eq!(copy.image_path,saved.image_path);assert_eq!(copy.extra_json,saved.extra_json);
+        assert_eq!(saved.extra_json,before.iter().find(|row|row.id==b).unwrap().extra_json);
+        assert_eq!(db.list_world_objects(cat).unwrap().len(),3);
+        assert_eq!(db.list_pages().unwrap(),pages,"World save must not create unsolicited space");
+        assert!(app.object_dirty_since.is_none());
+        let exact=db.list_world_objects(cat).unwrap();
+        db.connection().execute_batch("CREATE TRIGGER reject_copy BEFORE INSERT ON world_objects BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        let m=popup_action(&mut app,CtxMenu::Object(a),"Дублировать");update(&mut app,m);
+        assert_eq!(db.list_world_objects(cat).unwrap(),exact);
+        assert_eq!(app.selected_object,Some(a)); // right-click selects source, failed copy cannot select a phantom
+    }
+
+    #[test]
+    fn world_duplicate_rejects_stale_cached_source_and_other_project_command() {
+        let(_td,path,cat,a,b,_,_)=fixture();let mut app=open(&path,cat);
+        let db=ProjectDatabase::open(&path).unwrap();
+        let m=popup_action(&mut app,CtxMenu::Object(a),"Дублировать");
+        db.update_world_object(a,&WorldObjectPatch{description:Some("внешнее изменение".into()),..Default::default()}).unwrap();
+        let rows=db.list_world_objects(cat).unwrap();update(&mut app,m);
+        assert_eq!(db.list_world_objects(cat).unwrap(),rows);
+        app.load_objects(cat);
+        let old=popup_action(&mut app,CtxMenu::Object(b),"Дублировать");
+        let(_td2,path2,cat2,_a2,b2,_,_)=fixture();assert_eq!((cat,b),(cat2,b2));
+        let other=ProjectDatabase::open(&path2).unwrap();
+        app.open_path(path2);update(&mut app,Message::CategorySelect(cat2));
+        let rows2=other.list_world_objects(cat2).unwrap();
+        update(&mut app,old);assert_eq!(other.list_world_objects(cat2).unwrap(),rows2);
+        assert_eq!(db.list_world_objects(cat).unwrap(),rows);
+    }
+
+    #[test]
+    fn board_linked_world_open_retains_same_draft_and_blocks_category_switch_on_failed_save() {
+        let(_td,path,cat,_a,b,board,card)=fixture();let mut app=open(&path,cat);
+        let db=ProjectDatabase::open(&path).unwrap();
+        let cat2=db.create_category("Другая категория").unwrap();
+        let other=db.create_world_object(cat2,"Другой исходник").unwrap();
+        let other_card=db.create_board_card(board,"Другой","note",20.,20.).unwrap();
+        db.update_board_card(other_card,&BoardCardPatch{linked_object_type:Some("world".into()),linked_object_id:Some(Some(other)),..Default::default()}).unwrap();
+        app.show_tab(TabKind::Board);
+        assert!(app.graph_cards.iter().any(|row|row.id==card));
+        update(&mut app,Message::ObjectSelect(b));
+        update(&mut app,Message::ObjectShortInput("несохранённый черновик".into()));
+        app.object_extra_json=text_editor::Content::with_text("{invalid");
+        let before=db.get_world_object(b).unwrap().unwrap();
+        let before_writes=writes(&app);
+        app.show_world=false;app.object_search="невидимый".into();
+        let m=popup_action(&mut app,CtxMenu::BoardCard(card),"Открыть исходный объект в «Мире»");update(&mut app,m);
+        assert!(app.show_world&&app.object_window&&app.object_search.is_empty());
+        assert_eq!(app.selected_object,Some(b));assert!(app.object_dirty_since.is_some());
+        assert_eq!(app.object_short,"несохранённый черновик");
+        assert_eq!(db.get_world_object(b).unwrap().unwrap(),before);assert_eq!(writes(&app),before_writes);
+        let m=popup_action(&mut app,CtxMenu::BoardCard(other_card),"Открыть исходный объект в «Мире»");update(&mut app,m);
+        assert_eq!(app.selected_category,Some(cat));assert_eq!(app.selected_object,Some(b));
+        assert_eq!(app.object_short,"несохранённый черновик");assert!(app.object_dirty_since.is_some());
+        assert_eq!(db.get_world_object(b).unwrap().unwrap(),before);
+        app.object_extra_json=text_editor::Content::with_text(&before.extra_json);
+        let m=popup_action(&mut app,CtxMenu::BoardCard(other_card),"Открыть исходный объект в «Мире»");update(&mut app,m);
+        assert_eq!(app.selected_category,Some(cat2));assert_eq!(app.selected_object,Some(other));
+        assert_eq!(app.object_name,"Другой исходник");assert!(app.object_window&&app.show_world);
+        assert_eq!(db.get_world_object(b).unwrap().unwrap().short_description,"несохранённый черновик");
+
+        let old=popup_action(&mut app,CtxMenu::BoardCard(card),"Открыть исходный объект в «Мире»");
+        db.update_board_card(card,&BoardCardPatch{linked_object_type:Some(String::new()),linked_object_id:Some(None),..Default::default()}).unwrap();
+        update(&mut app,old);
+        assert_eq!(app.selected_object,Some(other),"stale board reference must not open another source");
+    }
+
+    #[test]
+    fn world_form_conflict_and_legacy_raw_data_are_not_silently_discarded() {
+        let(_td,path,cat,a,b,_,_)=fixture();
+        let db=ProjectDatabase::open(&path).unwrap();
+        let raw=r#" [1,{"legacy":true}] "#;
+        db.update_world_object(a,&WorldObjectPatch{extra_json:Some(raw.into()),..Default::default()}).unwrap();
+        let mut app=open(&path,cat);
+        update(&mut app,Message::ObjectSelect(a));
+        assert_eq!(app.object_extra_json.text().trim(),raw.trim());
+        let writes_before=writes(&app);
+        update(&mut app,Message::ObjectExtraEdit(text_editor::Action::Move(text_editor::Motion::DocumentEnd)));
+        assert!(app.object_dirty_since.is_none());
+        update(&mut app,Message::WorldAction(WorldAction::SaveObject));
+        assert_eq!(writes(&app),writes_before);
+        update(&mut app,Message::ObjectShortInput("Добавлено".into()));
+        update(&mut app,Message::WorldAction(WorldAction::SaveObject));
+        let saved=db.get_world_object(a).unwrap().unwrap();assert_eq!(saved.extra_json,raw);
+        assert_eq!(saved.short_description,"Добавлено");
+        update(&mut app,Message::ObjectShortInput("мой новый черновик".into()));
+        db.update_world_object(a,&WorldObjectPatch{description:Some("новая внешняя версия".into()),..Default::default()}).unwrap();
+        let current=db.get_world_object(a).unwrap().unwrap();
+        app.refresh_world(); // refreshing the list cannot bless a stale form
+        update(&mut app,Message::CtxOpen(CtxMenu::Object(b)));
+        assert!(app.ctx.is_none());
+        let epoch=app.image_project_epoch;
+        update(&mut app,Message::CtxAction(CtxAction::ObjDuplicate{project_epoch:epoch,category_id:cat},b));
+        assert_eq!(db.list_world_objects(cat).unwrap().len(),2);
+        assert_eq!(db.get_world_object(a).unwrap().unwrap(),current);
+        assert_eq!(app.selected_object,Some(a));assert_eq!(app.object_short,"мой новый черновик");
+        assert!(app.object_dirty_since.is_some()&&app.object_window);
+        app.show_world=false;app.object_search="не совпадает".into();
+        update(&mut app,Message::MapOpenWorldObject(a));
+        assert!(app.show_world&&app.object_window&&app.object_search.is_empty());
+        assert_eq!(app.object_short,"мой новый черновик");assert!(app.object_dirty_since.is_some());
+        assert_eq!(db.get_world_object(a).unwrap().unwrap(),current);
+        let (request,false)=app.object_discard.unwrap() else {panic!("discard offer missing")};
+        update(&mut app,Message::WorldAction(WorldAction::RequestDiscardObject(request)));
+        update(&mut app,Message::WorldAction(WorldAction::CancelDiscardObject(request)));
+        update(&mut app,Message::WorldAction(WorldAction::ConfirmDiscardObject(request)));
+        assert_eq!(app.object_short,"мой новый черновик");assert!(app.object_window&&app.object_dirty_since.is_some());
+        let (new_request,false)=app.object_discard.unwrap() else {panic!("discard offer missing")};
+        assert_ne!(request,new_request);
+        update(&mut app,Message::WorldAction(WorldAction::RequestDiscardObject(new_request)));
+        update(&mut app,Message::WorldAction(WorldAction::ConfirmDiscardObject(new_request)));
+        assert!(app.object_dirty_since.is_none()&&!app.object_window&&app.selected_object.is_none());
+        assert_eq!(db.get_world_object(a).unwrap().unwrap(),current);
+        update(&mut app,Message::ObjectSelect(a));
+        assert_eq!(app.object_desc,"новая внешняя версия");
+        update(&mut app,Message::WorldAction(WorldAction::ConfirmDiscardObject(new_request)));
+        assert!(app.object_window&&app.selected_object==Some(a));
     }
 
 }
@@ -17360,6 +19741,158 @@ mod beta9_toolbar_alignment_tests {
     }
 
     #[test]
+    fn actual_large_board_fit_then_minus_and_wheel_are_monotonic() {
+        use iced::widget::canvas::Program;
+        let td = tempfile::tempdir().unwrap();
+        let db=ProjectDatabase::open(td.path().join("large-board.nw")).unwrap();
+        let page=db.create_page("Глава", PageKind::Page, None).unwrap();
+        let board=db.get_default_board().unwrap().unwrap().id;
+        let start=db.create_board_card(board,"Начало задания","scene",0.,0.).unwrap();
+        let end=db.create_board_card(board,"Финал","ending",4000.,250.).unwrap();
+        db.create_board_connection(board,start,end,&ConnectionSpec::default()).unwrap();
+        let original=db.list_board_cards(board).unwrap();
+        let edges=db.list_board_connections(board).unwrap();
+        let (mut app,_)=App::new();
+        app.project=Some(OpenProject{db,page_id:page});
+        app.show_tab(TabKind::Board);
+        let win=app.main_window_opening.unwrap();
+        let _=app.update(Message::MainWindowOpened(win));
+        let size=Size::new(1500.,800.);
+        let _=app.update(Message::WindowResized(win,size.width,size.height));
+        app.board_author.more=false;
+        app.board_viewport.set(Some(Size::new(900.,500.)));
+        // Real toolbar fit button, with captured Iced press/release events.
+        let fit={
+            let mut element=app.board_tools();
+            let renderer=software();
+            let mut tree=Tree::new(element.as_widget());
+            let toolbar_size=Size::new(900.,40.);
+            let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(Size::ZERO,toolbar_size));
+            let bounds=iced::advanced::Layout::new(&node).children().nth(3).unwrap().bounds();
+            let (m,release)=click(&mut element,&mut tree,&node,&renderer,Rectangle::with_size(toolbar_size),bounds);
+            assert!(release.is_none());m
+        };
+        assert!(matches!(fit,Message::BoardFit));
+        let _=app.update(fit);
+        let fitted=app.board_zoom;
+        assert!(fitted>BOARD_ZOOM_MIN && fitted<0.3,"fit={fitted}");
+
+        // Actual footer button (same hitbox that users press).
+        let group=actual_zoom_group(&app,size,TabKind::Board);
+        let minus={
+            let mut element=app.main_view();
+            let renderer=software();
+            let mut tree=Tree::new(element.as_widget());
+            let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(size,size));
+            let (m,release)=click(&mut element,&mut tree,&node,&renderer,Rectangle::with_size(size),group[0]);
+            assert!(release.is_none());m
+        };
+        assert!(matches!(minus,Message::Tool(Tool::BoardZoomOut)));
+        let _=app.update(minus);
+        assert!(app.board_zoom<fitted && app.board_zoom>=BOARD_ZOOM_MIN);
+        assert!((app.board_zoom - clamp_board_zoom(fitted/1.25)).abs()<1e-5);
+
+        // A wheel gesture at the fitted scale preserves the very same model
+        // point under the pointer. Neither the old nor new scale is rounded to 30%.
+        let bounds=Rectangle{x:120.,y:100.,width:900.,height:500.};
+        let anchor=Point::new(320.,220.);
+        let cursor=mouse::Cursor::Available(Point::new(bounds.x+anchor.x,bounds.y+anchor.y));
+        for amount in [-1.,1.,-1.,-1.,-1.,-1.,-1.,-1.,-1.,-1.] {
+            let old=app.board_zoom;
+            let model=graph_screen_to_model(anchor,old,app.graph_offset);
+            let message={
+                let canvas=GraphCanvas{
+                    cards:&app.graph_cards,edges:&app.graph_edges,selected:app.selected,
+                    zoom:app.board_zoom,viewport:&app.board_viewport,offset:app.graph_offset,
+                    pan_active:false,image_handles:&app.graph_image_handles,port_from:None,port_pointer:None,
+                    port_anchor:None,choice_label:None,pending_target_anchor:None,drag_active:false,
+                    link_mode:false,selected_edge:app.selected_edge,multi:&app.board_multi,band:None,
+                };
+                let (status,m)=canvas.update(&mut GraphCanvasState::default(),
+                    canvas::Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Lines{x:0.,y:amount}}),
+                    bounds,cursor);
+                assert_eq!(status,event::Status::Captured);m.unwrap()
+            };
+            assert!(matches!(message,Message::GraphZoomAt{..}));let _=app.update(message);
+            if amount<0. {assert!(app.board_zoom<=old);}else{assert!(app.board_zoom>=old);}
+            let screen=graph_model_to_screen(model,app.board_zoom,app.graph_offset);
+            assert!((screen.x-anchor.x).abs()<0.01 && (screen.y-anchor.y).abs()<0.01);
+        }
+        assert_eq!(app.board_zoom,BOARD_ZOOM_MIN);
+        // Existing buttons and scale presets still use their original increments.
+        for _ in 0..30 {let _=app.update(Message::Tool(Tool::BoardZoomIn));}
+        assert_eq!(app.board_zoom,BOARD_ZOOM_MAX);
+        for _ in 0..30 {let _=app.update(Message::Tool(Tool::BoardZoomOut));}
+        assert_eq!(app.board_zoom,BOARD_ZOOM_MIN);
+        let _=app.update(Message::Tool(Tool::BoardZoomReset));assert_eq!(app.board_zoom,1.);
+        let db=&app.project.as_ref().unwrap().db;
+        assert_eq!(db.list_board_cards(board).unwrap(),original);
+        assert_eq!(db.list_board_connections(board).unwrap(),edges);
+    }
+
+    #[test]
+    fn rehearsal_footer_zoom_keeps_bounds_but_emits_no_actions_and_guards_queued_camera_messages() {
+        let td=tempfile::tempdir().unwrap();
+        let db=ProjectDatabase::open(td.path().join("rehearsal-camera.nw")).unwrap();
+        let page=db.create_page("Глава",PageKind::Page,None).unwrap();
+        let board=db.get_default_board().unwrap().unwrap().id;
+        let start=db.create_board_card(board,"Сцена","scene",0.,0.).unwrap();
+        let end=db.create_board_card(board,"Финал","ending",4000.,250.).unwrap();
+        db.create_board_connection(board,start,end,&ConnectionSpec::default()).unwrap();
+        let original=db.list_board_cards(board).unwrap();
+        let edges=db.list_board_connections(board).unwrap();
+        let (mut app,_)=App::new();app.project=Some(OpenProject{db,page_id:page});
+        app.show_tab(TabKind::Board);
+        let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));
+        let size=Size::new(1500.,800.);
+        let _=app.update(Message::WindowResized(win,size.width,size.height));
+        app.board_zoom=1.5;app.graph_offset=(31.,-19.);
+        let group=actual_zoom_group(&app,size,TabKind::Board);
+        let _=app.update(Message::BoardPlayOpen);assert!(app.board_preview.is_some());
+        assert_eq!(group,actual_zoom_group(&app,size,TabKind::Board));
+        {
+            let mut element=app.main_view();let renderer=software();
+            let mut tree=Tree::new(element.as_widget());
+            let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(size,size));
+            for target in group {
+                let mut clipboard=iced::advanced::clipboard::Null;
+                let mut messages=Vec::new();
+                let mut shell=iced::advanced::Shell::new(&mut messages);
+                for event in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)] {
+                    let _=element.as_widget_mut().on_event(&mut tree,Event::Mouse(event),
+                        iced::advanced::Layout::new(&node),mouse::Cursor::Available(target.center()),
+                        &renderer,&mut clipboard,&mut shell,&Rectangle::with_size(size));
+                }
+                drop(shell);
+                assert!(messages.is_empty(),"disabled zoom published {messages:?}");
+            }
+        }
+        let camera=(app.board_zoom,app.graph_offset);
+        for message in [
+            Message::Tool(Tool::BoardZoomIn),Message::Tool(Tool::BoardZoomOut),Message::Tool(Tool::BoardZoomReset),
+            Message::MenuItem(Tool::BoardZoomOut),Message::BoardFit,
+            Message::GraphZoomAt{x:100.,y:100.,factor:2.},
+            Message::GraphPanStart{x:0.,y:0.},Message::GraphPanMove{x:100.,y:50.},Message::GraphPanEnd,
+            Message::BoardQuickSelect(end),
+        ] {let _=app.update(message);assert_eq!((app.board_zoom,app.graph_offset),camera);}
+        assert!(app.graph_pan_last.is_none());
+        app.on_key(Key::Named(Named::Escape),Modifiers::empty(),None);
+        assert!(app.board_preview.is_none());
+        let message={
+            let mut element=app.main_view();let renderer=software();
+            let mut tree=Tree::new(element.as_widget());
+            let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(size,size));
+            click(&mut element,&mut tree,&node,&renderer,Rectangle::with_size(size),group[0]).0
+        };
+        assert!(matches!(message,Message::Tool(Tool::BoardZoomOut)));
+        let _=app.update(message);
+        assert!((app.board_zoom-1.2).abs()<1e-4);
+        let db=&app.project.as_ref().unwrap().db;
+        assert_eq!(db.list_board_cards(board).unwrap(),original);
+        assert_eq!(db.list_board_connections(board).unwrap(),edges);
+    }
+
+    #[test]
     fn actual_main_view_zoom_hitboxes_match_at_supported_window_sizes_and_themes() {
         let _lock=PAGE_ZOOM_TEST_LOCK.lock().unwrap();
         struct Restore(u32);
@@ -17551,6 +20084,86 @@ mod beta9_verified_board_drag_tests {
     fn finish_drag(app: &mut App, mut state: GraphCanvasState, point: Option<Point>) {
         assert!(matches!(event(app, &mut state, up(), point), Some(Message::GraphDrop { .. } | Message::GraphRelease)));
         assert!(app.drag.is_none());
+    }
+
+    #[test]
+    fn automatic_board_layout_uses_actual_sizes_and_leaves_atlas_and_other_boards_unchanged() {
+        let (f, app) = fixture();
+        drop(app);
+        let db = ProjectDatabase::open(&f.path).unwrap();
+        let options: Vec<_> = (1..=10).map(|i| format!("Ответ {i}")).collect();
+        db.update_board_card(f.a,&BoardCardPatch{card_type:Some("choice".into()),width:Some(620.),height:Some(365.),
+            extra_json:Some(serde_json::json!({"choice_options":options}).to_string()),..Default::default()}).unwrap();
+        let root = db.create_board_card(f.board,"Ещё сцена","scene",900.,800.).unwrap();
+        db.update_board_card(f.c,&BoardCardPatch{x:Some(80.),y:Some(-150.),width:Some(400.),height:Some(300.),..Default::default()}).unwrap();
+        let before = db.list_board_cards(f.board).unwrap();
+        let edges = db.list_board_connections(f.board).unwrap();
+        let other = db.list_board_cards(f.other_board).unwrap();
+        let mut app = open(&f.path,f.space);
+        send(&mut app,Message::Tool(Tool::FlowLayout));
+        assert!(app.status.starts_with("Авторасположено"),"{}",app.status);
+        let after = db.list_board_cards(f.board).unwrap();
+        assert_eq!(after,app.graph_cards);
+        for (old,new) in before.iter().zip(&after) {
+            let mut expected = old.clone();
+            if old.id != f.c { (expected.x,expected.y) = (new.x,new.y); }
+            assert_eq!(new,&expected);
+        }
+        assert_eq!(db.list_board_cards(f.other_board).unwrap(),other);
+        assert_eq!(db.list_board_connections(f.board).unwrap(),edges);
+        assert_eq!(card(&app,f.a).x,card(&app,root).x);
+        assert!(card(&app,f.b).x >= card(&app,f.a).x + card_size(card(&app,f.a)).width as f64);
+        for (i,a) in after.iter().enumerate() {
+            let sa=card_size(a);
+            for b in &after[i+1..] {
+                let sb=card_size(b);
+                assert!(a.x+sa.width as f64<=b.x || b.x+sb.width as f64<=a.x
+                    || a.y+sa.height as f64<=b.y || b.y+sb.height as f64<=a.y,
+                    "Карточки {} и {} перекрылись",a.id,b.id);
+            }
+        }
+        let writes=app.project.as_ref().unwrap().db.connection().total_changes();
+        send(&mut app,Message::Tool(Tool::FlowLayout));
+        assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),writes);
+        assert_eq!(db.list_board_cards(f.board).unwrap(),after);
+        drop(app);
+        assert_eq!(open(&f.path,f.space).graph_cards,after);
+    }
+
+    #[test]
+    fn automatic_board_layout_rejects_all_positions_on_db_failure_or_stale_snapshot() {
+        let (f,mut app)=fixture();
+        let db=ProjectDatabase::open(&f.path).unwrap();
+        let before=app.graph_cards.clone();
+        let other=db.list_board_cards(f.other_board).unwrap();
+        let edges=db.list_board_connections(f.board).unwrap();
+        for sql in [
+            format!("CREATE TRIGGER reject_layout BEFORE UPDATE OF x,y ON board_cards WHEN OLD.id={} BEGIN SELECT RAISE(ABORT,'QA failure'); END;",f.b),
+            format!("CREATE TRIGGER reject_layout BEFORE UPDATE OF x,y ON board_cards WHEN OLD.id={} BEGIN SELECT RAISE(IGNORE); END;",f.b),
+            format!("CREATE TRIGGER reject_layout AFTER UPDATE OF x,y ON board_cards WHEN OLD.id={} BEGIN UPDATE board_cards SET x=999 WHERE id={}; END;",f.b,f.b),
+            format!("CREATE TRIGGER reject_layout AFTER UPDATE OF x,y ON board_cards WHEN OLD.id={} BEGIN UPDATE board_cards SET title='changed' WHERE id={}; END;",f.b,f.c),
+        ] {
+            db.connection().execute_batch(&sql).unwrap();
+            send(&mut app,Message::Tool(Tool::FlowLayout));
+            assert!(app.status.contains("Не удалось расставить"),"{}",app.status);
+            assert_eq!(db.list_board_cards(f.board).unwrap(),before,"{sql}");
+            assert_eq!(app.graph_cards,before);
+            assert_eq!(db.list_board_cards(f.other_board).unwrap(),other);
+            assert_eq!(db.list_board_connections(f.board).unwrap(),edges);
+            db.connection().execute_batch("DROP TRIGGER reject_layout").unwrap();
+        }
+        db.update_board_card(f.c,&BoardCardPatch{height:Some(500.),..Default::default()}).unwrap();
+        let external=db.list_board_cards(f.board).unwrap();
+        send(&mut app,Message::Tool(Tool::FlowLayout));
+        assert!(app.status.contains("Доска изменилась"),"{}",app.status);
+        assert_eq!(db.list_board_cards(f.board).unwrap(),external);
+        assert_eq!(app.graph_cards,before);
+        // Repointed space cannot grant permission to move either board.
+        db.update_page(f.space,&PagePatch{content:Some(format!("ww:space:{}",f.other_board)),..Default::default()}).unwrap();
+        send(&mut app,Message::Tool(Tool::FlowLayout));
+        assert!(app.status.contains("Не удалось расставить"));
+        assert_eq!(db.list_board_cards(f.board).unwrap(),external);
+        assert_eq!(db.list_board_cards(f.other_board).unwrap(),other);
     }
 
     #[test]
@@ -17747,6 +20360,298 @@ mod beta9_navigation_status_tests {
         assert!(app.editor_dirty_since.is_some());
     }
 
+    // Resolve painted labels rather than hand-calculating menu row geometry.
+    fn menu_click(app: &mut App, label: &str, expected: impl Fn(&Message) -> bool) {
+        use iced::advanced::{layout, renderer, widget::Tree, Layout, Shell};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let size = Size::new(1500.,800.);
+        let viewport = Rectangle::with_size(size);
+        let mut el = app.main_view();
+        let mut r = Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(12.)));
+        let mut tree = Tree::new(el.as_widget());
+        let n = el.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));
+        let theme = app.theme();
+        el.as_widget().draw(&tree,&mut r,&theme,&renderer::Style{text_color:theme.extended_palette().background.base.text},Layout::new(&n),mouse::Cursor::Unavailable,&viewport);
+        let Renderer::Secondary(skia) = &mut r else { panic!() };
+        let mut at = None;
+        for layer in skia.layers() { for item in &layer.text { for t in item.as_slice() {
+            let name = match t {
+                RenderedText::Paragraph{paragraph,..} => paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|line|line.text()).collect::<Vec<_>>().join("\n")),
+                RenderedText::Cached{content,..} => Some(content.clone()),
+                _ => None,
+            };
+            if name.as_deref() == Some(label) {
+                if let Some(bounds)=t.visible_bounds() { at=Some((bounds*item.transformation()).center()); }
+            }
+        }}}
+        let at=at.unwrap_or_else(|| panic!("no actual menu label {label:?}"));
+        let mut messages=vec![];
+        let mut shell=Shell::new(&mut messages);
+        let mut clipboard=iced::advanced::clipboard::Null;
+        for e in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)] {
+            el.as_widget_mut().on_event(&mut tree,Event::Mouse(e),Layout::new(&n),mouse::Cursor::Available(at),&r,&mut clipboard,&mut shell,&viewport);
+        }
+        drop(shell); drop(el);
+        assert_eq!(messages.iter().filter(|m|expected(m)).count(),1,"wrong/duplicate menu action for {label:?}: {messages:?}");
+        for m in messages { send(app,m); }
+    }
+
+    fn view_menu(app: &mut App) {
+        menu_click(app,"Вид",|m|matches!(m,Message::ToggleMenu(Menu::View)));
+        assert_eq!(app.menu_open,Some(Menu::View));
+    }
+
+    fn popup_keys(app: &mut App) {
+        use iced::advanced::{layout, widget::Tree, Layout, Shell};
+        let size=Size::new(1500.,800.);
+        let win=app.main_window_id.unwrap();
+        for (key,modifiers,txt) in [
+            (Key::Named(Named::Delete),Modifiers::empty(),None),
+            (Key::Named(Named::Backspace),Modifiers::empty(),None),
+            (Key::Named(Named::ArrowLeft),Modifiers::empty(),None),
+            (Key::Named(Named::Enter),Modifiers::empty(),None),
+            (Key::Named(Named::Tab),Modifiers::empty(),None),
+            (Key::Character("Ж".into()),Modifiers::empty(),Some("Ж")),
+            (Key::Character("x".into()),Modifiers::CTRL,None),
+            (Key::Character("z".into()),Modifiers::CTRL,None),
+        ] {
+            let mut el=app.main_view();let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+            let mut tree=Tree::new(el.as_widget());let n=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));
+            let mut messages=vec![];let mut shell=Shell::new(&mut messages);let mut cb=iced::advanced::clipboard::Null;
+            let event=Event::Keyboard(keyboard::Event::KeyPressed{key:key.clone(),modified_key:key.clone(),physical_key:keyboard::key::Physical::Code(keyboard::key::Code::KeyX),location:keyboard::Location::Standard,modifiers,text:txt.map(Into::into)});
+            assert_eq!(el.as_widget_mut().on_event(&mut tree,event,Layout::new(&n),mouse::Cursor::Unavailable,&r,&mut cb,&mut shell,&Rectangle::with_size(size)),event::Status::Captured,"live menu must consume raw key {key:?}");
+            drop(shell);drop(el);assert!(messages.is_empty(),"menu leaked {messages:?}");
+            // Simulate any global subscription relay or queued key too.
+            send(app,Message::Key(win,key,modifiers,txt.map(str::to_string)));
+        }
+        assert!(app.menu_open.is_some()||app.ctx.is_some(),"other keys must not dismiss menu");
+        send(app,Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None));
+        assert!(app.menu_open.is_none()&&app.ctx.is_none());
+    }
+
+    #[test]
+    fn actual_main_and_context_menu_keys_cannot_edit_the_hidden_surface() {
+        let (f, mut app)=fixture();
+        let win=app.main_window_id.unwrap();
+        send(&mut app,Message::WindowResized(win,1500.,800.));
+        app.editor.set_cursor(Position{block:0,offset:2},false);
+        app.editor.set_cursor(Position{block:0,offset:5},true);
+        let before=(app.editor.document().to_html(),app.editor.visual_cursor(),app.editor.selection_range(),app.editor.document_revision());
+        view_menu(&mut app);popup_keys(&mut app);
+        assert_eq!((app.editor.document().to_html(),app.editor.visual_cursor(),app.editor.selection_range(),app.editor.document_revision()),before);
+        send(&mut app,Message::CtxOpen(CtxMenu::Editor));popup_keys(&mut app);
+        assert_eq!((app.editor.document().to_html(),app.editor.visual_cursor(),app.editor.selection_range(),app.editor.document_revision()),before);
+        // Return to editing even while the closing menu ghost is visible.
+        send(&mut app,Message::Key(win,Key::Character("Ж".into()),Modifiers::empty(),Some("Ж".into())));
+        assert_ne!(app.editor.document().to_html(),before.0);
+        send(&mut app,Message::TreeSelect(f.space));
+        let board=app.project.as_ref().unwrap().db.get_default_board().unwrap().unwrap().id;
+        let db=ProjectDatabase::open(&f.path).unwrap();
+        let card=db.create_board_card(board,"Сцена","scene",10.,10.).unwrap();app.load_graph();
+        send(&mut app,Message::GraphPress{id:card,dx:0.,dy:0.});send(&mut app,Message::GraphRelease);
+        let before=db.list_board_cards(board).unwrap();
+        assert_eq!(app.board_multi,HashSet::from([card]));
+        view_menu(&mut app);popup_keys(&mut app);
+        assert_eq!(app.board_multi,HashSet::from([card]));
+        assert_eq!(app.graph_cards,before);assert_eq!(db.list_board_cards(board).unwrap(),before);
+        send(&mut app,Message::CtxOpen(CtxMenu::BoardCard(card)));popup_keys(&mut app);
+        assert_eq!(app.board_multi,HashSet::from([card]));
+        assert_eq!(app.graph_cards,before);assert_eq!(db.list_board_cards(board).unwrap(),before);
+    }
+
+    #[test]
+    fn actual_view_menu_selects_modes_without_toggling_and_preserves_pending_map_name() {
+        let (f, mut app)=fixture();
+        let win=app.main_window_id.unwrap();
+        send(&mut app,Message::WindowResized(win,1500.,800.));
+        view_menu(&mut app);menu_click(&mut app,"Доска (граф сюжета)",|m|matches!(m,Message::MenuItem(Tool::Graph)));
+        assert_eq!(app.active_tab(),TabKind::Board);
+        app.board_zoom=1.5;
+        view_menu(&mut app);menu_click(&mut app,"Доска (граф сюжета)",|m|matches!(m,Message::MenuItem(Tool::Graph)));
+        assert_eq!(app.active_tab(),TabKind::Board);assert_eq!(app.board_zoom,1.5);
+        send(&mut app,Message::TreeSelect(f.map));
+        send(&mut app,Message::MapAddMarkerAt{x:100.,y:100.});
+        let id=app.map.markers[0].id.clone();
+        send(&mut app,Message::MapBeginRename(id.clone()));
+        send(&mut app,Message::MapRenameInput{id:id.clone(),value:"Гавань".into()});
+        app.map_zoom=1.5;
+        view_menu(&mut app);menu_click(&mut app,"Карта мира",|m|matches!(m,Message::MenuItem(Tool::MapView)));
+        assert_eq!(app.active_tab(),TabKind::Map);assert_eq!(app.map_zoom,1.5);
+        // A genuine pointer click may blur/save the name before opening View.
+        assert!(app.map.marker(&id).unwrap().title=="Гавань" ||
+            (app.map_studio.renaming.as_deref()==Some(id.as_str())&&app.map_rename_text=="Гавань"));
+        view_menu(&mut app);
+        // Model a queued unfinished rename arriving after the menu was opened.
+        // Clicking the real View item must run the same guards as a mode tab.
+        send(&mut app,Message::MapBeginRename(id.clone()));
+        send(&mut app,Message::MapRenameInput{id:id.clone(),value:"Старая гавань".into()});
+        menu_click(&mut app,"Доска (граф сюжета)",|m|matches!(m,Message::MenuItem(Tool::Graph)));
+        assert_eq!(app.active_tab(),TabKind::Board);
+        assert!(app.map_studio.renaming.is_none());
+        view_menu(&mut app);menu_click(&mut app,"Карта мира",|m|matches!(m,Message::MenuItem(Tool::MapView)));
+        assert_eq!(app.active_tab(),TabKind::Map);
+        assert_eq!(app.map.marker(&id).unwrap().title,"Старая гавань");
+        view_menu(&mut app);
+        send(&mut app,Message::MapPress{id:id.clone(),dx:0.,dy:0.});
+        send(&mut app,Message::MapMove{x:140.,y:180.});
+        assert!(app.map_drag.is_some());
+        menu_click(&mut app,"Доска (граф сюжета)",|m|matches!(m,Message::MenuItem(Tool::Graph)));
+        assert!(app.map_drag.is_none());assert_eq!(app.active_tab(),TabKind::Board);
+        view_menu(&mut app);menu_click(&mut app,"Карта мира",|m|matches!(m,Message::MenuItem(Tool::MapView)));
+        let marker=app.map.marker(&id).unwrap();
+        assert_eq!((marker.x,marker.y),(140.,180.));
+    }
+
+    #[test]
+    fn actual_active_map_tabs_preserve_undo_redo_and_reload_external_workspace() {
+        use iced::advanced::{layout, widget::Tree, Layout, Shell};
+        let (f, mut app)=fixture();
+        let db=ProjectDatabase::open(&f.path).unwrap();
+        let first_suffix=db.get_page(f.map).unwrap().unwrap().content.strip_prefix(MAP_MARK).unwrap().to_string();
+        db.set_active_map(&first_suffix);
+        let mut first=MapData::default();
+        let marker=first.add_marker("Гавань","location",90.,70.);
+        first.save_preserving_legacy(&db,Some(f.map)).unwrap();
+        db.update_page(f.map,&PagePatch{title:Some("Атлас 1".into()),..Default::default()}).unwrap();
+        let mut second=MapData::default();
+        let second_marker=second.add_marker("Порт","location",120.,130.);
+        // The optional initial workspace belongs only to a first lazy atlas.
+        // Create the second file normally, bind its new suffix, then save its
+        // seed marker through the same verified file-bound path as editing.
+        let(second_file,second_suffix)=db.create_map_file_verified(None,None).unwrap();
+        db.set_active_map(&second_suffix);
+        second.save_preserving_legacy(&db,Some(second_file)).unwrap();
+        db.update_page(second_file,&PagePatch{title:Some("Атлас 2".into()),..Default::default()}).unwrap();
+        let win=app.main_window_id.unwrap();
+        let size=Size::new(1500.,800.);
+        app.show_pages=true;app.show_world=true;
+        send(&mut app,Message::WindowResized(win,size.width,size.height));
+        send(&mut app,Message::SetToolPosition("top".into()));
+        // External fixture setup is now complete; refresh the actual tree
+        // before selecting its two distinct atlas rows.
+        app.refresh_pages_if_changed();
+        // Open both atlas file tabs. Their contents differ by stable marker ID.
+        send(&mut app,Message::TreeSelect(second_file));
+        assert_eq!(app.active_map_file,Some(second_file));
+        send(&mut app,Message::TreeSelect(f.map));
+        assert_eq!(app.active_map_file,Some(f.map));assert_eq!(app.map,first);
+        assert!(app.map_reselect_is_current());
+
+        // Real pencil button, then real mouse press/move/release in the canvas.
+        let mut tree=Tree::empty();
+        let(_,pencil)=toolbar_dropdown::tests::locate(&app,&mut tree,size,false,
+            |b|(b.width-48.).abs()<0.2&&(b.height-TOOL_BTN).abs()<0.2,
+            |m|matches!(m,Message::MapBrushPalette));
+        send(&mut app,pencil);assert!(app.map_drawing_mode);
+        let from=Point::new(650.,500.);let to=Point::new(690.,545.);
+        let mut emitted=vec![];
+        for (at,event) in [
+            (from,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))),
+            (to,Event::Mouse(mouse::Event::CursorMoved{position:to})),
+            (to,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))),
+        ] {
+            let mut el=app.main_view();tree.diff(el.as_widget());
+            let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+            let n=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));
+            let mut messages=vec![];let mut shell=Shell::new(&mut messages);let mut cb=iced::advanced::clipboard::Null;
+            el.as_widget_mut().on_event(&mut tree,event,Layout::new(&n),mouse::Cursor::Available(at),&r,&mut cb,&mut shell,&Rectangle::with_size(size));
+            drop(shell);drop(el);
+            for m in messages { emitted.push(format!("{m:?}"));send(&mut app,m); }
+        }
+        assert_eq!(app.map.drawings.len(),1,"actual stroke events {emitted:?}");
+        let stroke=app.map.drawings.clone();
+        let raw_key=format!("{}{}",writer_world_core::map_model::SETTING_KEY,first_suffix);
+        let saved=db.get_project_setting(&raw_key).unwrap();
+        // Keep a live result selection, search text and camera around the click.
+        send(&mut app,Message::MapContextSelect(marker.clone()));
+        send(&mut app,Message::MarkerBrowserToggle);
+        send(&mut app,Message::MapMarkerSearchInput("Гавань".into()));
+        assert!(app.browser_open);
+        let camera=(app.map_zoom,app.map_offset);
+        assert!(app.map_reselect_is_current());
+        menu_click(&mut app,"Карта",|m|matches!(m,Message::Tab(TabKind::Map)));
+        assert_eq!(app.active_map_file,Some(f.map));
+        assert_eq!(app.map_selected.as_deref(),Some(marker.as_str()));
+        assert!(app.browser_open);assert_eq!(app.map_marker_search,"Гавань");
+        assert_eq!((app.map_zoom,app.map_offset),camera);
+        assert_eq!(db.get_project_setting(&raw_key).unwrap(),saved);
+        send(&mut app,Message::Key(win,Key::Character("z".into()),Modifiers::CTRL,None));
+        assert!(app.map.drawings.is_empty(),"active mode click discarded Undo");
+        // Select the actual top-file tab by its exact emitted ID: its title
+        // also appears in the Pages tree, and a text-only match is ambiguous.
+        let click_atlas_tab = |app: &mut App, id: i64| {
+            use iced_tiny_skia::graphics::text::Text as RenderedText;
+            // Like navigation::tests::overflow_hit, the responsive strip's
+            // inner tabs are discovered from actual paint, not the outer
+            // layout tree (which has only the responsive container).
+            let candidates = {
+                let viewport=Rectangle::with_size(size);
+                let el=app.main_view();
+                let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                let mut probe=Tree::new(el.as_widget());
+                let n=el.as_widget().layout(&mut probe,&r,&layout::Limits::new(size,size));
+                let theme=app.theme();
+                el.as_widget().draw(&probe,&mut r,&theme,&iced::advanced::renderer::Style{text_color:theme.extended_palette().background.base.text},Layout::new(&n),mouse::Cursor::Unavailable,&viewport);
+                let Renderer::Secondary(mut skia)=r else{panic!()};
+                let title=app.row_title(id);
+                let mut points=vec![];
+                for layer in skia.layers() { for item in &layer.text { for t in item.as_slice() {
+                    let name=match t {
+                        RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|line|line.text()).collect::<Vec<_>>().join("\n")),
+                        RenderedText::Cached{content,..}=>Some(content.clone()),
+                        _=>None,
+                    };
+                    if let Some(bounds)=t.visible_bounds() {
+                        let bounds=bounds*item.transformation();
+                        if name.as_deref()==Some(title.as_str())&&bounds.y<128. { points.push(bounds.center()); }
+                    }
+                }}}
+                for layer in skia.layers() { for (quad,_) in &layer.quads {
+                    let b=quad.bounds;
+                    if b.y<128.&&b.height>=18.&&b.height<=40.&&b.width>=50.&&b.width<=navigation::TAB_MAX+2. {
+                        // The close X is on the far right; probe the body.
+                        points.push(Point::new(b.x+b.width*0.25,b.center_y()));
+                    }
+                }}
+                points
+            };
+            for at in candidates.iter().copied() {
+                let mut actual=Tree::empty();
+                let messages=toolbar_dropdown::tests::click(app,&mut actual,size,at);
+                let count=messages.iter().filter(|m|matches!(m,Message::SelectTab(target) if *target==id)).count();
+                if count==1 {
+                    for m in messages { send(app,m); }
+                    return;
+                }
+            }
+            panic!("no actual painted atlas tab {id}; candidates {candidates:?}");
+        };
+        // The already active document tab must not discard the Redo stack.
+        click_atlas_tab(&mut app,f.map);
+        assert_eq!(app.map_selected.as_deref(),Some(marker.as_str()));
+        assert!(app.browser_open);assert_eq!(app.map_marker_search,"Гавань");
+        send(&mut app,Message::Key(win,Key::Character("y".into()),Modifiers::CTRL,None));
+        assert_eq!(app.map.drawings,stroke,"active file click discarded Redo");
+        assert_eq!(db.get_project_setting(&raw_key).unwrap(),saved);
+        // A different file is still loaded, never given the first atlas history.
+        click_atlas_tab(&mut app,second_file);
+        assert_eq!(app.active_map_file,Some(second_file));assert_eq!(app.map,second);
+        send(&mut app,Message::Key(win,Key::Character("z".into()),Modifiers::CTRL,None));
+        assert_eq!(app.map,second);
+        // A real external connection updates the current atlas. Same-mode
+        // reselect must observe data_version and reload instead of hiding it.
+        db.set_active_map(&second_suffix);
+        assert!(second.rename_marker(&second_marker,"Новый порт"));
+        second.save_preserving_legacy(&db,Some(second_file)).unwrap();
+        assert!(!app.map_reselect_is_current());
+        menu_click(&mut app,"Карта",|m|matches!(m,Message::Tab(TabKind::Map)));
+        assert_eq!(app.active_map_file,Some(second_file));assert_eq!(app.map,second);
+        assert!(app.map_reselect_is_current());
+        click_atlas_tab(&mut app,f.map);
+        assert_eq!(app.map.drawings,stroke);
+        assert_eq!(db.get_project_setting(&raw_key).unwrap(),saved);
+    }
+
     #[test]
     fn footer_statistics_follow_current_surface_and_live_content_not_notice_history() {
         let (f, mut app) = fixture();
@@ -17813,7 +20718,7 @@ mod beta9_navigation_status_tests {
             (f.map,Message::Tab(TabKind::Editor)),
             (f.map,Message::Tool(Tool::MapView)),
             (f.space,Message::Tab(TabKind::Editor)),
-            (f.space,Message::MenuItem(Tool::Graph)),
+            (f.space,Message::MenuItem(Tool::Editor)),
             (f.space,Message::SelectPage(f.first)),
         ] {
             send(&mut app,Message::TreeSelect(file));
@@ -19052,6 +21957,155 @@ mod beta_081_tree_delete_tests {
         drop(db);(d,path,[cat,cat2,a,b,c,other])
     }
     #[test]
+    fn actual_board_option_draft_cancel_escape_confirm_is_atomic() {
+        let (_d,path,_) = fixture();
+        let db=ProjectDatabase::open(&path).unwrap();
+        let board=db.get_default_board().unwrap().unwrap().id;
+        let space=db.create_space_file_verified(None).unwrap();
+        let jump=db.create_board_card(board,"Вход QA","jump",40.,32.).unwrap();
+        let ending=db.create_board_card(board,"Дом","ending",460.,32.).unwrap();
+        db.update_board_card(jump,&BoardCardPatch{extra_json:Some(r#"{"own":{"keep":true}}"#.into()),..Default::default()}).unwrap();
+        db.create_board_connection(board,jump,ending,&ConnectionSpec{connection_type:"jump".into(),..Default::default()}).unwrap();
+        let original=db.list_board_cards(board).unwrap();
+        let edges=db.list_board_connections(board).unwrap();
+        let local=tempfile::tempdir().unwrap();
+        settings::with_test_file(local.path().join("settings.json"),||{
+            let mut app=open(&path);
+            send(&mut app,Message::TreeSelect(space));
+            assert_eq!(app.active_tab(),TabKind::Board);
+            let mut tree=Tree::new(app.main_view().as_widget());
+            let mut start=|app:&mut App,tree:&mut Tree|{
+                send(app,Message::BoardContextAt{menu:CtxMenu::BoardCard(jump),screen:Point::new(500.,195.)});
+                let at=label(app,tree,"Добавить выбор");
+                let m=click(app,tree,at,mouse::Button::Left,|m|matches!(m,Message::BoardAddOption(id) if *id==jump));send(app,m);
+                send(app,Message::PopupMotionTick(Instant::now()+Duration::from_millis(200)));
+                assert!(app.quick_edit_open());
+            };
+            let unchanged=|app:&App|{
+                assert_eq!(app.graph_cards,original);
+                assert_eq!(db.list_board_cards(board).unwrap(),original);
+                assert_eq!(db.list_board_connections(board).unwrap(),edges);
+            };
+            let writes=app.project.as_ref().unwrap().db.connection().total_changes();
+            // The context button, typing and implicit save/navigation never
+            // promote a legacy jump or change its size/order in the DB.
+            start(&mut app,&mut tree);unchanged(&app);
+            send(&mut app,Message::BoardQuickAnswer("Отменённый вариант".into()));
+            send(&mut app,Message::BoardQuickSelect(ending));
+            assert_eq!(app.selected,Some(jump));assert!(app.quick_edit_open());unchanged(&app);
+            send(&mut app,Message::Tool(Tool::Save));unchanged(&app);
+            let at=label(&app,&mut tree,"Отмена");
+            let m=click(&mut app,&mut tree,at,mouse::Button::Left,|m|matches!(m,Message::BoardQuickCancel));send(&mut app,m);
+            assert!(!app.quick_edit_open());unchanged(&app);
+            start(&mut app,&mut tree);
+            send(&mut app,Message::BoardQuickAnswer("Другой вариант".into()));
+            key(&mut app,Named::Escape);assert!(!app.quick_edit_open());unchanged(&app);
+            assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),writes);
+            start(&mut app,&mut tree);
+            // Reject a duplicate effective edge label without persisting an
+            // intermediate placeholder. A valid retry then commits one option.
+            send(&mut app,Message::BoardQuickAnswer("Дом".into()));
+            let at=label(&app,&mut tree,"Готово");
+            let m=click(&mut app,&mut tree,at,mouse::Button::Left,|m|matches!(m,Message::BoardQuickSave));send(&mut app,m);
+            assert!(app.quick_edit_open());assert!(app.status.contains("существует"));unchanged(&app);
+            send(&mut app,Message::BoardQuickAnswer("К архиву".into()));
+            let at=label(&app,&mut tree,"Готово");
+            let m=click(&mut app,&mut tree,at,mouse::Button::Left,|m|matches!(m,Message::BoardQuickSave));send(&mut app,m);
+            assert!(!app.quick_edit_open());
+            let saved=db.list_board_cards(board).unwrap();
+            let card=saved.iter().find(|c|c.id==jump).unwrap();
+            let fields=card_field_values(&card.extra_json);
+            assert_eq!(fields["own"],json!({"keep":true}));
+            assert_eq!(fields["choice_jump"],json!(true));
+            assert_eq!(fields["choice_options"],json!(["К архиву"]));
+            assert_eq!(fields[writer_world_core::story_graph::ANSWER_TAIL_KEY],json!(["К архиву"]));
+            assert_eq!(db.list_board_connections(board).unwrap(),edges);
+            assert_eq!(saved.iter().find(|c|c.id==ending),original.iter().find(|c|c.id==ending));
+            // Editing an existing unbound answer still supports cancel and save.
+            send(&mut app,Message::BoardEditOption(jump,"К архиву".into()));
+            send(&mut app,Message::BoardQuickAnswer("Не записывать".into()));
+            key(&mut app,Named::Escape);assert_eq!(db.list_board_cards(board).unwrap(),saved);
+            send(&mut app,Message::BoardEditOption(jump,"К архиву".into()));
+            send(&mut app,Message::BoardQuickAnswer("В архив".into()));
+            send(&mut app,Message::BoardQuickSave);
+            assert!(!app.quick_edit_open());
+            let saved=db.list_board_cards(board).unwrap();
+            let fields=card_field_values(&saved.iter().find(|c|c.id==jump).unwrap().extra_json);
+            assert_eq!(fields["choice_options"],json!(["В архив"]));
+            assert_eq!(fields[writer_world_core::story_graph::ANSWER_TAIL_KEY],json!(["В архив"]));
+            assert_eq!(db.list_board_connections(board).unwrap(),edges);
+            row_integrity(&db);
+        });
+    }
+
+    #[test]
+    fn actual_board_delete_keyboard_context_and_confirmed_ui_clicks() {
+        let (_d,path,_) = fixture();
+        let db = ProjectDatabase::open(&path).unwrap();
+        let board = db.get_default_board().unwrap().unwrap().id;
+        let space = db.create_space_file_verified(None).unwrap();
+        let a = db.create_board_card(board,"Вход QA","scene",40.,32.).unwrap();
+        let b = db.create_board_card(board,"Финал QA","ending",460.,32.).unwrap();
+        let edge = db.create_board_connection(board,a,b,&ConnectionSpec::default()).unwrap();
+        let original = db.list_board_cards(board).unwrap();
+        let edges = db.list_board_connections(board).unwrap();
+        let extra = db.create_board("Отдельная доска").unwrap();
+        let other = db.create_board_card(extra,"Сохранить","scene",0.,0.).unwrap();
+        let local = tempfile::tempdir().unwrap();
+        settings::with_test_file(local.path().join("settings.json"),||{
+            let mut app = open(&path);
+            send(&mut app,Message::TreeSelect(space));
+            assert_eq!(app.active_tab(),TabKind::Board);
+            let mut tree=Tree::new(app.main_view().as_widget());
+            let win=app.main_window_id.unwrap();
+            send(&mut app,Message::Key(win,Key::Character("a".into()),Modifiers::CTRL,None));
+            assert_eq!(app.board_multi,HashSet::from([a,b]));
+            key(&mut app,Named::Delete);
+            let request=app.pending_board_delete.as_ref().unwrap().request;
+            assert_eq!(app.pending_board_delete.as_ref().unwrap().scope.connections.len(),1);
+            let labels=render(&app,&mut tree,None);
+            assert!(labels.iter().any(|(s,_)|s=="Карточек: 2 · связанных стрелок: 1"));
+            assert!(labels.iter().any(|(s,_)|s=="Это действие нельзя отменить."));
+            key(&mut app,Named::Enter);assert_eq!(db.list_board_cards(board).unwrap(),original);
+            // Real canvas edge-press event delivered beneath the pending modal
+            // (including queued events already produced before it was shown).
+            let selection = (app.selected, app.selected_edge, app.board_multi.clone());
+            send(&mut app,Message::EdgePress { id: edge });
+            send(&mut app,Message::DeleteSelectedEdge);
+            send(&mut app,Message::Tool(Tool::AddNode));
+            send(&mut app,Message::ToggleMenu(Menu::File));
+            assert_eq!((app.selected,app.selected_edge,app.board_multi.clone()),selection);
+            assert!(app.menu_open.is_none());assert_eq!(app.pending_board_delete.as_ref().unwrap().request,request);
+            assert_eq!(db.list_board_cards(board).unwrap(),original);
+            assert_eq!(db.list_board_connections(board).unwrap(),edges);
+            send(&mut app,Message::WindowResized(win,1600.,850.));
+            assert_eq!((app.window_w,app.window_h),(1600.,850.));
+            send(&mut app,Message::WindowResized(win,SIZE.width,SIZE.height));
+            let at=label(&app,&mut tree,"Отмена");
+            let m=click(&mut app,&mut tree,at,mouse::Button::Left,|m|matches!(m,Message::BoardDeleteCancel(r) if *r==request));send(&mut app,m);
+            assert_eq!(db.list_board_cards(board).unwrap(),original);
+            assert_eq!(db.list_board_connections(board).unwrap(),edges);
+            key(&mut app,Named::Delete);key(&mut app,Named::Escape);assert!(app.pending_board_delete.is_none());
+            send(&mut app,Message::BoardDeleteAccept(request));assert_eq!(db.list_board_cards(board).unwrap(),original);
+
+            // Actual context popup button, even if an explicit group was selected, targets one card.
+            send(&mut app,Message::BoardContextAt{menu:CtxMenu::BoardCard(a),screen:Point::new(500.,195.)});
+            let at=label(&app,&mut tree,"Удалить карточку");
+            let m=click(&mut app,&mut tree,at,mouse::Button::Left,|m|matches!(m,Message::CtxAction(CtxAction::BoardDelete{..},id) if *id==a));send(&mut app,m);
+            let request=app.pending_board_delete.as_ref().unwrap().request;
+            assert_eq!(app.pending_board_delete.as_ref().unwrap().scope.cards.len(),1);
+            assert_eq!(app.pending_board_delete.as_ref().unwrap().scope.connections[0].id,edge);
+            assert_eq!(db.list_board_cards(board).unwrap(),original);
+            let at=label(&app,&mut tree,"Удалить");
+            let m=click(&mut app,&mut tree,at,mouse::Button::Left,|m|matches!(m,Message::BoardDeleteAccept(r) if *r==request));send(&mut app,m);
+            assert_eq!(db.list_board_cards(board).unwrap(),vec![original[1].clone()]);
+            assert!(db.list_board_connections(board).unwrap().is_empty());
+            assert_eq!(db.list_board_cards(extra).unwrap()[0].id,other);
+            row_integrity(&db);
+        });
+    }
+
+    #[test]
     fn actual_world_delete_category_object_clicks_cancel_escape_confirm() {
         let(_d,path,[cat,cat2,a,b,c,other])=world_fixture();let local=tempfile::tempdir().unwrap();
         settings::with_test_file(local.path().join("settings.json"),||{
@@ -19059,7 +22113,7 @@ mod beta_081_tree_delete_tests {
             let db=ProjectDatabase::open(&path).unwrap();let pages=db.list_pages().unwrap();let categories=db.list_categories().unwrap();
             let original=db.list_world_objects(cat).unwrap();let other_record=db.get_world_object(other).unwrap().unwrap();
             let board=db.create_board("Контроль ссылки").unwrap();let card=db.create_board_card(board,"Сцена","scene",0.,0.).unwrap();
-            db.update_board_card(card,&BoardCardPatch{linked_object_id:Some(Some(a)),linked_object_type:Some("world".into()),..Default::default()}).unwrap();
+            db.update_board_card(card,&BoardCardPatch{linked_object_id:Some(Some(other)),linked_object_type:Some("world".into()),..Default::default()}).unwrap();
             let linked=db.list_board_cards(board).unwrap();
             let mut tree=Tree::new(app.main_view().as_widget());
             let request=world_menu(&mut app,&mut tree,cat,"Орден QA",true);
@@ -19090,6 +22144,47 @@ mod beta_081_tree_delete_tests {
             render(&app,&mut tree,Some("24-world-deletion-confirmed"));
         });
     }
+    #[test]
+    fn actual_world_delete_blocks_links_and_rechecks_after_confirmation() {
+        let(_d,path,[cat,_,a,b,_,_])=world_fixture();let local=tempfile::tempdir().unwrap();
+        settings::with_test_file(local.path().join("settings.json"),||{
+            let mut app=open(&path);app.show_world=true;send(&mut app,Message::CategorySelect(cat));
+            let db=ProjectDatabase::open(&path).unwrap();let original=db.list_world_objects(cat).unwrap();
+            let board=db.create_board("Связанная доска").unwrap();let card=db.create_board_card(board,"Сцена", "scene",0.,0.).unwrap();
+            db.update_board_card(card,&BoardCardPatch{linked_object_id:Some(Some(a)),linked_object_type:Some("world".into()),..Default::default()}).unwrap();
+            let changes=app.project.as_ref().unwrap().db.connection().total_changes();
+            let mut tree=Tree::new(app.main_view().as_widget());
+            let request=world_menu(&mut app,&mut tree,a,"Капитан QA",false);
+            let reason=app.pending_world_delete.as_ref().unwrap().blocked_reason.as_ref().unwrap();
+            assert!(reason.contains("мест использования — 1")&&reason.contains(&format!("(#{card}) → объект #{a}")),"{reason}");
+            let labels=render(&app,&mut tree,None);
+            assert!(labels.iter().any(|(s,_)|s=="Удаление недоступно"));
+            assert!(!labels.iter().any(|(s,_)|s=="Удалить"));
+            send(&mut app,Message::WorldDeleteAccept(request));assert!(db.get_world_object(a).unwrap().is_some());
+            let at=label(&app,&mut tree,"Закрыть");let m=click(&mut app,&mut tree,at,mouse::Button::Left,|m|matches!(m,Message::WorldDeleteCancel(r) if *r==request));send(&mut app,m);
+            let category=world_menu(&mut app,&mut tree,cat,"Орден QA",true);
+            assert!(app.pending_world_delete.as_ref().unwrap().blocked_reason.is_some());
+            send(&mut app,Message::WorldDeleteAccept(category));assert_eq!(db.list_world_objects(cat).unwrap(),original);
+            key(&mut app,Named::Escape);assert!(app.pending_world_delete.is_none());
+            assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),changes);
+            // No link when the menu opened, but another connection adds one
+            // before the user clicks Delete. The confirmation must now block.
+            let request=world_menu(&mut app,&mut tree,b,"Звездочет QA",false);
+            assert!(app.pending_world_delete.as_ref().unwrap().blocked_reason.is_none());
+            db.update_board_card(card,&BoardCardPatch{linked_object_id:Some(Some(b)),..Default::default()}).unwrap();
+            send(&mut app,Message::WorldDeleteAccept(request));assert!(app.pending_world_delete.as_ref().unwrap().blocked_reason.is_some());
+            assert_eq!(db.list_world_objects(cat).unwrap(),original);
+            assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),changes);
+            key(&mut app,Named::Escape);
+            db.update_board_card(card,&BoardCardPatch{linked_object_id:Some(None),linked_object_type:Some(String::new()),..Default::default()}).unwrap();
+            let request=world_menu(&mut app,&mut tree,b,"Звездочет QA",false);
+            assert!(app.pending_world_delete.as_ref().unwrap().blocked_reason.is_none());
+            let at=label(&app,&mut tree,"Удалить");let m=click(&mut app,&mut tree,at,mouse::Button::Left,|m|matches!(m,Message::WorldDeleteAccept(r) if *r==request));send(&mut app,m);
+            assert!(db.get_world_object(b).unwrap().is_none());assert!(db.get_world_object(a).unwrap().is_some());
+            assert!(db.list_board_cards(board).unwrap()[0].linked_object_id.is_none());row_integrity(&db);
+        });
+    }
+
     #[test]
     fn world_delete_transaction_stale_membership_other_project_and_dirty_guard() {
         let(_d,path,[cat,cat2,a,b,c,other])=world_fixture();let local=tempfile::tempdir().unwrap();
@@ -19148,5 +22243,140 @@ mod beta_081_tree_delete_tests {
             assert_eq!(db2.list_world_objects(catn).unwrap(),exact);assert!(db.get_world_object(new_child).unwrap().is_some());
             row_integrity(&db);row_integrity(&db2);
         });
+    }
+}
+
+#[cfg(test)]
+mod detached_focus_lifecycle_tests {
+    use super::*;
+
+    fn fixture() -> (tempfile::TempDir, App, i64, i64, i64, iced::window::Id) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("detached.nw");
+        let db = ProjectDatabase::open(&path).unwrap();
+        let page = db.create_page("Глава мира", PageKind::Page, None).unwrap();
+        db.update_page(page, &PagePatch {content:Some("<p>Секрет главы</p>".into()), ..Default::default()}).unwrap();
+        let cat = db.create_category("Категория QA").unwrap();
+        let object = db.create_world_object(cat,"Объект QA").unwrap();
+        drop(db);
+        let (mut app,_) = App::new();
+        let main = app.main_window_opening.unwrap();
+        let _ = app.update(Message::MainWindowOpened(main));
+        app.open_path(path);
+        let _ = app.update(Message::CategorySelect(cat));
+        let win = iced::window::Id::unique();
+        app.detached_windows.insert(win,DetachedWindow {panes:vec![PaneKind::Pages,PaneKind::World],active:PaneKind::Pages});
+        app.detached_kinds.extend([PaneKind::Pages,PaneKind::World]);
+        app.rebuild_panes_for_detached();
+        (dir,app,page,cat,object,win)
+    }
+
+    fn key(app:&mut App, win:iced::window::Id, letter:&str, mods:Modifiers) {
+        let _=app.update(Message::Key(win,Key::Character(letter.into()),mods,Some(letter.into())));
+    }
+
+    #[test]
+    fn detached_shortcuts_search_save_create_and_quit_without_hidden_typing() {
+        let (_dir,mut app,page,_,_,win)=fixture();
+        let path=app.project.as_ref().unwrap().db.path().to_path_buf();
+        let db=ProjectDatabase::open(&path).unwrap();
+        let before=app.editor.document().to_html();
+        key(&mut app,win,"x",Modifiers::empty());
+        key(&mut app,win,"a",Modifiers::CTRL);
+        let _=app.update(Message::Key(win,Key::Named(Named::Delete),Modifiers::empty(),None));
+        assert_eq!(app.editor.document().to_html(),before);
+        assert!(app.editor.selection_range().is_none());
+        key(&mut app,win,"f",Modifiers::CTRL);
+        assert!(app.page_search_open && !app.world_search_open);
+        app.search="Глава".into();
+        key(&mut app,win,"f",Modifiers::CTRL);
+        assert!(!app.page_search_open && app.search.is_empty());
+        let _=app.update(Message::SelectDetachedTab(win,PaneKind::World));
+        key(&mut app,win,"f",Modifiers::CTRL);
+        assert!(app.world_search_open && !app.page_search_open);
+        app.object_search="QA".into();
+        key(&mut app,win,"f",Modifiers::CTRL);
+        assert!(!app.world_search_open && app.object_search.is_empty());
+        let req=app.begin_paste_request().unwrap();
+        let _=app.update(Message::EditorPasteText(req,Some("Новый текст".into())));
+        assert!(app.editor_dirty_since.is_some());
+        key(&mut app,win,"s",Modifiers::CTRL);
+        assert_eq!(db.get_page(page).unwrap().unwrap().content,app.editor.document().to_html());
+        assert!(app.editor_dirty_since.is_none());
+        key(&mut app,win,"n",Modifiers::CTRL);
+        let draft=app.creation_draft.as_ref().unwrap();assert_eq!(draft.kind,CreationKind::Page);
+        let request=draft.request;let _=app.update(Message::CreationCancel(request));
+        key(&mut app,win,"n",Modifiers::CTRL|Modifiers::SHIFT);
+        let draft=app.creation_draft.as_ref().unwrap();assert_eq!(draft.kind,CreationKind::Project);
+        let request=draft.request;let _=app.update(Message::CreationCancel(request));
+        // A key from an unregistered/closed window must not act globally.
+        key(&mut app,iced::window::Id::unique(),"q",Modifiers::CTRL);
+        assert_eq!(app.shutdown,ShutdownState::Running);
+        key(&mut app,win,"q",Modifiers::CTRL);
+        assert_eq!(app.shutdown,ShutdownState::ExitDispatched);
+    }
+
+    #[test]
+    fn detached_context_targets_current_panel_and_main_anchor_not_stale_cursor() {
+        let (_dir,mut app,page,cat,object,win)=fixture();
+        app.cursor_pos=(11.0,12.0);
+        let epoch=app.image_project_epoch;
+        let open=|menu|Message::DetachedContextOpen{owner:win,epoch,menu};
+        let _=app.update(open(CtxMenu::Page(page)));
+        assert_eq!(app.ctx,Some(CtxMenu::Page(page)));
+        assert_eq!(app.ctx_pos,(((app.window_w-300.0)*0.5).max(0.0),90.0));
+        assert_ne!(app.ctx_pos,app.cursor_pos);
+        assert_eq!(app.tree_selected,Some(page));
+        let _=app.update(Message::CtxClose);
+        let _=app.update(open(CtxMenu::Object(object))); // wrong active tab
+        assert!(app.ctx.is_none());
+        let _=app.update(Message::SelectDetachedTab(win,PaneKind::World));
+        let _=app.update(open(CtxMenu::Object(object)));
+        assert_eq!(app.selected_category,Some(cat));
+        assert_eq!(app.selected_object,Some(object));
+        assert_eq!(app.ctx,Some(CtxMenu::Object(object)));
+        let _=app.update(Message::CtxClose);
+        let _=app.update(Message::DetachedContextOpen{owner:iced::window::Id::unique(),epoch,menu:CtxMenu::Object(object)});
+        assert!(app.ctx.is_none());
+        let _=app.update(Message::Tool(Tool::CloseProject));
+        assert!(app.project.is_none());
+        let _=app.update(open(CtxMenu::Object(object)));
+        assert!(app.ctx.is_none());
+    }
+
+    #[test]
+    fn failed_close_preserves_world_draft_success_clears_project_state_and_keeps_detached_layout() {
+        let (_dir,mut app,page,cat,object,win)=fixture();
+        let db=ProjectDatabase::open(app.project.as_ref().unwrap().db.path()).unwrap();
+        let _=app.update(Message::SelectDetachedTab(win,PaneKind::World));
+        let _=app.update(Message::ObjectSelect(object));
+        let _=app.update(Message::ObjectShortInput("Мой незаписанный текст".into()));
+        assert!(app.object_window && app.object_dirty_since.is_some());
+        db.connection().execute_batch("CREATE TRIGGER reject_world BEFORE UPDATE OF short_description ON world_objects BEGIN SELECT RAISE(ABORT,'reject'); END;").unwrap();
+        let geometry=app.settings.detached_sizes.clone();
+        let panel_prefs=app.settings.detached_panels.clone();
+        let panes=pane_layout_to_json(&app.panes);
+        let epoch=app.image_project_epoch;
+        let _=app.update(Message::Tool(Tool::CloseProject));
+        assert!(app.project.is_some() && app.object_window && app.object_dirty_since.is_some());
+        assert_eq!(app.selected_object,Some(object));assert_eq!(app.selected_category,Some(cat));
+        assert_eq!(app.object_short,"Мой незаписанный текст");
+        assert_eq!(app.image_project_epoch,epoch);
+        db.connection().execute_batch("DROP TRIGGER reject_world;").unwrap();
+        let _=app.update(Message::Tool(Tool::CloseProject));
+        assert!(app.project.is_none() && !app.object_window && app.object_dirty_since.is_none());
+        assert!(app.selected_object.is_none() && app.selected_category.is_none() && app.object_form_original.is_none());
+        assert!(app.categories.is_empty() && app.objects.is_empty() && app.object_images.is_empty());
+        assert!(app.object_name.is_empty() && app.object_short.is_empty() && app.object_desc.is_empty());
+        assert!(app.pages.is_empty() && app.open_tabs.is_empty() && app.tree_selected.is_none());
+        assert!(app.graph_cards.is_empty() && app.graph_edges.is_empty() && app.map.markers.is_empty());
+        assert!(app.image_project_epoch!=epoch);
+        assert_eq!(app.settings.detached_sizes,geometry);
+        assert_eq!(app.settings.detached_panels,panel_prefs);
+        assert_eq!(pane_layout_to_json(&app.panes),panes);
+        assert_eq!(app.detached_windows.get(&win).unwrap().active,PaneKind::World);
+        let _view=app.view_for_window(win); // construct the actual no-project panel
+        assert_eq!(db.get_world_object(object).unwrap().unwrap().short_description,"Мой незаписанный текст");
+        assert!(db.get_page(page).unwrap().unwrap().content.contains("Секрет главы"));
     }
 }

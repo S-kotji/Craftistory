@@ -1,10 +1,13 @@
 //! Настройки программы: тема и список недавних проектов.
 //!
 //! Хранятся в `%APPDATA%\WriterWorld\settings.json`. Ошибки чтения и записи
-//! не прерывают работу: в этом случае берутся значения по умолчанию.
+//! не прерывают работу; несохранённые настройки остаются в памяти для повтора.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::{self, Write};
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -45,8 +48,24 @@ fn context_key(path: &Path) -> Option<String> {
     fs::canonicalize(path).ok()?.to_str().map(str::to_owned)
 }
 
+/// Persistence bookkeeping is runtime-only, never part of settings.json.
+#[derive(Debug, Clone, Default)]
+struct SaveState {
+    last_saved: Option<(PathBuf, String)>,
+    pending_error: Option<String>,
+    notice: Option<String>,
+    retry_at: Option<Instant>,
+    #[cfg(test)]
+    writes: usize,
+    #[cfg(test)]
+    attempts: usize,
+    #[cfg(test)]
+    fail_before_replace: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
+    persistence: RefCell<SaveState>,
     /// Тёмная тема (по умолчанию светлая, как в Python-версии до переключения).
     pub dark: bool,
     /// Акцент тёмной темы; сохраняет старый ключ JSON и его значение.
@@ -134,9 +153,15 @@ impl Settings {
     }
 
     pub fn load() -> Settings {
-        let value = fs::read_to_string(file_path()).ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok()).unwrap_or(Value::Null);
-        Self::from_value(&value)
+        let path = file_path();
+        let value = fs::read_to_string(&path).ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        let settings = Self::from_value(value.as_ref().unwrap_or(&Value::Null));
+        if value.as_ref().is_some_and(Value::is_object) {
+            // Compare the normalized in-memory value, not legacy JSON spelling.
+            settings.persistence.borrow_mut().last_saved = Some((path, settings.serialized()));
+        }
+        settings
     }
 
     fn from_value(value: &Value) -> Settings {
@@ -177,15 +202,98 @@ impl Settings {
         settings
     }
 
-    pub fn save(&self) {
-        let path = file_path();
-        if let Some(dir) = path.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
+    fn serialized(&self) -> String {
         let project_contexts: serde_json::Map<String, Value> = self.project_contexts.iter()
             .map(|(key,context)| (key.clone(),context.value())).collect();
         let value = json!({ "project_contexts": project_contexts, "dark": self.dark, "accent": self.accent, "light_accent": self.light_accent, "recent": self.recent, "last_category": self.last_category, "pages_visible": self.pages_visible, "world_visible": self.world_visible, "world_gallery": self.world_gallery, "pages_width": self.pages_width, "world_width": self.world_width, "panel_layout": self.panel_layout, "tools_position": self.tools_position, "detached_sizes": self.detached_sizes, "detached_positions": self.detached_positions, "detached_panels": self.detached_panels, "detached_group_open": self.detached_group_open, "detached_group_active": self.detached_group_active });
-        let _ = fs::write(path, value.to_string());
+        value.to_string()
+    }
+
+    /// Keep a complete previous file until the new bytes are safely staged.
+    /// tempfile::persist performs same-filesystem replacement on Unix and
+    /// Windows, rather than deleting the old file before renaming.
+    fn replace_file(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(dir)?;
+        let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+        staged.write_all(bytes)?;
+        staged.flush()?;
+        staged.as_file().sync_all()?;
+        #[cfg(test)]
+        if self.persistence.borrow().fail_before_replace {
+            return Err(io::Error::other("injected replacement failure"));
+        }
+        staged.persist(path).map_err(|error| error.error)?;
+        Ok(())
+    }
+
+    /// Retain the newest in-memory settings if a write fails. The application
+    /// polls retry_due from its existing autosave tick, not on mouse release.
+    pub fn save(&self) {
+        let path = file_path();
+        let contents = self.serialized();
+        let unchanged = self.persistence.borrow().last_saved.as_ref()
+            .is_some_and(|(saved_path, saved)| saved_path == &path && saved == &contents);
+        if unchanged && path.is_file() {
+            // A failed change may have since been intentionally reverted.
+            self.mark_saved(path, contents);
+            return;
+        }
+        #[cfg(test)]
+        { self.persistence.borrow_mut().attempts += 1; }
+        match self.replace_file(&path, contents.as_bytes()) {
+            Ok(()) => {
+                #[cfg(test)]
+                { self.persistence.borrow_mut().writes += 1; }
+                self.mark_saved(path, contents);
+            }
+            Err(error) => {
+                let mut state = self.persistence.borrow_mut();
+                let message = format!("Настройки не сохранены: {error}. Повторим автоматически.");
+                if state.pending_error.as_ref() != Some(&message) {
+                    state.notice = Some(message.clone());
+                }
+                state.pending_error = Some(message);
+                state.retry_at = Some(Instant::now() + Duration::from_secs(2));
+            }
+        }
+    }
+
+    fn mark_saved(&self, path: PathBuf, contents: String) {
+        let mut state = self.persistence.borrow_mut();
+        if state.pending_error.take().is_some() {
+            state.notice = Some("Настройки сохранены".into());
+        }
+        state.retry_at = None;
+        state.last_saved = Some((path, contents));
+    }
+
+    pub fn retry_due(&self, now: Instant) {
+        if self.persistence.borrow().retry_at.is_some_and(|time| now >= time) {
+            self.save();
+        }
+    }
+
+    pub fn retry_pending_now(&self) {
+        if self.persistence.borrow().retry_at.is_some() {
+            self.save();
+        }
+    }
+
+    pub fn take_notice(&self) -> Option<String> {
+        self.persistence.borrow_mut().notice.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_write_counts(&self) -> (usize, usize) {
+        let state = self.persistence.borrow();
+        (state.attempts, state.writes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_before_replace_for_test(&self, fail: bool) {
+        self.persistence.borrow_mut().fail_before_replace = fail;
     }
 }
 
@@ -221,5 +329,122 @@ mod separate_accent_tests {
         let invalid = Settings::from_value(&json!({"accent":0x1000000,"light_accent":0x1000000}));
         assert_eq!(invalid.accent,DARK_DEFAULT_ACCENT);
         assert_eq!(invalid.active_accent(),LIGHT_DEFAULT_ACCENT);
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+    use crate::{App, Message, Split, pane_layout_to_json};
+    use iced::widget::pane_grid;
+
+    #[test]
+    fn actual_release_commits_only_changed_pane_geometry() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        with_test_file(path.clone(), || {
+            let (mut app, _) = App::new();
+            let win = app.main_window_opening.unwrap();
+            let _ = app.update(Message::MainWindowOpened(win));
+            let _ = app.update(Message::WindowResized(win, 1920., 1080.));
+            app.persist_panel_layout();
+            let initial = fs::read(&path).unwrap();
+            let counts = app.settings.test_write_counts();
+            assert_eq!(counts, (1, 1));
+            for _ in 0..100 {
+                let _ = app.update(Message::PointerDown);
+                let _ = app.update(Message::SplitEnd(win));
+            }
+            assert_eq!(app.settings.test_write_counts(), counts, "ordinary clicks wrote settings");
+            assert_eq!(fs::read(&path).unwrap(), initial);
+
+            let (split, ratio) = match app.panes.layout() {
+                pane_grid::Node::Split { id, ratio, .. } => (*id, *ratio),
+                _ => panic!("expected docked pane split"),
+            };
+            let _ = app.update(Message::PaneResized(pane_grid::ResizeEvent { split, ratio }));
+            let _ = app.update(Message::SplitEnd(win));
+            assert_eq!(app.settings.test_write_counts(), counts, "no-op resize wrote settings");
+            let before = pane_layout_to_json(&app.panes);
+            for n in 1..=25 {
+                let _ = app.update(Message::PaneResized(pane_grid::ResizeEvent {
+                    split, ratio: ratio + (n as f32 * 0.002),
+                }));
+                assert_eq!(app.settings.test_write_counts(), counts, "resize frame {n} wrote settings");
+                assert_eq!(fs::read(&path).unwrap(), initial);
+            }
+            let after = pane_layout_to_json(&app.panes);
+            assert_ne!(before, after);
+            let _ = app.update(Message::SplitEnd(win));
+            assert_eq!(app.settings.test_write_counts(), (counts.0 + 1, counts.1 + 1));
+            assert_eq!(Settings::load().panel_layout, after);
+            let _ = app.update(Message::SplitEnd(win));
+            assert_eq!(app.settings.test_write_counts(), (counts.0 + 1, counts.1 + 1));
+
+            // Compact pane divider: clicking it, or returning to its exact
+            // original width within one drag, has no persistent effect.
+            app.show_world = false;
+            app.pages_w = 260.;
+            app.persist_panel_layout();
+            let counts = app.settings.test_write_counts();
+            let baseline = fs::read(&path).unwrap();
+            let _ = app.update(Message::SplitStart(Split::Pages));
+            let _ = app.update(Message::SplitEnd(win));
+            let _ = app.update(Message::SplitStart(Split::Pages));
+            let _ = app.update(Message::SplitMove(290.));
+            let _ = app.update(Message::SplitMove(260.));
+            let _ = app.update(Message::SplitEnd(win));
+            assert_eq!(app.settings.test_write_counts(), counts);
+            assert_eq!(fs::read(&path).unwrap(), baseline);
+
+            let _ = app.update(Message::SplitStart(Split::Pages));
+            let _ = app.update(Message::SplitMove(285.));
+            assert_eq!(app.settings.test_write_counts(), counts);
+            let _ = app.update(Message::HeaderInputLost(win));
+            assert_eq!(app.settings.test_write_counts(), (counts.0 + 1, counts.1 + 1));
+            assert_eq!(Settings::load().pages_width, 285.);
+            let _ = app.update(Message::SplitEnd(win));
+            assert_eq!(app.settings.test_write_counts(), (counts.0 + 1, counts.1 + 1));
+        });
+    }
+
+    #[test]
+    fn failed_atomic_settings_replacement_keeps_exact_bytes_then_retries() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        with_test_file(path.clone(), || {
+            let (mut app, _) = App::new();
+            let win = app.main_window_opening.unwrap();
+            let _ = app.update(Message::MainWindowOpened(win));
+            app.persist_panel_layout();
+            let previous = fs::read(&path).unwrap();
+            let counts = app.settings.test_write_counts();
+            let old = app.settings.active_accent();
+            let next = if old == 0x123456 { 0x654321 } else { 0x123456 };
+            app.settings.fail_before_replace_for_test(true);
+            let before_failure = Instant::now();
+            let _ = app.update(Message::AccentPicked(next));
+            assert_eq!(app.settings.active_accent(), next);
+            assert_eq!(app.settings.test_write_counts(), (counts.0 + 1, counts.1));
+            assert!(app.status.contains("Настройки не сохранены"), "{}", app.status);
+            assert_eq!(fs::read(&path).unwrap(), previous);
+            assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1, "failed staging left a temp file");
+            for _ in 0..100 {
+                let _ = app.update(Message::SplitEnd(win));
+            }
+            // Repeated clicks and not-yet-due autosave must not retry.
+            let _ = app.update(Message::AutosaveTick(before_failure));
+            assert_eq!(app.settings.test_write_counts(), (counts.0 + 1, counts.1));
+            app.settings.fail_before_replace_for_test(false);
+            let _ = app.update(Message::AutosaveTick(Instant::now() + Duration::from_secs(3)));
+            assert_eq!(app.settings.test_write_counts(), (counts.0 + 2, counts.1 + 1));
+            assert_eq!(app.status, "Настройки сохранены");
+            assert_eq!(Settings::load().active_accent(), next);
+            assert_ne!(fs::read(&path).unwrap(), previous);
+            assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+            let _ = app.update(Message::AutosaveTick(Instant::now() + Duration::from_secs(5)));
+            app.settings.save(); // unchanged explicit save also does not write
+            assert_eq!(app.settings.test_write_counts(), (counts.0 + 2, counts.1 + 1));
+        });
     }
 }

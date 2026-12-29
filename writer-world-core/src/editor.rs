@@ -466,6 +466,8 @@ impl Editor {
 
     /// Начало и конец выделения по порядку в тексте; `None`, если выделения нет.
     pub fn selection_range(&self) -> Option<(Position, Position)> {
+        // A cell caret and a document selection are mutually exclusive.
+        if self.in_cell() { return None; }
         let anchor = self.anchor?;
         if anchor == self.cursor {
             return None;
@@ -531,6 +533,10 @@ impl Editor {
         if let Some(p) = self.cell_paragraph() {
             let offset = self.cell.map_or(0, |c| c.offset);
             let mut style = style_at(p, offset);
+            if style.link.is_some() {
+                style.underline = false;
+                style.color = None;
+            }
             style.link = None;
             return style;
         }
@@ -674,6 +680,14 @@ impl Editor {
     }
 
     pub fn move_word_left(&mut self, extend: bool) {
+        if let Some(cell) = self.cell {
+            // Cell range selection is not supported. Never use document anchor.
+            if !extend {
+                let target = self.cell_word_boundary(cell, true);
+                self.cell_move_to(target);
+            }
+            return;
+        }
         let c = self.cursor;
         if c.offset == 0 {
             self.move_left(extend);
@@ -691,6 +705,13 @@ impl Editor {
     }
 
     pub fn move_word_right(&mut self, extend: bool) {
+        if let Some(cell) = self.cell {
+            if !extend {
+                let target = self.cell_word_boundary(cell, false);
+                self.cell_move_to(target);
+            }
+            return;
+        }
         let c = self.cursor;
         let chars = self.paragraph(c.block).map(paragraph_chars).unwrap_or_default();
         if c.offset >= chars.len() {
@@ -727,15 +748,19 @@ impl Editor {
     }
 
     pub fn move_to_document_start(&mut self, extend: bool) {
+        if self.in_cell() && extend { return; }
         self.move_to(Position { block: 0, offset: 0 }, extend);
     }
 
     pub fn move_to_document_end(&mut self, extend: bool) {
+        if self.in_cell() && extend { return; }
         let block = self.doc.blocks.len().saturating_sub(1);
         self.move_to(Position { block, offset: usize::MAX }, extend);
     }
 
     pub fn select_all(&mut self) {
+        // Do not create a hidden whole-document selection from a cell caret.
+        if self.in_cell() { return; }
         let start = self.clamp(Position { block: 0, offset: 0 });
         let end = self.clamp(Position { block: self.doc.blocks.len().saturating_sub(1), offset: usize::MAX });
         self.anchor = Some(start);
@@ -1092,6 +1117,26 @@ impl Editor {
         true
     }
 
+    /// Delete one word without ever moving from a cell to the document cursor.
+    pub fn delete_word(&mut self, backward: bool) {
+        if let Some(cell) = self.cell {
+            if self.delete_adjacent_hyperlink(backward) { return; }
+            let target = self.cell_word_boundary(cell, backward);
+            if target == cell.offset { return; }
+            self.begin_edit(EditKind::Other);
+            if let Some(p) = self.cell_paragraph_mut() {
+                delete_in_paragraph(p, target.min(cell.offset), target.max(cell.offset));
+            }
+            if let Some(c) = self.cell.as_mut() { c.offset = target.min(cell.offset); }
+            self.typing_style = None;
+            return;
+        }
+        if self.selection_range().is_none() {
+            if backward { self.move_word_left(true); } else { self.move_word_right(true); }
+        }
+        self.delete_selection();
+    }
+
     pub fn delete_backward(&mut self) {
         if self.delete_adjacent_hyperlink(true) { return; }
         self.delete_backward_unit();
@@ -1296,6 +1341,20 @@ impl Editor {
         make_link(&mut style, url);
         let text = if title.is_empty() { url } else { title };
         self.begin_edit(EditKind::Other);
+        if let Some(cell) = self.cell {
+            let mut offset = cell.offset;
+            let glued = offset > 0 && self.cell_paragraph().is_some_and(|p| style_at(p, offset).link.is_some());
+            if let Some(p) = self.cell_paragraph_mut() {
+                if glued {
+                    insert_inline_at(p, offset, Inline::Text { text: " ".to_string(), style: CharStyle::default() });
+                    offset += 1;
+                }
+                insert_inline_at(p, offset, Inline::Text { text: text.to_string(), style });
+            }
+            if let Some(c) = self.cell.as_mut() { c.offset = offset + text.chars().count(); }
+            self.typing_style = None;
+            return;
+        }
         let mut c = self.cursor;
         // Две ссылки подряд разделяем обычным пробелом.
         let glued = c.offset > 0 && self.paragraph(c.block).map_or(false, |p| style_at(p, c.offset).link.is_some());
@@ -1317,6 +1376,12 @@ impl Editor {
     pub fn color_last_link(&mut self, length: usize, color: &str) {
         // Part of the preceding link insertion's undo step, not a separate edit.
         self.document_revision = next_document_revision();
+        if let Some(cell) = self.cell {
+            if let Some(p) = self.cell_paragraph_mut() {
+                apply_style_range(p, cell.offset.saturating_sub(length), cell.offset, &|s: &mut CharStyle| s.color = Some(color.to_string()));
+            }
+            return;
+        }
         let c = self.cursor;
         if let Some(p) = self.paragraph_mut(c.block) {
             apply_style_range(p, c.offset.saturating_sub(length), c.offset, &|s: &mut CharStyle| s.color = Some(color.to_string()));
@@ -1435,6 +1500,8 @@ impl Editor {
 
     /// Ручной разрыв страницы: текст после курсора начинается с новой страницы.
     pub fn insert_page_break(&mut self) {
+        // Nested page breaks cannot be represented here.
+        if self.in_cell() { return; }
         self.begin_edit(EditKind::Other);
         if let Some((start, end)) = self.selection_range() {
             self.delete_range(start, end);
@@ -1451,6 +1518,8 @@ impl Editor {
 
     /// Таблица после текущего абзаца; курсор переходит в абзац под ней.
     pub fn insert_table(&mut self, rows: usize, columns: usize) {
+        // The layout/editor does not support nested tables.
+        if self.in_cell() { return; }
         let rows = rows.clamp(1, 30);
         let columns = columns.clamp(1, 20);
         self.begin_edit(EditKind::Other);
@@ -1635,6 +1704,19 @@ impl Editor {
             }
         }
         self.typing_style = None;
+    }
+
+    fn cell_word_boundary(&self, cell: CellPos, backward: bool) -> usize {
+        let chars = self.cell_paragraph().map(paragraph_chars).unwrap_or_default();
+        let mut i = cell.offset.min(chars.len());
+        if backward {
+            while i > 0 && chars[i - 1].is_whitespace() { i -= 1; }
+            while i > 0 && !chars[i - 1].is_whitespace() { i -= 1; }
+        } else {
+            while i < chars.len() && !chars[i].is_whitespace() { i += 1; }
+            while i < chars.len() && chars[i].is_whitespace() { i += 1; }
+        }
+        i
     }
 
     fn cell_move(&mut self, delta: i32) {

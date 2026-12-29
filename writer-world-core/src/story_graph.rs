@@ -354,6 +354,20 @@ pub fn calculate_flow_layout(
     connections: &[BoardConnection],
     options: FlowLayoutOptions,
 ) -> HashMap<i64, (f64, f64)> {
+    calculate_flow_layout_with_sizes(cards, connections, options, |card| {
+        (card.width.max(220.0), card.height.max(140.0))
+    })
+}
+
+/// The UI supplies the exact effective bounds used by its renderer. Gaps
+/// remain minimum pitches; a larger card expands its column or following row.
+/// Atlas cards are stationary obstacles, not extra graph roots.
+pub fn calculate_flow_layout_with_sizes(
+    cards: &[BoardCard],
+    connections: &[BoardConnection],
+    options: FlowLayoutOptions,
+    size: impl Fn(&BoardCard) -> (f64, f64),
+) -> HashMap<i64, (f64, f64)> {
     let flow_cards: Vec<&BoardCard> = cards.iter().filter(|c| is_story_node_type(&c.card_type)).collect();
     if flow_cards.is_empty() {
         return HashMap::new();
@@ -417,19 +431,33 @@ pub fn calculate_flow_layout(
     for id in &ids {
         columns.entry(depth.get(id).copied().unwrap_or(0)).or_default().push(*id);
     }
+    let sizes: HashMap<_, _> = cards.iter().map(|card| (card.id, size(card))).collect();
+    // Sort once for deterministic downward obstacle avoidance. The positive
+    // clearance also keeps the painted f32 card bounds visibly separated.
+    let mut atlas: Vec<_> = cards.iter().filter(|c| !id_set.contains(&c.id)).collect();
+    atlas.sort_by(|a,b| a.y.total_cmp(&b.y).then(a.id.cmp(&b.id)));
     let mut positions = HashMap::new();
-    for (column, node_ids) in &columns {
-        let total_height = (node_ids.len() as f64 - 1.0) * options.row_gap;
-        let top = options.start_y - total_height / 2.0;
-        for (row_index, node_id) in node_ids.iter().enumerate() {
-            positions.insert(
-                *node_id,
-                (
-                    options.start_x + *column as f64 * options.column_gap,
-                    top + row_index as f64 * options.row_gap,
-                ),
-            );
+    let mut x = options.start_x;
+    for node_ids in columns.values() {
+        let widest = node_ids.iter().map(|id| sizes[id].0).fold(0.0, f64::max);
+        let pitch = |id: &i64| options.row_gap.max(sizes[id].1 + 60.0);
+        let total_height: f64 = node_ids.iter().take(node_ids.len().saturating_sub(1)).map(pitch).sum();
+        let mut y = options.start_y - total_height / 2.0;
+        let obstacles: Vec<_> = atlas.iter().copied().filter(|card| {
+            x < card.x + sizes[&card.id].0 + 30.0 && x + widest + 30.0 > card.x
+        }).collect();
+        for node_id in node_ids {
+            let height = sizes[node_id].1;
+            for card in &obstacles {
+                let bottom = card.y + sizes[&card.id].1;
+                if y < bottom + 30.0 && y + height + 30.0 > card.y {
+                    y = bottom + 30.0;
+                }
+            }
+            positions.insert(*node_id, (x, y));
+            y += pitch(node_id);
         }
+        x += options.column_gap.max(widest + 60.0);
     }
     positions
 }
@@ -631,6 +659,13 @@ pub fn validate_story_flow(
         if !visited.contains(&card.id) {
             let title = if card.title.is_empty() { "Узел" } else { card.title.as_str() };
             findings.push(finding(Level::Warning, format!("«{title}»: узел не достижим от начальной точки.")));
+        } else if card.card_type != "ending" && outgoing.get(&card.id).is_some_and(|edges| edges.is_empty()) {
+            // Atlas references are not playable edges. Match the rehearsal's
+            // structural dead-end case, without executing scripts or imposing
+            // a single root on a board containing several independent stories.
+            let default_title = story_node_type(&card.card_type).map_or("Узел", |info| info.title);
+            let title = if card.title.is_empty() { default_title } else { card.title.as_str() };
+            findings.push(finding(Level::Warning, format!("«{title}» (#{}): тупик — нет исходящих сюжетных связей. Добавьте продолжение или используйте узел «Финал».", card.id)));
         }
     }
 

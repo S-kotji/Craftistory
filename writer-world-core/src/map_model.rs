@@ -1,9 +1,10 @@
 //! Модель карты мира: метки, связи между метками и рисунки.
 //!
 //! Хранится в проекте одной записью `map_workspace` (JSON), как у Python-версии.
-//! Неизвестные поля не сохраняются: при записи пишутся только те ключи, что пишет Python.
+//! При записи сохраняются расширения прежней записи. Неподдерживаемые форматы
+//! меток отклоняются до изменения проекта.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -91,23 +92,52 @@ pub fn marker_world_object_id(value: &Value) -> Option<i64> {
     }).filter(|id|*id>0)
 }
 
+/// Historical coordinates are numeric. Converting a large integer to f64
+/// must not silently round it, and missing/string coordinates are not zero.
+fn exact_coordinate(value: &Value) -> Option<f64> {
+    let n = value.as_f64().filter(|n| n.is_finite())?;
+    if let Some(i) = value.as_i64() {
+        if n as i128 != i as i128 { return None; }
+    } else if let Some(i) = value.as_u64() {
+        if n as u128 != i as u128 { return None; }
+    }
+    Some(n)
+}
+
+fn marker_coordinates(object: &Map<String, Value>) -> Option<(f64, f64)> {
+    let (mut x, mut y) = (exact_coordinate(object.get("x")?)?, exact_coordinate(object.get("y")?)?);
+    match object.get("coordinate_anchor") {
+        Some(Value::String(s)) if s == "tip" => {},
+        // The pre-tip format stored the upper-left corner of a 178×38 card.
+        // An absent or empty anchor is the documented legacy representation.
+        None => { x += 89.0; y += 19.0; },
+        Some(Value::String(s)) if s.is_empty() => { x += 89.0; y += 19.0; },
+        _ => return None,
+    }
+    (x.is_finite() && y.is_finite()).then_some((x,y))
+}
+
+fn marker_fields_readable(object: &Map<String, Value>) -> bool {
+    object.get("id").and_then(Value::as_str).is_some_and(|id| !id.trim().is_empty())
+        && marker_coordinates(object).is_some()
+        && ["title", "kind", "color", "image_path"].iter().all(|key|
+            object.get(*key).is_none_or(Value::is_string))
+        && object.get("kind").and_then(Value::as_str).is_none_or(|kind|
+            kind.is_empty() || MARKER_KINDS.iter().any(|(_, k)| *k == kind))
+        && object.get("color").and_then(Value::as_str).is_none_or(|color|
+            color.is_empty() || !normalize_color(color).is_empty())
+        && object.get("world_object_id").is_none_or(|v| v.is_null() || marker_world_object_id(v).is_some())
+}
+
 fn marker_from_value(value: &Value) -> Option<MapMarker> {
     let object = value.as_object()?;
-    let id = match text_field(object, "id") {
-        raw if raw.is_empty() => new_id(),
-        raw => raw,
-    };
+    if !marker_fields_readable(object) { return None; }
+    let id = text_field(object, "id");
     let title = match text_field(object, "title") {
         raw if raw.is_empty() => "Метка".to_string(),
         raw => raw,
     };
-    let mut x = object.get("x").and_then(Value::as_f64).unwrap_or(0.0);
-    let mut y = object.get("y").and_then(Value::as_f64).unwrap_or(0.0);
-    // Старые версии хранили левый верхний угол карточки 178×38: сдвигаем к «кончику» метки.
-    if object.get("coordinate_anchor").and_then(Value::as_str) != Some("tip") {
-        x += 89.0;
-        y += 19.0;
-    }
+    let (x,y) = marker_coordinates(object)?;
     Some(MapMarker {
         id,
         title,
@@ -142,8 +172,17 @@ const WORKSPACE_KEYS: [&str; 4] = ["background_asset", "markers", "connections",
 /// Keep this predicate shared between opening and the transactional save.
 pub fn workspace_readable(raw: Option<&Value>) -> bool {
     let Some(raw) = raw else { return true; };
-    raw.is_object() && ["markers", "connections", "drawings"].iter().all(|key|
-        raw.get(key).is_none_or(|v| v.as_array().is_some_and(|arr| arr.iter().all(Value::is_object))))
+    if !raw.is_object()
+        || !raw.get("background_asset").is_none_or(Value::is_string)
+        || !["markers", "connections", "drawings"].iter().all(|key|
+            raw.get(key).is_none_or(|v| v.as_array().is_some_and(|arr| arr.iter().all(Value::is_object))))
+    { return false; }
+    let mut ids = HashSet::new();
+    raw.get("markers").and_then(Value::as_array).into_iter().flatten().all(|marker| {
+        let Some(object) = marker.as_object() else { return false; };
+        marker_fields_readable(object)
+            && object.get("id").and_then(Value::as_str).is_some_and(|id| ids.insert(id))
+    })
 }
 
 /// Serializes exactly the historical map Value, but directly borrows the raw
@@ -165,7 +204,17 @@ impl Serialize for WorkspaceView<'_> {
             let fields = value.as_object_mut().expect("marker_to_value produces an object");
             if let Some(old) = old_markers.get(marker.id.as_str()) {
                 for (key, value) in *old {
-                    if !fields.contains_key(key) { fields.insert(key.clone(),value.clone()); }
+                    // A decoded world association is an editable known field, not
+                    // an extension: removing it must never resurrect the old ID.
+                    if key == "world_object_id" {
+                        if marker.world_object_id.is_some() && marker_world_object_id(value) == marker.world_object_id {
+                            fields.insert(key.clone(), value.clone());
+                        } else if marker.world_object_id.is_none() && value.is_null() {
+                            fields.insert(key.clone(), value.clone());
+                        }
+                    } else if !fields.contains_key(key) {
+                        fields.insert(key.clone(),value.clone());
+                    }
                 }
             }
             markers.push(value);
@@ -205,11 +254,40 @@ impl serde::Serialize for DrawingEditView<'_> {
 }
 
 impl MapData {
+    fn validate_for_save(&self) -> Result<()> {
+        let mut ids = HashSet::new();
+        if self.markers.iter().any(|m| m.id.trim().is_empty() || !ids.insert(m.id.as_str())
+            || !m.x.is_finite() || !m.y.is_finite()
+            || !MARKER_KINDS.iter().any(|(_, k)| *k == m.kind)
+            || (!m.color.is_empty() && normalize_color(&m.color).is_empty())
+            || m.world_object_id.is_some_and(|id| id <= 0))
+            || self.connections.iter().any(|v| !v.is_object())
+            || self.drawings.iter().any(|v| !v.is_object())
+        {
+            return Err(crate::error::Error::validation("Данные карты имеют неизвестный формат"));
+        }
+        Ok(())
+    }
+
+    fn encode_preserving_legacy(&self, previous: Option<&Value>) -> Result<String> {
+        if !workspace_readable(previous) {
+            return Err(crate::error::Error::validation("Данные карты имеют неизвестный формат"));
+        }
+        self.validate_for_save()?;
+        Ok(serde_json::to_string(&WorkspaceView { map:self, previous:previous.and_then(Value::as_object) })?)
+    }
+
     /// Compare the old drawing records and write just the new drawing array.
     /// A competing drawing edit or changed file binding fails without dropping
     /// unknown records; unrelated marker/route/background fields are untouched.
     pub fn save_drawings_verified(&self,db:&ProjectDatabase,file_id:Option<i64>,drawings:&[&Value])->Result<()> {
-        db.write_bound_map_workspace_encoded(file_id,file_id.is_none(),|previous|{
+        self.save_drawings_verified_snapshot(db,file_id,drawings).map(|_| ())
+    }
+
+    /// Return the exact pre-write and committed JSON, captured inside the
+    /// transaction. The editor must never bless a racing post-commit read.
+    pub fn save_drawings_verified_snapshot(&self,db:&ProjectDatabase,file_id:Option<i64>,drawings:&[&Value])->Result<(Option<String>,String)> {
+        db.write_bound_map_workspace_encoded(file_id,file_id.is_none(),|previous,_|{
             let object=previous.and_then(Value::as_object).ok_or_else(||crate::error::Error::validation("Исходная карта недоступна"))?;
             if !workspace_readable(previous) || object.get("drawings").and_then(Value::as_array).map(Vec::as_slice)!=Some(self.drawings.as_slice()) {
                 return Err(crate::error::Error::validation("Рисунок карты изменился в другом окне. Откройте карту снова."));
@@ -221,15 +299,26 @@ impl MapData {
     /// Existing editor workspaces retain unknown legacy fields atomically.
     /// File-less atlases keep the existing legacy identity checks.
     pub fn save_preserving_legacy(&self, db: &ProjectDatabase, file_id: Option<i64>) -> Result<()> {
-        db.write_bound_map_workspace_encoded(file_id, file_id.is_none(), |previous| {
-            if !workspace_readable(previous) {
-                return Err(crate::error::Error::validation("Данные карты имеют неизвестный формат"));
-            }
-            Ok(serde_json::to_string(&WorkspaceView { map: self, previous: previous.and_then(Value::as_object) })?)
-        })
+        db.write_bound_map_workspace_encoded(file_id, file_id.is_none(), |previous,_| {
+            self.encode_preserving_legacy(previous)
+        }).map(|_| ())
     }
 
-    /// Разбор записи проекта; при отсутствии или неверном типе — пустая карта.
+    /// Ordinary whole-workspace edits may only replace the exact raw record
+    /// loaded (or last committed) by this editor. Missing records compare
+    /// distinctly from JSON null; any racing changes fail in this transaction.
+    pub fn save_preserving_legacy_checked(&self, db: &ProjectDatabase, file_id: Option<i64>,
+        expected: Option<&str>) -> Result<String> {
+        db.write_bound_map_workspace_encoded(file_id,file_id.is_none(),|previous,raw|{
+            if raw != expected {
+                return Err(crate::error::Error::validation("Карта изменена в другом окне. Откройте её снова; изменения не сохранены."));
+            }
+            self.encode_preserving_legacy(previous)
+        }).map(|(_,committed)| committed)
+    }
+
+    /// Low-level projection of already validated JSON. Persisted callers must
+    /// check workspace_readable first, or use load, to surface a format error.
     pub fn from_value(value: Option<Value>) -> MapData {
         let Some(Value::Object(object)) = value else {
             return MapData::default();
@@ -253,18 +342,22 @@ impl MapData {
     }
 
     pub fn load(db: &ProjectDatabase) -> Result<MapData> {
-        Ok(MapData::from_value(db.get_project_setting(&format!("{SETTING_KEY}{}", db.map_suffix()))?))
+        let raw = db.get_project_setting(&format!("{SETTING_KEY}{}", db.map_suffix()))?;
+        if !workspace_readable(raw.as_ref()) {
+            return Err(crate::error::Error::validation("Данные карты имеют неизвестный формат"));
+        }
+        Ok(MapData::from_value(raw))
     }
 
     pub fn save(&self, db: &ProjectDatabase) -> Result<()> {
-        db.write_map_workspace_verified(None, self.to_value(), |value, _| Ok(value))
+        db.write_bound_map_workspace_encoded(None, false, |previous,_| self.encode_preserving_legacy(previous)).map(|_| ())
     }
 
     /// The editor's file identity and workspace setting are checked and written
     /// in the same SQLite transaction. A concurrent repoint/delete must not
     /// redirect a mutation into a stale workspace.
     pub fn save_for_file(&self, db: &ProjectDatabase, file_id: i64) -> Result<()> {
-        db.write_map_workspace_verified(Some(file_id), self.to_value(), |value, _| Ok(value))
+        db.write_bound_map_workspace_encoded(Some(file_id), false, |previous,_| self.encode_preserving_legacy(previous)).map(|_| ())
     }
 
     pub fn marker(&self, id: &str) -> Option<&MapMarker> {
@@ -401,10 +494,9 @@ impl MapData {
         self.connections.iter().find(|c| c.get("id").and_then(Value::as_str) == Some(id))
     }
 
-    /// Переименовывает связь; пустые подписи не принимаются.
+    /// Переименовывает связь; пустая подпись возвращает маршрут без имени.
     pub fn rename_connection(&mut self, id: &str, title: &str) -> bool {
         let title = title.trim();
-        if title.is_empty() { return false; }
         let Some(connection) = self.connections.iter_mut().find(|c| c.get("id").and_then(Value::as_str) == Some(id)) else { return false; };
         if let Some(object) = connection.as_object_mut() {
             object.insert("title".to_string(), Value::String(title.to_string()));
@@ -588,13 +680,16 @@ mod borrowed_workspace_tests {
         let parsed:Value=serde_json::from_str(raw).unwrap();
         for model in [&map,&MapData::default()] {
             for previous in [None,Some(&old),Some(&parsed),Some(&json!({})),Some(&json!({"markers":[],"background_asset":17,"top":true}))] {
-                assert!(workspace_readable(previous));
+                // This raw byte oracle exercises the serializer itself, including
+                // invalid fixtures no longer accepted by the persistence guard.
                 let expected=serde_json::to_string(&original(model.to_value(),previous)).unwrap();
                 let actual=serde_json::to_string(&WorkspaceView{map:model,previous:previous.and_then(Value::as_object)}).unwrap();
                 assert_eq!(actual,expected);
             }
         }
-        for unsupported in [json!(null),json!("broken"),json!([]),json!({"markers":42}),json!({"drawings":[null]}),json!({"connections":[[]]})] {
+        assert!(!workspace_readable(Some(&old)));
+        assert!(workspace_readable(Some(&parsed)));
+        for unsupported in [json!(null),json!("broken"),json!([]),json!({"markers":42}),json!({"drawings":[null]}),json!({"connections":[[]]}),json!({"background_asset":17})] {
             assert!(!workspace_readable(Some(&unsupported)));
         }
     }

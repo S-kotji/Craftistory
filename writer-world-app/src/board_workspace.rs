@@ -169,12 +169,13 @@ pub(super) fn effective_choice_label(edge:&BoardConnection,target:&BoardCard)->S
 pub(super) fn is_edit(m:&Message)->bool {
     use Message::*;
     matches!(m, GraphPress{..}|GraphPortPress{..}|BoardChoicePortPress{..}|BoardCardAction{..}|BoardNoteEdit(_)|GraphCableLeave|GraphCableSpawn(_)|GraphCableCancel|GraphRelease|GraphDrop{..}|GraphMove{..}|GraphBandStart{..}|
-        BoardAddOption(_)|BoardEditOption(_,_)|DeleteSelectedEdge|OpenCardEdit|CardEditSave|CardEditCancel|BoardSetCardType{..}|BoardSetEdgeType{..}|
+        GraphZoomAt{..}|BoardFit|GraphPanStart{..}|GraphPanMove{..}|GraphPanEnd|BoardQuickSelect(_)|
+        BoardAddOption(_)|BoardEditOption(_,_)|DeleteSelectedEdge|OpenCardEdit|CardEditSave|CardEditCancel|CardEditDiscard|BoardSetCardType{..}|BoardSetEdgeType{..}|
         BoardSetEdgeAnchors{..}|BoardEdgeLabelOpen(_)|EdgeLabelSave|BoardAddCard(_)|DialogueImportCreate|VarAdd|VarSave|VarDelete(_)|
         BoardQuickAdd{..}|BoardQuickRename(_)|BoardQuickEditAnswer(_)|BoardQuickTitle(_)|BoardQuickTitleDone|BoardQuickAnswer(_)|BoardQuickSave|BoardQuickCancel|
-        CtxAction(super::CtxAction::ObjAddToBoard|super::CtxAction::BoardDelete|super::CtxAction::BoardLinkSelectedWorld|super::CtxAction::BoardUnlinkWorld,_)|
-        Tool(super::Tool::Link|super::Tool::AddNode|super::Tool::DeleteNode|super::Tool::FlowLayout|super::Tool::ChoiceBranches)|
-        MenuItem(super::Tool::Link|super::Tool::AddNode|super::Tool::DeleteNode|super::Tool::FlowLayout|super::Tool::ChoiceBranches))
+        CtxAction(super::CtxAction::ObjAddToBoard{..}|super::CtxAction::BoardDelete{..}|super::CtxAction::BoardLinkSelectedWorld|super::CtxAction::BoardUnlinkWorld,_)|
+        Tool(super::Tool::Link|super::Tool::AddNode|super::Tool::DeleteNode|super::Tool::FlowLayout|super::Tool::ChoiceBranches|super::Tool::BoardZoomIn|super::Tool::BoardZoomOut|super::Tool::BoardZoomReset)|
+        MenuItem(super::Tool::Link|super::Tool::AddNode|super::Tool::DeleteNode|super::Tool::FlowLayout|super::Tool::ChoiceBranches|super::Tool::BoardZoomIn|super::Tool::BoardZoomOut|super::Tool::BoardZoomReset))
 }
 
 impl App {
@@ -227,7 +228,9 @@ impl App {
             self.window_h - 200.,
         ));
         let (w,h) = (viewport.width.max(48.),viewport.height.max(48.));
-        let zoom=((w-40.)/(r-l).max(1.)).min((h-40.)/(b-t).max(1.)).clamp(0.12,1.25);
+        // Preserve the overview's preferred upper target of 125%, but use
+        // the same valid range as the wheel and footer controls.
+        let zoom=clamp_board_zoom(((w-40.)/(r-l).max(1.)).min((h-40.)/(b-t).max(1.)).min(1.25));
         self.board_zoom=zoom; self.graph_offset=((w-(r-l)*zoom)*0.5-l*zoom,(h-(b-t)*zoom)*0.5-t*zoom);
     }
     pub(super) fn focus_board_card(&mut self,id:i64) {
@@ -432,6 +435,140 @@ mod tests {
     fn changes(a:&App)->i64 { a.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get(0)).unwrap() }
     fn run(a:&mut App,m:Message) {let _=a.update(m);}
     #[test]
+    fn board_properties_close_and_title_edit_preserve_exact_legacy_payload() {
+        let (_d,mut a,b)=app();
+        for raw in [
+            r#" { "scene_summary" : {"legacy":17}, "scene_goal":"  goal  ", "custom_fields":[{"label":" has spaces ","value":" raw ","legacy":[1,true]},null,{"label":2,"value":"v"}], "unrecognized":{"v":[null,4]} } "#,
+            "{malformed legacy field",
+            "[1,2,null]",
+            r#"{"custom_fields":{"opaque":41}}"#,
+        ] {
+            let db=&a.project.as_ref().unwrap().db;
+            let id=db.create_board_card(b,"  Заголовок  ","scene",0.,0.).unwrap();
+            db.update_board_card(id,&BoardCardPatch{content:Some("  текст  \n\n".into()),extra_json:Some(raw.into()),..Default::default()}).unwrap();
+            a.load_graph();a.selected=Some(id);
+            let original=a.graph_cards.iter().find(|row|row.id==id).unwrap().clone();
+            let writes=changes(&a);
+            run(&mut a,Message::OpenCardEdit);
+            run(&mut a,Message::CardEditCancel);
+            assert!(a.card_edit.is_none());
+            assert_eq!(changes(&a),writes);
+            assert!(a.project.as_ref().unwrap().db.list_board_cards(b).unwrap().contains(&original));
+            run(&mut a,Message::OpenCardEdit);
+            run(&mut a,Message::CardEditTitle(" Новое название ".into()));
+            run(&mut a,Message::CardEditSave);
+            assert!(a.card_edit.is_none());
+            let mut expected=original;expected.title="Новое название".into();
+            assert!(a.project.as_ref().unwrap().db.list_board_cards(b).unwrap().contains(&expected));
+            assert_eq!(changes(&a),writes+1);
+        }
+    }
+
+    #[test]
+    fn board_properties_field_patch_preserves_typed_siblings_and_failed_draft() {
+        let (_d,mut a,b)=app();
+        let db=&a.project.as_ref().unwrap().db;
+        let id=db.create_board_card(b,"  Старый  ","scene",0.,0.).unwrap();
+        let original_json=json!({"scene_summary":{"legacy":17},"scene_goal":"  цель  ","own":{"v":[null,4]},"custom_fields":[{"label":"Поле","value":" старое ","metadata":{"flag":true}},null,{"label":2,"value":"raw"}]});
+        db.update_board_card(id,&BoardCardPatch{content:Some("  содержание  \n\n".into()),extra_json:Some(original_json.to_string()),..Default::default()}).unwrap();
+        a.load_graph();a.selected=Some(id);
+        let mut expected=a.graph_cards[0].clone();
+        run(&mut a,Message::OpenCardEdit);
+        run(&mut a,Message::CardFieldInput{index:1,value:"Новая цель".into()});
+        run(&mut a,Message::CustomFieldValue{index:0,value:"изменено".into()});
+        let db=&a.project.as_ref().unwrap().db;
+        db.connection().execute_batch("CREATE TRIGGER reject_props BEFORE UPDATE ON board_cards BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        let writes=changes(&a);
+        run(&mut a,Message::CardEditSave);
+        assert!(a.card_edit.is_some());
+        assert_eq!(changes(&a),writes);
+        assert_eq!(a.project.as_ref().unwrap().db.list_board_cards(b).unwrap(),vec![expected.clone()]);
+        a.project.as_ref().unwrap().db.connection().execute_batch("DROP TRIGGER reject_props").unwrap();
+        assert!(a.persist_card_edit(false));
+        let mut proposed=original_json.clone();proposed["scene_goal"]=json!("Новая цель");
+        proposed["custom_fields"][0]["value"]=json!("изменено");
+        expected.extra_json=proposed.to_string();
+        assert_eq!(a.project.as_ref().unwrap().db.list_board_cards(b).unwrap(),vec![expected.clone()]);
+        assert_eq!(changes(&a),writes+1);
+        run(&mut a,Message::CardEditCancel);
+        assert!(a.card_edit.is_none());assert_eq!(changes(&a),writes+1);
+        // Even a trigger that writes the correct target but mutates a
+        // different card must cause a full rollback.
+        let db=&a.project.as_ref().unwrap().db;
+        let other_id=db.create_board_card(b,"Соседняя карточка","scene",400.,0.).unwrap();
+        let other_before=db.list_board_cards(b).unwrap().into_iter().find(|row|row.id==other_id).unwrap();
+        db.connection().execute_batch(&format!("CREATE TRIGGER props_side_effect AFTER UPDATE ON board_cards WHEN NEW.id={id} BEGIN UPDATE board_cards SET title='Побочный эффект' WHERE id={other_id}; END;")).unwrap();
+        a.load_graph();a.selected=Some(id);run(&mut a,Message::OpenCardEdit);
+        run(&mut a,Message::CardEditTitle("Проверка отката".into()));
+        run(&mut a,Message::CardEditSave);
+        assert!(a.card_edit.as_ref().unwrap().save_failed);
+        assert_eq!(a.project.as_ref().unwrap().db.list_board_cards(b).unwrap(),vec![expected.clone(),other_before.clone()]);
+        a.project.as_ref().unwrap().db.connection().execute_batch("DROP TRIGGER props_side_effect").unwrap();
+        run(&mut a,Message::CardEditDiscard);
+        // A later concurrent edit must not be overwritten by the old form.
+        a.selected=Some(id);run(&mut a,Message::OpenCardEdit);
+        run(&mut a,Message::CardEditTitle("Местный черновик".into()));
+        // The extra discard action must not discard an ordinary active form.
+        run(&mut a,Message::CardEditDiscard);
+        assert_eq!(a.card_edit.as_ref().unwrap().title,"Местный черновик");
+        let other=ProjectDatabase::open(a.project.as_ref().unwrap().db.path()).unwrap();
+        other.update_board_card(id,&BoardCardPatch{title:Some("Другой экземпляр".into()),..Default::default()}).unwrap();
+        run(&mut a,Message::CardEditSave);
+        assert_eq!(a.card_edit.as_ref().unwrap().title,"Местный черновик");
+        assert!(a.card_edit.as_ref().unwrap().save_failed);
+        expected.title="Другой экземпляр".into();
+        let writes=changes(&a);
+        run(&mut a,Message::CardEditDiscard);
+        assert!(a.card_edit.is_none() && a.card_dirty_since.is_none());
+        assert_eq!(changes(&a),writes);
+        assert_eq!(other.list_board_cards(b).unwrap(),vec![expected,other_before]);
+    }
+
+    #[test]
+    fn board_edge_draft_save_mode_and_close_use_atomic_label_guard() {
+        let (_d,mut a,b)=app();
+        a.remember_saved_editor_html(a.editor.document().to_html(),Some(String::new()));
+        let db=&a.project.as_ref().unwrap().db;
+        let source=db.create_board_card(b,"Выбор","choice",0.,0.).unwrap();
+        let target=db.create_board_card(b,"Финал","ending",720.,0.).unwrap();
+        db.update_board_card(source,&BoardCardPatch{extra_json:Some(json!({"choice_options":["Да","Нет"],"own":{"keep":true}}).to_string()),..Default::default()}).unwrap();
+        let edge=db.create_board_connection(b,source,target,&ConnectionSpec{connection_type:"choice".into(),label:"Да".into(),..Default::default()}).unwrap();
+        a.load_graph();
+        let orig_cards=a.graph_cards.clone();let orig_edges=a.graph_edges.clone();
+        let writes=changes(&a);
+        run(&mut a,Message::BoardEdgeLabelOpen(edge));
+        run(&mut a,Message::EdgeLabelSave);
+        assert!(a.edge_edit.is_none());assert_eq!(changes(&a),writes);
+        run(&mut a,Message::BoardEdgeLabelOpen(edge));
+        run(&mut a,Message::EdgeLabelInput("Нет".into()));
+        run(&mut a,Message::Tool(Tool::Save));
+        assert_eq!(a.edge_edit.as_ref().unwrap().label,"Нет");
+        assert!(!a.status.contains("Все изменения сохранены"));
+        run(&mut a,Message::Tab(TabKind::Editor));
+        assert!(a.graph_view);
+        run(&mut a,Message::Tool(Tool::CloseProject));
+        assert!(a.project.is_some());
+        assert_eq!(a.edge_edit.as_ref().unwrap().label,"Нет");
+        assert_eq!(a.project.as_ref().unwrap().db.list_board_cards(b).unwrap(),orig_cards);
+        assert_eq!(a.project.as_ref().unwrap().db.list_board_connections(b).unwrap(),orig_edges);
+        run(&mut a,Message::EdgeLabelInput("Идти".into()));
+        run(&mut a,Message::Tool(Tool::Save));
+        assert!(a.edge_edit.is_none());
+        assert_eq!(a.graph_edges[0].label,"Идти");
+        let meta=card_field_values(&a.graph_cards.iter().find(|row|row.id==source).unwrap().extra_json);
+        assert_eq!(meta["choice_options"],json!(["Идти","Нет"]));
+        assert_eq!(meta["own"],json!({"keep":true}));
+        run(&mut a,Message::BoardEdgeLabelOpen(edge));
+        run(&mut a,Message::EdgeLabelInput("Дальше".into()));
+        run(&mut a,Message::Tab(TabKind::Editor));
+        assert_eq!(a.active_tab(),TabKind::Editor);assert!(a.edge_edit.is_none());
+        let db=&a.project.as_ref().unwrap().db;
+        assert_eq!(db.list_board_connections(b).unwrap()[0].label,"Дальше");
+        let source_row=db.list_board_cards(b).unwrap().into_iter().find(|row|row.id==source).unwrap();
+        assert_eq!(card_field_values(&source_row.extra_json)["choice_options"],json!(["Дальше","Нет"]));
+    }
+
+    #[test]
     fn recovery_first_cable_popup_cancel_uses_actual_layout_not_stale_canvas() {
         use iced::advanced::{layout, widget::Tree};
         let (_d,mut a,b)=app();
@@ -461,6 +598,37 @@ mod tests {
             assert!(!messages.iter().any(|m| matches!(m,Message::GraphCableSpawn(_))),"Cancel created a card: {messages:?}");
         }
     }
+    #[test]
+    fn edge_menu_can_repair_jump_and_rehearse_the_repaired_route() {
+        let (_d,mut a,b)=app();
+        let db=&a.project.as_ref().unwrap().db;
+        let start=db.create_board_card(b,"Переход","jump",0.,0.).unwrap();
+        let finish=db.create_board_card(b,"Финал","ending",500.,0.).unwrap();
+        let edge=db.create_board_connection(b,start,finish,&ConnectionSpec {
+            connection_type:"next".into(),label:"В финал".into(),..Default::default()
+        }).unwrap();
+        a.load_graph();
+        run(&mut a,Message::CtxOpen(CtxMenu::BoardEdge(edge)));
+        let entries=a.context_entries().unwrap();
+        assert_eq!(entries.iter().filter(|(label,_)|label=="    Переход").count(),1);
+        let action=entries.into_iter().find(|(label,_)|label=="    Переход").unwrap().1;
+        assert!(matches!(&action,Message::BoardSetEdgeType{id,kind} if *id==edge&&kind=="jump"));
+        run(&mut a,action);
+        let row=a.project.as_ref().unwrap().db.list_board_connections(b).unwrap().pop().unwrap();
+        assert_eq!((row.id,row.connection_type.as_str(),row.label.as_str()),(edge,"jump","В финал"));
+        run(&mut a,Message::CtxOpen(CtxMenu::BoardEdge(edge)));
+        let entries=a.context_entries().unwrap();
+        assert_eq!(entries.iter().filter(|(label,_)|label.starts_with("● ")).count(),1);
+        assert!(entries.iter().any(|(label,_)|label=="● Переход"));
+        run(&mut a,Message::CtxClose);
+        run(&mut a,Message::BoardPlayOpen);
+        let Some(BoardPreview::Reading{session,..})=&a.board_preview else {panic!("expected reader")};
+        assert_eq!(session.frame().choices.iter().map(|x|x.edge_id).collect::<Vec<_>>(),[edge]);
+        run(&mut a,Message::BoardPlayChoice(edge));
+        let Some(BoardPreview::Reading{session,..})=&a.board_preview else {panic!("expected reader")};
+        assert_eq!(session.frame().status,PlayStatus::Ending);
+    }
+
     #[test]
     fn context_edge_delete_keeps_the_unrelated_selected_card_in_a_legacy_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -521,6 +689,9 @@ mod tests {
         assert_eq!(a.board_multi, HashSet::from([right]));
         run(&mut a, Message::CtxClose);
         a.on_key(Key::Named(Named::Delete), Modifiers::empty(), None);
+        assert_eq!(a.graph_cards.len(), 3);
+        let request = a.pending_board_delete.as_ref().unwrap().request;
+        run(&mut a, Message::BoardDeleteAccept(request));
         assert_eq!(a.graph_cards.iter().map(|c| c.id).collect::<Vec<_>>(), [left, middle]);
         assert_eq!(a.graph_edges[0].id, edge);
 
@@ -530,6 +701,9 @@ mod tests {
         a.graph_press(middle, 15., 15.);
         a.modifiers = Modifiers::empty();
         a.on_key(Key::Named(Named::Delete), Modifiers::empty(), None);
+        assert_eq!(a.graph_cards.len(), 2);
+        let request = a.pending_board_delete.as_ref().unwrap().request;
+        run(&mut a, Message::BoardDeleteAccept(request));
         assert!(a.graph_cards.is_empty());
         assert!(a.graph_edges.is_empty());
     }

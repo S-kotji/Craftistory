@@ -200,3 +200,37 @@ fn consistent_graph_reports_success() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].level, Level::Success);
 }
+
+#[test]
+fn validation_warns_about_reachable_nonfinal_leaves_but_accepts_multiple_complete_roots() {
+    // A second, intentional story root has hand-labelled legacy arrows, and an
+    // atlas note is not a playable continuation (nor an independent story root).
+    let mut cards = vec![
+        card(1, "scene", "Начало", ""),
+        card(2, "scene", "Развязка", ""),
+        card(3, "choice", "Другой сюжет", ""),
+        card(4, "ending", "Финал A", ""),
+        card(5, "ending", "Финал Б", ""),
+        card(6, "note", "Заметка мира", ""),
+        card(7, "note", "Отдельный объект мира", ""),
+    ];
+    let edges = vec![
+        edge(1, 2, "next", ""),
+        edge(2, 6, "arrow", "Справка"),
+        edge(3, 4, "", "Согласиться"),
+        edge(3, 5, "arrow", "Отказаться"),
+    ];
+    let found = validate_story_flow(&cards, &edges, &[]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].level, Level::Warning);
+    assert!(found[0].message.contains("Развязка"));
+    assert!(found[0].message.contains("#2"));
+    assert!(found[0].message.contains("тупик"));
+
+    // Declaring the leaf a written ending removes the warning; neither the
+    // detached complete group nor either atlas card is a problem.
+    cards[1].card_type = "ending".into();
+    let found = validate_story_flow(&cards, &edges, &[]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].level, Level::Success);
+}

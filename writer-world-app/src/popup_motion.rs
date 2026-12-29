@@ -109,10 +109,15 @@ impl App{
 /// A panel with its exact normal layout and event routing; only its drawing is
 /// clipped. Ghosts never capture press, release, scroll, keyboard, or overlays.
 pub(super) fn panel<'a>(child:Element<'a,Message>,paint:Paint)->Element<'a,Message>{
-    Element::new(PaintPanel{child,paint})
+    Element::new(PaintPanel{child,paint,modal_keys:false})
+}
+/// A live menu must also capture otherwise ignored keys before they reach a
+/// focused text field beneath the stack. The closing ghost remains inert.
+pub(super) fn menu_panel<'a>(child:Element<'a,Message>,paint:Paint)->Element<'a,Message>{
+    Element::new(PaintPanel{child,paint,modal_keys:true})
 }
 struct PaintTag;
-struct PaintPanel<'a>{child:Element<'a,Message>,paint:Paint}
+struct PaintPanel<'a>{child:Element<'a,Message>,paint:Paint,modal_keys:bool}
 impl Widget<Message,Theme,Renderer> for PaintPanel<'_>{
     fn tag(&self)->widget::tree::Tag{widget::tree::Tag::of::<PaintTag>()}
     fn size(&self)->Size<Length>{self.child.as_widget().size()}
@@ -133,7 +138,11 @@ impl Widget<Message,Theme,Renderer> for PaintPanel<'_>{
     }
     fn operate(&self,t:&mut Tree,l:Layout<'_>,r:&Renderer,op:&mut dyn widget::Operation){if self.paint.interactive{self.child.as_widget().operate(&mut t.children[0],l,r,op);}}
     fn on_event(&mut self,t:&mut Tree,e:Event,l:Layout<'_>,cursor:mouse::Cursor,r:&Renderer,c:&mut dyn Clipboard,s:&mut Shell<'_,Message>,v:&Rectangle)->event::Status{
-        if self.paint.interactive{self.child.as_widget_mut().on_event(&mut t.children[0],e,l,cursor,r,c,s,v)}else{event::Status::Ignored}
+        if !self.paint.interactive { return event::Status::Ignored; }
+        let modal_key = self.modal_keys && matches!(&e, Event::Keyboard(
+            keyboard::Event::KeyPressed{..} | keyboard::Event::KeyReleased{..}));
+        let status=self.child.as_widget_mut().on_event(&mut t.children[0],e,l,cursor,r,c,s,v);
+        if modal_key { event::Status::Captured } else { status }
     }
     fn mouse_interaction(&self,t:&Tree,l:Layout<'_>,cursor:mouse::Cursor,v:&Rectangle,r:&Renderer)->mouse::Interaction{
         if self.paint.interactive{self.child.as_widget().mouse_interaction(&t.children[0],l,cursor,v,r)}else{mouse::Interaction::None}

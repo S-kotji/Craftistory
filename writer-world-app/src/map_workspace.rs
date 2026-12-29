@@ -261,11 +261,19 @@ pub(super) struct MapStudio {
     pub confirm: Option<MapRemoval>,
     pub removal_guard: Option<MapRemovalGuard>,
     pub context_revision:u64,
+    pub route_name_revision:u64,
+    pub route_color_revision:u64,
     next_removal:u64,
     pub selected_brush_color: Option<String>,
     pub stroke_color: Option<String>,
     pub erasing: bool,
     pub ink_history: map_ink::History,
+    /// Identity of a successful, coherent load (or first materialization).
+    /// No map record or undo snapshot is duplicated here.
+    pub loaded_workspace: Option<(u64,MapWorkspaceTarget,i64)>,
+    /// Exact persisted raw workspace bound to the loaded project/file. None
+    /// inside the tuple means the setting has not yet been created.
+    pub save_snapshot: Option<(u64,MapWorkspaceTarget,Option<String>)>,
     pub brush_palette_open: bool,
     pub brush_hsv: Option<(f32,f32,f32)>,
 }
@@ -417,6 +425,19 @@ pub(super) fn leaves_name_edit(message: &Message) -> bool {
     )
 }
 
+/// The existing marker-name blur paths also leave the selected route. Do
+/// not let a failed draft disappear behind another panel or map.
+pub(super) fn leaves_route_name_edit(message: &Message) -> bool {
+    // A removal request has its own target token; validate it before
+    // touching an unrelated pending title. propose_map_removal guards it.
+    if matches!(message, Message::MapRemovalPropose{..} | Message::MapRemovalAccept(_)) { return false; }
+    leaves_name_edit(message) || matches!(message,
+        Message::MapFoldInspector | Message::MapConnectionDelete |
+        Message::MapContextUnlinkWorldObject(_) |
+        Message::Tool(Tool::Graph | Tool::Editor | Tool::DeleteMarker)
+    )
+}
+
 impl App {
     pub(super) fn begin_marker_rename(&mut self, id: String) -> Task<Message> {
         if self.map_studio.read_error.is_some() { return Task::none(); }
@@ -505,8 +526,28 @@ impl App {
         self.invalidate_map_removal();
     }
 
+    /// Refuse a stale route gesture before using any marker IDs. Camera
+    /// changes never replace the loaded workspace stamp or the chosen source.
+    pub(super) fn map_route_context_current(&mut self) -> bool {
+        if !self.map_view || !self.map_mutation_allowed() { return false; }
+        if !self.map_reselect_is_current() {
+            self.map_link_mode = false;
+            self.map_link_from = None;
+            self.status = "Карта изменилась. Откройте её снова, чтобы создать маршрут.".into();
+            return false;
+        }
+        if self.map_link_from.as_deref().is_some_and(|id| self.map.marker(id).is_none()) {
+            self.map_link_from = None;
+            self.status = "Начальная метка удалена. Выберите начало маршрута заново.".into();
+            return false;
+        }
+        true
+    }
+
     pub(super) fn start_map_route(&mut self, from: Option<String>) {
+        if !self.rename_selected_map_connection() { return; }
         self.cancel_map_tool();
+        if !self.map_route_context_current() { return; }
         if self.map.markers.len() < 2 {
             self.status = "Для маршрута нужны хотя бы два места.".into();
             return;
@@ -517,6 +558,7 @@ impl App {
     }
 
     pub(super) fn select_map_route_end(&mut self, id: String) {
+        if !self.map_link_mode || !self.map_route_context_current() { return; }
         if self.map.marker(&id).is_none() { return; }
         let Some(from) = self.map_link_from.clone() else {
             self.map_link_from = Some(id);
@@ -560,6 +602,24 @@ impl App {
     pub(super) fn map_context_token(&self)->MapContextToken {
         MapContextToken{epoch:self.image_project_epoch,target:self.current_map_target(),revision:self.map_studio.context_revision}
     }
+    /// Keep a popup/inspector action tied to the exact map that painted it.
+    /// The context menu itself must still be open for a popup-origin action.
+    pub(super) fn map_scoped_action(&self,menu:Option<CtxMenu>,action:Message)->Message {
+        Message::MapScopedAction{token:self.map_context_token(),menu,selected:self.map_selected.clone(),route:self.map_connection_selected.clone(),action:Box::new(action)}
+    }
+    pub(super) fn map_action_target_exists(&self,action:&Message)->bool {
+        match action {
+            Message::MapContextSelect(id) | Message::MapBeginRename(id) |
+            Message::MapContextStartLink(id) | Message::MapContextSelectAndImage(id) |
+            Message::MapContextSelectAndClearImage(id) | Message::MapContextSetKind{id,..}
+                => self.map.marker(id).is_some(),
+            Message::MapContextSelectConnection(id) | Message::MapContextUnlinkWorldObject(id)
+                => self.map.connection(id).is_some(),
+            Message::MapSetKind(_) | Message::MapChooseMarkerImage | Message::MapClearMarkerImage
+                => self.map_selected.as_deref().is_some_and(|id|self.map.marker(id).is_some()),
+            _ => true,
+        }
+    }
     pub(super) fn map_removal_message(&self,removal:MapRemoval)->Message {
         Message::MapRemovalPropose{token:self.map_context_token(),removal}
     }
@@ -597,6 +657,7 @@ impl App {
     }
     pub(super) fn propose_map_removal(&mut self,removal:MapRemoval){
         if !self.map_view||self.project.is_none(){return;}
+        if !matches!(removal,MapRemoval::PendingStroke) && !self.rename_selected_map_connection(){return;}
         if matches!(removal,MapRemoval::Drawings)&&self.map.drawings.is_empty(){self.status="Нет штрихов для очистки".into();return;}
         if matches!(removal,MapRemoval::PendingStroke)&&self.pending_map_stroke.is_none(){return;}
         if self.pending_map_stroke.is_some()&&!matches!(removal,MapRemoval::PendingStroke){
@@ -625,6 +686,11 @@ impl App {
             Ok(actual) if actual==expected=>{},Ok(_)=>{self.invalidate_map_removal();self.status="Карта была изменена извне. Откройте её заново.".into();return;},
             Err(e)=>{self.status=format!("Не удалось проверить карту: {e}");return;}
         }}
+        if self.route_name_dirty() && !matches!(removal,MapRemoval::PendingStroke) {
+            self.invalidate_map_removal();
+            self.status="Сначала сохраните или отмените название маршрута.".into();
+            return;
+        }
         let removal=self.map_studio.confirm.take().unwrap();
         let success = match &removal {
             MapRemoval::Markers(ids) => self.delete_map_ids(ids.iter().cloned().collect()),
@@ -723,7 +789,8 @@ impl App {
         } else if let Some(error) = &self.map_studio.rename_error {
             tools=tools.push(flexible(error.clone())).push(map_button("Повторить", Message::MapTrySave));
         } else if let Some(error) = &self.map_studio.save_error {
-            tools=tools.push(flexible(format!("Изменение не сохранено: {error}. Повторите действие.")));
+            tools=tools.push(flexible(format!("Изменение не сохранено: {error}")))
+                .push(map_button("Обновить карту", Message::MapReload));
         } else if active {
             tools=tools.push(flexible(self.map_tool_hint())).push(map_button("Отмена", Message::Tool(Tool::MapSelect)));
         }
@@ -793,24 +860,24 @@ impl App {
         } else if self.map_link_mode {
             fields = fields.push(hint("НОВЫЙ МАРШРУТ")).push(text("Соединить места").size(18))
                 .push(hint(self.map_tool_hint()))
-                .push(hint("Можно выбрать место щелчком по карте или найти его по имени."))
+                .push(hint("Можно выбрать место щелчком по карте или найти его по имени, если метки перекрываются."))
                 .push(map_button("Найти место", Message::MarkerBrowserToggle))
                 .push(map_button("Отмена", Message::Tool(Tool::MapSelect)));
         } else if let Some(m) = self.map_selected.as_deref().and_then(|id| self.map.marker(id)) {
             let title = self.marker_name_preview().filter(|(id, _)| *id == m.id)
                 .map_or(m.title.as_str(), |(_, draft)| draft);
             fields = fields.push(hint("ВЫБРАННАЯ МЕТКА")).push(text(title).size(18))
-                .push(map_button("Переименовать…", Message::MapBeginRename(m.id.clone())).width(Length::Fill))
-                .push(map_button("Соединить с…",Message::MapContextStartLink(m.id.clone())).width(Length::Fill))
+                .push(map_button("Переименовать…", self.map_scoped_action(None,Message::MapBeginRename(m.id.clone()))).width(Length::Fill))
+                .push(map_button("Соединить с…",self.map_scoped_action(None,Message::MapContextStartLink(m.id.clone()))).width(Length::Fill))
                 .push(hint("Тип метки"))
                 .push(Row::with_children(writer_world_core::map_model::MARKER_KINDS.iter().map(|(name, key)| {
-                    chip(name, Message::MapSetKind(key.to_string()), m.kind == *key).into()
+                    chip(name, self.map_scoped_action(None,Message::MapSetKind(key.to_string())), m.kind == *key).into()
                 })).spacing(3).wrap());
             fields = fields.push(chip("Оформление", Message::MapToggleDetails, self.map_studio.details));
             if self.map_studio.details {
                 fields = fields.push(hint(map_marker_image_label(m)))
-                    .push(map_button("Выбрать картинку…", Message::MapChooseMarkerImage));
-                if !m.image_path.is_empty() { fields = fields.push(map_button("Убрать картинку", Message::MapClearMarkerImage)); }
+                    .push(map_button("Выбрать картинку…", self.map_scoped_action(None,Message::MapChooseMarkerImage)));
+                if !m.image_path.is_empty() { fields = fields.push(map_button("Убрать картинку", self.map_scoped_action(None,Message::MapClearMarkerImage))); }
                 fields = fields.push(hint("Цвет метки"))
                     .push(text_input("#RRGGBB", &self.map_marker_color_input).on_input(Message::MapMarkerColorInput)
                         .on_submit(Message::MapMarkerColorApply).padding(6).style(input_style))
@@ -832,26 +899,37 @@ impl App {
                 fields = fields.push(text(format!("Маршрут скрыт: {problem}.")).size(FONT_SMALL))
                     .push(hint(hint_text));
             }
-            fields = fields.push(text_input("Название маршрута", &self.map_connection_title).on_input(Message::MapConnectionTitleInput)
-                    .on_submit(Message::MapConnectionRename).padding(6).style(input_style))
-                .push(map_button("Сохранить имя", Message::MapConnectionRename))
-                .push(hint("Первая метка"))
-                .push(pick_list(self.map_marker_options(), Some(self.map_connection_source.clone()), Message::MapConnectionSource)
-                    .width(Length::Fill).style(combo_style).menu_style(combo_menu_style))
+            let marker_options=self.map_marker_options();
+            let world_scope=self.map_endpoint_scope();
+            let name_scope=self.map_route_name_scope();
+            let input_scope=name_scope.clone();
+            fields = fields.push(text_input("Название маршрута", &self.map_connection_title)
+                    .on_input(move |value| Message::MapConnectionTitleInput{value,scope:input_scope.clone()})
+                    .on_submit(Message::MapConnectionRename(name_scope.clone())).padding(6).style(input_style));
+            if self.route_name_dirty() {
+                fields = fields.push(row![map_button("Сохранить имя", Message::MapConnectionRename(name_scope.clone())),
+                    map_button("Отмена", Message::MapConnectionNameCancel(name_scope))].spacing(3).wrap());
+            } else {
+                fields = fields.push(map_button("Сохранить имя", Message::MapConnectionRename(name_scope)));
+            }
+            fields = fields.push(hint("Первая метка"))
+                .push(self.map_endpoint_picker(marker_options.clone(),true))
                 .push(hint("Вторая метка"))
-                .push(pick_list(self.map_marker_options(), Some(self.map_connection_target.clone()), Message::MapConnectionTarget)
-                    .width(Length::Fill).style(combo_style).menu_style(combo_menu_style))
+                .push(self.map_endpoint_picker(marker_options,false))
                 .push(hint("Объект мира"))
-                .push(pick_list(self.map_connection_world_object_options(), Some(self.map_connection_world_object.clone()), Message::MapConnectionWorldObject)
+                .push(pick_list(self.map_connection_world_object_options(), Some(self.map_connection_world_object.clone()), move |value| Message::MapConnectionWorldObject {value,scope:world_scope.clone()})
                     .width(Length::Fill).style(combo_style).menu_style(combo_menu_style));
             if let Some(id) = route.get("world_object_id").and_then(Value::as_i64) {
                 fields = fields.push(map_button("Открыть объект", Message::MapOpenWorldObject(id)));
             }
             fields = fields.push(chip("Цвет маршрута", Message::MapToggleDetails, self.map_studio.details));
             if self.map_studio.details {
-                fields = fields.push(text_input("#RRGGBB", &self.map_connection_color_input).on_input(Message::MapConnectionColorInput)
-                    .on_submit(Message::MapConnectionColorApply).padding(6).style(input_style))
-                    .push(row![map_button("Применить",Message::MapConnectionColorApply), map_button("Сбросить",Message::MapConnectionColorReset)].spacing(3).wrap())
+                let color_scope=self.map_route_color_scope();
+                let input_scope=color_scope.clone();
+                fields = fields.push(text_input("#RRGGBB", &self.map_connection_color_input)
+                    .on_input(move |value|Message::MapConnectionColorInput{value,scope:input_scope.clone()})
+                    .on_submit(Message::MapConnectionColorApply(color_scope.clone())).padding(6).style(input_style))
+                    .push(row![map_button("Применить",Message::MapConnectionColorApply(color_scope.clone())), map_button("Сбросить",Message::MapConnectionColorReset(color_scope))].spacing(3).wrap())
                     .push(self.map_swatches(false));
             }
             fields = fields.push(map_button("Удалить маршрут…", self.map_removal_message(MapRemoval::Route(self.map_connection_selected.clone().unwrap()))));
@@ -877,7 +955,7 @@ impl App {
                     if let Some(id) = route.get("id").and_then(Value::as_str).filter(|id|!id.is_empty()) {
                         fields = fields.push(button(text(label).size(FONT_SMALL))
                             .width(Length::Fill).padding(6).style(ui_btn_style(false))
-                            .on_press(Message::MapContextSelectConnection(id.to_owned())));
+                            .on_press(self.map_scoped_action(None,Message::MapContextSelectConnection(id.to_owned()))));
                     } else { fields = fields.push(hint(label)); }
                 }
             }
@@ -900,7 +978,9 @@ impl App {
             &[("Синий","#4C91C7"),("Зелёный","#4E9A72"),("Красный","#D65A5A"),("Фиолетовый","#9670C2"),("Охра","#D98A4E"),("Бирюза","#2FAFA3")]
         };
         Row::with_children(colors.iter().map(|(name,col)| {
-            let msg = if marker { Message::MapMarkerColorPreset(col.to_string()) } else { Message::MapConnectionColorPreset(col.to_string()) };
+            let msg = if marker { Message::MapMarkerColorPreset(col.to_string()) } else {
+                Message::MapConnectionColorPreset{color:col.to_string(),scope:self.map_route_color_scope()}
+            };
             tip(button(text("●").color(parse_color(col))).style(ui_btn_style(false)).padding([2,4]).on_press(msg), name, tooltip::Position::Top).into()
         })).spacing(2).wrap().into()
     }
@@ -949,6 +1029,114 @@ mod tests {
         app.map_press(b.clone(), 0., 0.);
         app.on_key(Key::Named(Named::Delete), Modifiers::empty(), None);
         assert!(app.map_studio.confirm.is_none(), "deselecting the last marker must clear primary");
+    }
+
+    #[test]
+    fn select_all_switches_route_to_marker_group_before_delete_confirmation() {
+        let (_dir,mut app)=project();
+        let a=app.map.add_marker("А","location",10.,20.);
+        let b=app.map.add_marker("Б","event",100.,50.);
+        let route=app.map.add_connection(&a,&b,"Путь").unwrap();
+        assert!(app.save_map());
+        let before=app.map.to_value();
+        let _=app.update(Message::MapContextSelectConnection(route.clone()));
+        assert_eq!(app.map_connection_selected.as_deref(),Some(route.as_str()));
+        app.on_key(Key::Character("a".into()),Modifiers::CTRL,None);
+        assert!(app.map_connection_selected.is_none());
+        assert_eq!(app.map_multi,HashSet::from([a.clone(),b.clone()]));
+        assert!(app.map_selected.as_ref().is_some_and(|id|app.map_multi.contains(id)));
+        assert!(app.map_connection_title.is_empty() && app.map_connection_source.is_empty()
+            && app.map_connection_target.is_empty() && app.map_connection_world_object.is_empty()
+            && app.map_connection_color_input.is_empty());
+        app.on_key(Key::Named(Named::Delete),Modifiers::empty(),None);
+        assert!(matches!(&app.map_studio.confirm,Some(MapRemoval::Markers(ids))
+            if ids.iter().cloned().collect::<HashSet<_>>()==HashSet::from([a,b])));
+        let req=app.map_studio.removal_guard.as_ref().unwrap().request;
+        let _=app.update(Message::MapRemovalCancel(req));
+        assert_eq!(app.map.to_value(),before);
+        assert_eq!(MapData::load(&app.project.as_ref().unwrap().db).unwrap().to_value(),before);
+    }
+
+    #[test]
+    fn scoped_map_popup_actions_never_mutate_a_stale_or_repointed_target() {
+        let (_dir,mut app)=project();
+        let a=app.map.add_marker("А","location",10.,20.);
+        let b=app.map.add_marker("Б","location",100.,50.);
+        let c=app.map.add_marker("В","event",250.,50.);
+        assert!(app.map.set_marker_image(&a,"a.png"));
+        assert!(app.map.set_marker_image(&b,"b.png"));
+        let first=app.map.add_connection(&a,&c,"Один").unwrap();
+        let second=app.map.add_connection(&b,&c,"Два").unwrap();
+        let db=&app.project.as_ref().unwrap().db;
+        let category=db.list_categories().unwrap()[0].id;
+        let object=db.create_world_object(category,"Объект QA").unwrap();
+        assert!(app.map.set_connection_world_object(&first,Some(object)));
+        assert!(app.map.set_connection_world_object(&second,Some(object)));
+        assert!(app.save_map());
+        let screen=Point::new(560.,250.);
+        let popup_message=|app:&App,label:&str|app.context_entries().unwrap().into_iter()
+            .find(|(name,_)|name==label).unwrap().1;
+        let _=app.update(Message::MapContextAt{menu:CtxMenu::MapMarker(a.clone()),screen});
+        let clear=popup_message(&app,"Убрать изображение");
+        let kinds=app.context_entries().unwrap();
+        let kind=kinds.into_iter().find(|(_,msg)|matches!(msg,Message::MapScopedAction{action,..}
+            if matches!(action.as_ref(),Message::MapContextSetKind{kind,..} if kind=="event"))).unwrap().1;
+        let image=popup_message(&app,"Выбрать изображение…");
+        // Fresh popup action still targets A exactly.
+        let _=app.update(clear.clone());
+        assert_eq!(app.map.marker(&a).unwrap().image_path,"");
+        assert_eq!(app.map.marker(&b).unwrap().image_path,"b.png");
+        let _=app.update(Message::MapContextAt{menu:CtxMenu::MapMarker(a.clone()),screen});
+        let stale_kind=app.context_entries().unwrap().into_iter().find(|(_,msg)|matches!(msg,Message::MapScopedAction{action,..}
+            if matches!(action.as_ref(),Message::MapContextSetKind{kind,..} if kind=="event"))).unwrap().1;
+        let _=app.update(Message::MapContextSelect(b.clone()));
+        let raw=|app:&App|app.project.as_ref().unwrap().db.get_project_setting_raw(&format!("{}{}",writer_world_core::map_model::SETTING_KEY,app.project.as_ref().unwrap().db.map_suffix())).unwrap();
+        let before=raw(&app);
+        let before_model=app.map.clone();
+        let changes=app.project.as_ref().unwrap().db.connection().total_changes();
+        for stale in [clear,kind,image,stale_kind] {
+            let _=app.update(stale);
+            assert_eq!(app.map,before_model);
+            assert_eq!(app.map_selected.as_deref(),Some(b.as_str()));
+            assert_eq!(raw(&app),before);
+            assert!(app.pending_image_pick.is_none());
+        }
+        // A missing target ID must not leave the prior B selected then alter B.
+        let _=app.update(Message::MapContextSetKind{id:"deleted".into(),kind:"event".into()});
+        let _=app.update(Message::MapContextSelectAndClearImage("deleted".into()));
+        assert_eq!(app.map,before_model);
+        assert_eq!(app.map_selected.as_deref(),Some(b.as_str()));
+        assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),changes);
+        let _=app.update(Message::MapContextAt{menu:CtxMenu::MapConnection(first.clone()),screen});
+        let unlink=popup_message(&app,"Снять привязку к объекту Мира");
+        let scope=app.map_endpoint_scope();
+        let old_pick=Message::MapConnectionWorldObject{value:"Без привязки".into(),scope};
+        let _=app.update(Message::MapContextSelectConnection(second.clone()));
+        let _=app.update(unlink);
+        let _=app.update(old_pick);
+        let _=app.update(Message::MapContextUnlinkWorldObject("deleted".into()));
+        assert_eq!(app.map_connection_selected.as_deref(),Some(second.as_str()));
+        assert_eq!(app.map,before_model);
+        assert_eq!(raw(&app),before);
+        // Current dropdown remains functional; it must affect only second.
+        let scope=app.map_endpoint_scope();
+        let _=app.update(Message::MapConnectionWorldObject{value:"Без привязки".into(),scope});
+        assert_eq!(app.map.connection(&first).unwrap()["world_object_id"],object);
+        assert!(app.map.connection(&second).unwrap().get("world_object_id").is_none_or(Value::is_null));
+        // Repoint the underlying map file with a second connection while its
+        // popup is open. The stale menu cannot change even the local selection.
+        let _=app.update(Message::MapContextAt{menu:CtxMenu::MapMarker(b.clone()),screen});
+        let stale=popup_message(&app,"Убрать изображение");
+        let file=app.active_map_file.unwrap();
+        let external=ProjectDatabase::open(app.project.as_ref().unwrap().db.path()).unwrap();
+        external.update_page(file,&PagePatch{content:Some("ww:map::99999".into()),..Default::default()}).unwrap();
+        let before=raw(&app);
+        let before_model=app.map.clone();
+        let _=app.update(stale);
+        assert_eq!(app.map,before_model);
+        assert_eq!(app.map_selected.as_deref(),Some(b.as_str()));
+        assert_eq!(raw(&app),before);
+        assert!(app.status.contains("изменились"));
     }
 
     #[test]
@@ -1050,6 +1238,215 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_map_save_rejects_external_records_and_keeps_rename_and_stroke_drafts() {
+        let (_dir,mut app)=project();
+        let a=app.map.add_marker("Локальная метка","location",10.,20.);
+        let b=app.map.add_marker("Другая метка","event",30.,40.);
+        assert!(app.save_map());
+        let external=ProjectDatabase::open(app.project.as_ref().unwrap().db.path()).unwrap();
+        let suffix=app.project.as_ref().unwrap().db.map_suffix();
+        external.set_active_map(&suffix);
+        let key=format!("{}{}",writer_world_core::map_model::SETTING_KEY,suffix);
+        let local=app.map.clone();
+        let mut remote=MapData::load(&external).unwrap();
+        let added=remote.add_marker("Удалённый экземпляр","location",50.,60.);
+        assert!(remote.rename_marker(&b,"Имя из второго окна"));
+        remote.add_drawing(&[(20.,20.),(30.,30.)]);
+        remote.save_preserving_legacy(&external,app.active_map_file).unwrap();
+        let remote_raw=external.get_project_setting_raw(&key).unwrap();
+        let _=app.update(Message::MapBeginRename(a.clone()));
+        let _=app.update(Message::MapRenameInput{id:a.clone(),value:"Мой черновик".into()});
+        let _=app.update(Message::MapFinishRename{id:a.clone(),blur:false});
+        assert_eq!(app.map,local);
+        assert_eq!(app.map_studio.renaming.as_deref(),Some(a.as_str()));
+        assert_eq!(app.map_rename_text,"Мой черновик");
+        assert!(app.map_studio.rename_error.as_ref().unwrap().contains("другом окне"));
+        assert_eq!(external.get_project_setting_raw(&key).unwrap(),remote_raw);
+        app.cancel_marker_rename();
+        let _=app.update(Message::Tool(Tool::MapDraw));
+        let _=app.update(Message::MapDrawStart{x:0.,y:0.});
+        let _=app.update(Message::MapDrawMove{x:10.,y:10.});
+        let _=app.update(Message::MapDrawFinish);
+        assert!(app.pending_map_stroke.is_some());
+        assert_eq!(app.map_drawing_points,vec![(0.,0.),(10.,10.)]);
+        assert_eq!(app.map,local);
+        assert_eq!(external.get_project_setting_raw(&key).unwrap(),remote_raw);
+        let _=app.update(Message::MapTrySave);
+        assert!(app.pending_map_stroke.is_some());
+        assert_eq!(external.get_project_setting_raw(&key).unwrap(),remote_raw);
+        let _=app.update(Message::MapDiscardStroke);
+        app.apply_map_removal();
+        let _=app.update(Message::MapReload);
+        assert_eq!(app.map,remote);
+        assert!(app.map.marker(&added).is_some());
+        let _=app.update(Message::MapBeginRename(a.clone()));
+        let _=app.update(Message::MapRenameInput{id:a.clone(),value:"Повтор".into()});
+        let _=app.update(Message::MapFinishRename{id:a.clone(),blur:false});
+        assert_eq!(MapData::load(&external).unwrap(),app.map);
+        assert_eq!(app.map.marker(&a).unwrap().title,"Повтор");
+        assert_eq!(app.map.marker(&b).unwrap().title,"Имя из второго окна");
+        assert_eq!(app.map.drawings,remote.drawings);
+    }
+
+    #[test]
+    fn ink_only_merge_does_not_bless_stale_full_map_and_exact_raw_conflicts() {
+        let (_dir,mut app)=project();
+        let a=app.map.add_marker("Метка","location",10.,20.);
+        app.map.add_drawing(&[(0.,0.),(10.,10.)]);
+        assert!(app.save_map());
+        let external=ProjectDatabase::open(app.project.as_ref().unwrap().db.path()).unwrap();
+        let suffix=app.project.as_ref().unwrap().db.map_suffix();
+        external.set_active_map(&suffix);
+        let key=format!("{}{}",writer_world_core::map_model::SETTING_KEY,suffix);
+        // Same JSON with different bytes must not pass the optimistic guard.
+        let raw=external.get_project_setting_raw(&key).unwrap().unwrap();
+        let whitespace=format!(" \n{raw} \n");
+        external.connection().execute("UPDATE project_meta SET value=?2 WHERE key=?1",[&key,&whitespace]).unwrap();
+        let _=app.update(Message::MapContextSelect(a.clone()));
+        let _=app.update(Message::MapMarkerColorPreset("#010203".into()));
+        assert!(app.map_studio.save_error.is_some());
+        assert_eq!(external.get_project_setting_raw(&key).unwrap().as_deref(),Some(whitespace.as_str()));
+        let _=app.update(Message::MapReload);
+        let mut remote=MapData::load(&external).unwrap();
+        assert!(remote.rename_marker(&a,"Внешнее имя"));
+        remote.save_preserving_legacy(&external,app.active_map_file).unwrap();
+        assert!(app.clear_map_ink());
+        assert!(MapData::load(&external).unwrap().drawings.is_empty());
+        assert_eq!(MapData::load(&external).unwrap().marker(&a).unwrap().title,"Внешнее имя");
+        let merged=external.get_project_setting_raw(&key).unwrap();
+        let _=app.update(Message::MapContextSelect(a.clone()));
+        let _=app.update(Message::MapMarkerColorPreset("#010203".into()));
+        assert!(app.map_studio.save_error.is_some());
+        assert_eq!(external.get_project_setting_raw(&key).unwrap(),merged);
+        // Drawing history remains reversible, while another whole save
+        // still needs reload to incorporate the externally renamed marker.
+        app.map_ink_history_step(false,false);
+        assert_eq!(MapData::load(&external).unwrap().drawings,remote.drawings);
+        let _=app.update(Message::MapReload);
+        assert!(app.clear_map_ink());
+        let _=app.update(Message::MapContextSelect(a.clone()));
+        let _=app.update(Message::MapMarkerColorPreset("#010203".into()));
+        assert!(app.map_studio.save_error.is_none());
+        let stored=MapData::load(&external).unwrap();
+        assert_eq!(stored,app.map);
+        assert_eq!(stored.marker(&a).unwrap().title,"Внешнее имя");
+        assert_eq!(stored.marker(&a).unwrap().color,"#010203");
+        assert!(stored.drawings.is_empty());
+    }
+
+    #[test]
+    fn queued_cluster_click_during_route_keeps_source_until_explicit_endpoint() {
+        let (_dir, mut app)=project();
+        let a=app.map.add_marker("Старт", "location", 30.,60.);
+        let b=app.map.add_marker("Башня", "location", 160.,120.);
+        let c=app.map.add_marker("Архив", "location", 180.,120.);
+        let d=app.map.add_marker("Гавань", "location", 350.,60.);
+        // Two places with exactly coincident coordinates remain selectable by
+        // the existing marker browser, even at the maximum camera scale.
+        let e=app.map.add_marker("Порт", "location", 350.,60.);
+        let old_route=app.map.add_connection(&b,&d,"Старый путь").unwrap();
+        assert!(app.save_map());
+        let key=format!("{}{}",writer_world_core::map_model::SETTING_KEY,app.project.as_ref().unwrap().db.map_suffix());
+        let raw=|app:&App|app.project.as_ref().unwrap().db.get_project_setting(&key).unwrap().unwrap();
+        let writes=|app:&App|app.project.as_ref().unwrap().db.connection().total_changes();
+        let before=raw(&app);let before_writes=writes(&app);
+        let bounds=Rectangle{x:30.,y:40.,width:500.,height:360.};
+        let event=|app:&App,state:&mut MapCanvasState,at:Point,event:canvas::Event| {
+            let canvas=MapCanvas {
+                map:&app.map, selected:app.map_selected.as_deref(), multi:&app.map_multi,
+                zoom:app.map_zoom, offset:app.map_offset, show_labels:false, name_preview:None,
+                placing:false, linking:app.map_link_mode, link_from:app.map_link_from.as_deref(),
+                selected_route:app.map_connection_selected.as_deref(), viewport:&app.map_studio.viewport,
+                drawing_mode:false, erasing:false, drawing_preview:&[],
+                drawing_preview_color:writer_world_core::map_model::DRAWING_COLOR,
+                image_handles:&app.map_image_handles, world_object_names:&app.map_world_object_names,
+            };
+            canvas::Program::update(&canvas,state,event,bounds,
+                mouse::Cursor::Available(Point::new(bounds.x+at.x,bounds.y+at.y)))
+        };
+        let marker_click=|app:&App,state:&mut MapCanvasState,id:&str| {
+            let marker=app.map.marker(id).unwrap();
+            let at=Point::new(marker.x as f32*app.map_zoom+app.map_offset.0,marker.y as f32*app.map_zoom+app.map_offset.1);
+            let (status,msg)=event(app,state,at,canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+            assert_eq!(status, event::Status::Captured);
+            assert!(matches!(&msg,Some(Message::MapPress{id:actual,..}) if actual==id),"{msg:?}");
+            msg.unwrap()
+        };
+        let mut state=MapCanvasState::default();
+        // Capture a real Iced cluster click in the ordinary view. Linking
+        // intentionally reveals all individual markers on a freshly drawn
+        // canvas; a previously emitted cluster action is the stale path.
+        let (status,queued)=event(&app,&mut state,Point::new(170.,120.),canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+        assert_eq!(status,event::Status::Captured);
+        assert!(matches!(&queued,Some(Message::MapClusterPress{ids}) if ids==&[b.clone(),c.clone()]));
+        let queued=queued.unwrap();
+        app.apply_tool(Tool::MapLink);
+        let first=marker_click(&app,&mut state,&a);let _=app.update(first);
+        assert_eq!(app.map_link_from.as_deref(),Some(a.as_str()));
+        let previous_selection=app.map_selected.clone();let previous_group=app.map_multi.clone();
+        let _=app.update(queued.clone());
+        assert!(app.map_link_mode);assert_eq!(app.map_link_from.as_deref(),Some(a.as_str()));
+        assert_eq!(app.map_selected,previous_selection);assert_eq!(app.map_multi,previous_group);
+        assert_eq!(app.map_zoom,3.0);assert_eq!(raw(&app),before);assert_eq!(writes(&app),before_writes);
+        let camera=(app.map_zoom,app.map_offset);
+        let _=app.update(Message::MapClusterPress{ids:vec!["absent".into(),b.clone()]});
+        assert_eq!((app.map_zoom,app.map_offset),camera);assert_eq!(app.map_link_from.as_deref(),Some(a.as_str()));
+        let (_,wheel)=event(&app,&mut state,Point::new(250.,180.),canvas::Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Lines{x:0.,y:-1.}}));
+        assert!(matches!(&wheel,Some(Message::MapZoomAt{..})));let _=app.update(wheel.unwrap());
+        let start=Point::new(250.,180.);let end=Point::new(265.,188.);
+        let _=event(&app,&mut state,start,canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle)));
+        let (_,pan)=event(&app,&mut state,end,canvas::Event::Mouse(mouse::Event::CursorMoved{position:Point::new(bounds.x+end.x,bounds.y+end.y)}));
+        assert!(matches!(&pan,Some(Message::MapPan{..})));let _=app.update(pan.unwrap());
+        let _=event(&app,&mut state,end,canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Middle)));
+        assert!(app.map_link_mode);assert_eq!(app.map_link_from.as_deref(),Some(a.as_str()));
+        assert_eq!(raw(&app),before);assert_eq!(writes(&app),before_writes);
+        app.on_key(Key::Named(Named::Escape),Modifiers::empty(),None);
+        assert!(!app.map_link_mode);assert!(app.map_link_from.is_none());assert_eq!(raw(&app),before);
+
+        // Normal cluster selection remains unchanged, and an actual explicit
+        // canvas endpoint creates exactly one route after the queued zoom.
+        app.map_zoom=1.;app.map_offset=(0.,0.);
+        let _=app.update(queued.clone());assert_eq!(app.map_selected.as_deref(),Some(b.as_str()));
+        assert_eq!(raw(&app),before);assert_eq!(writes(&app),before_writes);
+        let _=app.update(Message::MapContextStartLink(a.clone()));
+        let _=app.update(queued);
+        let second=marker_click(&app,&mut state,&c);let _=app.update(second);
+        assert!(!app.map_link_mode);assert!(app.map_link_from.is_none());
+        let selected=app.map_connection_selected.clone().unwrap();let saved=MapData::load(&app.project.as_ref().unwrap().db).unwrap();
+        assert_eq!(saved.connections.len(),2);
+        assert_eq!(saved.connection(&old_route),app.map.connection(&old_route));
+        assert_eq!(saved.connection(&selected).unwrap()["source_id"],a);
+        assert_eq!(saved.connection(&selected).unwrap()["target_id"],c);
+
+        // The existing search endpoint path is explicit: merely opening and
+        // entering a query for overlapped markers does not add a connection.
+        let before_search=raw(&app);let search_writes=writes(&app);
+        let _=app.update(Message::MapContextStartLink(a.clone()));
+        assert_eq!(app.map_zoom,3.0);
+        let _=app.update(Message::MarkerBrowserToggle);
+        let _=app.update(Message::MapMarkerSearchInput("Порт".into()));
+        assert!(app.browser_open);assert_eq!(app.map_link_from.as_deref(),Some(a.as_str()));
+        assert_eq!(raw(&app),before_search);assert_eq!(writes(&app),search_writes);
+        let _=app.update(Message::MarkerPick(e.clone()));
+        let route=app.map_connection_selected.clone().unwrap();
+        assert_eq!(app.map.connection(&route).unwrap()["target_id"],e);
+        assert_eq!(app.map.connections.len(),3);
+
+        // An external writer removing the starting marker invalidates the
+        // loaded workspace; reject the stale cluster without saving over it.
+        let _=app.update(Message::MapContextStartLink(a.clone()));
+        let external=ProjectDatabase::open(app.project.as_ref().unwrap().db.path()).unwrap();
+        let mut external_raw=raw(&app);
+        external_raw["markers"].as_array_mut().unwrap().retain(|m|m["id"]!=a);
+        external_raw["connections"].as_array_mut().unwrap().retain(|r|r["source_id"]!=a && r["target_id"]!=a);
+        external.set_project_setting(&key,&external_raw).unwrap();
+        let _=app.update(Message::MapClusterPress{ids:vec![b,c.clone()]});
+        assert!(!app.map_link_mode);assert!(app.map_link_from.is_none());
+        assert_eq!(raw(&app),external_raw);
+        let _=app.update(Message::MarkerPick(c));assert_eq!(raw(&app),external_raw);
+    }
+
+    #[test]
     fn clear_strokes_confirmation_is_atomic_and_undoable_in_normal_map_mode(){
         let (_dir,mut app)=project();
         let db=&app.project.as_ref().unwrap().db;
@@ -1134,10 +1531,177 @@ mod tests {
         let (_dir,mut app)=project();
         let a=app.map.add_marker("Склад","location",50.,50.);
         let b=app.map.add_marker("Склад","location",150.,50.);
-        let labels=app.map_marker_options();
-        assert_ne!(labels[0],labels[1]);
-        assert_eq!(app.map_marker_id_from_label(&labels[0]),Some(a));
-        assert_eq!(app.map_marker_id_from_label(&labels[1]),Some(b));
+        let options=app.map_marker_options();
+        assert_ne!(options[0].label,options[1].label);
+        assert_eq!(options[0].id,a);
+        assert_eq!(options[1].id,b);
+    }
+
+    #[test]
+    fn duplicate_map_browse_and_cluster_labels_preserve_names_and_select_exact_markers() {
+        let (_dir,mut app)=project();
+        let a=app.map.add_marker("Склад","location",50.,50.);
+        let b=app.map.add_marker("Склад","location",50.,50.);
+        // A literal marker title can collide with a generated short suffix.
+        let suffix:String=a.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
+        let literal=format!("Склад ({suffix})");
+        let c=app.map.add_marker(&literal,"location",50.,50.);
+        assert!(app.save_map());
+        let before=app.map.to_value();
+        let writes=app.project.as_ref().unwrap().db.connection().total_changes();
+        let labels=app.map_marker_display_labels();
+        assert_ne!(labels[&a],labels[&b]);
+        assert_ne!(labels[&a],labels[&c]);
+        assert_ne!(labels[&b],labels[&c]);
+        assert_eq!(labels[&c],literal);
+        // Browser renders these exact labels and still selects via stable ID.
+        let _=app.update(Message::MarkerBrowserToggle);
+        let _=app.update(Message::MapMarkerSearchInput("Склад".into()));
+        let _browser=app.marker_browser_panel();
+        drop(_browser);
+        let _=app.update(Message::MarkerPick(a.clone()));
+        assert_eq!(app.map_selected.as_deref(),Some(a.as_str()));
+        // Context menu uses the same labels; pick the actual returned callback,
+        // not an ID inferred from the duplicate display text.
+        let _=app.update(Message::MapContextAt{menu:CtxMenu::MapCluster(vec![a.clone(),b.clone(),c.clone()]),screen:Point::new(560.,250.)});
+        let entries=app.context_entries().unwrap();
+        for id in [&a,&b,&c] {
+            assert_eq!(entries.iter().filter(|(label,_)|label==&labels[id]).count(),1);
+        }
+        let pick=entries.into_iter().find(|(label,_)|label==&labels[&b]).unwrap().1;
+        assert!(matches!(&pick,Message::MapScopedAction{action,..} if matches!(&**action,Message::MapContextSelect(id) if id==&b)));
+        let _=app.update(pick);
+        assert_eq!(app.map_selected.as_deref(),Some(b.as_str()));
+        assert_eq!(app.map.marker(&a).unwrap().title,"Склад");
+        assert_eq!(app.map.marker(&b).unwrap().title,"Склад");
+        assert_eq!(app.map.marker(&c).unwrap().title,literal);
+        assert_eq!(app.map.to_value(),before);
+        let db=&app.project.as_ref().unwrap().db;
+        assert_eq!(db.connection().total_changes(),writes);
+        assert_eq!(MapData::load(db).unwrap().to_value(),before);
+    }
+
+    /// Drive the exact widget used in route properties, including the opened
+    /// Iced menu and a real mouse selection of its row (not a forged label).
+    fn pick_route_endpoint(app: &App, source_end: bool, target: &str) -> Message {
+        use iced::advanced::{layout, widget::Tree, Layout, Shell};
+        let options=app.map_marker_options();
+        let index=options.iter().position(|o|o.id==target).unwrap();
+        let count=options.len();
+        let mut picker=app.map_endpoint_picker(options,source_end);
+        let mut tree=Tree::new(picker.as_widget());
+        let renderer=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+        let node=picker.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(Size::ZERO,Size::new(320.,60.)));
+        let field=Layout::new(&node);
+        let cursor=mouse::Cursor::Available(field.bounds().center());
+        let screen=Rectangle::with_size(Size::new(1500.,800.));
+        let mut clipboard=iced::advanced::clipboard::Null;
+        let mut messages=Vec::new();
+        let mut shell=Shell::new(&mut messages);
+        let down=Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        assert_eq!(picker.as_widget_mut().on_event(&mut tree,down.clone(),field,cursor,
+            &renderer,&mut clipboard,&mut shell,&screen),event::Status::Captured);
+        let mut overlay=picker.as_widget_mut().overlay(&mut tree,field,&renderer,iced::Vector::ZERO)
+            .expect("actual endpoint menu opened");
+        let menu=overlay.layout(&renderer,screen.size());
+        let layout=Layout::new(&menu);
+        let bounds=layout.bounds();
+        let row_height=bounds.height/count as f32;
+        assert!(row_height>0.);
+        let point=Point::new(bounds.center_x(),bounds.y+(index as f32+0.5)*row_height);
+        let cursor=mouse::Cursor::Available(point);
+        overlay.on_event(Event::Mouse(mouse::Event::CursorMoved{position:point}),layout,cursor,&renderer,&mut clipboard,&mut shell);
+        assert_eq!(overlay.on_event(down,layout,cursor,&renderer,&mut clipboard,&mut shell),event::Status::Captured);
+        drop(overlay);drop(shell);
+        assert_eq!(messages.len(),1);
+        let msg=messages.pop().unwrap();
+        if source_end {assert!(matches!(&msg,Message::MapConnectionSource{marker_id,..} if marker_id==target));}
+        else {assert!(matches!(&msg,Message::MapConnectionTarget{marker_id,..} if marker_id==target));}
+        msg
+    }
+
+    #[test]
+    fn actual_route_endpoint_picker_uses_exact_ids_despite_colliding_titles() {
+        let (_dir,mut app)=project();
+        let add=|app:&mut App,title:&str,id:&str,x:f64| {
+            app.map.add_marker(title,"location",x,50.);
+            app.map.markers.last_mut().unwrap().id=id.to_string();
+            id.to_string()
+        };
+        let a=add(&mut app,"Башня","tower-a-abcdef",50.);
+        let b=add(&mut app,"Башня","tower-b-abcdef",150.);
+        let literal=add(&mut app,"Башня (abcdef)","literal-a",250.);
+        let full_literal=add(&mut app,"Башня (tower-a-abcdef)","literal-b",350.);
+        let start=add(&mut app,"Начало","start",450.);
+        let end=add(&mut app,"Конец","end",550.);
+        let first=app.map.add_connection(&start,&end,"Основной маршрут").unwrap();
+        let other=app.map.add_connection(&start,&full_literal,"Другой маршрут").unwrap();
+        app.map.connections[0]["legacy"]=json!({"custom":42});
+        assert!(app.save_map());
+        app.map_context_select_connection(first.clone());
+        let options=app.map_marker_options();
+        let labels=options.iter().map(|o|o.label.as_str()).collect::<HashSet<_>>();
+        assert_eq!(labels.len(),options.len());
+        assert_eq!(options.iter().find(|o|o.id==literal).unwrap().label,"Башня (abcdef)");
+        assert_eq!(options.iter().find(|o|o.id==full_literal).unwrap().label,"Башня (tower-a-abcdef)");
+        let original_titles=app.map.markers.iter().map(|m|m.title.clone()).collect::<Vec<_>>();
+        for target in [&literal,&a,&b] {
+            let before=app.map.to_value();
+            let writes=app.project.as_ref().unwrap().db.connection().total_changes();
+            let msg=pick_route_endpoint(&app,false,target);
+            assert_eq!(app.map.to_value(),before);
+            assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),writes);
+            let _=app.update(msg);
+            assert_eq!(app.map_connection_selected.as_deref(),Some(first.as_str()));
+            assert_eq!(app.map.connection(&first).unwrap()["target_id"],target.as_str());
+            assert_eq!(app.map.connection(&first).unwrap()["source_id"],start.as_str());
+            assert_eq!(app.map.connection(&first).unwrap()["legacy"],json!({"custom":42}));
+            assert_eq!(app.map.connection(&first).unwrap()["title"],"Основной маршрут");
+            assert_eq!(app.map.connection(&other).unwrap()["target_id"],full_literal.as_str());
+            let reopened=MapData::load(&app.project.as_ref().unwrap().db).unwrap();
+            assert_eq!(reopened.connections,app.map.connections);
+        }
+        let msg=pick_route_endpoint(&app,true,&a);
+        let _=app.update(msg);
+        assert_eq!(app.map.connection(&first).unwrap()["source_id"],a.as_str());
+        assert_eq!(app.map.connection(&first).unwrap()["target_id"],b.as_str());
+        assert_eq!(app.map.markers.iter().map(|m|m.title.clone()).collect::<Vec<_>>(),original_titles);
+        // A queued menu action cannot retarget another selected route.
+        let stale=pick_route_endpoint(&app,false,&literal);
+        app.map_context_select_connection(other.clone());
+        let before=app.map.to_value();
+        let _=app.update(stale);
+        assert_eq!(app.map.to_value(),before);
+        assert_eq!(app.map_connection_selected.as_deref(),Some(other.as_str()));
+        assert!(app.status.contains("изменились"));
+        // Nor may a stale option recreate a marker deleted after the menu was opened.
+        app.map_context_select_connection(first.clone());
+        let stale=pick_route_endpoint(&app,false,&literal);
+        assert!(app.map.remove_marker(&literal));assert!(app.save_map());
+        let before=app.map.to_value();
+        let _=app.update(stale);
+        assert_eq!(app.map.to_value(),before);
+        assert!(app.status.contains("не существует"));
+        // An external writer after menu creation invalidates the action.
+        let stale=pick_route_endpoint(&app,false,&end);
+        let external=ProjectDatabase::open(app.project.as_ref().unwrap().db.path()).unwrap();
+        external.set_project_setting("qa_endpoint_external_change",&json!(true)).unwrap();
+        let _=app.update(stale);
+        assert_eq!(app.map.to_value(),before);
+        assert!(app.status.contains("изменились"));
+        let reopened=MapData::load(&app.project.as_ref().unwrap().db).unwrap();
+        assert_eq!(reopened.to_value(),before);
+        // If a marker was deleted externally *before* opening a still-stale
+        // inspector, choosing it must not resurrect it on disk either.
+        external.set_active_map(&app.project.as_ref().unwrap().db.map_suffix());
+        let mut remote=MapData::load(&external).unwrap();
+        assert!(remote.remove_marker(&end));
+        remote.save_preserving_legacy(&external,app.active_map_file).unwrap();
+        let stale=pick_route_endpoint(&app,false,&end);
+        let _=app.update(stale);
+        assert_eq!(app.map.to_value(),before);
+        assert_eq!(MapData::load(&external).unwrap(),remote);
+        assert!(app.status.contains("изменились"));
     }
 
     #[test]
@@ -1183,9 +1747,10 @@ mod tests {
         assert_eq!(route_problem(&app.map.connections[0],&markers),Some("нет первой метки"));
         assert!(route_paths(&app.map,1.).is_empty());
         app.map_context_select_connection("old".into());
-        assert_eq!(app.map_connection_source,"Метка не найдена");
-        assert_eq!(app.map_connection_target,"Склад");
-        app.set_map_connection_endpoint(true,"Восстановленное место");
+        assert!(app.map_connection_source.is_empty());
+        assert_eq!(app.map_connection_target,b);
+        let scope=app.map_endpoint_scope();
+        app.set_map_connection_endpoint(true,&a,&scope);
         let routes=route_paths(&app.map,1.);
         assert_eq!(routes.len(),1);
         assert_eq!(routes[0].data["source_id"],a);

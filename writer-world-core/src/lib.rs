@@ -14,6 +14,7 @@ pub mod layout;
 pub mod map_model;
 pub mod models;
 pub mod publication;
+pub mod recipe;
 pub mod storage;
 pub mod story_graph;
 pub mod story_play;

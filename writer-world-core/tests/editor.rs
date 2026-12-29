@@ -612,3 +612,87 @@ fn recovery_image_replacement_is_single_undo_without_adjacent_changes() {
     let before=ed.document().clone();let revision=ed.document_revision();
     assert!(!ed.replace_image_before_cursor("third.png"));assert_eq!(ed.document(),&before);assert_eq!(ed.document_revision(),revision);
 }
+
+#[test]
+fn cell_word_link_and_unsupported_commands_preserve_other_blocks_and_history() {
+    use writer_world_core::editor::CellPos;
+    let mut ed = editor("<p>KEEP THIS</p><table><tr><td><p>one two three</p></td><td><p>KEEP SIBLING</p></td></tr></table><p>KEEP BOTTOM</p>");
+    ed.set_cursor(pos(0, 5), false);
+    let initial = ed.document().clone();
+    let block = initial.blocks.iter().position(|b| matches!(b, Block::Table(_))).unwrap();
+    let caret = |offset| CellPos { block, row: 0, col: 0, offset };
+    let cell_text = |ed: &Editor| {
+        let Block::Table(t) = &ed.document().blocks[block] else { panic!("table") };
+        let Block::Paragraph(p) = &t.rows[0][0].blocks[0] else { panic!("cell paragraph") };
+        p.inlines.iter().filter_map(|i| match i {
+            Inline::Text { text, .. } => Some(text.as_str()), _ => None,
+        }).collect::<String>()
+    };
+    let unaffected = |ed: &Editor| {
+        assert_eq!(ed.document().blocks.len(), initial.blocks.len());
+        for (i, b) in ed.document().blocks.iter().enumerate() {
+            if i != block { assert_eq!(b, &initial.blocks[i]); }
+        }
+        let Block::Table(now) = &ed.document().blocks[block] else { panic!() };
+        let Block::Table(old) = &initial.blocks[block] else { panic!() };
+        assert_eq!(now.rows[0][1], old.rows[0][1]);
+    };
+
+    ed.enter_cell(caret(7));
+    let revision = ed.document_revision();
+    ed.select_all();
+    assert!(ed.selection_range().is_none());
+    assert!(!ed.delete_selection());
+    ed.move_word_left(true);
+    ed.move_to_document_end(true);
+    ed.insert_page_break();
+    ed.insert_table(2, 2);
+    assert_eq!(ed.cell(), Some(caret(7)));
+    assert_eq!(ed.document_revision(), revision);
+    assert!(!ed.can_undo());
+    assert_eq!(ed.document(), &initial);
+
+    ed.delete_word(true);
+    assert_eq!(cell_text(&ed), "one  three");
+    assert_eq!(ed.cell(), Some(caret(4)));
+    unaffected(&ed);
+    assert!(ed.undo());
+    assert_eq!(ed.document(), &initial);
+    assert_eq!(ed.cell(), Some(caret(7)));
+
+    ed.enter_cell(caret(4));
+    ed.delete_word(false);
+    assert_eq!(cell_text(&ed), "one three");
+    unaffected(&ed);
+    assert!(ed.undo());
+    ed.move_word_right(false);
+    assert_eq!(ed.cell(), Some(caret(8)));
+    ed.move_word_left(false);
+    assert_eq!(ed.cell(), Some(caret(4)));
+    assert_eq!(ed.document(), &initial);
+
+    ed.insert_link("writerworld-page://7", "Ж猫");
+    ed.color_last_link(2, "#123456");
+    assert_eq!(cell_text(&ed), "one Ж猫two three");
+    assert_eq!(ed.cell(), Some(caret(6)));
+    unaffected(&ed);
+    let Block::Table(t) = &ed.document().blocks[block] else { panic!() };
+    let Block::Paragraph(p) = &t.rows[0][0].blocks[0] else { panic!() };
+    assert!(p.inlines.iter().any(|i| matches!(i, Inline::Text { text, style }
+        if text == "Ж猫" && style.link.as_deref() == Some("writerworld-page://7")
+            && style.color.as_deref() == Some("#123456"))));
+    assert!(ed.undo());
+    assert_eq!(ed.document(), &initial);
+    assert_eq!(ed.cell(), Some(caret(4)));
+    assert!(ed.redo());
+    unaffected(&ed);
+    assert!(ed.undo());
+    ed.enter_cell(caret(0));
+    let revision = ed.document_revision();
+    ed.delete_word(true);
+    assert_eq!(ed.document_revision(), revision);
+    ed.enter_cell(caret(13));
+    ed.delete_word(false);
+    assert_eq!(ed.document_revision(), revision);
+    assert_eq!(ed.document(), &initial);
+}

@@ -22,6 +22,16 @@ impl App {
         let ids=self.pages.iter().filter(|p|matches!(p.kind,RowKind::Map|RowKind::Space)).map(|p|p.id).collect::<HashSet<_>>();
         self.tree_workspace.inactive.retain(|id,_|ids.contains(id));
     }
+    pub(super) fn tree_refresh_world_mirror_titles(&mut self, changed:&[BoardCard]) {
+        let names=changed.iter().map(|card|(card.id,&card.title)).collect::<HashMap<_,_>>();
+        for rows in self.tree_workspace.inactive.values_mut() {
+            for child in rows {
+                if let ChildId::Card(id)=&child.id {
+                    if let Some(title)=names.get(id) {child.title=(**title).clone();}
+                }
+            }
+        }
+    }
     pub(super) fn tree_map_before_load(&mut self){
         if let Some(id)=self.tree_workspace.map_loaded.take(){
             if self.expanded.contains(&id){let rows=self.map_tree_rows();self.tree_workspace.inactive.insert(id,rows);}

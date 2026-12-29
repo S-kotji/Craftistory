@@ -3,7 +3,8 @@ use crate::{document::{Block, Document, Inline}, map_model::{MapData, workspace_
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::recipe::{recipe_category, linked_ingredient_ids};
 
 type Assets = BTreeSet<String>;
 fn asset(raw: &str, assets: &mut Assets) -> Option<String> {
@@ -32,7 +33,9 @@ fn query<P: rusqlite::Params>(db: &Connection, sql: &str, args: P, mut decode: i
     Ok(out)
 }
 
-fn portable_blocks(blocks: &mut [Block], assets: &mut Assets) {
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum LinkTarget { Page(i64), World(i64) }
+fn portable_blocks(blocks: &mut [Block], assets: &mut Assets, links: &mut BTreeSet<LinkTarget>) {
     for block in blocks {
         match block {
             Block::Paragraph(p) => for inline in &mut p.inlines {
@@ -42,9 +45,12 @@ fn portable_blocks(blocks: &mut [Block], assets: &mut Assets) {
                     }
                     Inline::Text {style, ..} => {
                         // Only the existing internal numeric reference forms, not arbitrary local URLs.
-                        if style.link.as_deref().is_some_and(|url| !["writerworld-page://","writerworld-object://","writerworld-world://"].iter()
-                            .any(|prefix| url.strip_prefix(prefix).is_some_and(|v| v.parse::<i64>().is_ok()))) {
-                            style.link = None;
+                        if let Some(url) = style.link.as_deref() {
+                            let target = url.strip_prefix("writerworld-page://").and_then(|v| v.parse::<i64>().ok()).map(LinkTarget::Page)
+                                .or_else(|| url.strip_prefix("writerworld-object://").or_else(|| url.strip_prefix("writerworld-world://"))
+                                    .and_then(|v| v.parse::<i64>().ok()).map(LinkTarget::World));
+                            if let Some(target) = target { links.insert(target); }
+                            else { style.link = None; }
                         }
                     }
                     _ => {}
@@ -55,7 +61,7 @@ fn portable_blocks(blocks: &mut [Block], assets: &mut Assets) {
                 table.attrs.retain(|(k,_)| matches!(k.to_ascii_lowercase().as_str(), "border"|"cellpadding"|"cellspacing"|"width"|"height"|"align"));
                 for row in &mut table.rows { for cell in row {
                     cell.attrs.retain(|(k,_)| matches!(k.to_ascii_lowercase().as_str(), "colspan"|"rowspan"|"width"|"height"|"align"|"valign"));
-                    portable_blocks(&mut cell.blocks, assets);
+                    portable_blocks(&mut cell.blocks, assets, links);
                 }}
             }
             _ => {}
@@ -118,7 +124,11 @@ fn map_record(db: &Connection, map_id: &str, page_id: Option<&str>, title: &str,
         let source=c.get("source_id").and_then(Value::as_str).unwrap_or("");
         let target=c.get("target_id").and_then(Value::as_str).unwrap_or("");
         if !seen.contains(source)||!seen.contains(target) {return Err(invalid("Маршрут ссылается на отсутствующую метку"));}
-        let world=c.get("world_object_id").and_then(|v|if v.is_string(){v.as_str().map(str::to_owned)}else{v.as_i64().map(|i|i.to_string())}).filter(|v|!v.is_empty());
+        let world = match c.get("world_object_id") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(marker_world_object_id(v).ok_or_else(||
+                invalid(format!("Карта #{map_id}, маршрут «{i}»: некорректная ссылка на объект мира (world_object_id)")))?.to_string()),
+        };
         routes.push(json!({"id":i,"title":c.get("title").and_then(Value::as_str).unwrap_or(""),"source_id":source,"target_id":target,"color":c.get("color").and_then(Value::as_str).unwrap_or(""),"world_object_id":world}));
     }
     Ok(json!({"id":map_id,"page_id":page_id,"title":title,"background_asset_id":asset(&data.background_asset,assets),"markers":markers,"routes":routes}))
@@ -131,6 +141,7 @@ pub fn snapshot(project: &ProjectDatabase) -> Result<Value> {
     let mut assets=Assets::new();
     let mut maps=Vec::new();
     let mut map_keys=HashSet::new();
+    let mut manuscript_links=Vec::new();
     let pages=query(db,"SELECT id,parent_id,node_type,title,content,sort_order FROM pages ORDER BY parent_id,sort_order,id",[],|r|{
         let i=id(r,0)?; let node=s(r,2)?; let title=s(r,3)?; let content=s(r,4)?;
         let mut board=None;let mut map=None;let mut html=String::new();let mut text=String::new();
@@ -145,19 +156,42 @@ pub fn snapshot(project: &ProjectDatabase) -> Result<Value> {
         } else {
             let mut doc=Document::from_html(&content);
             text=doc.plain_text();
-            portable_blocks(&mut doc.blocks,&mut assets);
+            let mut links=BTreeSet::new();
+            portable_blocks(&mut doc.blocks,&mut assets,&mut links);
+            if !links.is_empty() { manuscript_links.push((i.clone(), title.clone(), links)); }
             html=doc.to_html(); "page"
         };
         Ok(json!({"id":i,"parent_id":ref_id(r,1)?,"kind":kind,"title":title,"sort_order":n(r,5)?,"html":html,"text":text,"board_id":board,"map_id":map}))
     })?;
-    if !map_keys.contains("map_workspace") && map_keys.is_empty() {
-        let exists: bool=db.query_row("SELECT EXISTS(SELECT 1 FROM project_meta WHERE key='map_workspace')",[],|r|r.get(0))?;
-        if exists {maps.push(map_record(db,"legacy",None,"Карта","map_workspace",&mut assets)?);}
+    if map_keys.is_empty() {
+        // With no map page, only a pre-file atlas is visible in the editor.
+        // Creation of the first map file retires that fallback permanently;
+        // the unbound workspace is kept for recovery, not for publication.
+        // Match load_map: only JSON boolean true is the retirement marker.
+        let flag: Option<String> = db.query_row(
+            "SELECT value FROM project_meta WHERE key='ww_first_map'", [], |r|r.get(0)).optional()?;
+        let retired = flag.as_deref().and_then(|raw|serde_json::from_str::<bool>(raw).ok()) == Some(true);
+        if !retired {
+            let exists: bool=db.query_row("SELECT EXISTS(SELECT 1 FROM project_meta WHERE key='map_workspace')",[],|r|r.get(0))?;
+            if exists {maps.push(map_record(db,"legacy",None,"Карта","map_workspace",&mut assets)?);}
+        }
     }
     let categories=query(db,"SELECT id,name,sort_order,is_default FROM world_categories ORDER BY sort_order,id",[],|r|
         Ok(json!({"id":id(r,0)?,"name":s(r,1)?,"sort_order":n(r,2)?,"is_default":n(r,3)?!=0})))?;
-    let world_objects=query(db,"SELECT id,category_id,name,short_description,description,image_path,extra_json,sort_order FROM world_objects ORDER BY category_id,sort_order,id",[],|r|
-        Ok(json!({"id":id(r,0)?,"category_id":id(r,1)?,"name":s(r,2)?,"short_description":s(r,3)?,"description":s(r,4)?,"image_asset_id":asset(&s(r,5)?,&mut assets),"extra_json":portable_extra(&s(r,6)?,&mut assets)?,"sort_order":n(r,7)?})))?;
+    let recipe_categories: HashSet<_> = categories.iter().filter(|c|recipe_category(c["name"].as_str().unwrap_or("")))
+        .filter_map(|c|c["id"].as_str()).collect();
+    let mut recipe_links=Vec::new();
+    let world_objects=query(db,"SELECT id,category_id,name,short_description,description,image_path,extra_json,sort_order FROM world_objects ORDER BY category_id,sort_order,id",[],|r|{
+        let object_id=id(r,0)?; let category_id=id(r,1)?; let name=s(r,2)?; let extra=s(r,6)?;
+        if recipe_categories.contains(category_id.as_str()) && !extra.trim().is_empty() {
+            let raw:Value=serde_json::from_str(&extra)?;
+            if let Some(ingredients)=raw.get("ingredients") {
+                let links=linked_ingredient_ids(ingredients).map_err(|error|invalid(format!("Рецепт «{name}» (объект #{object_id}): {error}")))?;
+                if !links.is_empty() {recipe_links.push((object_id.clone(),name.clone(),links));}
+            }
+        }
+        Ok(json!({"id":object_id,"category_id":category_id,"name":name,"short_description":s(r,3)?,"description":s(r,4)?,"image_asset_id":asset(&s(r,5)?,&mut assets),"extra_json":portable_extra(&extra,&mut assets)?,"sort_order":n(r,7)?}))
+    })?;
     let boards=query(db,"SELECT id,title FROM boards ORDER BY id",[],|r|{
         let b=n(r,0)?;
         let cards=query(db,"SELECT id,card_type,title,content,x,y,width,height,color,linked_object_type,linked_object_id,extra_json FROM board_cards WHERE board_id=?1 ORDER BY id",[b],|c|
@@ -174,18 +208,66 @@ pub fn snapshot(project: &ProjectDatabase) -> Result<Value> {
     })?;
     let board_ids:HashSet<_>=boards.iter().filter_map(|v|v["id"].as_str()).collect();
     if pages.iter().any(|p|p["board_id"].as_str().is_some_and(|i|!board_ids.contains(i))) {return Err(invalid("Страница ссылается на отсутствующую доску"));}
-    let page_ids:HashSet<_>=pages.iter().filter_map(|v|v["id"].as_str()).collect();
+    let page_by_id:HashMap<_,_>=pages.iter().filter_map(|v|Some((v["id"].as_str()?,v))).collect();
     let category_ids:HashSet<_>=categories.iter().filter_map(|v|v["id"].as_str()).collect();
     let world_ids:HashSet<_>=world_objects.iter().filter_map(|v|v["id"].as_str()).collect();
-    if pages.iter().any(|p|p["parent_id"].as_str().is_some_and(|i|!page_ids.contains(i))) {
-        return Err(invalid("Страница ссылается на отсутствующую папку"));
+    // Validate the folder graph without recursion: a long chain should take
+    // linear time, not one full walk from each descendant.
+    for p in &pages {
+        if let Some(parent)=p["parent_id"].as_str() {
+            let source=p["id"].as_str().unwrap_or("");
+            match page_by_id.get(parent) {
+                None=>return Err(invalid(format!("Страница #{source} ссылается на отсутствующую папку #{parent}"))),
+                Some(row) if row["kind"]!="folder"=>return Err(invalid(format!("Страница #{source}: родитель #{parent} не является папкой"))),
+                _=>{}
+            }
+        }
+    }
+    let mut finished=HashSet::new();
+    for p in &pages {
+        let Some(mut current)=p["id"].as_str() else {continue;};
+        let mut path=HashSet::new();
+        loop {
+            if finished.contains(current) { break; }
+            if !path.insert(current) { return Err(invalid(format!("Цикл вложенности папок: папка #{current} ссылается сама на себя через родителей"))); }
+            let Some(parent)=page_by_id[current]["parent_id"].as_str() else {break;};
+            current=parent;
+        }
+        finished.extend(path);
+    }
+    for (page_id,title,links) in manuscript_links {
+        for link in links {
+            match link {
+                LinkTarget::Page(id) if !page_by_id.get(id.to_string().as_str()).is_some_and(|row|row["kind"]=="page")=>{
+                    return Err(invalid(format!("Страница «{title}» (#{page_id}): ссылка на отсутствующую или не текстовую страницу #{id}")));
+                }
+                LinkTarget::World(id) if !world_ids.contains(id.to_string().as_str())=>{
+                    return Err(invalid(format!("Страница «{title}» (#{page_id}): ссылка на отсутствующий объект мира #{id}")));
+                }
+                _=>{}
+            }
+        }
+    }
+    for (object_id,name,links) in recipe_links {
+        for resource_id in links {
+            if !world_ids.contains(resource_id.to_string().as_str()) {
+                return Err(invalid(format!("Рецепт «{name}» (объект #{object_id}): ресурс #{resource_id} не найден в этом проекте")));
+            }
+        }
     }
     if world_objects.iter().any(|o|!category_ids.contains(o["category_id"].as_str().unwrap_or(""))) {
         return Err(invalid("Объект ссылается на отсутствующую категорию"));
     }
-    if boards.iter().flat_map(|b|b["cards"].as_array().into_iter().flatten()).any(|c|c["linked_object_id"].as_str().is_some_and(|i|!world_ids.contains(i)))
-        || maps.iter().flat_map(|m|m["routes"].as_array().into_iter().flatten()).any(|r|r["world_object_id"].as_str().is_some_and(|i|!world_ids.contains(i))) {
+    if boards.iter().flat_map(|b|b["cards"].as_array().into_iter().flatten()).any(|c|c["linked_object_id"].as_str().is_some_and(|i|!world_ids.contains(i))) {
         return Err(invalid("Карточка или маршрут ссылается на отсутствующий объект мира"));
+    }
+    for map in &maps {
+        for route in map["routes"].as_array().into_iter().flatten() {
+            if let Some(target)=route["world_object_id"].as_str().filter(|i|!world_ids.contains(i)) {
+                let map_id=map["id"].as_str().unwrap_or(""); let route_id=route["id"].as_str().unwrap_or("");
+                return Err(invalid(format!("Карта #{map_id}, маршрут «{route_id}»: ссылка на отсутствующий объект мира #{target}")));
+            }
+        }
     }
     if maps.iter().flat_map(|m|m["markers"].as_array().into_iter().flatten())
         .any(|m|m["world_object_id"].as_str().is_some_and(|i|!world_ids.contains(i))) {

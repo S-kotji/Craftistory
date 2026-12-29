@@ -188,6 +188,7 @@ impl App {
         if !self.world_drag.as_ref().is_some_and(|g|g.request==request){return;}
         let g=self.world_drag.take().unwrap();
         if !g.same_view(self) || !g.travelled(self.cursor_pos) || self.world_drag_blocked(){return;}
+        if matches!(&g.view,Origin::Map(_)) && !self.rename_selected_map_connection(){return;}
         let Some(project)=&self.project else{return};
         let object=match project.db.get_world_object(g.object) {
             Ok(Some(object))=>object,_=>{self.status="Объект больше не существует".into();return;}
@@ -213,15 +214,8 @@ impl App {
                 if self.board_preview.is_some() || self.drag.is_some() || self.port_from.is_some(){return;}
                 let Ok(categories)=project.db.list_categories() else{return};
                 let Some(category)=categories.iter().find(|c|c.id==object.category_id) else{return};
-                let kind=world_category_card_type(&category.name);
-                let mut extra=serde_json::from_str::<Value>(&object.extra_json).unwrap_or_else(|_|json!({}));
-                if !extra.is_object(){extra=json!({});}
-                extra["short_description"]=Value::String(object.short_description.clone());
-                extra["description"]=Value::String(object.description.clone());
-                extra["image_path"]=Value::String(object.image_path.clone());
-                extra["world_category"]=Value::String(category.name.clone());
-                let content=if object.short_description.trim().is_empty(){&object.description}else{&object.short_description};
-                match project.db.create_world_linked_card_verified(space,board,&object,&category.name,kind,x,y,content,&extra.to_string()){
+                let (kind,content,extra)=world_mirror_fields(&object,&category.name,None);
+                match project.db.create_world_linked_card_verified(space,board,&object,&category.name,kind,x,y,&content,&extra){
                     Ok(id)=>{
                         self.load_graph();self.selected=Some(id);self.board_multi.clear();self.selected_edge=None;
                         self.status=format!("На доску добавлена связанная карточка: {}",object.name);

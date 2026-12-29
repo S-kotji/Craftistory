@@ -119,6 +119,9 @@ fn board_popup_owns_delete_backspace_and_escape_without_changing_selection_or_li
     send(&mut app, Message::CtxOpen(CtxMenu::BoardCard(cards[3])));
     send(&mut app, Message::CtxClose);
     key(&mut app, Named::Delete);
+    assert_eq!(app.project.as_ref().unwrap().db.list_board_cards(board).unwrap().len(),cards.len());
+    let request = app.pending_board_delete.as_ref().unwrap().request;
+    send(&mut app, Message::BoardDeleteAccept(request));
     let db = &app.project.as_ref().unwrap().db;
     let remaining = db.list_board_cards(board).unwrap();
     assert_eq!(remaining.len(),cards.len()-1);
@@ -173,6 +176,128 @@ fn board_edge_label_switches_from_popup_to_the_exact_edge_editor_and_saves() {
     assert_eq!(got[0].label,"Открыть архив");
 }
 
+fn open_edge_caption(app: &mut App, edge: i64) {
+    send(app, Message::CtxOpen(CtxMenu::BoardEdge(edge)));
+    let msg = app.context_entries().unwrap().into_iter()
+        .find(|(title, _)| title == "Подпись…").unwrap().1;
+    send(app, msg);
+    assert_eq!(app.edge_edit.as_ref().map(|edit| edit.id), Some(edge));
+}
+
+fn change_edge_caption(app: &mut App, label: &str) {
+    send(app, Message::EdgeLabelInput(label.to_owned()));
+    send(app, Message::EdgeLabelSave);
+}
+
+#[test]
+fn context_edge_caption_updates_declared_choice_and_tail_atomically() {
+    let (_dir, mut app, board, cards, _) = fixture();
+    let source = cards[3];
+    let db = &app.project.as_ref().unwrap().db;
+    // Legacy CRLF representation and ordering metadata.
+    let mut raw = json!({"choice_options":"Открыть\r\nДомой\r\nОстаться",
+        "ww_appended_answers":["Открыть","Остаться"],"foreign":{"keep":[1,false]}});
+    let old = raw.to_string();
+    db.update_board_card(source, &BoardCardPatch {extra_json: Some(old.clone()), ..Default::default()}).unwrap();
+    let edge = db.create_board_connection(board, source, cards[0],
+        &ConnectionSpec {label:"Открыть".into(),connection_type:"choice".into(),
+            source_anchor:"choice-right".into(),target_anchor:"left".into()}).unwrap();
+    db.create_board_connection(board,source,cards[1], &ConnectionSpec {
+        label:"Домой".into(),connection_type:"choice".into(),..Default::default()}).unwrap();
+    app.load_graph();
+    let before_edges=app.graph_edges.clone();
+    let changes=|app:&App|app.project.as_ref().unwrap().db.connection().query_row::<i64,_,_>(
+        "SELECT total_changes()",[],|r|r.get(0)).unwrap();
+    let before=changes(&app);
+    open_edge_caption(&mut app,edge);
+    // Unchanged save is truly read-only.
+    send(&mut app,Message::EdgeLabelSave);
+    assert!(app.edge_edit.is_none());
+    assert_eq!(changes(&app),before);
+    for duplicate in ["  ДОМОЙ  ","Остаться",""] {
+        open_edge_caption(&mut app,edge);
+        change_edge_caption(&mut app,duplicate);
+        assert!(app.edge_edit.is_some());
+        assert_eq!(changes(&app),before);
+        send(&mut app,Message::EdgeLabelCancel);
+    }
+
+    // An ignored edge UPDATE must roll back a successful JSON UPDATE too.
+    app.project.as_ref().unwrap().db.connection().execute_batch(
+        "CREATE TRIGGER ignore_caption BEFORE UPDATE OF label ON board_connections BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    open_edge_caption(&mut app,edge);
+    change_edge_caption(&mut app,"В архив");
+    assert!(app.edge_edit.is_some());
+    let db=&app.project.as_ref().unwrap().db;
+    assert_eq!(db.list_board_connections(board).unwrap(), before_edges);
+    assert_eq!(db.list_board_cards(board).unwrap().iter().find(|c|c.id==source).unwrap().extra_json,old);
+    db.connection().execute_batch("DROP TRIGGER ignore_caption").unwrap();
+    // Retry same draft; keep row identities, anchors, types and other JSON.
+    send(&mut app,Message::EdgeLabelSave);
+    assert!(app.edge_edit.is_none());
+    let mut expected_edges=before_edges;
+    expected_edges.iter_mut().find(|e|e.id==edge).unwrap().label="В архив".into();
+    assert_eq!(app.graph_edges,expected_edges);
+    raw["choice_options"]=json!("В архив\r\nДомой\r\nОстаться");
+    raw["ww_appended_answers"]=json!(["В архив","Остаться"]);
+    let got=app.graph_cards.iter().find(|c|c.id==source).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&got.extra_json).unwrap(),raw);
+}
+
+#[test]
+fn context_edge_caption_rejects_stale_draft_and_preserves_ordinary_arrows() {
+    let (_dir, mut app, board, cards, ordinary) = fixture();
+    let db=&app.project.as_ref().unwrap().db;
+    let raw=r#"{"choice_options":["К финалу"],"unknown":3}"#;
+    db.update_board_card(cards[0],&BoardCardPatch{extra_json:Some(raw.to_owned()),..Default::default()}).unwrap();
+    app.load_graph();
+    open_edge_caption(&mut app,ordinary);
+    change_edge_caption(&mut app,"");
+    assert!(app.edge_edit.is_none());
+    let db=&app.project.as_ref().unwrap().db;
+    assert_eq!(db.list_board_cards(board).unwrap().iter().find(|c|c.id==cards[0]).unwrap().extra_json,raw);
+    assert_eq!(db.list_board_connections(board).unwrap()[0].label,"");
+
+    let source=cards[3];
+    db.update_board_card(source,&BoardCardPatch{extra_json:Some(r#"{"choice_options":["Старое"]}"#.into()),..Default::default()}).unwrap();
+    let edge=db.create_board_connection(board,source,cards[1],&ConnectionSpec {label:"Старое".into(),..Default::default()}).unwrap();
+    app.load_graph();
+    open_edge_caption(&mut app,edge);
+    let db=&app.project.as_ref().unwrap().db;
+    db.update_board_connection(edge,&ConnectionPatch{label:Some("Внешнее".into()),..Default::default()}).unwrap();
+    let before=db.list_board_connections(board).unwrap();
+    let before_cards=db.list_board_cards(board).unwrap();
+    change_edge_caption(&mut app,"Мой ответ");
+    assert!(app.edge_edit.is_some());
+    let db=&app.project.as_ref().unwrap().db;
+    assert_eq!(db.list_board_connections(board).unwrap(),before);
+    assert_eq!(db.list_board_cards(board).unwrap(),before_cards);
+    send(&mut app,Message::EdgeLabelCancel);
+}
+
+#[test]
+fn context_edge_caption_legacy_implicit_choice_renames_bound_row() {
+    let (_dir, mut app, board, cards, _) = fixture();
+    let source=cards[3];
+    let target=cards[1];
+    let db=&app.project.as_ref().unwrap().db;
+    let original=r#"{"choice_options":["ending","Остаться"],"unknown":21}"#;
+    db.update_board_card(source,&BoardCardPatch{extra_json:Some(original.into()),..Default::default()}).unwrap();
+    let edge=db.create_board_connection(board,source,target,&ConnectionSpec::default()).unwrap();
+    app.load_graph();
+    open_edge_caption(&mut app,edge);
+    assert_eq!(app.edge_edit.as_ref().unwrap().label,"ending");
+    change_edge_caption(&mut app,"Новый финал");
+    assert!(app.edge_edit.is_none());
+    let card=app.graph_cards.iter().find(|c|c.id==source).unwrap();
+    let meta=card_field_values(&card.extra_json);
+    assert_eq!(meta.get("choice_options"),Some(&json!(["Новый финал","Остаться"])));
+    assert_eq!(meta.get("unknown"),Some(&json!(21)));
+    assert_eq!(app.graph_edges.iter().find(|e|e.id==edge).unwrap().label,"Новый финал");
+    assert_eq!(board_cards::answer_entries(card,&app.graph_cards,&app.graph_edges),vec![
+        ("Новый финал".to_owned(),Some(edge)),("Остаться".to_owned(),None)]);
+}
+
 #[test]
 fn actual_board_empty_context_keeps_creation_checks_layout_but_removes_three_redundant_commands(){
     let (_dir,mut app,_board,_cards,_edge)=fixture();
@@ -190,4 +315,151 @@ fn actual_board_empty_context_keeps_creation_checks_layout_but_removes_three_red
     assert_eq!(app.ctx,Some(CtxMenu::BoardEmpty));assert!(!app.popup_motion.active());
     app.link_mode=true;
     assert!(app.context_entries().unwrap().iter().any(|(s,_)|s=="Отменить соединение карточек"));
+}
+
+#[test]
+fn story_world_link_context_preserves_narrative_and_stale_target() {
+    let (_dir, mut app, board, cards, _) = fixture();
+    let db = ProjectDatabase::open(app.project.as_ref().unwrap().db.path()).unwrap();
+    let category = db.list_categories().unwrap().into_iter().find(|c| c.name == "Персонажи").unwrap().id;
+    let object = db.create_world_object(category, "Источник мира").unwrap();
+    db.update_world_object(object, &WorldObjectPatch {
+        short_description: Some("Не заменять сюжет".into()), ..Default::default()
+    }).unwrap();
+    // Cover every recognized narrative type, including choice/condition data.
+    let mut story_ids = vec![cards[0], cards[1], cards[2], cards[3]];
+    for key in ["dialogue", "line", "condition", "instruction", "hub"] {
+        story_ids.push(db.create_board_card(board, key, key, 100., 500.).unwrap());
+    }
+    let authored = " { \"choice_options\":[\"Домой\",\"Остаться\"], \"condition\":\"score > 4\", \"custom_fields\": {\"новое\":true}, \"board_note\":\"Локально\" } ";
+    for &id in &story_ids {
+        db.update_board_card(id, &BoardCardPatch {
+            title: Some(format!("Авторская карточка {id}")), content: Some("Авторский текст".into()),
+            extra_json: Some(authored.into()), ..Default::default()
+        }).unwrap();
+    }
+    db.create_board_connection(board, cards[3], cards[1], &ConnectionSpec {
+        connection_type:"choice".into(), label:"Домой".into(), source_anchor:"choice-right".into(), target_anchor:"left".into(),
+    }).unwrap();
+    app.load_graph();
+    app.refresh_world();
+    send(&mut app, Message::CategorySelect(category));
+    send(&mut app, Message::CtxOpen(CtxMenu::Object(object)));
+    send(&mut app, Message::CtxClose);
+    assert_eq!(app.selected_object, Some(object));
+    let before = db.list_board_cards(board).unwrap();
+    let edges = db.list_board_connections(board).unwrap();
+    let writes = app.project.as_ref().unwrap().db.connection().total_changes();
+    for id in story_ids {
+        send(&mut app, Message::CtxOpen(CtxMenu::BoardCard(id)));
+        assert!(!app.context_entries().unwrap().iter().any(|(title, _)| title.starts_with("Связать с объектом:")));
+        // A queued old action must be refused even if the current menu hides it.
+        send(&mut app, Message::CtxAction(CtxAction::BoardLinkSelectedWorld, id));
+        assert!(app.status.contains("Сюжетная карточка защищена"));
+        assert_eq!(db.list_board_cards(board).unwrap(), before);
+        assert_eq!(db.list_board_connections(board).unwrap(), edges);
+        assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(), writes);
+    }
+
+    // The painted menu initially refers to an atlas card. A second connection
+    // retypes it before the action arrives, so checking only the graph cache
+    // would still destroy the newly authored narrative.
+    let atlas = cards[4];
+    send(&mut app, Message::CtxOpen(CtxMenu::BoardCard(atlas)));
+    let queued = app.context_entries().unwrap().into_iter()
+        .find(|(title, _)| title.starts_with("Связать с объектом:")).unwrap().1;
+    db.update_board_card(atlas, &BoardCardPatch {
+        card_type: Some("condition".into()), title: Some("Новая схема".into()),
+        content: Some("Не перезаписывать".into()), extra_json: Some(authored.into()), ..Default::default()
+    }).unwrap();
+    let changed = db.list_board_cards(board).unwrap();
+    send(&mut app, queued);
+    assert!(app.status.contains("Сюжетная карточка защищена"));
+    assert_eq!(db.list_board_cards(board).unwrap(), changed);
+    assert_eq!(db.list_board_connections(board).unwrap(), edges);
+    assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(), writes);
+}
+
+#[test]
+fn atlas_world_link_and_source_rename_preserve_legacy_story_reference() {
+    let (_dir, mut app, board, cards, _) = fixture();
+    let db = ProjectDatabase::open(app.project.as_ref().unwrap().db.path()).unwrap();
+    let category = db.list_categories().unwrap().into_iter().find(|c| c.name == "Персонажи").unwrap().id;
+    let object = db.create_world_object(category, "Архивариус").unwrap();
+    db.update_world_object(object, &WorldObjectPatch {
+        short_description:Some("Короткое описание".into()), description:Some("Подробное описание".into()),
+        extra_json:Some("{\"custom\":{\"rank\":3}}".into()), ..Default::default()
+    }).unwrap();
+    let choice = cards[3];
+    let atlas = cards[4];
+    // Compatibility: a previously linked/retyped story card remains intact
+    // when the original World source changes. Other atlas links still mirror.
+    db.update_board_card(choice, &BoardCardPatch {
+        linked_object_type:Some("world".into()), linked_object_id:Some(Some(object)),
+        title:Some("Сюжетный выбор".into()), content:Some("Текст выбора".into()),
+        extra_json:Some(" { \"choice_options\":[\"Открыть\"], \"custom_fields\":{\"author\":1} } ".into()), ..Default::default()
+    }).unwrap();
+    db.create_board_connection(board, choice, cards[1], &ConnectionSpec {
+        connection_type:"choice".into(), label:"Открыть".into(), source_anchor:"choice-right".into(), target_anchor:"left".into(),
+    }).unwrap();
+    db.update_board_card(atlas, &BoardCardPatch {
+        extra_json:Some("{\"board_local_note\":\"Моя заметка\"}".into()), ..Default::default()
+    }).unwrap();
+    app.load_graph(); app.refresh_world();
+    let original = db.list_board_cards(board).unwrap();
+    let edges = db.list_board_connections(board).unwrap();
+    let story = original.iter().find(|c| c.id == choice).unwrap().clone();
+    send(&mut app, Message::CategorySelect(category));
+    send(&mut app, Message::CtxOpen(CtxMenu::Object(object)));
+    send(&mut app, Message::CtxClose);
+    // A silently ignored UPDATE and a trigger rewriting another field must
+    // both leave every row and connection unchanged, with a reported failure.
+    for trigger in [
+        format!("CREATE TRIGGER reject_atlas BEFORE UPDATE OF linked_object_id ON board_cards WHEN OLD.id={atlas} BEGIN SELECT RAISE(IGNORE); END;"),
+        format!("CREATE TRIGGER reject_atlas AFTER UPDATE OF linked_object_id ON board_cards WHEN OLD.id={atlas} BEGIN UPDATE board_cards SET color='broken' WHERE id={atlas}; END;"),
+    ] {
+        db.connection().execute_batch(&trigger).unwrap();
+        send(&mut app, Message::CtxOpen(CtxMenu::BoardCard(atlas)));
+        let link = app.context_entries().unwrap().into_iter().find(|(title,_)| title == "Связать с объектом: Архивариус").unwrap().1;
+        send(&mut app, link);
+        assert!(app.status.contains("Не удалось подтвердить обновление связанной карточки"));
+        assert_eq!(db.list_board_cards(board).unwrap(), original);
+        assert_eq!(db.list_board_connections(board).unwrap(), edges);
+        db.connection().execute_batch("DROP TRIGGER reject_atlas").unwrap();
+    }
+    send(&mut app, Message::CtxOpen(CtxMenu::BoardCard(atlas)));
+    let link = app.context_entries().unwrap().into_iter().find(|(title,_)| title == "Связать с объектом: Архивариус").unwrap().1;
+    send(&mut app, link);
+    let now = db.list_board_cards(board).unwrap();
+    let linked = now.iter().find(|c| c.id == atlas).unwrap();
+    assert_eq!(linked.card_type,"character");
+    assert_eq!(linked.title,"Архивариус");
+    assert_eq!(linked.content,"Короткое описание");
+    assert_eq!(linked.linked_object_type,"world"); assert_eq!(linked.linked_object_id,Some(object));
+    assert_eq!(serde_json::from_str::<Value>(&linked.extra_json).unwrap()["board_local_note"],"Моя заметка");
+    assert_eq!(now.iter().find(|c| c.id == choice).unwrap(), &story);
+    assert_eq!(db.list_board_connections(board).unwrap(), edges);
+    // The old narrative reference remains navigable/removable, but no new
+    // destructive link action is offered for its story type.
+    send(&mut app, Message::CtxOpen(CtxMenu::BoardCard(choice)));
+    let entries = app.context_entries().unwrap();
+    assert!(entries.iter().any(|(title,_)| title == "Открыть исходный объект в «Мире»"));
+    assert!(entries.iter().any(|(title,_)| title == "Отвязать от объекта «Мира»"));
+    assert!(!entries.iter().any(|(title,_)| title.starts_with("Связать с объектом:")));
+    send(&mut app, Message::CtxClose);
+
+    // Exercise the real World object rename reducer, which calls sync.
+    send(&mut app, Message::CtxOpen(CtxMenu::Object(object)));
+    send(&mut app, Message::CtxAction(CtxAction::ObjRename, object));
+    let request = app.object_rename.as_ref().unwrap().request;
+    send(&mut app, Message::ObjectRenameInput { request, value:"Старший архивариус".into() });
+    send(&mut app, Message::ObjectRenameSave(request));
+    assert!(app.object_rename.is_none());
+    let refreshed = db.list_board_cards(board).unwrap();
+    let refreshed_atlas = refreshed.iter().find(|c| c.id == atlas).unwrap();
+    assert_eq!(refreshed_atlas.title,"Старший архивариус");
+    assert_eq!(refreshed_atlas.linked_object_id,Some(object));
+    assert_eq!(serde_json::from_str::<Value>(&refreshed_atlas.extra_json).unwrap()["board_local_note"],"Моя заметка");
+    assert_eq!(refreshed.iter().find(|c| c.id == choice).unwrap(), &story);
+    assert_eq!(db.list_board_connections(board).unwrap(), edges);
 }

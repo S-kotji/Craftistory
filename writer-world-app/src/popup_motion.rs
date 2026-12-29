@@ -6,22 +6,41 @@ use iced::{event,mouse,Event,Length,Rectangle,Size,Vector};
 const DURATION:Duration=Duration::from_millis(145);
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum Quick { Export,TextColor,Accent,MapColor,Ink,Font }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum RevealEdge{Top,Bottom,Left,Right}
+impl RevealEdge{
+    fn opposite(self)->Self{match self{Self::Top=>Self::Bottom,Self::Bottom=>Self::Top,Self::Left=>Self::Right,Self::Right=>Self::Left}}
+}
+pub(super) fn reveal_rect(bounds:Rectangle,fraction:f32,edge:RevealEdge)->Rectangle{
+    let f=fraction.clamp(0.,1.);
+    match edge{
+        RevealEdge::Top=>Rectangle::new(iced::Point::new(bounds.x,bounds.y),Size::new(bounds.width,bounds.height*f)),
+        RevealEdge::Bottom=>Rectangle::new(iced::Point::new(bounds.x,bounds.y+bounds.height*(1.-f)),Size::new(bounds.width,bounds.height*f)),
+        RevealEdge::Left=>Rectangle::new(iced::Point::new(bounds.x,bounds.y),Size::new(bounds.width*f,bounds.height)),
+        RevealEdge::Right=>Rectangle::new(iced::Point::new(bounds.x+bounds.width*(1.-f),bounds.y),Size::new(bounds.width*f,bounds.height)),
+    }
+}
 #[derive(Clone,Copy,Debug)]
 pub(super) struct Paint{pub fraction:f32,pub interactive:bool}
 impl Paint{
     pub const FULL:Self=Self{fraction:1.,interactive:true};
-    pub fn clip(self,bounds:Rectangle,up:bool)->Rectangle{
-        // Open panels retain all visible controls and exact hitboxes
-        // immediately. Only the inert closing ghost retracts.
-        let f=self.fraction.clamp(0.,1.);
-        let h=bounds.height*if self.interactive{1.}else{f};
-        Rectangle::new(iced::Point::new(bounds.x,if up{bounds.y+bounds.height-h}else{bounds.y}),Size::new(bounds.width,h))
+    pub fn clip_from(self,bounds:Rectangle,edge:RevealEdge)->Rectangle{
+        // During opening the controls are faintly previewed in their final
+        // locations so every visible target responds immediately. Closing
+        // is an inert, geometrically retracting ghost.
+        reveal_rect(bounds,if self.interactive{1.}else{self.fraction},edge)
     }
-    pub fn veil(self,r:&mut Renderer,bounds:Rectangle,viewport:&Rectangle){
+    pub fn clip(self,bounds:Rectangle,up:bool)->Rectangle{self.clip_from(bounds,if up{RevealEdge::Bottom}else{RevealEdge::Top})}
+    pub fn veil_from(self,r:&mut Renderer,bounds:Rectangle,viewport:&Rectangle,edge:RevealEdge){
         if !self.interactive{return;}
-        let alpha=0.22*(1.-self.fraction.clamp(0.,1.));
-        if alpha<=0.{return;}
-        if let Some(clip)=bounds.intersection(viewport){
+        let f=self.fraction.clamp(0.,1.);
+        if f>=1.{return;}
+        // Reveal the fully painted panel from its real anchored edge.
+        // Leave an intentionally faint, still-interactive preview ahead of
+        // the moving edge, rather than a static whole-panel 22% tint.
+        let alpha=0.76*(1.-0.35*f);
+        if let Some(clip)=reveal_rect(bounds,1.-f,edge.opposite()).intersection(viewport){
+            if clip.width<=0.||clip.height<=0.{return;}
             let color=iced::Color{a:alpha,..super::pal_panel()};
             r.with_layer(clip,|r|r.fill_quad(renderer::Quad{bounds:clip,..Default::default()},Background::Color(color)));
         }
@@ -109,22 +128,25 @@ impl App{
     }
     pub(super) fn motion_dropdown<'a>(&'a self,kind:Quick,live:bool,trigger:Element<'a,Message>,body:impl FnOnce()->Element<'a,Message>,width:f32,close:Message)->Element<'a,Message>{
         let paint=self.popup_motion.quick_paint(kind,live);
-        toolbar_dropdown::select_animated(trigger,paint.map(|p|(body(),p)),width,close)
+        toolbar_dropdown::select_animated(trigger,paint.map(|p|(body(),p)),width,close,matches!(kind,Quick::Ink|Quick::MapColor))
     }
 }
 
 /// A panel with its exact normal layout and event routing; only its drawing is
 /// clipped. Ghosts never capture press, release, scroll, keyboard, or overlays.
 pub(super) fn panel<'a>(child:Element<'a,Message>,paint:Paint)->Element<'a,Message>{
-    Element::new(PaintPanel{child,paint,modal_keys:false})
+    dock_panel(child,paint,RevealEdge::Top)
 }
 /// A live menu must also capture otherwise ignored keys before they reach a
 /// focused text field beneath the stack. The closing ghost remains inert.
+pub(super) fn dock_panel<'a>(child:Element<'a,Message>,paint:Paint,edge:RevealEdge)->Element<'a,Message>{
+    Element::new(PaintPanel{child,paint,modal_keys:false,edge})
+}
 pub(super) fn menu_panel<'a>(child:Element<'a,Message>,paint:Paint)->Element<'a,Message>{
-    Element::new(PaintPanel{child,paint,modal_keys:true})
+    Element::new(PaintPanel{child,paint,modal_keys:true,edge:RevealEdge::Top})
 }
 struct PaintTag;
-struct PaintPanel<'a>{child:Element<'a,Message>,paint:Paint,modal_keys:bool}
+struct PaintPanel<'a>{child:Element<'a,Message>,paint:Paint,modal_keys:bool,edge:RevealEdge}
 impl Widget<Message,Theme,Renderer> for PaintPanel<'_>{
     fn tag(&self)->widget::tree::Tag{widget::tree::Tag::of::<PaintTag>()}
     fn size(&self)->Size<Length>{self.child.as_widget().size()}
@@ -135,10 +157,10 @@ impl Widget<Message,Theme,Renderer> for PaintPanel<'_>{
     fn draw(&self,t:&Tree,r:&mut Renderer,theme:&Theme,style:&renderer::Style,l:Layout<'_>,cursor:mouse::Cursor,v:&Rectangle){
         if self.paint.interactive{
             self.child.as_widget().draw(&t.children[0],r,theme,style,l,cursor,v);
-            self.paint.veil(r,l.bounds(),v);
+            self.paint.veil_from(r,l.bounds(),v,self.edge);
             return;
         }
-        if let Some(clip)=self.paint.clip(l.bounds(),false).intersection(v){
+        if let Some(clip)=self.paint.clip_from(l.bounds(),self.edge).intersection(v){
             let cursor=if self.paint.interactive{cursor}else{mouse::Cursor::Unavailable};
             r.with_layer(clip,|r|self.child.as_widget().draw(&t.children[0],r,theme,style,l,cursor,&clip));
         }

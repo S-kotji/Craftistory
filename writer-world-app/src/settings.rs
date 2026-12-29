@@ -64,10 +64,10 @@ struct SaveState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ToolbarAlignment { #[default] Left, Center, Right }
+pub enum ToolbarAlignment { Left, #[default] Center, Right }
 impl ToolbarAlignment {
     pub fn key(self) -> &'static str { match self { Self::Left=>"left", Self::Center=>"center", Self::Right=>"right" } }
-    fn parse(value: Option<&str>) -> Self { match value { Some("center")=>Self::Center, Some("right")=>Self::Right, _=>Self::Left } }
+    fn parse(value: Option<&str>) -> Self { match value { Some("left")=>Self::Left, Some("right")=>Self::Right, _=>Self::Center } }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -461,8 +461,9 @@ mod persistence_tests {
 #[cfg(test)]
 #[test]
 fn toolbar_alignment_legacy_and_persistent_roundtrip() {
-    assert_eq!(Settings::from_value(&json!({})).toolbar_alignment,ToolbarAlignment::Left);
-    assert_eq!(Settings::from_value(&json!({"toolbar_alignment":"bad"})).toolbar_alignment,ToolbarAlignment::Left);
+    assert_eq!(Settings::default().toolbar_alignment,ToolbarAlignment::Center);
+    assert_eq!(Settings::from_value(&json!({})).toolbar_alignment,ToolbarAlignment::Center);
+    assert_eq!(Settings::from_value(&json!({"toolbar_alignment":"bad"})).toolbar_alignment,ToolbarAlignment::Center);
     let td=tempfile::tempdir().unwrap();
     with_test_file(td.path().join("settings.json"),||{
         for choice in [ToolbarAlignment::Right,ToolbarAlignment::Center,ToolbarAlignment::Left] {

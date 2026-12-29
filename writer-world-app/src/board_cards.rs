@@ -1088,6 +1088,7 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
         frame.draw_image(Rectangle::new(p.point(x+(width-iw)*0.5,y+(height-ih)*0.5),p.scale(iw,ih)),&thumb.0);
     };
     let short=if card.content.trim().is_empty(){field("description")}else{card.content.trim()};
+    let linked_atlas=card.linked_object_type=="world"&&card.linked_object_id.is_some();
     let show_slots=|frame:&mut Frame|{
         for s in slot_layout(card,&fields){
             let mut x=s.rect.x-card.x as f32;let y=s.rect.y-card.y as f32;
@@ -1098,10 +1099,12 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
             let legacy=if fallback{thumbnail}else{None};
             let portrait=s.target==BoardFieldTarget::Portrait;
             let participant=matches!(s.target,BoardFieldTarget::DialogueLeft|BoardFieldTarget::DialogueRight|BoardFieldTarget::SceneParticipant);
-            let reserved=if portrait{20.}else{0.};
-            let snapshot_image=snapshot.and_then(|v|images.get(&v.image_path));
+            let source_priority=linked_atlas&&fallback&&field(writer_world_core::board_fields::LINKED_IMAGE_PREVIEW_KEY)=="world";
+            let snapshot_image=if source_priority{None}else{snapshot.and_then(|v|images.get(&v.image_path))};
             let img=snapshot_image.or(legacy);
-            let label=snapshot.map(|v|v.name.as_str()).filter(|name|!name.trim().is_empty());
+            let show_portrait_add=portrait&&!img.is_some_and(|im|im.1.0>0&&im.1.1>0);
+            let reserved=if show_portrait_add{20.}else{0.};
+            let label=if linked_atlas&&fallback{None}else{snapshot.map(|v|v.name.as_str()).filter(|name|!name.trim().is_empty())};
             let empty_slot=img.is_none()&&label.is_none();
             let slot_fill=if hot{hex(0xDCECE4)}else if empty_slot{hex(0xF3F5EF)}else{hex(0xE7ECE8)};
             let radius=if key=="location"{5.}else{4.};
@@ -1160,7 +1163,7 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
                     }
                 }
             }
-            if portrait {
+            if show_portrait_add {
                 p.round(frame,x+1.,y+height-18.,width-2.,17.,3.,surface);
                 frame.stroke(&rounded_rect(p.point(x+1.,y+height-18.),p.scale(width-2.,17.),3.*z),canvas::Stroke::default().with_color(hex(0xB5C4C6)).with_width(z.max(0.8)));
                 if detailed {atlas_center_text(p,frame,"+ Изображение",x+2.,y+height-16.,width-4.,10.,hex(0x536D72),false);}
@@ -1242,7 +1245,8 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
         }
         "condition"=>{
             let prompt=field("condition_expression");
-            head(frame,"УСЛОВИЕ",if prompt.is_empty(){title(card,"Условие")}else{prompt},12.,6.,w-24.);
+            let tag=if !prompt.trim().is_empty()&&prompt!=card.title.trim(){format!("УСЛОВИЕ · {prompt}")}else{"УСЛОВИЕ".into()};
+            head(frame,&tag,title(card,"Условие"),12.,6.,w-24.);
             show_slots(frame);
             let no=hex(0x8F4C42);let yes=hex(0x2E6350);
             p.round(frame,8.,h-30.,w/2.-12.,22.,4.,hex(0xDCEAE1));p.round(frame,w/2.+4.,h-30.,w/2.-12.,22.,4.,hex(0xF1DFD9));
@@ -1329,7 +1333,7 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
             head(frame,"ПЕРСОНАЖ",title(card,"Персонаж"),x,12.,w-x-10.);
             let appearance=field("appearance");
             if !appearance.is_empty(){text(frame,appearance,x,49.,w-x-10.,false);}
-            let snapshot_desc=fields.portrait.as_ref().map(atlas_snapshot_description).unwrap_or("");
+            let snapshot_desc=if linked_atlas{""}else{fields.portrait.as_ref().map(atlas_snapshot_description).unwrap_or("")};
             let next=if short.is_empty(){if !field("personality").is_empty(){field("personality")}else if !field("relationships").is_empty(){field("relationships")}else{snapshot_desc}}else{short};
             passage(frame,if next.trim().is_empty(){"Описание персонажа…"}else{next},x,if appearance.is_empty(){49.}else{66.},w-x-10.,h-8.);
         }
@@ -1338,7 +1342,7 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
             head(frame,"ЛОКАЦИЯ",title(card,"Локация"),12.,y,w-24.);
             let meta=[field("location_type"),field("geography")].into_iter().filter(|v|!v.is_empty()).collect::<Vec<_>>().join(" · ");
             if !meta.is_empty(){text(frame,&meta,12.,y+34.,w-24.,false);}
-            let snapshot_desc=fields.location_image.as_ref().map(atlas_snapshot_description).unwrap_or("");
+            let snapshot_desc=if linked_atlas{""}else{fields.location_image.as_ref().map(atlas_snapshot_description).unwrap_or("")};
             let v=if short.is_empty(){if field("atmosphere").is_empty(){snapshot_desc}else{field("atmosphere")}}else{short};
             passage(frame,if v.trim().is_empty(){"Описание локации…"}else{v},12.,y+if meta.is_empty(){34.}else{51.},w-24.,h-5.);
         }

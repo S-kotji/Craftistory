@@ -109,8 +109,8 @@ pub(super) fn body(app:&App)->Element<'_,Message>{
     let mut form=iced::widget::column![
         text("Материалы на нужное число изделий").size(FONT_UI).color(pal_text()),
         row![
-            iced::widget::column![text("Нужно изделий").size(FONT_SMALL).color(pal_muted()),text_input("1",wanted).on_input(move|value|Message::CraftWanted{epoch,id,value}).style(input_style).padding([6.,8.]).width(Length::Fill)].spacing(4).width(Length::Fill),
-            iced::widget::column![text("Выход за изготовление").size(FONT_SMALL).color(pal_muted()),text_input("1",per).on_input(move|value|Message::CraftBatch{epoch,id,value}).style(input_style).padding([6.,8.]).width(Length::Fill)].spacing(4).width(Length::Fill),
+            iced::widget::column![text("Нужно изделий").size(FONT_SMALL).color(pal_muted()),world_form::keyboard_field(text_input("1",wanted).on_input(move|value|Message::CraftWanted{epoch,id,value}).style(input_style).padding([6.,8.]).width(Length::Fill).into(),world_form::EditTarget::CraftWanted)].spacing(4).width(Length::Fill),
+            iced::widget::column![text("Выход за изготовление").size(FONT_SMALL).color(pal_muted()),world_form::keyboard_field(text_input("1",per).on_input(move|value|Message::CraftBatch{epoch,id,value}).style(input_style).padding([6.,8.]).width(Length::Fill).into(),world_form::EditTarget::CraftBatch)].spacing(4).width(Length::Fill),
         ].spacing(10),
     ].spacing(8);
     match result {

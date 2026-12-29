@@ -6,6 +6,8 @@ use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::fmt;
 pub const KEY: &str = "ww_board_fields_v1";
+/// Last explicit image edit on a linked atlas card; independent snapshots remain stored.
+pub const LINKED_IMAGE_PREVIEW_KEY:&str="board_linked_image_preview";
 pub const MAX_FIELDS_BYTES: usize = 1024 * 1024;
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 pub const MAX_PARTICIPANTS: usize = 128;

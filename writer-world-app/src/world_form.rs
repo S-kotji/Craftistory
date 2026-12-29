@@ -15,10 +15,11 @@ pub(super) struct State {
     generation:u64,
     description:text_editor::Content,
     typed:HashMap<String,text_editor::Content>,
+    history:HashMap<EditTarget,EditHistory>,
 }
 impl Default for State {
     fn default() -> Self {
-        Self {generation:NEXT_FORM.fetch_add(1,Ordering::Relaxed),description:text_editor::Content::default(),typed:HashMap::new()}
+        Self {generation:NEXT_FORM.fetch_add(1,Ordering::Relaxed),description:text_editor::Content::default(),typed:HashMap::new(),history:HashMap::new()}
     }
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -70,6 +71,191 @@ impl State {
         edit.then(||text_exact(editor))
     }
 }
+/// The focused Iced field owns ordinary editing shortcuts in any keyboard
+/// layout. Native clipboard calls remain inside Iced's widget event, not the
+/// application's manuscript clipboard subscription.
+#[derive(Debug,Clone,PartialEq,Eq,Hash)]
+pub(super) enum EditTarget { Name, Short, Description, Typed(String), Raw, CraftWanted, CraftBatch }
+
+pub(super) fn keyboard_field<'a>(child:Element<'a,Message>,target:EditTarget)->Element<'a,Message>{
+    world_clipped_control(Element::new(KeyboardField{child,target}))
+}
+struct KeyboardField<'a>{child:Element<'a,Message>,target:EditTarget}
+impl iced::advanced::Widget<Message,Theme,Renderer> for KeyboardField<'_>{
+    fn tag(&self)->iced::advanced::widget::tree::Tag{self.child.as_widget().tag()}
+    fn state(&self)->iced::advanced::widget::tree::State{self.child.as_widget().state()}
+    fn children(&self)->Vec<iced::advanced::widget::Tree>{self.child.as_widget().children()}
+    fn diff(&self,t:&mut iced::advanced::widget::Tree){self.child.as_widget().diff(t)}
+    fn size(&self)->Size<Length>{self.child.as_widget().size()}
+    fn size_hint(&self)->Size<Length>{self.child.as_widget().size_hint()}
+    fn layout(&self,t:&mut iced::advanced::widget::Tree,r:&Renderer,l:&iced::advanced::layout::Limits)->iced::advanced::layout::Node{
+        self.child.as_widget().layout(t,r,l)
+    }
+    fn operate(&self,t:&mut iced::advanced::widget::Tree,l:iced::advanced::Layout<'_>,r:&Renderer,o:&mut dyn iced::advanced::widget::Operation){
+        self.child.as_widget().operate(t,l,r,o)
+    }
+    fn draw(&self,t:&iced::advanced::widget::Tree,r:&mut Renderer,theme:&Theme,style:&iced::advanced::renderer::Style,l:iced::advanced::Layout<'_>,c:mouse::Cursor,v:&Rectangle){
+        self.child.as_widget().draw(t,r,theme,style,l,c,v)
+    }
+    fn mouse_interaction(&self,t:&iced::advanced::widget::Tree,l:iced::advanced::Layout<'_>,c:mouse::Cursor,v:&Rectangle,r:&Renderer)->mouse::Interaction{
+        self.child.as_widget().mouse_interaction(t,l,c,v,r)
+    }
+    fn on_event(&mut self,t:&mut iced::advanced::widget::Tree,mut e:Event,l:iced::advanced::Layout<'_>,c:mouse::Cursor,r:&Renderer,
+        clip:&mut dyn iced::advanced::Clipboard,shell:&mut iced::advanced::Shell<'_,Message>,v:&Rectangle)->event::Status{
+        use iced::advanced::widget::{self,operation::Focusable};
+        struct FocusProbe(bool);
+        impl widget::Operation for FocusProbe{
+            fn container(&mut self,_:Option<&widget::Id>,_:Rectangle,children:&mut dyn FnMut(&mut dyn widget::Operation)){children(self)}
+            fn focusable(&mut self,state:&mut dyn Focusable,_:Option<&widget::Id>){self.0|=state.is_focused();}
+        }
+        let mut focus=FocusProbe(false);
+        if matches!(&e,Event::Keyboard(keyboard::Event::KeyPressed{..}|keyboard::Event::KeyReleased{..})){
+            self.child.as_widget().operate(t,l,r,&mut focus);
+        }
+        if focus.0 {
+            match &mut e{
+                Event::Keyboard(keyboard::Event::KeyPressed{key,modified_key,physical_key,modifiers,text,..})
+                    if (modifiers.command()||modifiers.control())&&!modifiers.alt()=>{
+                    let latin=latin_from_physical(physical_key).or_else(||match key.as_ref(){
+                        Key::Character("a")=>Some("a"),Key::Character("c")=>Some("c"),Key::Character("x")=>Some("x"),
+                        Key::Character("v")=>Some("v"),Key::Character("z")=>Some("z"),Key::Character("y")=>Some("y"),_=>None,
+                    });
+                    if let Some("z"|"y")=latin{
+                        shell.publish(Message::WorldFormHistory{target:self.target.clone(),redo:modifiers.shift()||latin==Some("y")});
+                        return event::Status::Captured;
+                    }
+                    if let Some(latin @ ("a"|"c"|"x"|"v"))=latin{
+                        *key=Key::Character(latin.into());*modified_key=key.clone();*text=None;
+                    }
+                }
+                Event::Keyboard(keyboard::Event::KeyReleased{key,..})=>{
+                    // Iced 0.13 release supplies no physical key. Latin V
+                    // or its Russian-layout М clears the native paste cache.
+                    if matches!(key.as_ref(),Key::Character("v"|"V"|"м"|"М")){*key=Key::Character("v".into());}
+                }
+                _=>{}
+            }
+        }
+        self.child.as_widget_mut().on_event(t,e,l,c,r,clip,shell,v)
+    }
+    fn overlay<'b>(&'b mut self,t:&'b mut iced::advanced::widget::Tree,l:iced::advanced::Layout<'_>,r:&Renderer,tr:iced::Vector)
+        ->Option<iced::advanced::overlay::Element<'b,Message,Theme,Renderer>>{
+        self.child.as_widget_mut().overlay(t,l,r,tr)
+    }
+}
+#[derive(Clone,Debug,PartialEq)]
+pub(super) enum EditValue{
+    Text(String),
+    Typed{value:Option<Value>,shown:String},
+    Raw{raw:String,shown:HashMap<String,String>},
+}
+impl EditValue{
+    fn bytes(&self)->usize{
+        match self{
+            Self::Text(v)=>v.len(),
+            Self::Typed{value,shown}=>value.as_ref().map_or(0,|v|v.to_string().len())+shown.len(),
+            Self::Raw{raw,shown}=>raw.len()+shown.iter().map(|(k,v)|k.len()+v.len()).sum::<usize>(),
+        }
+    }
+}
+#[derive(Clone)]
+struct EditStep{before:EditValue,after:EditValue}
+impl EditStep{fn bytes(&self)->usize{self.before.bytes()+self.after.bytes()}}
+#[derive(Default)]
+struct EditHistory{undo:Vec<EditStep>,redo:Vec<EditStep>}
+impl EditHistory{fn bytes(&self)->usize{self.undo.iter().chain(&self.redo).map(EditStep::bytes).sum()}}
+const HISTORY_BYTES:usize=8*1024*1024;
+const HISTORY_STEPS:usize=64;
+
+pub(super) fn history_target(message:&Message)->Option<EditTarget>{
+    match message{
+        Message::ObjectNameInput(_)=>Some(EditTarget::Name),
+        Message::ObjectShortInput(_)=>Some(EditTarget::Short),
+        Message::ObjectDescInput(_)=>Some(EditTarget::Description),
+        Message::ObjectTypedFieldInput{key,..}=>Some(EditTarget::Typed(key.clone())),
+        Message::WorldFormEdit{field,action,..} if action.is_edit()=>Some(match field{
+            Field::Description=>EditTarget::Description,Field::Typed(key)=>EditTarget::Typed(key.clone()),
+        }),
+        Message::ObjectExtraEdit(action) if action.is_edit()=>Some(EditTarget::Raw),
+        Message::CraftWanted{..}=>Some(EditTarget::CraftWanted),
+        Message::CraftBatch{..}=>Some(EditTarget::CraftBatch),
+        _=>None,
+    }
+}
+pub(super) fn snapshot(app:&App,target:&EditTarget)->Option<EditValue>{
+    Some(match target{
+        EditTarget::Name=>EditValue::Text(app.object_name.clone()),
+        EditTarget::Short=>EditValue::Text(app.object_short.clone()),
+        EditTarget::Description=>EditValue::Text(app.object_desc.clone()),
+        EditTarget::CraftWanted=>EditValue::Text(app.world_crafting.wanted.clone()),
+        EditTarget::CraftBatch=>EditValue::Text(app.world_crafting.per_batch.clone()),
+        EditTarget::Raw=>EditValue::Raw{raw:text_exact(&app.object_extra_json),shown:app.object_typed_values.clone()},
+        EditTarget::Typed(key)=>{
+            let raw=serde_json::from_str::<Value>(&app.object_extra_json.text()).ok()?;
+            EditValue::Typed{value:raw.as_object()?.get(key).cloned(),shown:app.object_typed_values.get(key)?.clone()}
+        }
+    })
+}
+impl State {
+    fn invalidate_related(&mut self,target:&EditTarget){
+        match target{
+            EditTarget::Raw=>self.history.retain(|key,_|!matches!(key,EditTarget::Typed(_))),
+            EditTarget::Typed(_)=>{self.history.remove(&EditTarget::Raw);}
+            _=>{}
+        }
+    }
+    pub(super) fn record(&mut self,target:EditTarget,before:EditValue,after:EditValue){
+        if before==after{return;}
+        self.invalidate_related(&target);
+        let step=EditStep{before,after};
+        // Bound memory without truncating authored text. Large documents still
+        // edit/save normally; only their old undo history may be evicted.
+        if step.bytes()>HISTORY_BYTES{self.history.remove(&target);return;}
+        let total=self.history.values().map(EditHistory::bytes).sum::<usize>();
+        if total.saturating_add(step.bytes())>HISTORY_BYTES{self.history.clear();}
+        let history=self.history.entry(target).or_default();
+        history.redo.clear();history.undo.push(step);
+        if history.undo.len()>HISTORY_STEPS{history.undo.remove(0);}
+    }
+}
+impl App{
+    pub(super) fn apply_world_form_history(&mut self,target:EditTarget,redo:bool){
+        if !Scope::capture(self).current(self){return;}
+        let step=self.world_form.history.get(&target).and_then(|h|if redo{h.redo.last()}else{h.undo.last()}).cloned();
+        let Some(step)=step else{return};
+        let (expected,desired)=if redo{(&step.before,&step.after)}else{(&step.after,&step.before)};
+        if snapshot(self,&target).as_ref()!=Some(expected){return;}
+        let persisted=!matches!(target,EditTarget::CraftWanted|EditTarget::CraftBatch);
+        match (&target,desired){
+            (EditTarget::Name,EditValue::Text(value))=>self.object_name=value.clone(),
+            (EditTarget::Short,EditValue::Text(value))=>self.object_short=value.clone(),
+            (EditTarget::Description,EditValue::Text(value))=>{self.object_desc=value.clone();self.world_form.set_description(value);}
+            (EditTarget::CraftWanted,EditValue::Text(value))=>self.world_crafting.wanted=value.clone(),
+            (EditTarget::CraftBatch,EditValue::Text(value))=>self.world_crafting.per_batch=value.clone(),
+            (EditTarget::Raw,EditValue::Raw{raw,shown})=>{
+                self.object_extra_json=content_exact(raw);
+                self.object_typed_values=shown.clone();
+                self.world_form.sync_typed(shown);
+            }
+            (EditTarget::Typed(key),EditValue::Typed{value,shown})=>{
+                let Ok(mut raw)=serde_json::from_str::<Value>(&self.object_extra_json.text())else{return};
+                let Some(map)=raw.as_object_mut()else{return};
+                if let Some(value)=value{map.insert(key.clone(),value.clone());}else{map.remove(key);}
+                let Ok(raw)=serde_json::to_string(&raw)else{return};
+                self.object_typed_values.insert(key.clone(),shown.clone());
+                self.world_form.sync_typed(&self.object_typed_values);
+                self.object_extra_json=content_exact(&raw);
+            }
+            _=>return,
+        }
+        self.world_form.invalidate_related(&target);
+        if let Some(h)=self.world_form.history.get_mut(&target){
+            if redo{h.redo.pop();h.undo.push(step);}else{h.undo.pop();h.redo.push(step);}
+        }
+        if persisted{self.object_dirty_since=Some(Instant::now());}
+    }
+}
+
 /// Relative group labels; original stable keys and labels are never changed.
 fn group(key:&str)->&'static str{
     match key {
@@ -111,15 +297,15 @@ fn input_area_style(theme:&Theme,status:text_editor::Status)->text_editor::Style
     style.border=Border{color:if status==text_editor::Status::Focused{pal_accent_outline()}else{pal_border()},width:1.,radius:4.0.into()};
     style.value=pal_text();style.placeholder=pal_muted();style.selection=pal_accent();style
 }
-fn multiline<'a>(content:&'a text_editor::Content,placeholder:&'static str,height:f32,on_action:impl Fn(text_editor::Action)->Message+'a)->Element<'a,Message>{
-    world_clipped_control(text_editor(content).placeholder(placeholder).height(Length::Fixed(height)).size(FONT_UI).padding(8)
+fn multiline<'a>(content:&'a text_editor::Content,placeholder:&'static str,height:f32,target:EditTarget,on_action:impl Fn(text_editor::Action)->Message+'a)->Element<'a,Message>{
+    keyboard_field(text_editor(content).placeholder(placeholder).height(Length::Fixed(height)).size(FONT_UI).padding(8)
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph).style(input_area_style)
         .key_binding(|event| {
             if event.status==text_editor::Status::Focused && event.key==Key::Named(Named::Tab)
                 && !event.modifiers.control()&&!event.modifiers.command()&&!event.modifiers.alt() {
                 Some(text_editor::Binding::Custom(Message::WorldFormTab(event.modifiers.shift())))
             }else{text_editor::Binding::from_key_press(event)}
-        }).on_action(on_action).into())
+        }).on_action(on_action).into(),target)
 }
 fn labeled<'a>(label:&'static str,field:Element<'a,Message>)->Element<'a,Message>{
     iced::widget::column![text(label).size(FONT_SMALL).color(pal_muted()),world_clipped_control(container(field).width(Length::Fill).clip(true).into())]
@@ -144,12 +330,12 @@ pub(super) fn body(app:&App)->Element<'_,Message>{
     let photo_column=iced::widget::column![preview,text_btn("Изменить фото",Message::WorldAction(WorldAction::PickImage)).width(Length::Fill)].spacing(6).width(Length::Fixed(118.));
     let identity=iced::widget::column![
         container(text(category.to_owned()).size(FONT_SMALL).color(pal_muted())).width(Length::Fill).clip(true),
-        labeled("Название",text_input("Введите имя или название объекта",&app.object_name).padding([6.,8.]).style(input_style).on_input(Message::ObjectNameInput).width(Length::Fill).into()),
-        labeled("Краткое описание",text_input("Одна фраза о главном",&app.object_short).id(text_input::Id::new("world-object-short")).padding([6.,8.]).style(input_style).on_input(Message::ObjectShortInput).width(Length::Fill).into()),
+        labeled("Название",keyboard_field(text_input("Введите имя или название объекта",&app.object_name).padding([6.,8.]).style(input_style).on_input(Message::ObjectNameInput).width(Length::Fill).into(),EditTarget::Name)),
+        labeled("Краткое описание",keyboard_field(text_input("Одна фраза о главном",&app.object_short).id(text_input::Id::new("world-object-short")).padding([6.,8.]).style(input_style).on_input(Message::ObjectShortInput).width(Length::Fill).into(),EditTarget::Short)),
     ].spacing(8).width(Length::Fill);
     let mut form=iced::widget::column![
         section("Основное",iced::widget::column![row![photo_column,identity].spacing(12).align_y(iced::Alignment::Start)]),
-        section("Описание",iced::widget::column![labeled("Полное описание",multiline(&app.world_form.description,"Расскажите подробнее",112.,move|action|Message::WorldFormEdit{epoch,id,field:Field::Description,action}))]),
+        section("Описание",iced::widget::column![labeled("Полное описание",multiline(&app.world_form.description,"Расскажите подробнее",112.,EditTarget::Description,move|action|Message::WorldFormEdit{epoch,id,field:Field::Description,action}))]),
     ].spacing(10);
     let raw=app.object_extra_json.text();
     for (heading,fields) in groups(world_typed_field_schema(category)) {
@@ -158,13 +344,13 @@ pub(super) fn body(app:&App)->Element<'_,Message>{
             let value=app.object_typed_values.get(key).map(String::as_str).unwrap_or("");
             let editor:Element<'_,Message>=if narrative(key)&&plain_json_field(&raw,key) {
                 if let Some(editor)=app.world_form.typed.get(key) {
-                    multiline(editor,label,72.,move|action|Message::WorldFormEdit{epoch,id,field:Field::Typed(key.into()),action})
+                    multiline(editor,label,72.,EditTarget::Typed(key.into()),move|action|Message::WorldFormEdit{epoch,id,field:Field::Typed(key.into()),action})
                 } else {
-                    text_input(label,value).on_input(move|value|Message::ObjectTypedFieldInput{key:key.into(),value}).style(input_style).padding([6.,8.]).width(Length::Fill).into()
+                    keyboard_field(text_input(label,value).on_input(move|value|Message::ObjectTypedFieldInput{key:key.into(),value}).style(input_style).padding([6.,8.]).width(Length::Fill).into(),EditTarget::Typed(key.into()))
                 }
             }else{
-                text_input(label,value).on_input(move|value|Message::ObjectTypedFieldInput{key:key.into(),value})
-                    .style(input_style).padding([6.,8.]).width(Length::Fill).into()
+                keyboard_field(text_input(label,value).on_input(move|value|Message::ObjectTypedFieldInput{key:key.into(),value})
+                    .style(input_style).padding([6.,8.]).width(Length::Fill).into(),EditTarget::Typed(key.into()))
             };
             content=content.push(labeled(label,editor));
         }
@@ -177,7 +363,7 @@ pub(super) fn body(app:&App)->Element<'_,Message>{
     // remains reachable in the same form but doesn't dominate primary fields.
     form=form.push(section("Дополнительные данные",iced::widget::column![
         text("Пользовательские поля (JSON). Неизвестные ключи сохраняются.").size(FONT_SMALL).color(pal_muted()),
-        multiline(&app.object_extra_json,"{}",100.,Message::ObjectExtraEdit),
+        multiline(&app.object_extra_json,"{}",100.,EditTarget::Raw,Message::ObjectExtraEdit),
     ].spacing(6)));
     let body:Element<'_,Message>=container(form).width(Length::Fill).id(iced::widget::container::Id::new("world-object-form")).into();
     let scope=Scope::capture(app);
@@ -415,6 +601,175 @@ mod tests{
             let after=last.iter().find(|(t,_)|t=="Сохранить объект").unwrap().1;
             assert_eq!(before,after,"save footer moved with scroll");
             capture(&mut skia,"location-bottom");
+        });
+    }
+
+    #[test]
+    fn actual_world_form_ru_shortcuts_mouse_selection_and_save_footer(){
+        use iced::advanced::{layout,renderer,widget::Tree,Layout,Shell,Clipboard,clipboard::Kind};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        #[derive(Default)]
+        struct TestClipboard(Option<String>);
+        impl Clipboard for TestClipboard{
+            fn read(&self,_:Kind)->Option<String>{self.0.clone()}
+            fn write(&mut self,_:Kind,value:String){self.0=Some(value)}
+        }
+        let temp=tempfile::tempdir().unwrap();
+        let path=temp.path().join("keyboard-form.nw");
+        let db=ProjectDatabase::open(&path).unwrap();
+        let page=db.create_page("Глава",PageKind::Page,None).unwrap();
+        let cat=db.list_categories().unwrap().into_iter().find(|c|c.name=="Локации").unwrap().id;
+        let object=db.create_world_object(cat,"Объект").unwrap();
+        db.update_world_object(object,&WorldObjectPatch{
+            short_description:Some("Первый текст".into()),description:Some("Длинное описание".into()),
+            extra_json:Some(r#"{"geography":"Север","unknown":[1,2]}"#.into()),..Default::default()
+        }).unwrap();
+        crate::settings::with_test_file(temp.path().join("settings.json"),||{
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();
+            let send=|app:&mut App,m|{let _=app.update(m);};
+            send(&mut app,Message::MainWindowOpened(win));send(&mut app,Message::WindowResized(win,1500.,800.));
+            app.open_path(path);send(&mut app,Message::CategorySelect(cat));send(&mut app,Message::ObjectSelect(object));
+            let scope=Scope::capture(&app);
+            let manuscript=app.editor.document().to_html();
+            let mut size=Size::new(1500.,800.);
+            let mut tree=Tree::new(app.main_view().as_widget());
+            let mut clipboard=TestClipboard::default();
+            let label=|app:&App,tree:&mut Tree,size:Size,name:&str|{
+                let mut el=app.main_view();tree.diff(el.as_widget());
+                let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                let node=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+                let theme=app.theme();let palette=theme.extended_palette();
+                el.as_widget().draw(tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},Layout::new(&node),mouse::Cursor::Unavailable,&Rectangle::with_size(size));
+                let rect=app.float_metrics.borrow()[&FloatKind::Object].rect;
+                let Renderer::Secondary(mut skia)=r else{panic!()};
+                for layer in skia.layers().iter().rev(){for item in &layer.text{for t in item.as_slice(){
+                    let actual=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+                    if let(Some(actual),Some(bounds))=(actual,t.visible_bounds()){
+                        let b=bounds*item.transformation();
+                        if actual==name&&rect.contains(b.center()){return b;}
+                    }
+                }}}
+                panic!("label {name:?} not visible in object form");
+            };
+            let dispatch=|app:&mut App,tree:&mut Tree,size:Size,clipboard:&mut TestClipboard,event:Event,cursor:mouse::Cursor|{
+                let (status,messages)={
+                    let mut el=app.main_view();tree.diff(el.as_widget());
+                    let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                    let node=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+                    let mut out=vec![];let mut shell=Shell::new(&mut out);
+                    let status=el.as_widget_mut().on_event(tree,event,Layout::new(&node),cursor,&r,clipboard,&mut shell,&Rectangle::with_size(size));
+                    drop(shell);(status,out)
+                };
+                for m in messages.iter().cloned(){send(app,m);}
+                (status,messages)
+            };
+            let mouse_event=|app:&mut App,tree:&mut Tree,size:Size,cb:&mut TestClipboard,at:Point,event:mouse::Event|{
+                dispatch(app,tree,size,cb,Event::Mouse(event),mouse::Cursor::Available(at))
+            };
+            let key_event=|app:&mut App,tree:&mut Tree,size:Size,cb:&mut TestClipboard,code:keyboard::key::Code,letter:&str,mods:Modifiers|{
+                let _=dispatch(app,tree,size,cb,Event::Keyboard(keyboard::Event::ModifiersChanged(mods)),mouse::Cursor::Unavailable);
+                let key=Key::Character(letter.into());
+                let (status,_)=dispatch(app,tree,size,cb,Event::Keyboard(keyboard::Event::KeyPressed{
+                    key:key.clone(),modified_key:key.clone(),physical_key:keyboard::key::Physical::Code(code),
+                    location:keyboard::Location::Standard,modifiers:mods,text:None
+                }),mouse::Cursor::Unavailable);
+                assert_eq!(status,event::Status::Captured,"native key {letter}");
+                let _=dispatch(app,tree,size,cb,Event::Keyboard(keyboard::Event::KeyReleased{key,location:keyboard::Location::Standard,modifiers:mods}),mouse::Cursor::Unavailable);
+            };
+            use keyboard::key::Code;
+            // Real mouse selection over the short description; the global
+            // pointer subscription must not start a page drag from stale hover.
+            let short_label=label(&app,&mut tree,size,"Первый текст");
+            let a=Point::new(short_label.x,short_label.center().y);
+            let b=Point::new(short_label.x+short_label.width+3.,short_label.center().y);
+            app.hover_page=Some(page);
+            let _=mouse_event(&mut app,&mut tree,size,&mut clipboard,a,mouse::Event::ButtonPressed(mouse::Button::Left));
+            send(&mut app,Message::PointerDownIn(win));assert!(app.drag_page.is_none());
+            let _=mouse_event(&mut app,&mut tree,size,&mut clipboard,b,mouse::Event::CursorMoved{position:b});
+            let _=mouse_event(&mut app,&mut tree,size,&mut clipboard,b,mouse::Event::ButtonReleased(mouse::Button::Left));
+            send(&mut app,Message::SplitEnd(win));
+            key_event(&mut app,&mut tree,size,&mut clipboard,Code::KeyC,"с",Modifiers::CTRL);
+            assert_eq!(clipboard.0.as_deref(),Some("Первый текст"),"mouse selection should copy exactly");
+            // Ctrl+A/C/X/V by physical key in Russian layout, then undo/redo.
+            key_event(&mut app,&mut tree,size,&mut clipboard,Code::KeyA,"ф",Modifiers::CTRL);
+            key_event(&mut app,&mut tree,size,&mut clipboard,Code::KeyX,"ч",Modifiers::CTRL);
+            assert_eq!(app.object_short,"");assert_eq!(clipboard.0.as_deref(),Some("Первый текст"));
+            clipboard.0=Some("Новое".into());
+            key_event(&mut app,&mut tree,size,&mut clipboard,Code::KeyV,"м",Modifiers::CTRL);
+            assert_eq!(app.object_short,"Новое");
+            key_event(&mut app,&mut tree,size,&mut clipboard,Code::KeyZ,"я",Modifiers::CTRL);
+            assert_eq!(app.object_short,"");
+            key_event(&mut app,&mut tree,size,&mut clipboard,Code::KeyY,"н",Modifiers::CTRL);
+            assert_eq!(app.object_short,"Новое");
+            // Focus the multiline description by a real click below its
+            // independently measured field label.
+            let desc=label(&app,&mut tree,size,"Полное описание");
+            let at=Point::new(desc.x+15.,desc.y+desc.height+22.);
+            let _=mouse_event(&mut app,&mut tree,size,&mut clipboard,at,mouse::Event::ButtonPressed(mouse::Button::Left));
+            let _=mouse_event(&mut app,&mut tree,size,&mut clipboard,at,mouse::Event::ButtonReleased(mouse::Button::Left));
+            key_event(&mut app,&mut tree,size,&mut clipboard,Code::KeyA,"ф",Modifiers::CTRL);
+            key_event(&mut app,&mut tree,size,&mut clipboard,Code::KeyC,"с",Modifiers::CTRL);
+            assert_eq!(clipboard.0.as_deref(),Some("Длинное описание"));
+            key_event(&mut app,&mut tree,size,&mut clipboard,Code::KeyX,"ч",Modifiers::CTRL);
+            assert_eq!(app.object_desc,"");
+            clipboard.0=Some("Абзац\nСтрока".into());
+            key_event(&mut app,&mut tree,size,&mut clipboard,Code::KeyV,"м",Modifiers::CTRL);
+            assert_eq!(app.object_desc,"Абзац\nСтрока");
+            key_event(&mut app,&mut tree,size,&mut clipboard,Code::KeyZ,"я",Modifiers::CTRL);
+            assert_eq!(app.object_desc,"");
+            key_event(&mut app,&mut tree,size,&mut clipboard,Code::KeyZ,"я",Modifiers::CTRL|Modifiers::SHIFT);
+            assert_eq!(app.object_desc,"Абзац\nСтрока");
+            // Even a late global subscription message cannot mutate the
+            // hidden manuscript or select its content while the form is open.
+            for c in ["a","x","v","z","y","b"]{send(&mut app,Message::Key(win,Key::Character(c.into()),Modifiers::CTRL,None));}
+            assert_eq!(app.editor.document().to_html(),manuscript);
+            assert!(app.pending_paste_pick.is_none());
+            assert!(app.object_dirty_since.is_some());assert!(scope.current(&app));assert_eq!(db.get_world_object(object).unwrap().unwrap().short_description,"Первый текст");
+            // Actual painted footer click, not a direct reducer message.
+            // Reduced logical host validates layout under Windows scaling.
+            size=Size::new(1500.,420.);send(&mut app,Message::WindowResized(win,size.width,size.height));
+            let at=label(&app,&mut tree,size,"Сохранить объект").center();
+            let (pressed,_)=mouse_event(&mut app,&mut tree,size,&mut clipboard,at,mouse::Event::ButtonPressed(mouse::Button::Left));
+            assert_eq!(pressed,event::Status::Captured);send(&mut app,Message::PointerDownIn(win));
+            let (released,msg)=mouse_event(&mut app,&mut tree,size,&mut clipboard,at,mouse::Event::ButtonReleased(mouse::Button::Left));
+            assert_eq!(released,event::Status::Captured);
+            assert!(msg.iter().any(|m|matches!(m,Message::WorldFormScoped{scope:s,message}if *s==scope&&matches!(&**message,Message::WorldAction(WorldAction::SaveObject)))),"Save button did not emit scoped SaveObject: {msg:?}");
+            send(&mut app,Message::SplitEnd(win));
+            let saved=db.get_world_object(object).unwrap().unwrap();
+            assert_eq!(saved.short_description,"Новое");assert_eq!(saved.description,"Абзац\nСтрока");
+            assert!(app.object_dirty_since.is_none()&&app.object_window&&scope.current(&app));
+            assert_eq!(serde_json::from_str::<Value>(&saved.extra_json).unwrap()["unknown"],json!([1,2]));
+            assert_eq!(app.editor.document().to_html(),manuscript);
+        });
+    }
+
+    #[test]
+    fn typed_history_restores_exact_json_types_and_other_fields(){
+        let temp=tempfile::tempdir().unwrap();let path=temp.path().join("history.nw");
+        let db=ProjectDatabase::open(&path).unwrap();db.create_page("Глава",PageKind::Page,None).unwrap();
+        let cat=db.list_categories().unwrap().into_iter().find(|c|c.name=="Локации").unwrap().id;
+        let object=db.create_world_object(cat,"Объект").unwrap();
+        db.update_world_object(object,&WorldObjectPatch{extra_json:Some(r#"{"geography":["A","B"],"location_type":"Город","unknown":true}"#.into()),..Default::default()}).unwrap();
+        crate::settings::with_test_file(temp.path().join("settings.json"),||{
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();
+            let send=|app:&mut App,m|{let _=app.update(m);};
+            send(&mut app,Message::MainWindowOpened(win));app.open_path(path);
+            send(&mut app,Message::CategorySelect(cat));send(&mut app,Message::ObjectSelect(object));
+            let scope=Scope::capture(&app);
+            send(&mut app,scope.wrap(Message::ObjectTypedFieldInput{key:"geography".into(),value:String::new()}));
+            send(&mut app,scope.wrap(Message::ObjectTypedFieldInput{key:"location_type".into(),value:"Деревня".into()}));
+            send(&mut app,scope.wrap(Message::WorldFormHistory{target:EditTarget::Typed("geography".into()),redo:false}));
+            let raw:Value=serde_json::from_str(&app.object_extra_json.text()).unwrap();
+            assert_eq!(raw["geography"],json!(["A","B"]));assert_eq!(raw["location_type"],"Деревня");assert_eq!(raw["unknown"],true);
+            send(&mut app,scope.wrap(Message::WorldFormHistory{target:EditTarget::Typed("geography".into()),redo:true}));
+            let raw:Value=serde_json::from_str(&app.object_extra_json.text()).unwrap();
+            assert!(raw.get("geography").is_none());assert_eq!(raw["location_type"],"Деревня");
+            send(&mut app,scope.wrap(Message::WorldAction(WorldAction::SaveObject)));
+            send(&mut app,Message::ObjectWindowClose);send(&mut app,Message::ObjectSelect(object));
+            assert!(!scope.current(&app));
+            send(&mut app,scope.wrap(Message::WorldFormHistory{target:EditTarget::Typed("geography".into()),redo:false}));
+            let saved:Value=serde_json::from_str(&db.get_world_object(object).unwrap().unwrap().extra_json).unwrap();
+            assert!(saved.get("geography").is_none());assert_eq!(saved["unknown"],true);
         });
     }
 

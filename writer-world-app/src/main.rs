@@ -701,6 +701,30 @@ fn split_handle(which: Split) -> Element<'static, Message> {
 fn panel_title(label: &'static str) -> iced::widget::Text<'static> {
     text(label).size(15).color(pal_text())
 }
+fn centered_grid_title<'a>(label:&'static str, controls_measure:Element<'a,Message>)->Element<'a,Message>{
+    Element::new(CenteredGridTitle{child:container(panel_title(label)).center_y(Length::Fixed(PANEL_BTN)).into(),controls_measure})
+}
+struct CenteredGridTitle<'a>{child:Element<'a,Message>,controls_measure:Element<'a,Message>}
+impl iced::advanced::Widget<Message,Theme,Renderer> for CenteredGridTitle<'_>{
+    fn tag(&self)->iced::advanced::widget::tree::Tag{self.child.as_widget().tag()}
+    fn state(&self)->iced::advanced::widget::tree::State{self.child.as_widget().state()}
+    fn children(&self)->Vec<iced::advanced::widget::Tree>{self.child.as_widget().children()}
+    fn diff(&self,tree:&mut iced::advanced::widget::Tree){self.child.as_widget().diff(tree);}
+    fn size(&self)->Size<Length>{self.child.as_widget().size()}
+    fn size_hint(&self)->Size<Length>{self.child.as_widget().size_hint()}
+    fn layout(&self,tree:&mut iced::advanced::widget::Tree,renderer:&Renderer,limits:&iced::advanced::layout::Limits)->iced::advanced::layout::Node{
+        let title=self.child.as_widget().layout(tree,renderer,limits);
+        let mut measure=iced::advanced::widget::Tree::new(self.controls_measure.as_widget());
+        let controls=self.controls_measure.as_widget().layout(&mut measure,renderer,limits);
+        let free=(limits.max().width-controls.size().width).max(0.);
+        let x=((free-title.size().width)*0.5).max(0.);
+        title.move_to(Point::new(x,0.))
+    }
+    fn draw(&self,tree:&iced::advanced::widget::Tree,renderer:&mut Renderer,theme:&Theme,style:&iced::advanced::renderer::Style,layout:iced::advanced::Layout<'_>,cursor:mouse::Cursor,viewport:&Rectangle){
+        self.child.as_widget().draw(tree,renderer,theme,style,layout,cursor,viewport);
+    }
+}
+
 
 /// Подзаголовок внутри панели (мельче, приглушённый).
 fn panel_heading(label: &'static str) -> iced::widget::Text<'static> {
@@ -1543,6 +1567,7 @@ enum Message {
     ToggleStartGuide(TabKind),
     MapBrushPalette,
     MapEraserToggle,
+    MapAdjacentTool(bool),
     MapDrawCancel,
     FloatMove(Point),
     FloatDrop,
@@ -1709,6 +1734,7 @@ enum Message {
     ObjectExtraEdit(text_editor::Action),
     WorldFormEdit{epoch:u64,id:i64,field:world_form::Field,action:text_editor::Action},
     WorldFormTab(bool),
+    WorldFormHistory{target:world_form::EditTarget,redo:bool},
     CraftWanted{epoch:u64,id:i64,value:String},
     CraftBatch{epoch:u64,id:i64,value:String},
     ObjectTypedFieldInput { key: String, value: String },
@@ -3773,7 +3799,7 @@ impl App {
                 | Message::TreePress(..) | Message::Tab(_) | Message::CategorySelect(_)
                 | Message::ObjectSelect(_) | Message::WorldAction(_)
                 | Message::ObjectNameInput(_) | Message::ObjectShortInput(_) | Message::ObjectDescInput(_)
-                | Message::ObjectExtraEdit(_) | Message::ObjectTypedFieldInput{..} | Message::WorldFormEdit{..}|Message::WorldFormTab(_)) {
+                | Message::ObjectExtraEdit(_) | Message::ObjectTypedFieldInput{..} | Message::WorldFormEdit{..}|Message::WorldFormTab(_)|Message::WorldFormHistory{..}) {
                 return Task::none();
             }
         }
@@ -3804,6 +3830,9 @@ impl App {
         if matches!(&message, Message::MapEraserToggle) && !(self.map_view && self.map_drawing_mode && !self.map_studio.erasing && self.color_window && self.map_studio.brush_palette_open) {
             return Task::none();
         }
+        if matches!(&message,Message::MapAdjacentTool(_)) && !(self.map_view && self.map_drawing_mode && !self.map_studio.brush_palette_open) {
+            return Task::none();
+        }
         if self.board_preview.is_some() && self.active_tab() == TabKind::Board && board_workspace::is_edit(&message) {
             self.status = "В режиме прохождения доска доступна только для чтения".into();
             return Task::none();
@@ -3827,6 +3856,11 @@ impl App {
         if track_object && self.object_rename.is_some() {
             return Task::none();
         }
+        let world_history_before=world_form::history_target(&message).and_then(|target|{
+            let scope=world_form::Scope::capture(self);
+            if !scope.current(self){return None;}
+            world_form::snapshot(self,&target).map(|value|(scope,target,value))
+        });
         let object_context_before = track_object.then(|| (self.project.as_ref().map(|p| p.db.path().to_path_buf()), self.selected_object));
         let object_values_before = track_object.then(|| (self.object_name.clone(), self.object_short.clone(), self.object_desc.clone()));
         let track_card = matches!(&message, Message::BoardDialogueEdit{..} | Message::CardEditTitle(_) | Message::CardEditAction(_) | Message::BoardChoiceLines(_) |
@@ -3914,6 +3948,13 @@ impl App {
                     if key==Key::Named(Named::Tab)&&!modifiers.command()&&!modifiers.control()&&!modifiers.alt(){return world_form::tab(modifiers.shift());}
                     if key==Key::Named(Named::Escape){
                         if self.object_dirty_since.is_none()||self.save_world_object_now(true){self.object_window=false;}
+                        return Task::none();
+                    }
+                    // Focused World fields handle local editing themselves.
+                    // Even an ignored/native-layout key must not reach the
+                    // hidden manuscript, selected board cards or map.
+                    if !(modifiers.command()||modifiers.control())||modifiers.alt()
+                        || !matches!(&key,Key::Character(c) if ["s","o","n","f","q"].iter().any(|k|c.eq_ignore_ascii_case(k))){
                         return Task::none();
                     }
                 }
@@ -4336,6 +4377,7 @@ impl App {
             Message::ShortcutsClose=>{self.shortcuts_open=false;if self.float_drag.is_some_and(|(k,_)|k==FloatKind::Shortcuts){self.float_drag=None;}},
             Message::MapFitAll => { self.ctx = None; self.fit_map_content(); },
             Message::MapEraserToggle => self.map_eraser_toggle(),
+            Message::MapAdjacentTool(eraser) => self.map_adjacent_tool(eraser),
             Message::MapDrawCancel => self.cancel_map_drawing_gesture(),
             Message::MapDrawStart { x, y } => {
                 if self.map_view && self.map_drawing_mode && self.map_mutation_allowed() && x.is_finite() && y.is_finite() {
@@ -4496,6 +4538,7 @@ impl App {
             Message::CraftBatch{epoch,id,value}=>{
                 if epoch==self.image_project_epoch&&self.selected_object==Some(id)&&self.object_window{self.world_crafting.per_batch=value;}
             }
+            Message::WorldFormHistory{target,redo}=>self.apply_world_form_history(target,redo),
             Message::WorldFormTab(backward)=>{
                 if self.object_window && self.object_rename.is_none(){return world_form::tab(backward);}
             }
@@ -4506,7 +4549,9 @@ impl App {
                     world_form::Field::Typed(key)=>{
                         // The live custom JSON editor must remain authoritative.
                         // Invalid JSON cannot be overwritten by a typed-field action.
-                        if let Err(error)=normalize_world_extra_json(&self.object_extra_json.text()) {self.status=error;return Task::none();}
+                        if action.is_edit() {
+                            if let Err(error)=normalize_world_extra_json(&self.object_extra_json.text()) {self.status=error;return Task::none();}
+                        }
                         if let Some(value)=self.world_form.edit_typed(&key,action){
                             match update_world_extra_field(&self.object_extra_json.text(),&key,&value){
                                 Ok(updated)=>{self.object_typed_values.insert(key,value);self.object_extra_json=text_editor::Content::with_text(&updated);self.object_dirty_since=Some(Instant::now());},
@@ -5256,6 +5301,14 @@ impl App {
             }
             Message::PointerDown => {
                 self.cancel_detached_page_gesture();
+                // The subscription also observes presses captured by the
+                // object form. Never start a background tree/link drag from
+                // a stale hover while that floating editor owns input.
+                if self.object_window {
+                    self.clear_docked_tree_drag();
+                    self.drag_link=None;self.hover_item=None;self.link_hover=None;
+                    return Task::none();
+                }
                 if self.world_drag.is_some() { return Task::none(); }
                 if self.detached_kinds.contains(&PaneKind::Pages) {self.clear_docked_tree_drag();return Task::none();}
                 if let Some(motion) = &mut self.tree_motion { motion.pause(); }
@@ -5323,6 +5376,11 @@ impl App {
             let page_context_after = self.project.as_ref().map(|p| (p.db.path().to_path_buf(), p.page_id));
             if page_context_before.is_some() && page_context_before == page_context_after {
                 self.note_editor_edit(Instant::now());
+            }
+        }
+        if let Some((scope,target,before))=world_history_before {
+            if scope.current(self) {
+                if let Some(after)=world_form::snapshot(self,&target){self.world_form.record(target,before,after);}
             }
         }
         if let (Some(context_before), Some(values_before)) = (object_context_before, object_values_before) {
@@ -10978,7 +11036,7 @@ impl App {
         if story_node_type(&current_card.card_type).is_some() {
             return Err("Сюжетная карточка защищена от замены полей. Добавьте отдельную связанную карточку из панели «Мир».".into());
         }
-        let expected = world_mirror_card(&current_card, &object, category_name);
+        let expected = world_mirror_card(&current_card, &object, category_name,true);
         write_world_mirror_card_verified(&project.db, &current_card, &expected)?;
         tx.commit().map_err(|error| error.to_string())
     }
@@ -11099,7 +11157,7 @@ impl App {
 
     /// Update atlas mirrors across every existing board in one transaction.
     /// Story cards retain associations but never have their fields replaced.
-    fn sync_linked_board_objects(&mut self, object_id: i64, _open_graph: bool) -> bool {
+    fn sync_linked_board_objects(&mut self, object_id: i64, force_source_image: bool) -> bool {
         let result = (|| -> Result<Vec<BoardCard>, String> {
             let project = self.project.as_ref().ok_or("Проект не открыт")?;
             let tx = project.db.connection().unchecked_transaction().map_err(|e|e.to_string())?;
@@ -11109,11 +11167,11 @@ impl App {
             let cards = project.db.list_world_linked_cards(object_id).map_err(|e|e.to_string())?;
             let mut changed = Vec::new();
             for current in cards.into_iter().filter(|c|story_node_type(&c.card_type).is_none()) {
-                let expected = world_mirror_card(&current, &object, &category.name);
+                let expected = world_mirror_card(&current, &object, &category.name,force_source_image);
                 if expected != current {
                     write_world_mirror_card_verified(&project.db,&current,&expected)?;
-                    changed.push(expected);
                 }
+                changed.push(expected);
             }
             tx.commit().map_err(|e|e.to_string())?;
             Ok(changed)
@@ -11123,8 +11181,10 @@ impl App {
                 // Replace only the rows actually committed, never reload or
                 // ensure an unrelated board (including a hidden editor tab).
                 // An in-progress board form keeps its draft and conflict baseline.
+                let mut graph_changed=false;
                 for updated in &changed {
                     if let Some(cached)=self.graph_cards.iter_mut().find(|c|c.id==updated.id && c.board_id==updated.board_id) {
+                        graph_changed|=force_source_image || cached.card_type!=updated.card_type || cached.title!=updated.title || cached.content!=updated.content || cached.extra_json!=updated.extra_json;
                         // Preserve in-flight geometry (drag preview) and
                         // unrelated locally cached fields. Only mirror data
                         // changed in the verified transaction.
@@ -11134,11 +11194,11 @@ impl App {
                         cached.extra_json=updated.extra_json.clone();
                     }
                 }
-                if !changed.is_empty() {
+                if graph_changed {
                     self.graph_image_handles=self.collect_graph_image_handles(&self.graph_cards);
                     self.graph_snapshot_images=self.collect_graph_snapshot_images(&self.graph_cards);
-                    self.tree_refresh_world_mirror_titles(&changed);
                 }
+                if !changed.is_empty(){self.tree_refresh_world_mirror_titles(&changed);}
                 true
             }
             Err(e)=>{self.status=format!("Не удалось обновить связанные карточки: {e}");false}
@@ -11726,12 +11786,12 @@ impl App {
                 let patch = WorldObjectPatch { image_path: Some(stored), ..Default::default() };
                 let result = project.db.update_world_object_verified(original, &patch);
                 match result {
-                    Ok((saved, changed)) => {
+                    Ok((saved, _changed)) => {
                         self.object_form_original=Some(saved);
                         if let Some(category) = self.selected_category {
                             self.load_objects(category);
                         }
-                        if !changed || self.sync_linked_board_objects(id,false) {
+                        if self.sync_linked_board_objects(id,true) {
                             self.status = "Картинка добавлена; связанные карточки доски обновлены".to_string();
                         } else { self.status=format!("Картинка добавлена. {}",self.status); }
                     }
@@ -11851,8 +11911,7 @@ impl App {
             .filter(|o| matches_query(&o.name, &self.object_search) || matches_query(&o.short_description, &self.object_search))
             .collect();
         let top = row![
-            panel_title("Мир"),
-            horizontal_space(),
+            container(panel_title("Мир")).center_x(Length::Fill),
             text_btn("+ Категория", Message::WorldAction(WorldAction::NewCategory)),
         ]
         .align_y(iced::alignment::Vertical::Center)
@@ -12029,6 +12088,19 @@ impl App {
         matches!(status, event::Status::Ignored) || matches!(latin, "s" | "o" | "n" | "f" | "q")
     }
 
+    /// Shared native key relay used by the event subscription and real-widget
+    /// regression tests. Physical shortcuts remain independent of layout.
+    fn keyboard_message(event:&Event,status:event::Status,window_id:iced::window::Id)->Option<Message>{
+        let Event::Keyboard(keyboard::Event::KeyPressed{key,physical_key,modifiers,text,..})=event else{return None;};
+        if *key==Key::Named(Named::Escape){return Some(Message::Key(window_id,key.clone(),*modifiers,None));}
+        if (modifiers.command()||modifiers.control())&&!modifiers.alt(){
+            if let Some(latin)=latin_from_physical(physical_key).filter(|c|Self::relay_shortcut(c,status)){
+                return Some(Message::Key(window_id,Key::Character(latin.into()),*modifiers,text.as_ref().map(|t|t.to_string())));
+            }
+        }
+        matches!(status,event::Status::Ignored).then(||Message::Key(window_id,key.clone(),*modifiers,text.as_ref().map(|t|t.to_string())))
+    }
+
     fn subscription(&self) -> Subscription<Message> {
         let keys = event::listen_with(|event, status, window_id| {
             if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = &event {
@@ -12043,17 +12115,8 @@ impl App {
             {
                 return Some(Message::HeaderInputLost(window_id));
             }
-            // Сочетания Ctrl+буква определяются по физической клавише, поэтому работают в любой раскладке
-            // (в русской Ctrl+S приходит как «ы»). Не дублируем ввод, обработанный полем.
-            if let Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, text, .. }) = &event {
-                if *key == Key::Named(Named::Escape) {
-                    return Some(Message::Key(window_id, key.clone(), *modifiers, None));
-                }
-                if (modifiers.command() || modifiers.control()) && !modifiers.alt() {
-                    if let Some(latin) = latin_from_physical(physical_key).filter(|c| App::relay_shortcut(c, status)) {
-                        return Some(Message::Key(window_id, Key::Character(latin.into()), *modifiers, text.as_ref().map(|t| t.to_string())));
-                    }
-                }
+            if matches!(&event,Event::Keyboard(keyboard::Event::KeyPressed{..})){
+                return App::keyboard_message(&event,status,window_id);
             }
             if !matches!(status, event::Status::Ignored) {
                 return None;
@@ -12061,9 +12124,6 @@ impl App {
             match event {
                 Event::Window(iced::window::Event::Moved(point)) => {
                     Some(Message::WindowMoved(window_id, point.x, point.y))
-                }
-                Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, text, .. }) => {
-                    Some(Message::Key(window_id, key, modifiers, text.map(|t| t.to_string())))
                 }
                 Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => Some(Message::ModifiersChanged(window_id, modifiers)),
                 Event::Mouse(mouse::Event::CursorMoved { position }) => Some(Message::PointerMoved { window_id, x: position.x, y: position.y }),
@@ -12659,8 +12719,7 @@ impl App {
         if header {
             content = content.push(
                 row![
-                    panel_title("Страницы"),
-                    horizontal_space(),
+                    container(panel_title("Страницы")).center_x(Length::Fill),
                     self.pages_header_buttons(),
                 ]
                 .spacing(4)
@@ -12831,10 +12890,10 @@ impl App {
                 // Iced TitleBar places its title at y=0, independently of
                 // the height of its controls. Center only titles that share
                 // the existing 28px control row; preserve the Editor header.
-                let title_element: Element<'_, Message> = if controls.is_some() {
-                    container(panel_title(title)).center_y(Length::Fixed(PANEL_BTN)).into()
-                } else {
-                    panel_title(title).into()
+                let title_element:Element<'_,Message>=match kind {
+                    PaneKind::Pages=>centered_grid_title(title,self.pages_header_buttons()),
+                    PaneKind::World=>centered_grid_title(title,text_btn("+ Категория",Message::WorldAction(WorldAction::NewCategory)).into()),
+                    PaneKind::Editor=>panel_title(title).into(),
                 };
                 let mut title_bar = pane_grid::TitleBar::new(title_element)
                     .padding([6, 8])
@@ -13013,6 +13072,12 @@ impl App {
         let mut layers = vec![base];
         if self.graph_view { self.push_board_floats(&mut layers); }
         if self.object_window && self.selected_object.is_some() {
+            // Stale popup overlays from a background board or editor must
+            // not steal keyboard/selection/footer events from the object form.
+            for layer in &mut layers {
+                let child=std::mem::replace(layer,text("").into());
+                *layer=overlay_guard::Guard::suppress(child);
+            }
             if let Some(draft) = &self.object_rename {
                 let request = draft.request;
                 let form = column![
@@ -13180,7 +13245,12 @@ impl App {
         // short body stays at its natural height (no scrollbar); tall forms
         // can scroll to their last action even on reduced viewport heights.
         let full_object=matches!(kind,FloatKind::Object)&&self.object_rename.is_none();
-        let body=scrollable(body).width(Length::Fill).height(if full_object{Length::Fixed((self.window_h-140.).clamp(240.,620.))}else{Length::Shrink});
+        let recovery=full_object&&self.object_discard.is_some()&&self.object_dirty_since.is_some();
+        let body=scrollable(body).width(Length::Fill).height(if full_object{
+            // Reserve real header/footer and optional recovery row even when
+            // Windows scaling reduces the logical host height.
+            Length::Fixed((self.window_h-if recovery{190.}else{150.}).clamp(48.,620.))
+        }else{Length::Shrink});
         let body=if full_object{body.id(scrollable::Id::new("world-object-scroll"))}else{body};
         let mut content=column![header,body].spacing(8);
         if full_object {
@@ -14119,6 +14189,7 @@ struct GraphCanvas<'a> {
 fn world_mirror_fields(object: &WorldObject, category: &str, old: Option<&str>) -> (&'static str, String, String) {
     let mut extra=serde_json::from_str::<Value>(&object.extra_json).unwrap_or_else(|_|json!({}));
     if !extra.is_object() { extra=json!({}); }
+    extra.as_object_mut().unwrap().remove(writer_world_core::board_fields::LINKED_IMAGE_PREVIEW_KEY);
     if let Some(old)=old.and_then(|raw|serde_json::from_str::<Value>(raw).ok()) { preserve_board_local_fields(&mut extra,&old); }
     extra["short_description"]=Value::String(object.short_description.clone());
     extra["description"]=Value::String(object.description.clone());
@@ -14128,8 +14199,16 @@ fn world_mirror_fields(object: &WorldObject, category: &str, old: Option<&str>) 
     (world_category_card_type(category),content,extra.to_string())
 }
 
-fn world_mirror_card(current:&BoardCard,object:&WorldObject,category:&str)->BoardCard {
-    let (kind,content,extra)=world_mirror_fields(object,category,Some(&current.extra_json));
+fn world_mirror_card(current:&BoardCard,object:&WorldObject,category:&str,force_source_image:bool)->BoardCard {
+    let (kind,content,mut extra)=world_mirror_fields(object,category,Some(&current.extra_json));
+    let old=card_field_values(&current.extra_json);
+    // Strict last explicit writer: World image replacement refreshes the
+    // canonical preview without deleting a previous board-local snapshot.
+    if matches!(kind,"character"|"location") && (force_source_image || old.get("image_path").and_then(Value::as_str).unwrap_or("")!=object.image_path.as_str()){
+        let mut value:Value=serde_json::from_str(&extra).expect("mirror fields serialized as JSON object");
+        value[writer_world_core::board_fields::LINKED_IMAGE_PREVIEW_KEY]=json!("world");
+        extra=value.to_string();
+    }
     let mut expected=current.clone();
     expected.card_type=kind.to_owned(); expected.title=object.name.clone(); expected.content=content;
     expected.linked_object_type="world".into();expected.linked_object_id=Some(object.id);expected.extra_json=extra;
@@ -20592,6 +20671,51 @@ mod beta9_world_context_tests {
     }
 
     #[test]
+    fn linked_atlas_image_last_writer_refresh_keeps_independent_copy(){
+        use writer_world_core::board_fields::{BoardFields,BoardFieldTarget,LINKED_IMAGE_PREVIEW_KEY};
+        let td=tempfile::tempdir().unwrap();let path=td.path().join("mirror.nw");
+        let db=ProjectDatabase::open(&path).unwrap();
+        db.create_page("Глава",PageKind::Page,None).unwrap();
+        let cat=db.list_categories().unwrap().into_iter().find(|c|c.name=="Персонажи").map(|c|c.id).unwrap_or_else(||db.create_category("Персонажи").unwrap());
+        let id=db.create_world_object(cat,"Старое").unwrap();
+        let img=|name:&str,n:u32,c:[u8;4]|{let p=td.path().join(name);image::RgbaImage::from_pixel(n,n,image::Rgba(c)).save(&p).unwrap();p};
+        let first=img("a.png",8,[255,0,0,255]);let local=img("local.png",9,[0,0,255,255]);let later=img("later.png",10,[0,255,0,255]);
+        let first_path=db.add_asset(&first).unwrap();
+        db.update_world_object(id,&WorldObjectPatch{image_path:Some(first_path),short_description:Some("Старое описание".into()),extra_json:Some(r#"{"appearance":"Старая одежда"}"#.into()),..Default::default()}).unwrap();
+        let source=db.get_world_object(id).unwrap().unwrap();
+        let space=db.create_space_file_verified(None).unwrap();
+        let board=db.get_page(space).unwrap().unwrap().content.strip_prefix(SPACE_MARK).unwrap().parse::<i64>().unwrap();
+        let cid=db.create_board_card(board,"Связанная","character",25.,25.).unwrap();
+        let copyid=db.create_board_card(board,"Копия","character",420.,25.).unwrap();
+        let row=|id|db.list_board_cards(board).unwrap().into_iter().find(|c|c.id==id).unwrap();
+        let independent=db.copy_world_to_board_field_verified(space,&row(copyid),&source,"Персонажи","character",BoardFieldTarget::Portrait,false).unwrap();
+        let mut app=open(&path,cat);app.open_file(space);
+        app.apply_world_link(cid,id).unwrap();app.load_graph();
+        let marker=|c:&BoardCard|card_field_values(&c.extra_json).get(LINKED_IMAGE_PREVIEW_KEY).and_then(Value::as_str).unwrap_or("").to_string();
+        assert_eq!(marker(&row(cid)),"world");
+        db.set_board_field_image_verified(space,&row(cid),BoardFieldTarget::Portrait,&local,true).unwrap();app.load_graph();
+        let local_row=row(cid);let local_snapshot=BoardFields::read(&local_row.extra_json).unwrap().portrait.unwrap();
+        assert_eq!(marker(&local_row),"local");
+        update(&mut app,Message::ObjectSelect(id));
+        update(&mut app,Message::ObjectNameInput("Новое имя".into()));
+        update(&mut app,Message::ObjectShortInput("Новый текст".into()));
+        update(&mut app,Message::ObjectTypedFieldInput{key:"appearance".into(),value:"Новая одежда".into()});
+        update(&mut app,Message::WorldAction(WorldAction::SaveObject));
+        let changed=row(cid);assert_eq!(changed.title,"Новое имя");assert_eq!(changed.content,"Новый текст");
+        assert_eq!(marker(&changed),"local");assert_eq!(card_field_values(&changed.extra_json)["appearance"],"Новая одежда");
+        assert_eq!(app.graph_cards.iter().find(|c|c.id==cid).unwrap().title,changed.title);
+        app.picked_image=Some(later);update(&mut app,Message::WorldAction(WorldAction::PickImage));
+        let final_row=row(cid);assert_eq!(marker(&final_row),"world");
+        assert_eq!(BoardFields::read(&final_row.extra_json).unwrap().portrait.unwrap(),local_snapshot);
+        assert_eq!(app.graph_image_handles.get(&cid).unwrap().1,(10,10));
+        assert_eq!(app.graph_cards.iter().find(|c|c.id==cid).unwrap().extra_json,final_row.extra_json);
+        assert_eq!(row(copyid),independent);
+        drop(app);
+        let reopened=ProjectDatabase::open(&path).unwrap();
+        assert_eq!(reopened.list_board_cards(board).unwrap().into_iter().find(|c|c.id==cid).unwrap(),final_row);
+    }
+
+    #[test]
     fn world_duplicate_commits_dirty_source_before_exact_clone_and_blocks_failed_save() {
         let(_td,path,cat,a,b,_,_)=fixture();let mut app=open(&path,cat);
         let db=ProjectDatabase::open(&path).unwrap();
@@ -23127,6 +23251,9 @@ mod stable_folder_anchor_tests {
                     && b.y<buttons[0].y+PANEL_BTN+25.&&matches!(bg,Background::Color(c) if *c==pal_border())).then_some(*b)
             }).collect::<Vec<_>>();
             assert_eq!(rule.len(),1,"existing Pages divider: {rule:?}");
+            let expected=(rule[0].x+buttons[0].x-if compact {4.}else{0.})*0.5;
+            assert!((title.center_x()-expected).abs()<1.0, "title free-space center {title:?} expected {expected}");
+
         }
     }
     #[test]
@@ -23920,6 +24047,49 @@ mod detached_focus_lifecycle_tests {
         app.detached_kinds.extend([PaneKind::Pages,PaneKind::World]);
         app.rebuild_panes_for_detached();
         (dir,app,page,cat,object,win)
+    }
+
+    #[test]
+    fn actual_detached_panel_headers_center_free_region_and_keep_controls(){
+        use iced::advanced::{layout,widget::Tree,Layout};
+        let (_dir,mut app,_,_,_,win)=fixture();
+        let size=Size::new(460.,720.);
+        let mut tree=Tree::empty();
+        for kind in [PaneKind::Pages,PaneKind::World]{
+            let _=app.update(Message::SelectDetachedTab(win,kind));
+            let buttons={
+                let view=app.view_for_window(win);tree.diff(view.as_widget());
+                let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                let node=view.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));
+                let outer=Layout::new(&node).children().nth(2).unwrap();
+                let panel=outer.children().next().unwrap();
+                let content=panel.children().next().unwrap();
+                let header=content.children().next().unwrap();
+                let children=header.children().collect::<Vec<_>>();
+                assert_eq!(children.len(),2,"title and original controls only");
+                let free=children[0].bounds();let title=children[0].children().next().unwrap().bounds();let controls=children[1];
+                assert!((title.center_x()-free.center_x()).abs()<0.1,"{kind:?}: {title:?} vs {free:?}");
+                let gap=if kind==PaneKind::Pages{4.}else{0.};
+                assert!((free.x+free.width+gap-controls.bounds().x).abs()<0.1);
+                assert!((controls.bounds().x+controls.bounds().width-(size.width-14.)).abs()<0.1,"original right edge");
+                if kind==PaneKind::Pages{controls.children().map(|b|b.bounds()).collect::<Vec<_>>()}else{vec![controls.bounds()]}
+            };
+            assert_eq!(buttons.len(),if kind==PaneKind::Pages{2}else{1});
+            for (i,b) in buttons.iter().enumerate(){
+                let at=b.center();
+                let mut messages=detached_event(&app,win,&mut tree,at,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+                messages.extend(detached_event(&app,win,&mut tree,at,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))));
+                assert!(messages.iter().any(|m|match m{
+                    Message::DetachedPanelInput{scope,message} if scope.owner==win&&scope.pane==kind=>match (kind,i,message.as_ref()){
+                        (PaneKind::Pages,0,Message::TogglePageSearch)=>true,
+                        (PaneKind::Pages,1,Message::DetachedContextOpen{owner,menu:CtxMenu::PagesEmpty,..}) if *owner==win=>true,
+                        (PaneKind::World,0,Message::WorldAction(WorldAction::NewCategory))=>true,
+                        _=>false,
+                    },
+                    _=>false,
+                }),"{kind:?} actual control {i}: {messages:?}");
+            }
+        }
     }
 
     fn key(app:&mut App, win:iced::window::Id, letter:&str, mods:Modifiers) {

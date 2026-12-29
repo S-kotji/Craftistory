@@ -7,22 +7,22 @@ use iced::{event,mouse,Event,Length,Point,Rectangle,Size,Vector};
 
 const GAP:f32=4.;
 #[derive(Default)]
-struct State {outside_pressed:bool}
-struct Anchor<'a>{trigger:Element<'a,Message>,popup:Option<Element<'a,Message>>,paint:popup_motion::Paint,close:Message,passive:bool}
+struct State {outside_pressed:bool,passive_outside:bool}
+struct Anchor<'a>{trigger:Element<'a,Message>,popup:Option<Element<'a,Message>>,paint:popup_motion::Paint,close:Message,passive:bool,history_passthrough:bool}
 
 pub(super) fn select<'a>(trigger:Element<'a,Message>,popup:Option<Element<'a,Message>>,width:f32,close:Message)->Element<'a,Message>{
-    select_animated(trigger,popup.map(|body|(body,popup_motion::Paint::FULL)),width,close)
+    select_animated(trigger,popup.map(|body|(body,popup_motion::Paint::FULL)),width,close,false)
 }
-pub(super) fn select_animated<'a>(trigger:Element<'a,Message>,popup:Option<(Element<'a,Message>,popup_motion::Paint)>,width:f32,close:Message)->Element<'a,Message>{
+pub(super) fn select_animated<'a>(trigger:Element<'a,Message>,popup:Option<(Element<'a,Message>,popup_motion::Paint)>,width:f32,close:Message,history_passthrough:bool)->Element<'a,Message>{
     let paint=popup.as_ref().map(|(_,p)|*p).unwrap_or(popup_motion::Paint::FULL);
     let popup=popup.map(|(body,_)|container(scrollable(body).width(Length::Fill).height(Length::Shrink))
         .width(Length::Fixed(width)).padding(8).style(popup_box_style).into());
-    Element::new(Anchor{trigger,popup,paint,close,passive:false})
+    Element::new(Anchor{trigger,popup,paint,close,passive:false,history_passthrough})
 }
 /// A nonmodal action adjacent to the drawing trigger: the canvas keeps
 /// receiving input outside this button, including complete ink gestures.
 pub(super) fn adjacent_action<'a>(trigger:Element<'a,Message>,body:Element<'a,Message>)->Element<'a,Message>{
-    Element::new(Anchor{trigger,popup:Some(body),paint:popup_motion::Paint::FULL,close:Message::Noop,passive:true})
+    Element::new(Anchor{trigger,popup:Some(body),paint:popup_motion::Paint::FULL,close:Message::Noop,passive:true,history_passthrough:false})
 }
 impl Widget<Message,Theme,Renderer> for Anchor<'_>{
     fn tag(&self)->widget::tree::Tag{widget::tree::Tag::of::<State>()}
@@ -33,8 +33,8 @@ impl Widget<Message,Theme,Renderer> for Anchor<'_>{
     fn diff(&self,tree:&mut Tree){
         tree.children[0].diff(&self.trigger);
         if let Some(popup)=&self.popup {if tree.children.len()==1 {tree.children.push(Tree::new(popup));}else{tree.children[1].diff(popup);}}
-        else{tree.children.truncate(1);tree.state.downcast_mut::<State>().outside_pressed=false;}
-        if !self.paint.interactive {tree.state.downcast_mut::<State>().outside_pressed=false;}
+        else{tree.children.truncate(1);*tree.state.downcast_mut::<State>()=State::default();}
+        if !self.paint.interactive {*tree.state.downcast_mut::<State>()=State::default();}
     }
     fn layout(&self,tree:&mut Tree,renderer:&Renderer,limits:&layout::Limits)->layout::Node{self.trigger.as_widget().layout(&mut tree.children[0],renderer,limits)}
     fn draw(&self,tree:&Tree,r:&mut Renderer,theme:&Theme,style:&renderer::Style,l:Layout<'_>,cursor:mouse::Cursor,v:&Rectangle){self.trigger.as_widget().draw(&tree.children[0],r,theme,style,l,cursor,v)}
@@ -47,12 +47,13 @@ impl Widget<Message,Theme,Renderer> for Anchor<'_>{
     }
     fn overlay<'b>(&'b mut self,tree:&'b mut Tree,l:Layout<'_>,r:&Renderer,translation:Vector)->Option<overlay::Element<'b,Message,Theme,Renderer>>{
         if let Some(popup)=self.popup.as_mut(){
-            Some(overlay::Element::new(Box::new(Popup{body:popup,state:&mut tree.children[1],outside:&mut tree.state.downcast_mut::<State>().outside_pressed,
-                anchor:l.bounds()+translation,paint:self.paint,close:self.close.clone(),passive:self.passive})))
+            let state=tree.state.downcast_mut::<State>();
+            Some(overlay::Element::new(Box::new(Popup{body:popup,state:&mut tree.children[1],outside:&mut state.outside_pressed,passive_outside:&mut state.passive_outside,
+                anchor:l.bounds()+translation,paint:self.paint,close:self.close.clone(),passive:self.passive,history_passthrough:self.history_passthrough})))
         }else{self.trigger.as_widget_mut().overlay(&mut tree.children[0],l,r,translation)}
     }
 }
-struct Popup<'a,'b>{body:&'a mut Element<'b,Message>,state:&'a mut Tree,outside:&'a mut bool,anchor:Rectangle,paint:popup_motion::Paint,close:Message,passive:bool}
+struct Popup<'a,'b>{body:&'a mut Element<'b,Message>,state:&'a mut Tree,outside:&'a mut bool,passive_outside:&'a mut bool,anchor:Rectangle,paint:popup_motion::Paint,close:Message,passive:bool,history_passthrough:bool}
 impl Overlay<Message,Theme,Renderer> for Popup<'_,'_>{
     fn layout(&mut self,r:&Renderer,host:Size)->layout::Node{
         let above=(self.anchor.y-GAP).max(0.);
@@ -68,7 +69,7 @@ impl Overlay<Message,Theme,Renderer> for Popup<'_,'_>{
     fn draw(&self,r:&mut Renderer,theme:&Theme,style:&renderer::Style,l:Layout<'_>,cursor:mouse::Cursor){
         if self.paint.interactive{
             self.body.as_widget().draw(self.state,r,theme,style,l,cursor,&l.bounds());
-            self.paint.veil(r,l.bounds(),&l.bounds());
+            self.paint.veil_from(r,l.bounds(),&l.bounds(),if l.bounds().y<self.anchor.y{popup_motion::RevealEdge::Bottom}else{popup_motion::RevealEdge::Top});
             return;
         }
         let clip=self.paint.clip(l.bounds(),l.bounds().y<self.anchor.y);
@@ -80,18 +81,33 @@ impl Overlay<Message,Theme,Renderer> for Popup<'_,'_>{
         if !self.paint.interactive{return event::Status::Ignored;}
         let b=l.bounds();
         if self.passive {
-            // Outside input must not dismiss the persistent action or block
-            // drawing. A press started inside is captured through release.
+            // A gesture belongs to the surface where it began. Crossing the
+            // strip must not steal an active manuscript/map ink stroke.
             let inside=cursor.is_over(b);
-            let held=*self.outside;
-            match &e {
-                Event::Mouse(mouse::Event::ButtonPressed(_)) if inside=>*self.outside=true,
-                Event::Mouse(mouse::Event::ButtonReleased(_)|mouse::Event::CursorLeft) if held=>*self.outside=false,
-                _=>{}
+            match &e{
+                Event::Mouse(mouse::Event::ButtonPressed(_))=>{
+                    if *self.passive_outside||*self.outside{return if *self.outside{event::Status::Captured}else{event::Status::Ignored};}
+                    *self.passive_outside=!inside;
+                    *self.outside=inside;
+                    if !inside{return event::Status::Ignored;}
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(_)|mouse::Event::CursorLeft)=>{
+                    if *self.passive_outside{*self.passive_outside=false;return event::Status::Ignored;}
+                    if !*self.outside{return event::Status::Ignored;}
+                    *self.outside=false;
+                    self.body.as_widget_mut().on_event(self.state,e,l,cursor,r,c,s,&b);
+                    return event::Status::Captured;
+                }
+                Event::Window(iced::window::Event::Unfocused)=>{
+                    *self.outside=false;*self.passive_outside=false;return event::Status::Ignored;
+                }
+                Event::Mouse(_) if *self.passive_outside=>return event::Status::Ignored,
+                Event::Mouse(_) if !inside&&!*self.outside=>return event::Status::Ignored,
+                Event::Mouse(_)=>{},
+                _=>return event::Status::Ignored,
             }
-            if !matches!(&e,Event::Mouse(_)) || (!inside&&!held) {return event::Status::Ignored;}
-            let status=self.body.as_widget_mut().on_event(self.state,e,l,cursor,r,c,s,&b);
-            return if inside||held {event::Status::Captured}else{status};
+            self.body.as_widget_mut().on_event(self.state,e,l,cursor,r,c,s,&b);
+            return event::Status::Captured;
         }
         // Capture the complete outside mouse gesture so its release cannot
         // activate the canvas or another toolbar button after closing.
@@ -108,11 +124,22 @@ impl Overlay<Message,Theme,Renderer> for Popup<'_,'_>{
         }
         if *self.outside{return event::Status::Captured;}
         let input=matches!(&e,Event::Mouse(_)|Event::Keyboard(_)|Event::Touch(_));
+        // A drawing palette may leave history shortcuts to the workspace,
+        // but only if the focused child did not consume the native key.
+        let ink_history=self.history_passthrough&&matches!(&e,
+            Event::Keyboard(keyboard::Event::KeyPressed{physical_key,modifiers,..})
+                if (modifiers.command()||modifiers.control())&&!modifiers.alt()
+                    && matches!(latin_from_physical(physical_key),Some("z"|"y")));
         let status=self.body.as_widget_mut().on_event(self.state,e,l,cursor,r,c,s,&b);
+        if ink_history&&status==event::Status::Ignored{return status;}
         if input{event::Status::Captured}else{status}
     }
-    fn mouse_interaction(&self,l:Layout<'_>,cursor:mouse::Cursor,v:&Rectangle,r:&Renderer)->mouse::Interaction{if self.paint.interactive{self.body.as_widget().mouse_interaction(self.state,l,cursor,v,r)}else{mouse::Interaction::None}}
-    fn is_over(&self,l:Layout<'_>,_:&Renderer,p:Point)->bool{self.paint.interactive&&l.bounds().contains(p)}
+    fn mouse_interaction(&self,l:Layout<'_>,cursor:mouse::Cursor,v:&Rectangle,r:&Renderer)->mouse::Interaction{if self.paint.interactive&&!(self.passive&&*self.passive_outside){self.body.as_widget().mouse_interaction(self.state,l,cursor,v,r)}else{mouse::Interaction::None}}
+    fn is_over(&self,l:Layout<'_>,_:&Renderer,p:Point)->bool{// Iced computes the base cursor *after* processing its entire
+        // overlay event batch. A passive strip must not mask that cursor:
+        // captured events already prevent click-through, ignored events
+        // (including a crossing stroke release) must retain their coordinates.
+        self.paint.interactive&&!self.passive&&l.bounds().contains(p)}
     fn overlay<'c>(&'c mut self,l:Layout<'_>,r:&Renderer)->Option<overlay::Element<'c,Message,Theme,Renderer>>{
         if self.paint.interactive{self.body.as_widget_mut().overlay(self.state,l,r,Vector::ZERO)}else{None}
     }
@@ -137,6 +164,19 @@ pub(crate) mod tests {
         let status=if let Some(mut o)=el.as_widget_mut().overlay(tree,Layout::new(&n),&r,Vector::ZERO){let n=o.layout(&r,size);o.on_event(e.clone(),Layout::new(&n),mouse::Cursor::Available(point),&r,&mut cb,&mut shell)}else{event::Status::Ignored};
         let status=if status==event::Status::Ignored{el.as_widget_mut().on_event(tree,e,Layout::new(&n),mouse::Cursor::Available(point),&r,&mut cb,&mut shell,&Rectangle::with_size(size))}else{status};drop(shell);(status,msgs)
     }
+    pub(crate) fn actual_history_key(app:&mut App,tree:&mut Tree,size:Size,win:iced::window::Id,
+        physical:keyboard::key::Code,letter:&str,modifiers:Modifiers){
+        let key=Key::Character(letter.into());
+        let event=Event::Keyboard(keyboard::Event::KeyPressed{key:key.clone(),modified_key:key,
+            physical_key:keyboard::key::Physical::Code(physical),location:keyboard::Location::Standard,
+            modifiers,text:None});
+        let (status,messages)=event_at(app,tree,size,Point::new(size.width*0.5,size.height*0.5),event.clone());
+        assert_eq!(status,event::Status::Ignored,"unfocused native history key must reach application");
+        assert!(messages.is_empty(),"key was consumed twice: {messages:?}");
+        let m=App::keyboard_message(&event,status,win).expect("native keyboard relay");
+        let _=app.update(m);
+        assert!(App::keyboard_message(&event,event::Status::Captured,win).is_none(),"focused input retains its key");
+    }
     pub(crate) fn click(app:&App,tree:&mut Tree,size:Size,point:Point)->Vec<Message>{
         let mut msgs=event_at(app,tree,size,point,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))).1;
         msgs.extend(event_at(app,tree,size,point,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))).1);msgs
@@ -155,12 +195,16 @@ pub(crate) mod tests {
         let b=over.into_iter().find(|b|(b.width-width).abs()<0.2&&b.height>100.&&b.height<size.height).expect("actual popup measured rectangle");
         assert!(b.x>=0.&&b.y>=0.&&b.x+b.width<=size.width+0.1&&b.y+b.height<=size.height+0.1,"outside viewport {b:?}");b
     }
-    pub(crate) fn frame(app:&App,tree:&mut Tree,size:Size,scale:f64,name:&str){
-        let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR")else{return;};let mut el=app.main_view();tree.diff(el.as_widget());let mut r=software();let n=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let theme=app.theme();let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};let v=Rectangle::with_size(size);
+    fn raster(app:&App,tree:&mut Tree,size:Size,scale:f64)->tiny_skia::Pixmap{
+        let mut el=app.main_view();tree.diff(el.as_widget());let mut r=software();let n=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let theme=app.theme();let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};let v=Rectangle::with_size(size);
         el.as_widget().draw(tree,&mut r,&theme,&style,Layout::new(&n),mouse::Cursor::Unavailable,&v);
-        if let Some(mut o)=el.as_widget_mut().overlay(tree,Layout::new(&n),&r,Vector::ZERO){let n=o.layout(&r,size);o.draw(&mut r,&theme,&style,Layout::new(&n),mouse::Cursor::Unavailable);}
+        if let Some(mut o)=el.as_widget_mut().overlay(tree,Layout::new(&n),&r,Vector::ZERO){let n=o.layout(&r,size);let l=Layout::new(&n);r.with_layer(l.bounds(),|r|o.draw(r,&theme,&style,l,mouse::Cursor::Unavailable));}
         let Renderer::Secondary(mut skia)=r else{panic!()};let(w,h)=((size.width as f64*scale)as u32,(size.height as f64*scale)as u32);let mut p=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),scale);
-        skia.draw::<&str>(&mut p.as_mut(),&mut mask,&physical,&[v],palette.background.base.color,&[]);p.save_png(PathBuf::from(dir).join(format!("{name}.png"))).unwrap();
+        skia.draw::<&str>(&mut p.as_mut(),&mut mask,&physical,&[v],palette.background.base.color,&[]);p
+    }
+    pub(crate) fn frame(app:&App,tree:&mut Tree,size:Size,scale:f64,name:&str){
+        let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR")else{return;};
+        raster(app,tree,size,scale).save_png(PathBuf::from(dir).join(format!("{name}.png"))).unwrap();
     }
     #[test]
     fn actual_quick_selectors_anchor_and_preserve_colors_mouse_dpi_no_clickthrough(){
@@ -186,9 +230,11 @@ pub(crate) mod tests {
             assert!((p.y+p.height+GAP-anchor.y).abs()<0.2,"bottom {anchor:?} -> {p:?}");frame(&app,&mut tree,size,1.,"editor-color-bottom");
             send(&mut app,Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None));assert!(!app.color_window);
             send(&mut app,Message::SetToolPosition("top".into()));send(&mut app,Message::Tab(TabKind::Map));
-            let(anchor,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m,Message::MapBrushPalette));send(&mut app,m);assert!(app.map_drawing_mode&&!app.color_window);let before=geometry(&app,&mut tree,size).0;
-            let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m,Message::MapBrushPalette));send(&mut app,m);assert!(app.map_studio.brush_palette_open);
-            let p=panel(&app,&mut tree,size,240.);assert!((p.y-anchor.y-anchor.height-GAP).abs()<0.2);assert_eq!(geometry(&app,&mut tree,size).0,before);
+            let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m,Message::MapBrushPalette));send(&mut app,m);assert!(app.map_drawing_mode&&!app.color_window);let before=geometry(&app,&mut tree,size).0;
+            // Use the actually clicked live drawing trigger, rather than the
+            // pre-drawing layout, and require no base geometry change on open.
+            let(anchor,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m,Message::MapBrushPalette));send(&mut app,m);assert!(app.map_studio.brush_palette_open);
+            let p=panel(&app,&mut tree,size,240.);assert!((p.y-anchor.y-anchor.height-GAP).abs()<0.2,"actual map anchor {anchor:?} -> {p:?}");assert_eq!(geometry(&app,&mut tree,size).0,before);
             frame(&app,&mut tree,size,1.,"map-palette-light");let(_,m)=locate(&app,&mut tree,size,true,swatch,|m|matches!(m,Message::ColorSet(Some(s)) if s=="#3975b7"));send(&mut app,m);assert_eq!(app.map_studio.brush_color(),"#3975b7");
             let old=app.map.drawings.clone();let outside=Point::new(800.,650.);for m in click(&app,&mut tree,size,outside){assert!(matches!(m,Message::ColorWindow(false)));send(&mut app,m);}assert_eq!(app.map.drawings,old);assert!(app.map_drawing_mode&&!app.color_window);
             let from=Point::new(650.,500.);let to=Point::new(690.,545.);let mut emitted=vec![];
@@ -229,10 +275,25 @@ pub(crate) mod tests {
             let(before,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m,Message::ColorWindow(true)));send(&mut app,m);
             let start=Instant::now();
             let paint=app.popup_motion.quick_paint(popup_motion::Quick::TextColor,true).unwrap();assert!(paint.interactive&&paint.fraction<0.1);
-            let full=geometry(&app,&mut tree,size);frame(&app,&mut tree,size,1.,"quick-opening");
+            let full=geometry(&app,&mut tree,size);let popup=panel(&app,&mut tree,size,240.);
+            let opening=raster(&app,&mut tree,size,1.);frame(&app,&mut tree,size,1.,"quick-opening");
             send(&mut app,Message::PopupMotionTick(start+Duration::from_millis(70)));
             let paint=app.popup_motion.quick_paint(popup_motion::Quick::TextColor,true).unwrap();assert!(paint.fraction>0.&&paint.fraction<1.);
-            assert_eq!(geometry(&app,&mut tree,size),full);frame(&app,&mut tree,size,1.,"quick-middle");
+            assert_eq!(geometry(&app,&mut tree,size),full);let middle=raster(&app,&mut tree,size,1.);frame(&app,&mut tree,size,1.,"quick-middle");
+            send(&mut app,Message::PopupMotionTick(start+Duration::from_millis(220)));
+            let final_frame=raster(&app,&mut tree,size,1.);frame(&app,&mut tree,size,1.,"quick-full");
+            let changed=|a:&tiny_skia::Pixmap,b:&tiny_skia::Pixmap,top:f32,bottom:f32|{
+                let mut n=0;for y in (popup.y+top*popup.height).ceil() as u32..(popup.y+bottom*popup.height).floor() as u32{
+                    for x in (popup.x+2.).ceil() as u32..(popup.x+popup.width-2.).floor() as u32{
+                        if a.pixel(x,y)!=b.pixel(x,y){n+=1;}
+                    }
+                } n
+            };
+            let initial_top=changed(&opening,&final_frame,0.05,0.35);
+            let initial_bottom=changed(&opening,&final_frame,0.65,0.95);
+            assert!(initial_top>100 && initial_bottom>100,"opening must be visibly distinct: {initial_top}/{initial_bottom}");
+            assert!(changed(&middle,&final_frame,0.05,0.35)<initial_top/4,"revealed top portion should be normal");
+            assert!(changed(&middle,&final_frame,0.65,0.95)>100,"bottom remains in animation");
             let swatch=|b:Rectangle|(b.width-24.).abs()<0.2&&(b.height-24.).abs()<0.2;
             let(target,m)=locate(&app,&mut tree,size,true,swatch,|m|matches!(m,Message::ColorSet(Some(s)) if s=="#2e7d32"));send(&mut app,m);
             send(&mut app,Message::PopupMotionTick(start+Duration::from_millis(220)));assert_eq!(geometry(&app,&mut tree,size),full);
@@ -301,14 +362,14 @@ fn view_alignment_is_persisted_and_real_editor_controls_move_with_guide() {
 }
 
 /// Keep Iced's native PickList keyboard, option selection, hover and overlay
-/// positioning. Only the paint of its live overlay receives a short veil.
+/// positioning. Live overlay controls appear progressively from the trigger edge.
 /// State lives in the widget tree; a closed list has no animation or timer.
 pub(super) fn animate_pick<'a>(child:impl Into<Element<'a,Message>>)->Element<'a,Message>{
     Element::new(AnimatedPick{child:child.into()})
 }
 struct AnimatedPick<'a>{child:Element<'a,Message>}
 #[derive(Default)]
-struct PickMotion{start:Option<Instant>}
+struct PickMotion{start:std::cell::Cell<Option<Instant>>}
 impl Widget<Message,Theme,Renderer> for AnimatedPick<'_>{
     fn tag(&self)->widget::tree::Tag{widget::tree::Tag::of::<PickMotion>()}
     fn state(&self)->widget::tree::State{widget::tree::State::new(PickMotion::default())}
@@ -330,20 +391,20 @@ impl Widget<Message,Theme,Renderer> for AnimatedPick<'_>{
     fn overlay<'b>(&'b mut self,t:&'b mut Tree,l:Layout<'_>,r:&Renderer,translation:Vector)->Option<overlay::Element<'b,Message,Theme,Renderer>>{
         let state=t.state.downcast_mut::<PickMotion>();
         if let Some(child)=self.child.as_widget_mut().overlay(&mut t.children[0],l,r,translation){
-            let start=*state.start.get_or_insert_with(Instant::now);
-            Some(overlay::Element::new(Box::new(PickOverlay{child,start})))
-        }else{state.start=None;None}
+            Some(overlay::Element::new(Box::new(PickOverlay{child,start:&state.start,anchor:l.bounds()+translation})))
+        }else{state.start.set(None);None}
     }
 }
-struct PickOverlay<'a>{child:overlay::Element<'a,Message,Theme,Renderer>,start:Instant}
+struct PickOverlay<'a>{child:overlay::Element<'a,Message,Theme,Renderer>,start:&'a std::cell::Cell<Option<Instant>>,anchor:Rectangle}
 impl PickOverlay<'_>{fn fraction(&self)->f32{
-    let t=(self.start.elapsed().as_secs_f32()/0.145).clamp(0.,1.);t*t*(3.-2.*t)
+    let t=(self.start.get().map_or(0.,|start|start.elapsed().as_secs_f32())/0.145).clamp(0.,1.);t*t*(3.-2.*t)
 }}
 impl Overlay<Message,Theme,Renderer> for PickOverlay<'_>{
     fn layout(&mut self,r:&Renderer,bounds:Size)->layout::Node{self.child.layout(r,bounds)}
     fn draw(&self,r:&mut Renderer,t:&Theme,s:&renderer::Style,l:Layout<'_>,c:mouse::Cursor){
+        if self.start.get().is_none(){self.start.set(Some(Instant::now()));}
         self.child.draw(r,t,s,l,c);
-        popup_motion::Paint{fraction:self.fraction(),interactive:true}.veil(r,l.bounds(),&l.bounds());
+        popup_motion::Paint{fraction:self.fraction(),interactive:true}.veil_from(r,l.bounds(),&l.bounds(),if l.bounds().y<self.anchor.y{popup_motion::RevealEdge::Bottom}else{popup_motion::RevealEdge::Top});
     }
     fn operate(&mut self,l:Layout<'_>,r:&Renderer,op:&mut dyn widget::Operation){self.child.operate(l,r,op);}
     fn on_event(&mut self,e:Event,l:Layout<'_>,c:mouse::Cursor,r:&Renderer,cb:&mut dyn Clipboard,sh:&mut Shell<'_,Message>)->event::Status{
@@ -378,5 +439,67 @@ fn native_pick_motion_preserves_live_layout_and_option_selection() {
     }
     drop(sh);
     assert!(messages.into_iter().any(|m|matches!(m,Message::SizePicked(_))));
-    assert!(tree.state.downcast_ref::<PickMotion>().start.is_some());
+    assert!(tree.state.downcast_ref::<PickMotion>().start.get().is_none(),"layout/input alone must not consume the first rendered animation frame");
+}
+
+#[cfg(test)]
+#[test]
+fn adjacent_ink_strip_owns_only_gestures_that_start_inside() {
+    let host=Size::new(700.,480.);
+    let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+    let trigger:Element<'_,Message>=button("Trigger").width(48.).height(TOOL_BTN).into();
+    let action:Element<'_,Message>=button("Action").width(164.).height(TOOL_BTN).on_press(Message::Noop).into();
+    let mut el=adjacent_action(trigger,action);let mut tree=Tree::new(el.as_widget());
+    let base=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(Size::ZERO,host));
+    let mut o=el.as_widget_mut().overlay(&mut tree,Layout::new(&base),&r,Vector::ZERO).unwrap();let n=o.layout(&r,host);
+    let b=Layout::new(&n).bounds();let inside=b.center();let outside=Point::new(500.,350.);
+    let mut cb=iced::advanced::clipboard::Null;let mut msgs=vec![];let mut sh=Shell::new(&mut msgs);
+    for (event,point) in [(mouse::Event::ButtonPressed(mouse::Button::Left),outside),(mouse::Event::CursorMoved{position:inside},inside),(mouse::Event::ButtonReleased(mouse::Button::Left),inside)]{
+        assert_eq!(o.on_event(Event::Mouse(event),Layout::new(&n),mouse::Cursor::Available(point),&r,&mut cb,&mut sh),event::Status::Ignored);
+        assert!(!o.is_over(Layout::new(&n),&r,inside),"passive overlay may not mask base cursor");
+    }
+    drop(sh);assert!(msgs.is_empty());
+    let mut sh=Shell::new(&mut msgs);
+    for event in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{
+        assert_eq!(o.on_event(Event::Mouse(event),Layout::new(&n),mouse::Cursor::Available(inside),&r,&mut cb,&mut sh),event::Status::Captured);
+    }
+    drop(sh);assert!(msgs.iter().any(|m|matches!(m,Message::Noop)));
+}
+
+#[cfg(test)]
+#[test]
+fn actual_native_pick_opening_frame_reveals_from_trigger_without_input_delay(){
+    let mut el=animate_pick(pick_list(vec!["12".to_string(),"16".to_string(),"20".to_string(),"24".to_string()],Some("12".to_string()),Message::SizePicked).width(Length::Fixed(90.)));
+    let mut tree=Tree::new(el.as_widget());
+    let software=||Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+    let size=Size::new(500.,360.);
+    let r=software();
+    let node=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(Size::ZERO,size));
+    let l=Layout::new(&node);let at=l.bounds().center();
+    let mut messages=vec![];let mut sh=Shell::new(&mut messages);let mut cb=iced::advanced::clipboard::Null;
+    let _=el.as_widget_mut().on_event(&mut tree,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),l,mouse::Cursor::Available(at),&r,&mut cb,&mut sh,&Rectangle::with_size(size));
+    let _=el.as_widget_mut().on_event(&mut tree,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),l,mouse::Cursor::Available(at),&r,&mut cb,&mut sh,&Rectangle::with_size(size));
+    drop(sh);
+    let mut capture=|elapsed:Option<u64>|{
+        tree.state.downcast_ref::<PickMotion>().start.set(elapsed.map(|ms|Instant::now()-Duration::from_millis(ms)));
+        let mut r=software();
+        let theme=Theme::Light;let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};
+        let mut overlay=el.as_widget_mut().overlay(&mut tree,l,&r,Vector::ZERO).expect("pick open");
+        let o=overlay.layout(&r,size);let layout=Layout::new(&o);let rect=layout.bounds();
+        r.with_layer(rect,|r|overlay.draw(r,&theme,&style,layout,mouse::Cursor::Unavailable));
+        drop(overlay);
+        let Renderer::Secondary(mut skia)=r else{panic!()};let mut pix=tiny_skia::Pixmap::new(500,360).unwrap();let mut mask=tiny_skia::Mask::new(500,360).unwrap();let v=Rectangle::with_size(size);
+        skia.draw::<&str>(&mut pix.as_mut(),&mut mask,&iced::advanced::graphics::Viewport::with_physical_size(Size::new(500,360),1.),&[v],palette.background.base.color,&[]);
+        (rect,pix)
+    };
+    let (a,opening)=capture(None);let (b,middle)=capture(Some(70));let(c,full)=capture(Some(220));assert_eq!(a,b);assert_eq!(b,c);
+    let changed=|first:&tiny_skia::Pixmap,last:&tiny_skia::Pixmap,top:f32,bottom:f32|{
+        let mut n=0;for y in (a.y+a.height*top).ceil() as u32..(a.y+a.height*bottom).floor() as u32{
+            for x in (a.x+2.).ceil() as u32..(a.x+a.width-2.).floor() as u32{if first.pixel(x,y)!=last.pixel(x,y){n+=1;}}
+        }n
+    };
+    let initial=changed(&opening,&full,0.05,0.35);
+    assert!(initial>20&&changed(&opening,&full,0.65,0.95)>20,"actual opening must be visible");
+    assert!(changed(&middle,&full,0.05,0.35)<initial/4,"revealed top remains normal");
+    assert!(changed(&middle,&full,0.65,0.95)>20,"bottom is still revealing");
 }

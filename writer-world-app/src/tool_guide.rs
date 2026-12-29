@@ -102,7 +102,7 @@ impl App {
         let panel:Element<'_,Message>=if side {panel.height(Length::Fill).width(GUIDE_WIDTH).into()}
         else {panel.width(Length::Fill).height((self.window_h*0.4).min(GUIDE_WIDTH)).into()};
         let paint=self.popup_motion.guide_paint(self.tool_guide_open).unwrap_or(popup_motion::Paint::FULL);
-        popup_motion::panel(panel,paint)
+        popup_motion::dock_panel(panel,paint,if !side{popup_motion::RevealEdge::Bottom}else if self.guide_docks_left(){popup_motion::RevealEdge::Left}else{popup_motion::RevealEdge::Right})
     }
 
 }
@@ -473,6 +473,44 @@ fn actual_guide_docks_and_toolbar_group_centers_at_native_minimum() {
                 }
                 drop(main);
             }
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn actual_guide_open_reveal_follows_both_dock_edges(){
+    use iced::advanced::{layout,renderer,widget::Tree,Layout};
+    let td=tempfile::tempdir().unwrap();
+    settings::with_test_file(td.path().join("settings.json"),||{
+        let path=td.path().join("Guide.nw");let db=ProjectDatabase::open(&path).unwrap();db.create_page("Глава",PageKind::Page,None).unwrap();drop(db);
+        let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));app.open_path(path);
+        let size=Size::new(GUIDE_WIDTH,640.);
+        let capture=|app:&App|{
+            let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+            let panel=app.tool_guide_panel(true);let mut tree=Tree::new(panel.as_widget());
+            let n=panel.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));let l=Layout::new(&n);
+            let theme=app.theme();let palette=theme.extended_palette();let v=Rectangle::with_size(size);
+            panel.as_widget().draw(&tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},l,mouse::Cursor::Unavailable,&v);
+            let Renderer::Secondary(mut skia)=r else{panic!()};let(w,h)=(size.width as u32,size.height as u32);
+            let mut pix=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();
+            skia.draw::<&str>(&mut pix.as_mut(),&mut mask,&iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),1.),&[v],palette.background.base.color,&[]);
+            pix
+        };
+        let changed=|a:&tiny_skia::Pixmap,b:&tiny_skia::Pixmap,from:f32,to:f32|{
+            let mut n=0;for y in 4..210{for x in (size.width*from).ceil() as u32..(size.width*to).floor() as u32{if a.pixel(x,y)!=b.pixel(x,y){n+=1;}}}n
+        };
+        for align in [settings::ToolbarAlignment::Center,settings::ToolbarAlignment::Right] {
+            let _=app.update(Message::SetToolbarAlignment(align));
+            if app.tool_guide_open{let _=app.update(Message::ToolGuideClose);let _=app.update(Message::PopupMotionTick(Instant::now()+Duration::from_millis(220)));}
+            let _=app.update(Message::ToolGuideToggle);let start=Instant::now();
+            let opening=capture(&app);let _=app.update(Message::PopupMotionTick(start+Duration::from_millis(70)));let mid=capture(&app);
+            let _=app.update(Message::PopupMotionTick(start+Duration::from_millis(220)));let full=capture(&app);
+            let (revealed,pending)=if align==settings::ToolbarAlignment::Right{((0.05,0.35),(0.65,0.95))}else{((0.65,0.95),(0.05,0.35))};
+            let before=changed(&opening,&full,revealed.0,revealed.1);
+            assert!(before>50&&changed(&opening,&full,pending.0,pending.1)>50,"opening visible in both halves");
+            assert!(changed(&mid,&full,revealed.0,revealed.1)<before/4,"revealed side must be normal: {align:?}");
+            assert!(changed(&mid,&full,pending.0,pending.1)>50,"opposite side still revealing: {align:?}");
         }
     });
 }

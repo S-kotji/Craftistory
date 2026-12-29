@@ -110,7 +110,7 @@ impl Default for State {
 
 #[derive(Debug,Clone)]
 pub(super) enum Action {
-    Toggle, FinishDrawing, PanelToggle, PanelClose, Tool(Pen), Color(u32), ColorAccent, ColorInput(String), ColorApply, HueSat(f32,f32), Brightness(f32), Width(f32),
+    Toggle, FinishDrawing, PanelToggle, PanelClose, Tool(Pen), AdjacentTool{pen:Pen,document_instance:u64}, Color(u32), ColorAccent, ColorInput(String), ColorApply, HueSat(f32,f32), Brightness(f32), Width(f32),
     Begin(At), Move(At), Edge(At), Finish(Option<At>), Cancel, Undo, Redo, Retry, Discard,
 }
 
@@ -670,6 +670,12 @@ impl App {
                 }
             }
             Action::PanelClose=>{self.close_ink_panel();self.ink.cancel();}
+            Action::AdjacentTool{pen,document_instance}=>{
+                // Only the live drawing controls from this document may
+                // select a tool. Never reopen drawing after a delayed click.
+                if !self.ink.mode()||self.ink.panel_visible()||self.editor.document_instance()!=document_instance{return;}
+                if self.ink.pen!=pen{self.ink_action(Action::Tool(pen));}
+            }
             Action::Tool(pen)=>{
                 self.ink.pen=pen;self.ink.width=pen.width();self.ink.cancel();
                 if pen==Pen::Eraser {
@@ -781,7 +787,19 @@ impl App {
             let finish=button(row![toolbar_icon(ICON_SELECT,true),text("Закончить рисование").size(FONT_UI)].spacing(4).align_y(iced::Alignment::Center))
                 .width(Length::Fixed(164.)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
                 .style(ui_btn_style(true)).on_press_maybe((!self.ink.has_pending()).then_some(Message::Ink(Action::FinishDrawing)));
-            toolbar_dropdown::adjacent_action(pencil,finish.into())
+            let mut quick=Row::new().spacing(TOOL_GAP).align_y(iced::Alignment::Center);
+            for pen in [Pen::Pencil,Pen::Marker,Pen::Pen,Pen::Brush,Pen::Eraser]{
+                quick=quick.push(tip(button(container(toolbar_icon(pen.icon(),self.ink.pen==pen)).center(Length::Fill))
+                    .width(Length::Fixed(TOOL_BTN)).height(Length::Fixed(TOOL_BTN)).padding(4)
+                    .style(ui_btn_style(self.ink.pen==pen))
+                    .on_press_maybe((!self.ink.has_pending()&&!self.ink.load_failed).then_some(Message::Ink(Action::AdjacentTool{pen,document_instance:self.editor.document_instance()}))),
+                    pen.label(),tooltip::Position::Bottom));
+            }
+            // Fixed group only, in the existing anchored nonmodal overlay.
+            // The color/thickness picker remains available via the pencil.
+            let strip=container(column![quick,finish].spacing(TOOL_GAP)
+                .align_x(iced::Alignment::Center)).padding(4).style(popup_box_style);
+            toolbar_dropdown::adjacent_action(pencil,strip.into())
         } else {pencil}
     }
 
@@ -1784,4 +1802,82 @@ mod performance_regressions {
             assert_eq!(hit(&stroke,&path,width,w,h),original(&stroke,&path,width,w,h));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn exposed_editor_tools_select_by_real_click_and_preserve_palette_at_minimum() {
+    let td=tempfile::tempdir().unwrap();
+    settings::with_test_file(td.path().join("settings.json"),||{
+        let path=td.path().join("Tools.nw");let db=ProjectDatabase::open(&path).unwrap();
+        let chapter=db.create_page("Глава",PageKind::Page,None).unwrap();
+        db.update_page(chapter,&PagePatch{content:Some("<p>Тест</p>".into()),..Default::default()}).unwrap();
+        drop(db);
+        let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));app.open_path(path);
+        let size=Size::new(1500.,800.);let _=app.update(Message::WindowResized(win,size.width,size.height));
+        let pen_rect=|b:Rectangle|(b.width-TOOL_BTN).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1;
+        for alignment in [settings::ToolbarAlignment::Left,settings::ToolbarAlignment::Center,settings::ToolbarAlignment::Right]{
+            let _=app.update(Message::SetToolbarAlignment(alignment));
+            if !app.ink.mode(){let _=app.update(Message::Ink(Action::PanelToggle));}
+            let mut tree=iced::advanced::widget::Tree::empty();
+            app.ink.set_rgb(0x3975b7);
+            let (initial_finish,_)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,
+                |b|(b.width-164.).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,
+                |m|matches!(m,Message::Ink(Action::FinishDrawing)));
+            for pen in [Pen::Marker,Pen::Pen,Pen::Brush,Pen::Eraser,Pen::Pencil]{
+                let (bounds,message)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,pen_rect,
+                    |m|matches!(m,Message::Ink(Action::AdjacentTool{pen:p,..}) if *p==pen));
+                assert!(bounds.x>=0.&&bounds.y>=0.&&bounds.x+bounds.width<=size.width&&bounds.y+bounds.height<=size.height);
+                assert!(bounds.y+bounds.height<=initial_finish.y+0.1,"tool must be above finish: {bounds:?} vs {initial_finish:?}");
+                let _=app.update(message);assert_eq!(app.ink.pen,pen);assert!(app.ink.mode());assert_eq!(app.ink.effective_rgb(),0x3975b7);
+            }
+            // Existing picker is still available and the direct strip gets out of the way.
+            let (_,toggle)=toolbar_dropdown::tests::locate(&app,&mut tree,size,false,
+                |b|(b.width-48.).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,
+                |m|matches!(m,Message::Ink(Action::PanelToggle)));
+            let _=app.update(toggle);assert!(app.ink.panel_visible());
+            let _=app.update(Message::Ink(Action::PanelClose));
+            let (finish,message)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,
+                |b|(b.width-164.).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,
+                |m|matches!(m,Message::Ink(Action::FinishDrawing)));
+            assert!(finish.y<700.);let _=app.update(message);assert!(!app.ink.mode());
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn native_ctrl_history_routes_to_ink_in_strip_and_palette_in_both_layouts() {
+    use keyboard::key::Code;
+    let td=tempfile::tempdir().unwrap();
+    settings::with_test_file(td.path().join("settings.json"),||{
+        let path=td.path().join("Native ink history.nw");let db=ProjectDatabase::open(&path).unwrap();
+        let chapter=db.create_page("Глава",PageKind::Page,None).unwrap();
+        db.update_page(chapter,&PagePatch{content:Some("<p>Тест</p>".into()),..Default::default()}).unwrap();drop(db);
+        let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));app.open_path(path);
+        let size=Size::new(1500.,800.);let _=app.update(Message::WindowResized(win,size.width,size.height));
+        let initial=app.editor.document().clone();
+        let _=app.update(Message::Key(win,Key::Character("X".into()),Modifiers::empty(),Some("X".into())));
+        let text=app.editor.document().clone();assert_ne!(text,initial);
+        let _=app.update(Message::Ink(Action::PanelToggle));assert!(app.ink.mode());
+        for action in [Action::Begin(At{sheet:0,x:0.2,y:0.2}),Action::Move(At{sheet:0,x:0.3,y:0.3}),Action::Finish(None)] {
+            let _=app.update(Message::Ink(action));
+        }
+        let strokes=app.ink.layer.clone();assert!(!strokes.is_empty());
+        let mut tree=iced::advanced::widget::Tree::empty();
+        let mut native=|app:&mut App,code,letter,mods|toolbar_dropdown::tests::actual_history_key(app,&mut tree,size,win,code,letter,mods);
+        native(&mut app,Code::KeyZ,"я",Modifiers::CTRL);assert!(app.ink.layer.is_empty());assert_eq!(app.editor.document(),&text);
+        native(&mut app,Code::KeyY,"н",Modifiers::CTRL);assert_eq!(app.ink.layer,strokes);
+        let _=app.update(Message::Ink(Action::PanelToggle));assert!(app.ink.panel_visible());
+        native(&mut app,Code::KeyZ,"z",Modifiers::CTRL);assert!(app.ink.layer.is_empty());assert_eq!(app.editor.document(),&text);
+        native(&mut app,Code::KeyY,"y",Modifiers::CTRL);assert_eq!(app.ink.layer,strokes);
+        native(&mut app,Code::KeyZ,"я",Modifiers::CTRL);assert!(app.ink.layer.is_empty());
+        native(&mut app,Code::KeyZ,"Я",Modifiers::CTRL|Modifiers::SHIFT);assert_eq!(app.ink.layer,strokes);
+        native(&mut app,Code::KeyZ,"z",Modifiers::CTRL);assert!(app.ink.layer.is_empty());
+        native(&mut app,Code::KeyY,"н",Modifiers::CTRL);assert_eq!(app.ink.layer,strokes);
+        assert!(app.ink.panel_visible());assert_eq!(app.editor.document(),&text);
+        let _=app.update(Message::Ink(Action::FinishDrawing));assert!(!app.ink.mode());
+        native(&mut app,Code::KeyZ,"я",Modifiers::CTRL);
+        assert_eq!(app.editor.document(),&initial);assert_eq!(app.ink.layer,strokes);
+    });
 }

@@ -16,7 +16,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_PATH = ROOT / ".github/ci/source.sha256"
 OUT = ROOT / "candidate-output"
-VERSION = "v0.82-beta.2"
+VERSION = "v0.82-beta.3"
 
 def sha(p):
     with p.open("rb") as f:

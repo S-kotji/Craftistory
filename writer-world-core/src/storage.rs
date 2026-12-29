@@ -1975,7 +1975,8 @@ impl ProjectDatabase {
         self.resolve_board_snapshot_asset(&snapshot.image_path)?;
         let mut fields=BoardFields::read(&expected.extra_json).map_err(|e|Error::validation(e.to_string()))?;
         fields.apply_snapshot(&expected.card_type,target,snapshot,replace).map_err(|e|Error::validation(e.to_string()))?;
-        let updated=Self::save_board_fields_in_transaction(&tx,expected,&fields)?;
+        let prefer_local=expected.linked_object_type=="world"&&expected.linked_object_id.is_some()&&matches!(target,crate::board_fields::BoardFieldTarget::Portrait|crate::board_fields::BoardFieldTarget::LocationImage);
+        let updated=Self::save_board_fields_in_transaction(&tx,expected,&fields,prefer_local)?;
         tx.commit()?;
         Ok(updated)
     }
@@ -2040,7 +2041,8 @@ impl ProjectDatabase {
         fields.apply_image(&expected.card_type,target,&stored,replace).map_err(|e|Error::validation(e.to_string()))?;
         // SQL writes and trigger verification happen before touching assets;
         // the transaction cannot commit until the asset exists and is complete.
-        let updated=Self::save_board_fields_in_transaction(&tx,expected,&fields)?;
+        let prefer_local=expected.linked_object_type=="world"&&expected.linked_object_id.is_some()&&matches!(target,crate::board_fields::BoardFieldTarget::Portrait|crate::board_fields::BoardFieldTarget::LocationImage);
+        let updated=Self::save_board_fields_in_transaction(&tx,expected,&fields,prefer_local)?;
         let folder=self.path.parent().unwrap_or_else(||Path::new(".")).join(&asset_dir_name);
         match fs::create_dir(&folder){
             Ok(())=>{},
@@ -2132,8 +2134,16 @@ impl ProjectDatabase {
         if card.as_ref()!=Some(expected){return Err(Error::validation("Карточка изменилась. Откройте её заново."));}
         Ok(())
     }
-    fn save_board_fields_in_transaction(tx:&Connection,expected:&BoardCard,fields:&crate::board_fields::BoardFields)->Result<BoardCard>{
-        let raw=fields.write(&expected.extra_json).map_err(|e|Error::validation(e.to_string()))?;
+    fn save_board_fields_in_transaction(tx:&Connection,expected:&BoardCard,fields:&crate::board_fields::BoardFields,prefer_local:bool)->Result<BoardCard>{
+        let mut raw=fields.write(&expected.extra_json).map_err(|e|Error::validation(e.to_string()))?;
+        if prefer_local {
+            let mut value:serde_json::Value=serde_json::from_str(&raw)?;
+            if value[crate::board_fields::LINKED_IMAGE_PREVIEW_KEY].as_str()!=Some("local"){
+                value[crate::board_fields::LINKED_IMAGE_PREVIEW_KEY]=serde_json::json!("local");
+                raw=serde_json::to_string(&value)?;
+                if raw.len()>crate::board_fields::MAX_FIELDS_BYTES{return Err(Error::validation("Слишком большой объём данных карточки"));}
+            }
+        }
         if raw==expected.extra_json{return Ok(expected.clone());}
         let mut desired=expected.clone();
         desired.extra_json=raw;
@@ -2165,7 +2175,7 @@ impl ProjectDatabase {
         for path in fields.image_paths(){
             if !existing.contains(path){self.resolve_board_snapshot_asset(path)?;}
         }
-        let updated=Self::save_board_fields_in_transaction(&tx,expected,fields)?;
+        let updated=Self::save_board_fields_in_transaction(&tx,expected,fields,false)?;
         tx.commit()?;
         Ok(updated)
     }

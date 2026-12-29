@@ -418,7 +418,7 @@ pub(super) fn leaves_name_edit(message: &Message) -> bool {
         Message::MapContextStartLink(_) | Message::MapContextSelectAndImage(_) |
         Message::MapContextSelectAndClearImage(_) | Message::MapContextSetKind { .. } |
         Message::MapRemovalPropose{..} | Message::MapOpenWorldObject(_) |
-        Message::MarkerBrowserToggle | Message::MapReload | Message::MapRemovalAccept(_) | Message::MapBrushPalette | Message::MapEraserToggle |
+        Message::MarkerBrowserToggle | Message::MapReload | Message::MapRemovalAccept(_) | Message::MapBrushPalette | Message::MapEraserToggle | Message::MapAdjacentTool(_) |
         Message::Tool(Tool::MapView | Tool::MapSelect | Tool::AddMarker | Tool::MapLink | Tool::MapDraw |
             Tool::CloseProject | Tool::Open | Tool::New | Tool::Quit) |
         Message::TreeAction(_) | Message::WindowCloseRequested(_) |
@@ -782,6 +782,25 @@ impl App {
             if erasing {"Ластик активен — нажмите, чтобы вернуться к карандашу".to_string()}
             else {format!("{}: {}",if pencil_active { "Цвет и ластик" } else { "Рисовать карандашом" },self.map_studio.brush_color())},tooltip::Position::Bottom).into(),
             ||self.map_pencil_menu(),240.,Message::ColorWindow(false));
+        let brush_color=if active_drawing&&!self.map_studio.brush_palette_open{
+            let quick=|bytes,hint,eraser|tip(button(container(toolbar_icon(bytes,self.map_studio.erasing==eraser)).center(Length::Fill))
+                .width(Length::Fixed(TOOL_BTN)).height(Length::Fixed(TOOL_BTN)).padding(4)
+                .style(ui_btn_style(self.map_studio.erasing==eraser))
+                .on_press_maybe((self.pending_map_stroke.is_none()&&self.map_studio.read_error.is_none()).then(||self.map_scoped_action(None,Message::MapAdjacentTool(eraser)))),
+                hint,tooltip::Position::Bottom);
+            let quick=row![
+                quick(include_bytes!("../assets/icons/map-pencil.svg").as_slice(),"Карандаш",false),
+                quick(ICON_ERASER,"Ластик",true)
+            ].spacing(TOOL_GAP);
+            // Same existing select/cancel operation, tied to this exact map.
+            let finish=button(row![toolbar_icon(ICON_SELECT,true),text("Закончить рисование").size(FONT_UI)].spacing(4).align_y(iced::Alignment::Center))
+                .width(Length::Fixed(164.)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
+                .style(ui_btn_style(true))
+                .on_press_maybe((self.pending_map_stroke.is_none()).then(||self.map_scoped_action(None,Message::Tool(Tool::MapSelect))));
+            let strip=container(column![quick,finish].spacing(TOOL_GAP)
+                .align_x(iced::Alignment::Center)).padding(4).style(popup_box_style);
+            toolbar_dropdown::adjacent_action(brush_color,strip.into())
+        }else{brush_color};
         let mut tools = row![
             icon(ICON_MARKER_NEW, "Добавить место", Message::Tool(Tool::AddMarker), self.map_studio.placing),
             icon(ICON_LINK_CARDS, "Соединить места маршрутом", Message::Tool(Tool::MapLink), self.map_link_mode),
@@ -809,7 +828,10 @@ impl App {
             tools=tools.push(flexible(format!("Изменение не сохранено: {error}")))
                 .push(map_button("Обновить карту", Message::MapReload));
         } else if active {
-            tools=tools.push(flexible(self.map_tool_hint())).push(map_button("Отмена", Message::Tool(Tool::MapSelect)));
+            tools=tools.push(flexible(self.map_tool_hint()));
+            if !active_drawing{
+                tools=tools.push(map_button("Отмена", Message::Tool(Tool::MapSelect)));
+            }
         }
         else { tools=tools.push(horizontal_space()); }
         return tools.push(icon(ICON_MAP_INSPECTOR, tool_guide::guide_tooltip(!self.map_studio.folded), Message::MapFoldInspector,!self.map_studio.folded)).into();
@@ -822,7 +844,9 @@ impl App {
         } else if let Some(error) = &self.map_studio.save_error {
             Some((format!("Изменение не сохранено: {error}"),row![map_button("Обновить карту", Message::MapReload)].spacing(TOOL_GAP)))
         } else if active {
-            Some((self.map_tool_hint(),row![map_button("Отмена", Message::Tool(Tool::MapSelect))].spacing(TOOL_GAP)))
+            let actions=if active_drawing{Row::new()}
+                else{row![map_button("Отмена", Message::Tool(Tool::MapSelect))].spacing(TOOL_GAP)};
+            Some((self.map_tool_hint(),actions))
         } else { None };
         let guide=||icon(ICON_MAP_INSPECTOR, tool_guide::guide_tooltip(!self.map_studio.folded), Message::MapFoldInspector,!self.map_studio.folded);
         match (self.settings.toolbar_alignment,mode_notice) {
@@ -1020,8 +1044,8 @@ impl App {
             border: Border {color: pal_border(), width: 1., ..Default::default()}, ..Default::default()
         });
         let side=size.width>=460.;
-        let panel=popup_motion::panel(if side {panel.height(Length::Fill).width(205).into()}
-            else {panel.width(Length::Fill).height((size.height*0.4).min(205.)).into()},paint);
+        let panel=popup_motion::dock_panel(if side {panel.height(Length::Fill).width(205).into()}
+            else {panel.width(Length::Fill).height((size.height*0.4).min(205.)).into()},paint,if !side{popup_motion::RevealEdge::Bottom}else if self.guide_docks_left(){popup_motion::RevealEdge::Left}else{popup_motion::RevealEdge::Right});
         if self.map_studio.folded {
             let ghost=container(panel).width(Length::Fill).height(Length::Fill)
                 .align_x(self.guide_horizontal_edge()).align_y(iced::alignment::Vertical::Bottom);
@@ -2190,4 +2214,79 @@ mod beta9_map_perf_tests {
         }
         assert_eq!(optimized.rects,original.rects);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn exposed_map_pencil_and_eraser_are_real_scoped_strip_controls() {
+    let td=tempfile::tempdir().unwrap();
+    settings::with_test_file(td.path().join("settings.json"),||{
+        let path=td.path().join("Map tools.nw");let db=ProjectDatabase::open(&path).unwrap();
+        db.create_page("Глава",PageKind::Page,None).unwrap();
+        let (map,_)=db.create_map_file_verified(None,Some(MapData::default().to_value())).unwrap();drop(db);
+        let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));app.open_path(path);
+        let _=app.update(Message::SelectTab(map));assert!(app.map_view);
+        let size=Size::new(1500.,800.);let _=app.update(Message::WindowResized(win,size.width,size.height));
+        let pen_rect=|b:Rectangle|(b.width-TOOL_BTN).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1;
+        for align in [settings::ToolbarAlignment::Left,settings::ToolbarAlignment::Center,settings::ToolbarAlignment::Right]{
+            let _=app.update(Message::SetToolbarAlignment(align));
+            let _=app.update(Message::MapBrushPalette);assert!(app.map_drawing_mode);
+            let mut tree=iced::advanced::widget::Tree::empty();
+            let color=app.map_studio.brush_color().into_owned();
+            let find=|m:&Message,eraser:bool|matches!(m,Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::MapAdjacentTool(value) if *value==eraser));
+            let finish_message=|m:&Message|matches!(m,Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::Tool(Tool::MapSelect)));
+            let (finish,_)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,
+                |b|(b.width-164.).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,finish_message);
+            let (b,erase)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,pen_rect,|m|find(m,true));
+            assert!(b.x>=0.&&b.y>=0.&&b.x+b.width<=size.width&&b.y+b.height<=size.height);
+            assert!(b.y+b.height<=finish.y+0.1,"eraser must be above finish");
+            let _=app.update(erase.clone());assert!(app.map_studio.erasing&&app.map_drawing_mode);
+            let (b,pencil)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,pen_rect,|m|find(m,false));
+            assert!(b.y+b.height<=finish.y+0.1,"pencil must be above finish");
+            let _=app.update(pencil);assert!(!app.map_studio.erasing&&app.map_drawing_mode);
+            assert_eq!(app.map_studio.brush_color(),color);
+            // Real Finish action exits; old scoped event cannot start a mode.
+            let (_,finish)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,
+                |b|(b.width-164.).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,finish_message);
+            let _=app.update(finish);assert!(!app.map_drawing_mode);
+            let _=app.update(erase);assert!(!app.map_drawing_mode&&!app.map_studio.erasing);
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn native_ctrl_history_routes_to_map_in_strip_palette_and_after_exit() {
+    use keyboard::key::Code;
+    let td=tempfile::tempdir().unwrap();
+    settings::with_test_file(td.path().join("settings.json"),||{
+        let path=td.path().join("Native map history.nw");let db=ProjectDatabase::open(&path).unwrap();
+        db.create_page("Глава",PageKind::Page,None).unwrap();
+        let (map,_)=db.create_map_file_verified(None,Some(MapData::default().to_value())).unwrap();drop(db);
+        let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));app.open_path(path);
+        let _=app.update(Message::SelectTab(map));assert!(app.map_view);
+        let size=Size::new(1500.,800.);let _=app.update(Message::WindowResized(win,size.width,size.height));
+        let _=app.update(Message::MapBrushPalette);assert!(app.map_drawing_mode);
+        let _=app.update(Message::MapDrawStart{x:0.,y:0.});
+        let _=app.update(Message::MapDrawMove{x:12.,y:15.});
+        let _=app.update(Message::MapDrawFinish);
+        let strokes=app.map.drawings.clone();assert_eq!(strokes.len(),1);
+        let markers=app.map.markers.clone();let connections=app.map.connections.clone();
+        let mut tree=iced::advanced::widget::Tree::empty();
+        let mut native=|app:&mut App,code,letter,mods|toolbar_dropdown::tests::actual_history_key(app,&mut tree,size,win,code,letter,mods);
+        native(&mut app,Code::KeyZ,"я",Modifiers::CTRL);assert!(app.map.drawings.is_empty());
+        native(&mut app,Code::KeyY,"н",Modifiers::CTRL);assert_eq!(app.map.drawings,strokes);
+        let _=app.update(Message::MapBrushPalette);assert!(app.map_studio.brush_palette_open);
+        native(&mut app,Code::KeyZ,"z",Modifiers::CTRL);assert!(app.map.drawings.is_empty());
+        native(&mut app,Code::KeyY,"y",Modifiers::CTRL);assert_eq!(app.map.drawings,strokes);
+        native(&mut app,Code::KeyZ,"я",Modifiers::CTRL);assert!(app.map.drawings.is_empty());
+        native(&mut app,Code::KeyZ,"Я",Modifiers::CTRL|Modifiers::SHIFT);assert_eq!(app.map.drawings,strokes);
+        native(&mut app,Code::KeyZ,"z",Modifiers::CTRL);assert!(app.map.drawings.is_empty());
+        native(&mut app,Code::KeyY,"н",Modifiers::CTRL);assert_eq!(app.map.drawings,strokes);
+        assert!(app.map_studio.brush_palette_open);
+        let _=app.update(Message::Tool(Tool::MapSelect));assert!(!app.map_drawing_mode);
+        native(&mut app,Code::KeyZ,"я",Modifiers::CTRL);assert!(app.map.drawings.is_empty());
+        native(&mut app,Code::KeyY,"н",Modifiers::CTRL);assert_eq!(app.map.drawings,strokes);
+        assert_eq!(app.map.markers,markers);assert_eq!(app.map.connections,connections);
+    });
 }

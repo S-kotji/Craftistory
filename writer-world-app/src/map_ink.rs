@@ -264,6 +264,18 @@ impl App {
         self.map_drawing_mode=true;
         self.status="Ластик: проведите по участку штриха и отпустите кнопку. Ctrl+Z — отмена; Ctrl+Y — повтор.".into();
     }
+    pub(super) fn map_adjacent_tool(&mut self,eraser:bool){
+        // The palette and the exposed strip have distinct routes. The old
+        // palette guard stays strict; adjacent actions cannot restart a mode.
+        if !self.map_view||!self.map_drawing_mode||self.map_studio.brush_palette_open
+            ||self.map_studio.erasing==eraser||!self.map_mutation_allowed(){return;}
+        self.ctx=None;
+        self.cancel_map_tool();
+        self.map_studio.erasing=eraser;
+        self.map_drawing_mode=true;
+        self.status=if eraser{"Ластик: проведите по участку штриха и отпустите кнопку. Ctrl+Z — отмена; Ctrl+Y — повтор."}
+            else{"Рисование: Esc — закончить."}.into();
+    }
     pub(super) fn cancel_map_eraser_on_transform(&mut self){
         if self.map_studio.erasing && !self.map_drawing_points.is_empty() {
             self.cancel_map_drawing_gesture();
@@ -493,5 +505,85 @@ mod tests{
         assert!(next.into_iter().eq(current.iter()));
         change.apply_local(&mut current,true);assert_eq!(records,current);
         eprintln!("10,000 strokes / 80,000 points exact erase+inverse in {:?}",started.elapsed());
+    }
+}
+
+#[cfg(test)]
+mod fractional_ink_persistence_regression {
+    use super::*;
+    use writer_world_core::map_model::SETTING_KEY;
+
+    #[test]
+    fn actual_fractional_draw_erase_undo_redo_and_reopen_reject_external_edit() {
+        for legacy in [true,false] {
+            let dir=tempfile::tempdir().unwrap();
+            crate::settings::with_test_file(dir.path().join("settings.json"),||{
+                let path=dir.path().join("ink.nw");
+                let db=ProjectDatabase::open(&path).unwrap();
+                db.create_page("Text",PageKind::Page,None).unwrap();
+                let legacy_x=51.248178375505404_f64;
+                let initial=json!({"markers":[],"connections":[],"drawings":[{"points":[[legacy_x,1000.],[99.,1000.]],
+                    "width":4,"color":"#012345","future_stroke":{"max":u64::MAX,"signed_zero":-0.0}}],
+                    "future_root":{"n":u64::MAX,"precise":legacy_x}});
+                let suffix=if legacy{
+                    db.set_project_setting(SETTING_KEY,&initial).unwrap();String::new()
+                }else{db.create_map_file_verified(None,Some(initial.clone())).unwrap().1};
+                let key=format!("{SETTING_KEY}{suffix}");
+                drop(db);
+                let(mut app,_)=App::new();
+                app.open_path(path.clone());app.show_tab(TabKind::Map);
+                assert!(app.map_view&&!app.map_studio.needs_file);
+                assert_eq!(app.map.drawings,initial["drawings"].as_array().unwrap().clone());
+                let send=|app:&mut App,m:Message|{let _=app.update(m);};
+                // Exact coordinates from MapCanvas's real screen->model f32
+                // division at 125% zoom, promoted to f64 by MapDrawStart.
+                app.map_zoom=1.25;
+                let x=(12_f32/1.25_f32) as f64;
+                let y=(120_f32/1.25_f32) as f64;
+                let end=(180_f32/1.25_f32) as f64;
+                send(&mut app,Message::Tool(Tool::MapDraw));
+                assert!(app.map_drawing_mode);
+                send(&mut app,Message::MapDrawStart{x,y});
+                send(&mut app,Message::MapDrawMove{x:end,y});
+                send(&mut app,Message::MapDrawFinish);
+                let before=app.map.drawings.clone();
+                assert_eq!(before.len(),2,"{}",app.status);
+                assert_eq!(drawing_points(&before[1]),vec![(x,y),(end,y)]);
+                let persisted=|app:&App|app.project.as_ref().unwrap().db.get_project_setting(&key).unwrap().unwrap();
+                assert_eq!(persisted(&app)["drawings"],json!(&before));
+                // Actual candidate's eraser action + real gesture reducers.
+                send(&mut app,Message::MapAdjacentTool(true));
+                assert!(app.map_studio.erasing,"{}",app.status);
+                send(&mut app,Message::MapDrawStart{x:80.,y:65.});
+                send(&mut app,Message::MapEraseFinishAt{x:80.,y:126.});
+                let erased=app.map.drawings.clone();
+                assert_eq!(erased.len(),3,"{}",app.status);
+                assert_eq!(erased[0],before[0]);
+                assert_eq!(persisted(&app)["drawings"],json!(&erased));
+                app.map_ink_history_step(false,false);
+                assert_eq!(app.map.drawings,before,"{}",app.status);
+                assert_eq!(persisted(&app)["drawings"],json!(&before));
+                app.map_ink_history_step(true,false);
+                assert_eq!(app.map.drawings,erased,"{}",app.status);
+                let existing=ProjectDatabase::open(&path).unwrap();
+                let disk=existing.get_project_setting(&key).unwrap().unwrap();
+                assert_eq!(disk["drawings"],json!(&erased));
+                assert_eq!(disk["future_root"],initial["future_root"]);
+                assert_eq!(disk["drawings"][0]["future_stroke"],initial["drawings"][0]["future_stroke"]);
+                // External edit of exactly 1 ULP in another stroke must still
+                // refuse a new local erase, without dropping any records.
+                let mut changed=disk;
+                changed["drawings"][0]["points"][0][0]=json!(f64::from_bits(legacy_x.to_bits()+1));
+                existing.set_project_setting(&key,&changed).unwrap();
+                let exact=existing.get_project_setting_raw(&key).unwrap();
+                let writes=app.project.as_ref().unwrap().db.connection().total_changes();
+                send(&mut app,Message::MapDrawStart{x:35.,y:65.});
+                send(&mut app,Message::MapEraseFinishAt{x:35.,y:126.});
+                assert_eq!(app.map.drawings,erased);
+                assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),writes);
+                assert_eq!(existing.get_project_setting_raw(&key).unwrap(),exact);
+                assert!(app.status.contains("Рисунок карты изменился"),"{}",app.status);
+            });
+        }
     }
 }

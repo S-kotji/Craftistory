@@ -497,3 +497,64 @@ fn actual_board_redesign_evidence(){
          PNG нормализован по проверенной палитре тёмного холста; исходные цвета приложения не изменялись.\n\
          Не является Windows GUI-проверкой.").unwrap();
 }
+
+#[test]
+fn actual_character_portrait_hides_add_strip_but_keeps_click_and_drop(){
+    let blank=card(61,"character","Пустой","",0,0,BoardFields::default(),json!({}));
+    let missing=card(62,"character","Без картинки","",1,0,BoardFields{portrait:Some(snapshot("character","Без картинки","missing-portrait","")),..Default::default()},json!({}));
+    let filled=card(63,"character","С портретом","",2,0,BoardFields{portrait:Some(snapshot("character","С портретом","qa-portrait","")),..Default::default()},json!({}));
+    let mut legacy=card(64,"character","Связанный","",3,0,BoardFields::default(),json!({}));
+    legacy.linked_object_type="world".into();legacy.linked_object_id=Some(1);
+    let cards=vec![blank,missing,filled,legacy];
+    let color=[12u8,95,175,255];
+    let thumb=(ImageHandle::from_rgba(64,100,color.repeat(64*100)),(64,100));
+    let images=Images::from([("qa_assets/qa-portrait.rgba".to_owned(),thumb.clone())]);
+    let thumbs=Thumbnails::from([(64,thumb)]);
+    let edges=Vec::new();let multi=HashSet::new();let viewport=std::cell::Cell::new(None);
+    let frame=render(program(&cards,&edges,&viewport,&thumbs,&images,&multi),&Theme::Dark,1.,mouse::Cursor::Unavailable);
+    for c in &cards[..2]{
+        let h=card_size(c).height;
+        assert!(rgb_matches(pixel_model(&frame,c,14.,h-13.,1.),[251,250,246],7),"missing image must retain actual paper add strip: {}",c.title);
+    }
+    for c in &cards[2..]{
+        let h=card_size(c).height;
+        for (x,y) in [(25.,h-20.),(60.,h-20.),(95.,h-20.),(60.,h-14.)]{
+            assert!(rgb_matches(pixel_model(&frame,c,x,y,1.),[12,95,175],8),"loaded portrait must occupy former add strip without button: {} at {x},{y}",c.title);
+        }
+    }
+    let graph=program(&cards,&edges,&viewport,&thumbs,&images,&multi);
+    for c in &cards{
+        let h=card_size(c).height;
+        assert_click(&graph,c,60.,h-20.,BoardFieldTarget::Portrait);
+        let point=Point::new(c.x as f32+60.,c.y as f32+h-20.);
+        let compatible=GraphCanvas{dragged_world_kind:Some("character"),..graph};
+        let incompatible=GraphCanvas{dragged_world_kind:Some("location"),..graph};
+        assert_eq!(compatible.compatible_world_drop_card(point),Some(c.id));
+        assert_eq!(incompatible.compatible_world_drop_card(point),None);
+    }
+}
+
+#[test]
+fn actual_linked_image_last_writer_changes_preview_without_losing_local_snapshot(){
+    use writer_world_core::board_fields::LINKED_IMAGE_PREVIEW_KEY;
+    let snap=snapshot("character","Старый снимок","local","Старые сведения");
+    let fields=BoardFields{portrait:Some(snap.clone()),..Default::default()};
+    let mut local=card(71,"character","Текущее имя","",0,0,fields.clone(),json!({(LINKED_IMAGE_PREVIEW_KEY):"local"}));
+    local.linked_object_type="world".into();local.linked_object_id=Some(1);
+    let mut world=card(72,"character","Текущее имя","",1,0,fields.clone(),json!({(LINKED_IMAGE_PREVIEW_KEY):"world"}));
+    world.linked_object_type="world".into();world.linked_object_id=Some(1);
+    let mut empty=card(73,"character","Текущее имя","",2,0,fields.clone(),json!({(LINKED_IMAGE_PREVIEW_KEY):"world"}));
+    empty.linked_object_type="world".into();empty.linked_object_id=Some(1);
+    let independent=card(74,"character","Копия","",3,0,fields,json!({(LINKED_IMAGE_PREVIEW_KEY):"world"}));
+    let raw=|color:[u8;4]|(ImageHandle::from_rgba(64,100,color.repeat(6400)),(64,100));
+    let images=Images::from([("qa_assets/local.rgba".into(),raw([15,80,170,255]))]);
+    let thumbs=Thumbnails::from([(71,raw([40,160,50,255])),(72,raw([40,160,50,255]))]);
+    let cards=vec![local,world,empty,independent];
+    let edges=Vec::new();let multi=HashSet::new();let viewport=std::cell::Cell::new(None);
+    let frame=render(program(&cards,&edges,&viewport,&thumbs,&images,&multi),&Theme::Dark,1.,mouse::Cursor::Unavailable);
+    for (i,color) in [(0,[15,80,170]),(1,[40,160,50]),(3,[15,80,170])]{
+        assert!(rgb_matches(pixel_model(&frame,&cards[i],55.,70.,1.),color,8),"wrong actual image priority {i}");
+    }
+    assert!(rgb_matches(pixel_model(&frame,&cards[2],14.,card_size(&cards[2]).height-13.,1.),[251,250,246],7),"empty source must show add strip");
+    for c in &cards{assert_eq!(BoardFields::read(&c.extra_json).unwrap().portrait.as_ref(),Some(&snap));}
+}

@@ -125,7 +125,7 @@ def main():
         if doc.is_file() and "showcase" not in doc.relative_to(ROOT/"docs").parts and doc.suffix != ".py":
             files[doc.relative_to(ROOT).as_posix()] = doc
     files.update(license_files)
-    with zipfile.ZipFile(portable,"w",compression=zipfile.ZIP_DEFLATED,compresslevel=9) as z:
+    with zipfile.ZipFile(portable,"w",compression=zipfile.ZIP_DEFLATED,compresslevel=9,strict_timestamps=False) as z:
         for name,path in sorted(files.items()):
             z.write(path,name)
         z.writestr("RuntimeNotices/README.md",index)

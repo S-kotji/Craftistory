@@ -1948,6 +1948,254 @@ impl ProjectDatabase {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Field copies are independent from World records, while blank-space
+    /// drops continue using the distinct linked-card API below.
+    pub fn copy_world_to_board_field_verified(&self, space_id:i64, expected:&BoardCard,
+        object:&WorldObject, category:&str, kind:&str, target:crate::board_fields::BoardFieldTarget,
+        replace:bool)->Result<BoardCard>{
+        use crate::board_fields::{BoardFields,WorldSnapshot};
+        let tx=self.conn.unchecked_transaction()?;
+        Self::verify_board_scope(&tx,space_id,expected.board_id)?;
+        Self::verify_board_card_exact(&tx,expected)?;
+        let current=tx.query_row("SELECT * FROM world_objects WHERE id=?1",[object.id],world_object_from_row).optional()?;
+        let current_category:Option<String>=tx.query_row("SELECT name FROM world_categories WHERE id=?1",[object.category_id],|r|r.get(0)).optional()?;
+        if current.as_ref()!=Some(object)||current_category.as_deref()!=Some(category){
+            return Err(Error::validation("Объект изменился. Повторите перетаскивание."));
+        }
+        // Keep category classification consistent with the existing UI.
+        let actual_kind=match category.trim().to_lowercase().as_str(){
+            "персонажи"|"персонаж"=>"character","локации"|"локация"=>"location",
+            "события"|"событие"=>"event","предметы"|"предмет"=>"item",
+            "организации"|"организация"=>"organization","крафты"|"крафт"=>"craft",_=>"note",
+        };
+        if actual_kind!=kind{return Err(Error::validation("Тип объекта изменился."));}
+        let snapshot=WorldSnapshot::from_world(kind,object).map_err(|e|Error::validation(e.to_string()))?;
+        // Preserve the exact existing spelling: portable asset IDs are hashed
+        // from the stored path, and both separators resolve safely below.
+        self.resolve_board_snapshot_asset(&snapshot.image_path)?;
+        let mut fields=BoardFields::read(&expected.extra_json).map_err(|e|Error::validation(e.to_string()))?;
+        fields.apply_snapshot(&expected.card_type,target,snapshot,replace).map_err(|e|Error::validation(e.to_string()))?;
+        let updated=Self::save_board_fields_in_transaction(&tx,expected,&fields)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Direct image selection is a separate operation from World object copy.
+    /// The selected file is bounded and fully decoded before any write. Its
+    /// validated bytes are reused (no second read of mutable source).
+    pub fn set_board_field_image_verified(&self,space_id:i64,expected:&BoardCard,
+        target:crate::board_fields::BoardFieldTarget,source_path:&Path,replace:bool)->Result<BoardCard>{
+        use crate::board_fields::BoardFields;
+        use std::io::Write;
+        const MAX_FILE:usize=16*1024*1024;
+        const MAX_SIDE:u32=8192;
+        const MAX_PIXELS:u64=16*1024*1024;
+        let tx=self.conn.unchecked_transaction()?;
+        Self::verify_board_scope(&tx,space_id,expected.board_id)?;
+        Self::verify_board_card_exact(&tx,expected)?;
+        if !target.accepts_image(&expected.card_type)||!source_path.is_absolute(){
+            return Err(Error::validation("Выберите изображение для этого поля."));
+        }
+        let mut fields=BoardFields::read(&expected.extra_json).map_err(|e|Error::validation(e.to_string()))?;
+        let source_meta=fs::symlink_metadata(source_path)?;
+        if !source_meta.is_file()||source_meta.file_type().is_symlink()||source_meta.len()>MAX_FILE as u64{
+            return Err(Error::validation("Выберите обычный файл изображения размером не более 16 МиБ."));
+        }
+        #[cfg(windows)] {
+            use std::os::windows::fs::MetadataExt;
+            if source_meta.file_attributes()&0x400!=0{
+                return Err(Error::validation("Выберите обычный файл изображения."));
+            }
+        }
+        let mut bytes=Vec::new();
+        fs::File::open(source_path)?.take(MAX_FILE as u64+1).read_to_end(&mut bytes)?;
+        if bytes.len()>MAX_FILE{return Err(Error::validation("Изображение слишком большое."));}
+        let format=image::guess_format(&bytes).map_err(|_|Error::validation("Файл не является поддерживаемым изображением."))?;
+        let extension=match format {
+            image::ImageFormat::Png=>"png",image::ImageFormat::Jpeg=>"jpg",image::ImageFormat::Gif=>"gif",
+            image::ImageFormat::Bmp=>"bmp",image::ImageFormat::WebP=>"webp",
+            _=>return Err(Error::validation("Поддерживаются PNG, JPEG, GIF, BMP и WebP.")),
+        };
+        let (w,h)=image::io::Reader::with_format(std::io::Cursor::new(&bytes),format).into_dimensions()
+            .map_err(|_|Error::validation("Не удалось прочитать размеры изображения."))?;
+        if w==0||h==0||w>MAX_SIDE||h>MAX_SIDE||u64::from(w)*u64::from(h)>MAX_PIXELS{
+            return Err(Error::validation("Изображение превышает безопасные размеры (8192 по стороне, 16 Мп)."));
+        }
+        let mut reader=image::io::Reader::with_format(std::io::Cursor::new(&bytes),format);
+        let mut limits=image::io::Limits::default();
+        limits.max_image_width=Some(MAX_SIDE);
+        limits.max_image_height=Some(MAX_SIDE);
+        limits.max_alloc=Some(128*1024*1024);
+        reader.limits(limits);
+        let decoded=reader.decode().map_err(|_|Error::validation("Изображение повреждено или превышает предел декодирования."))?;
+        if decoded.width()!=w||decoded.height()!=h{return Err(Error::validation("Некорректные размеры изображения."));}
+        drop(decoded);
+        let project_stem=self.path.file_stem().and_then(|s|s.to_str()).unwrap_or_default();
+        let asset_dir_name=format!("{project_stem}_assets");
+        // Content-addressed sibling of existing add_asset() resources, with
+        // full digest and actual format rather than untrusted filename.
+        let digest=format!("{:x}",Sha1::digest(&bytes));
+        let file_name=format!("board_{digest}.{extension}");
+        let stored=Path::new(&asset_dir_name).join(&file_name).to_string_lossy().into_owned();
+        fields.apply_image(&expected.card_type,target,&stored,replace).map_err(|e|Error::validation(e.to_string()))?;
+        // SQL writes and trigger verification happen before touching assets;
+        // the transaction cannot commit until the asset exists and is complete.
+        let updated=Self::save_board_fields_in_transaction(&tx,expected,&fields)?;
+        let folder=self.path.parent().unwrap_or_else(||Path::new(".")).join(&asset_dir_name);
+        match fs::create_dir(&folder){
+            Ok(())=>{},
+            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},
+            Err(e)=>return Err(e.into()),
+        }
+        let folder_meta=fs::symlink_metadata(&folder)?;
+        if !folder_meta.is_dir()||folder_meta.file_type().is_symlink(){return Err(Error::validation("Папка ресурсов проекта недоступна."));}
+        #[cfg(windows)] {
+            use std::os::windows::fs::MetadataExt;
+            if folder_meta.file_attributes()&0x400!=0{return Err(Error::validation("Папка ресурсов проекта недоступна."));}
+        }
+        let destination=folder.join(&file_name);
+        match fs::OpenOptions::new().write(true).create_new(true).open(&destination){
+            Ok(mut output)=>{
+                // Never overwrite shared assets. A failed write is our own
+                // newly created file; remove that incomplete entry only.
+                let saved=output.write_all(&bytes).and_then(|_|output.sync_all());
+                drop(output);
+                if let Err(e)=saved{
+                    let _=fs::remove_file(&destination);
+                    return Err(e.into());
+                }
+            },
+            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{
+                let existing=self.resolve_board_snapshot_asset(&stored)?.ok_or_else(||Error::validation("Ресурс проекта отсутствует."))?;
+                let mut existing_bytes=Vec::new();
+                fs::File::open(existing)?.take(MAX_FILE as u64+1).read_to_end(&mut existing_bytes)?;
+                if existing_bytes!=bytes{return Err(Error::validation("Существующий ресурс не совпадает с изображением."));}
+            },
+            Err(e)=>return Err(e.into()),
+        }
+        // On commit failure keep only the completed immutable resource:
+        // deleting it could break another reference to the same content.
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Resolve only an owned, ordinary project asset for a typed board
+    /// snapshot. Do not send unvalidated copied/imported paths to a renderer.
+    /// No binary is read/copied by this function.
+    pub fn resolve_board_snapshot_asset(&self,stored:&str)->Result<Option<PathBuf>>{
+        use crate::board_fields::local_asset_shape;
+        if stored.is_empty(){return Ok(None);}
+        if !local_asset_shape(stored){return Err(Error::validation("Некорректный путь изображения."));}
+        let parts:Vec<_>=stored.split(|c|c=='/'||c==char::from(92)).collect();
+        let stem=self.path.file_stem().and_then(|s|s.to_str()).unwrap_or_default();
+        let expected=format!("{stem}_assets");
+        if parts.first().copied()!=Some(expected.as_str()){
+            return Err(Error::validation("Изображение не принадлежит этому проекту."));
+        }
+        let folder=self.path.parent().unwrap_or_else(||Path::new(".")).join(parts[0]);
+        let folder_meta=fs::symlink_metadata(&folder)?;
+        if !folder_meta.is_dir()||folder_meta.file_type().is_symlink(){
+            return Err(Error::validation("Изображение не является обычным ресурсом проекта."));
+        }
+        #[cfg(windows)] {
+            use std::os::windows::fs::MetadataExt;
+            if folder_meta.file_attributes()&0x400!=0{
+                return Err(Error::validation("Изображение не является обычным ресурсом проекта."));
+            }
+        }
+        // Verify the parent before even inspecting child metadata.
+        let file=folder.join(parts[1]);
+        let file_meta=fs::symlink_metadata(&file)?;
+        if !file_meta.is_file()||file_meta.file_type().is_symlink(){
+            return Err(Error::validation("Изображение не является обычным ресурсом проекта."));
+        }
+        #[cfg(windows)] {
+            use std::os::windows::fs::MetadataExt;
+            if file_meta.file_attributes()&0x400!=0{
+                return Err(Error::validation("Изображение не является обычным ресурсом проекта."));
+            }
+        }
+        Ok(Some(file))
+    }
+
+    fn verify_board_scope(tx:&Connection,space_id:i64,board_id:i64)->Result<()> {
+        let binding=tx.query_row("SELECT node_type,content FROM pages WHERE id=?1",[space_id],
+            |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+        let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM boards WHERE id=?1)",[board_id],|r|r.get(0))?;
+        if !exists||!binding.is_some_and(|(k,c)|k=="page"&&space_file_board(&c)==Some(board_id)){
+            return Err(Error::validation("Пространство изменилось. Откройте его заново."));
+        }
+        Ok(())
+    }
+    fn verify_board_card_exact(tx:&Connection,expected:&BoardCard)->Result<()> {
+        let card=tx.query_row("SELECT * FROM board_cards WHERE id=?1",[expected.id],card_from_row).optional()?;
+        if card.as_ref()!=Some(expected){return Err(Error::validation("Карточка изменилась. Откройте её заново."));}
+        Ok(())
+    }
+    fn save_board_fields_in_transaction(tx:&Connection,expected:&BoardCard,fields:&crate::board_fields::BoardFields)->Result<BoardCard>{
+        let raw=fields.write(&expected.extra_json).map_err(|e|Error::validation(e.to_string()))?;
+        if raw==expected.extra_json{return Ok(expected.clone());}
+        let mut desired=expected.clone();
+        desired.extra_json=raw;
+        // A page is plain text; keep the existing content string as legacy
+        // display/export fallback when a typed text value is edited.
+        if desired.card_type=="page" {
+            if let Some(text)=&fields.page_text {desired.content=text.clone();}
+        }
+        let before=tx.total_changes();
+        let affected=tx.execute("UPDATE board_cards SET extra_json=?1,content=?2 WHERE id=?3 AND board_id=?4 AND extra_json=?5",
+            params![desired.extra_json,desired.content,expected.id,expected.board_id,expected.extra_json])?;
+        if affected!=1||tx.total_changes().checked_sub(before)!=Some(1){
+            return Err(Error::validation("Не удалось сохранить поля карточки."));
+        }
+        Self::verify_board_card_exact(tx,&desired)?;
+        Ok(desired)
+    }
+    /// Used for structured text, participant/line edits and verified undo.
+    /// Expected is the exact current card, not a mutable global selection.
+    pub fn save_board_fields_verified(&self,space_id:i64,expected:&BoardCard,fields:&crate::board_fields::BoardFields)->Result<BoardCard>{
+        let tx=self.conn.unchecked_transaction()?;
+        Self::verify_board_scope(&tx,space_id,expected.board_id)?;
+        Self::verify_board_card_exact(&tx,expected)?;
+        // Existing missing assets may be retained when an unrelated field is
+        // edited. New or restored paths must belong to this exact project.
+        fields.validate().map_err(|e|Error::validation(e.to_string()))?;
+        let previous=crate::board_fields::BoardFields::read(&expected.extra_json).map_err(|e|Error::validation(e.to_string()))?;
+        let existing:HashSet<_>=previous.image_paths().collect();
+        for path in fields.image_paths(){
+            if !existing.contains(path){self.resolve_board_snapshot_asset(path)?;}
+        }
+        let updated=Self::save_board_fields_in_transaction(&tx,expected,fields)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Create an in-world plain text page with its content in one transaction.
+    pub fn create_page_card_from_text_verified(&self,space_id:i64,board_id:i64,title:&str,text:&str,x:f64,y:f64)->Result<i64>{
+        use crate::board_fields::{BoardFields,MAX_TEXT_BYTES};
+        if !x.is_finite()||!y.is_finite()||title.trim().is_empty()||title.len()>1024||title.contains('\0'){
+            return Err(Error::validation("Некорректные данные страницы."));
+        }
+        if text.len()>MAX_TEXT_BYTES||text.contains('\0'){return Err(Error::validation("Некорректный текстовый документ."));}
+        let text=text.to_owned();
+        let fields=BoardFields{page_text:Some(text.clone()),..BoardFields::default()};
+        let raw=fields.write("{}").map_err(|e|Error::validation(e.to_string()))?;
+        let tx=self.conn.unchecked_transaction()?;
+        Self::verify_board_scope(&tx,space_id,board_id)?;
+        let before=tx.total_changes();
+        let count=tx.execute("INSERT INTO board_cards(board_id,card_type,title,content,x,y,width,height,extra_json) VALUES(?1,'page',?2,?3,?4,?5,360,230,?6)",
+            params![board_id,title,text,x,y,raw])?;
+        let id=tx.last_insert_rowid();
+        let actual=tx.query_row("SELECT * FROM board_cards WHERE id=?1",[id],card_from_row).optional()?;
+        if count!=1||tx.total_changes().checked_sub(before)!=Some(1)||!actual.is_some_and(|c|
+            c.board_id==board_id&&c.card_type=="page"&&c.title==title&&c.content==text&&c.x==x&&c.y==y&&c.width==360.0&&c.height==230.0
+                &&c.extra_json==raw&&c.linked_object_id.is_none()&&c.linked_object_type.is_empty()){
+            return Err(Error::validation("Не удалось проверить создание страницы."));
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
     /// Insert a World-linked card in the exact open space. A failed
     /// verification/trigger rolls back the whole insertion, not just its link.
     pub fn create_world_linked_card_verified(&self, space: i64, board: i64,

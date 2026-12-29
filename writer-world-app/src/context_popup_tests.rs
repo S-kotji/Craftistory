@@ -34,7 +34,7 @@ fn board_right_press(app: &mut App, bounds: Rectangle, viewport_click: Point) {
     let canvas = GraphCanvas {
         cards: &app.graph_cards, edges: &app.graph_edges, selected: app.selected,
         zoom: app.board_zoom, viewport: &app.board_viewport, offset: app.graph_offset, pan_active: false,
-        image_handles: &app.graph_image_handles, port_from: None, port_pointer: None,
+        image_handles: &app.graph_image_handles,snapshot_images:&app.graph_snapshot_images,dragged_world_kind:None, port_from: None, port_pointer: None,
         port_anchor: None, choice_label: None, pending_target_anchor: None, drag_active: false,
         link_mode: app.link_mode, selected_edge: app.selected_edge, multi: &app.board_multi, band: None,
     };

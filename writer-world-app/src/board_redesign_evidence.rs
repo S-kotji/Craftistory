@@ -1,0 +1,499 @@
+//! Real WorldWriter GraphCanvas paint and pointer evidence, using Iced/TinySkia.
+//! All names, narrative snippets and procedural raster source images are
+//! invented test fixtures. No screenshots of a mockup or other application.
+use super::*;
+use iced::advanced::{layout,renderer,widget::Tree,Widget};
+use writer_world_core::board_fields::{BoardFields,BoardFieldTarget,DialogueLine,Participant,WorldSnapshot};
+
+const LOGICAL: Size=Size::new(1760.,900.);
+const ZOOM:f32=1.1;
+const OFFSET:(f32,f32)=(13.,15.);
+type Images=HashMap<String,(ImageHandle,(u32,u32))>;
+type Thumbnails=HashMap<i64,(ImageHandle,(u32,u32))>;
+
+fn card(id:i64,kind:&str,title:&str,content:&str,column:usize,row:usize,fields:BoardFields,json:Value)->BoardCard{
+    let (width,height)=new_story_dimensions(kind).unwrap_or((240.,150.));
+    BoardCard{id,board_id:1,card_type:kind.into(),title:title.into(),content:content.into(),
+        x:26.+column as f64*391., y:35.+row as f64*345.,width,height,
+        extra_json:fields.write(&json.to_string()).unwrap(),..Default::default()}
+}
+
+fn snapshot(kind:&str,name:&str,file:&str,desc:&str)->WorldSnapshot{
+    WorldSnapshot{kind:kind.into(),name:name.into(),short_description:desc.into(),
+        description:desc.into(),image_path:format!("qa_assets/{file}.rgba"),..Default::default()}
+}
+fn participant(id:u64,name:&str,file:&str)->Participant{
+    Participant{id,object:snapshot("character",name,file,"Тестовый персонаж")}
+}
+fn edge(id:i64,a:i64,b:i64,sa:&str,ta:&str,label:&str,kind:&str)->BoardConnection{
+    BoardConnection{id,board_id:1,source_card_id:a,target_card_id:b,source_anchor:sa.into(),
+        target_anchor:ta.into(),label:label.into(),connection_type:kind.into()}
+}
+
+// Distinct original procedural test illustrations. These are source image data,
+// not a drawing of the interface. The actual board painter scales and places them.
+fn portrait_art(index:u8)->(ImageHandle,(u32,u32)){
+    let (w,h)=(88u32,118u32);
+    let colors=[[86,118,148],[138,100,122],[68,129,117],[147,123,82],[94,105,155],[144,98,83],[74,115,111],[109,87,135]];
+    let base=colors[index as usize%colors.len()];
+    let mut rgba=Vec::<u8>::with_capacity((w*h*4) as usize);
+    for y in 0..h{
+        for x in 0..w{
+            let (fx,fy)=(x as f32/w as f32,y as f32/h as f32);
+            let ellipse=|cx:f32,cy:f32,rx:f32,ry:f32| ((fx-cx)/rx).powi(2)+((fy-cy)/ry).powi(2)<=1.;
+            let shade=(14.*fy).round() as u8;
+            let mut px=[base[0]+shade,base[1]+shade,base[2]+shade];
+            if ellipse(0.5,0.94,0.41,0.44){px=[37+index*3,45+index*2,52+index*3];}
+            if ellipse(0.5,0.42,0.245,0.275){px=[42+index*5,36+index*3,35+index*2];}
+            if ellipse(0.5,0.46,0.18,0.215){px=[225,188-index*3,156-index*2];}
+            if ellipse(0.435,0.455,0.018,0.015)||ellipse(0.565,0.455,0.018,0.015){px=[37,43,48];}
+            if ellipse(0.5,0.55,0.044,0.009){px=[160,99,87];}
+            if fy<0.33 && ellipse(0.5,0.40,0.23,0.23){px=[42+index*5,36+index*3,35+index*2];}
+            rgba.extend_from_slice(&[px[0],px[1],px[2],255]);
+        }
+    }
+    (ImageHandle::from_rgba(w,h,rgba),(w,h))
+}
+fn landscape_art(night:bool)->(ImageHandle,(u32,u32)){
+    let (w,h)=(180u32,100u32);
+    let mut rgba=Vec::<u8>::with_capacity((w*h*4) as usize);
+    for y in 0..h{
+        for x in 0..w{
+            let (fx,fy)=(x as f32/w as f32,y as f32/h as f32);
+            let hill_a=0.55-0.18*(fx*13.).sin();
+            let hill_b=0.68-0.13*((fx+0.22)*19.).cos();
+            let sky=if night{[48,62,100]}else{[137,190,209]};
+            let back=if night{[54,77,93]}else{[104,149,150]};
+            let front=if night{[39,60,67]}else{[74,116,96]};
+            let path=if night{[127,136,135]}else{[193,171,126]};
+            let mut px=if fy>hill_b{front}else if fy>hill_a{back}else{sky};
+            if (fx-0.73).powi(2)+(fy-0.21).powi(2)<0.004 {px=[246,224,153];}
+            if fy>0.67 && (fx-(0.43+(fy-0.67)*0.55)).abs()<0.035+(fy-0.67)*0.14{px=path;}
+            rgba.extend_from_slice(&[px[0],px[1],px[2],255]);
+        }
+    }
+    (ImageHandle::from_rgba(w,h,rgba),(w,h))
+}
+fn symbol_art(key:bool)->(ImageHandle,(u32,u32)){
+    let (w,h)=(80u32,80u32);let mut data=Vec::<u8>::with_capacity((w*h*4) as usize);
+    for y in 0..h{
+        for x in 0..w{
+            let (fx,fy)=(x as f32/w as f32,y as f32/h as f32);
+            let mut px=if key{[67,84,89]}else{[43,66,92]};
+            if key{
+                if ((fx-0.35).powi(2)+(fy-0.34).powi(2)<0.027 && (fx-0.35).powi(2)+(fy-0.34).powi(2)>0.008)
+                    || (fy>0.40&&fy<0.48&&fx>0.39&&fx<0.78)
+                    || (fy>0.47&&fy<0.60&&((fx>0.60&&fx<0.66)||(fx>0.72&&fx<0.78))){px=[242,204,120];}
+            }else if (fx-0.5).abs()+(fy-0.5).abs()<0.33 && (fx-0.5).abs()+(fy-0.5).abs()>0.25{
+                px=[229,225,199];
+            }else if (fx-0.5).abs()<0.055 && fy>0.33&&fy<0.67{px=[229,225,199];}
+            data.extend_from_slice(&[px[0],px[1],px[2],255]);
+        }
+    }
+    (ImageHandle::from_rgba(w,h,data),(w,h))
+}
+// Optional exact artwork from the selected local HTML's inline vector
+// illustrations, rendered to PNG by Chromium for like-for-like visual QA.
+// This is test-only, is never shipped as a project asset and has no fallback
+// on an explicitly requested bad fixture path.
+fn reference_art(name:&str, fallback:impl FnOnce()->(ImageHandle,(u32,u32)))->(ImageHandle,(u32,u32)){
+    let Some(dir)=std::env::var_os("WW_BOARD_REFERENCE_ART") else {return fallback();};
+    let path=PathBuf::from(dir).join(format!("{name}.png"));
+    let rgba=::image::open(&path).unwrap_or_else(|e|panic!("could not read QA image {path:?}: {e}")).into_rgba8();
+    let (w,h)=rgba.dimensions();
+    (ImageHandle::from_rgba(w,h,rgba.into_raw()),(w,h))
+}
+fn fixture_images()->Images{
+    let mut images=Images::new();
+    for i in 0..8u8{images.insert(format!("qa_assets/p{i}.rgba"),reference_art(&format!("p{i}"),||portrait_art(i)));}
+    images.insert("qa_assets/land-a.rgba".into(),reference_art("pass",||landscape_art(false)));
+    images.insert("qa_assets/land-b.rgba".into(),reference_art("valley",||landscape_art(true)));
+    images.insert("qa_assets/key.rgba".into(),reference_art("key",||symbol_art(true)));
+    images.insert("qa_assets/emblem.rgba".into(),reference_art("guild",||symbol_art(false)));images
+}
+
+fn story()->(Vec<BoardCard>,Vec<BoardConnection>){
+    let people:Vec<_>=["Лира","Марек","Эва","Рэй","Нери","Том","Кира","Фин"].iter().enumerate()
+        .map(|(i,name)|participant((i+1) as u64,name,&format!("p{i}"))).collect();
+    let day=snapshot("location","Северный перевал","land-a","Горная дорога");
+    let night=snapshot("location","Тихая долина","land-b","Ночная стоянка");
+    let key=snapshot("item","Старинный ключ","key","Открывает ворота обсерватории");
+    let mut scene=BoardFields::default();
+    scene.scene_image=Some(day.clone());scene.scene_participants=people.clone();
+    let mut dialogue=BoardFields::default();
+    dialogue.dialogue_left=vec![people[0].clone()];dialogue.dialogue_right=vec![people[1].clone(),people[2].clone()];
+    dialogue.dialogue_lines=vec![
+        DialogueLine{speaker_id:1,text:"Ворота заперты.".into()},
+        DialogueLine{speaker_id:2,text:"У меня есть ключ.".into()},
+        DialogueLine{speaker_id:3,text:"Тогда идём!".into()},
+    ];
+    let condition=BoardFields{condition_context:Some(key),..Default::default()};
+    let transition=BoardFields{transition_from:Some(day.clone()),transition_to:Some(night.clone()),..Default::default()};
+    let hub=BoardFields{hub_context:Some(night),..Default::default()};
+    let cards=vec![
+        card(1,"scene","Сцена: у перевала","Отряд подходит к запертым воротам.",0,0,scene,json!({})),
+        card(2,"dialogue","Разговор у ворот","",1,0,dialogue,json!({})),
+        card(3,"choice","Что сделать?","",2,0,BoardFields::default(),json!({"choice_options":["Открыть ворота","Осмотреть замок","Уйти"]})),
+        card(4,"condition","Условие: есть ключ?","",3,0,condition,json!({"condition_expression":"Есть ключ?"})),
+        card(5,"jump","Переход между локациями","Герои спускаются с перевала.",0,1,transition,json!({"jump_note":"Спуск в долину"})),
+        card(6,"hub","Перекрёсток","",1,1,hub,json!({})),
+        card(7,"instruction","Действие","",2,1,BoardFields::default(),json!({"instruction_expression":"Открыть ворота","instruction_note":"Продолжение сюжета"})),
+        card(8,"ending","Финал: новый путь","Отряд проходит ворота.",3,1,BoardFields::default(),json!({"ending_result":"Отряд проходит ворота."})),
+    ];
+    let edges=vec![
+        edge(1,1,2,"right","left","","next"),
+        edge(2,2,3,"right","left","","next"),
+        edge(3,3,4,board_cards::CHOICE_ROW_ANCHOR,"left","Открыть ворота","choice"),
+        edge(4,4,8,"right","top","","false"),
+        edge(5,5,6,"right","left","","jump"),
+        edge(6,6,7,"right","left","","next"),
+        edge(7,7,8,"right","left","","next"),
+        edge(8,4,7,"left","top","","true"),
+    ];(cards,edges)
+}
+fn materials()->(Vec<BoardCard>,Thumbnails){
+    let mut thumbnails=Thumbnails::new();
+    thumbnails.insert(13,reference_art("key",||symbol_art(true)));
+    thumbnails.insert(14,reference_art("guild",||symbol_art(false)));
+    if std::env::var_os("WW_BOARD_REFERENCE_ART").is_some(){
+        thumbnails.insert(15,reference_art("lantern",||symbol_art(false)));
+    }
+    let cards=vec![
+        card(11,"character","Лира","Проводник северных дорог. Хорошо знает горные тропы.",0,0,BoardFields{portrait:Some(snapshot("character","Лира","p0","Тестовый портрет")),..Default::default()},json!({})),
+        card(12,"location","Северный перевал","Дорога к обсерватории.",1,0,BoardFields{location_image:Some(snapshot("location","Перевал","land-a","Тестовый пейзаж")),..Default::default()},json!({})),
+        card(13,"item","Старинный ключ","Отпирает ворота.",2,0,BoardFields::default(),json!({"item_type":"Ключ","rarity":"Редкий","properties":"Пропуск в обсерваторию"})),
+        card(14,"organization","Гильдия картографов","Составляет карты горных земель.",3,0,BoardFields::default(),json!({})),
+        card(15,"craft","Дорожный фонарь","",0,1,BoardFields::default(),json!({"ingredients":[{"name":"Медь","quantity":2},{"name":"Стекло","quantity":1},{"name":"Масло","quantity":3}],"result_name":"Фонарь"})),
+        card(16,"page","Письмо проводника","",1,1,BoardFields{page_text:Some("«Если идёте северной дорогой, ищите огни у тихой долины. Не отходите от тропы после заката.»".into()),..Default::default()},json!({})),
+        card(17,"note","Заметка автора","Проверить, когда отряд узнаёт о ключе.",2,1,BoardFields::default(),json!({})),
+        card(18,"line","Старая реплика","",3,1,BoardFields::default(),json!({"speaker":"Лира","dialogue_text":"Нас ждут."})),
+    ];(cards,thumbnails)
+}
+fn empty()->Vec<BoardCard>{
+    let f=BoardFields::default();
+    let mut cards=vec![
+        card(21,"dialogue","Новый диалог","",0,0,f.clone(),json!({})),
+        card(22,"dialogue","Один участник","",1,0,BoardFields{dialogue_left:vec![participant(1,"Лира","p0")],..Default::default()},json!({})),
+        card(23,"scene","Новая сцена","",2,0,f.clone(),json!({})),
+        card(24,"condition","Новое условие","",3,0,f.clone(),json!({})),
+        card(25,"jump","Новый переход","",0,1,f.clone(),json!({})),
+        card(26,"hub","Новый хаб","",1,1,f.clone(),json!({})),
+        card(27,"choice","Новый выбор","",2,1,f.clone(),json!({})),
+        card(28,"location","Новая локация","",3,1,f.clone(),json!({})),
+        card(29,"character","Новый персонаж","",0,2,f.clone(),json!({})),
+        card(30,"page","Новая страница","",1,2,f.clone(),json!({})),
+        card(31,"note","Новая заметка","",2,2,f.clone(),json!({})),
+        card(32,"instruction","Новое действие","",3,2,f,json!({})),
+    ];
+    for (i,c) in cards.iter_mut().enumerate(){c.y=35.+(i/4) as f64*263.;} cards
+}
+// Additional empty cards not covered in the original empty-story fixture.
+fn empty_materials()->Vec<BoardCard>{
+    [
+        (33,"item","Новый предмет"),
+        (34,"organization","Новая организация"),
+        (35,"craft","Новый крафт"),
+        (36,"ending","Новый финал"),
+    ].into_iter().enumerate().map(|(i,(id,kind,title))|
+        card(id,kind,title,"",i,0,BoardFields::default(),json!({}))).collect()
+}
+fn program<'a>(cards:&'a[BoardCard],edges:&'a[BoardConnection],viewport:&'a std::cell::Cell<Option<Size>>,
+    thumbs:&'a Thumbnails,images:&'a Images,multi:&'a HashSet<i64>)->GraphCanvas<'a>{
+    GraphCanvas{cards,edges,selected:None,zoom:ZOOM,viewport,offset:OFFSET,
+        pan_active:false,image_handles:thumbs,snapshot_images:images,dragged_world_kind:None,port_from:None,port_pointer:None,
+        port_anchor:None,choice_label:None,pending_target_anchor:None,drag_active:false,link_mode:false,
+        selected_edge:None,multi,band:None}
+}
+fn render(graph:GraphCanvas<'_>,theme:&Theme,dpi:f32,cursor:mouse::Cursor)->tiny_skia::Pixmap{
+    // Same clipped_canvas wrapper as production board_workspace, and same
+    // renderer's widget draw and physical DPI path as software_canvas_dpi_tests.
+    let element:Element<'_,Message>=crate::clipped_canvas::ordered_clipped_canvas_with_viewport(graph,GraphCanvas::draw_clipped);
+    let bounds=Rectangle::with_size(LOGICAL);
+    let mut renderer=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+    let mut tree=Tree::new(element.as_widget());
+    let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(LOGICAL,LOGICAL));
+    element.as_widget().draw(&tree,&mut renderer,theme,&renderer::Style::default(),iced::advanced::Layout::new(&node),cursor,&bounds);
+    let Renderer::Secondary(mut skia)=renderer else{panic!("TinySkia wasn't selected")};
+    let size=Size::new((LOGICAL.width*dpi).round() as u32,(LOGICAL.height*dpi).round() as u32);
+    let mut pixels=tiny_skia::Pixmap::new(size.width,size.height).unwrap();
+    let mut mask=tiny_skia::Mask::new(size.width,size.height).unwrap();
+    let viewport=iced::advanced::graphics::Viewport::with_physical_size(size,dpi as f64);
+    skia.draw::<&str>(&mut pixels.as_mut(),&mut mask,&viewport,&[bounds],Color::WHITE,&[]);
+    pixels
+}
+fn pix(p:&tiny_skia::Pixmap,x:u32,y:u32)->[u8;4]{
+    let start=((y*p.width()+x)*4) as usize;
+    p.data()[start..start+4].try_into().unwrap()
+}
+fn pixel_model(p:&tiny_skia::Pixmap,card:&BoardCard,x:f32,y:f32,dpi:f32)->[u8;4]{
+    let q=graph_model_to_screen(Point::new(card.x as f32+x,card.y as f32+y),ZOOM,OFFSET);
+    pix(p,(q.x*dpi).round() as u32,(q.y*dpi).round() as u32)
+}
+/// Check the actual raster at independent expected icon arm coordinates.
+/// The threshold is channel-order independent and deliberately ignores a
+/// screenshot's color swizzle: a blank light slot cannot satisfy these checks.
+fn assert_ink_near(frame:&tiny_skia::Pixmap,c:&BoardCard,x:f32,y:f32,dpi:f32,label:&str){
+    let at=graph_model_to_screen(Point::new(c.x as f32+x,c.y as f32+y),ZOOM,OFFSET);
+    let (cx,cy)=((at.x*dpi).round() as i32,(at.y*dpi).round() as i32);
+    let present=(-1..=1).any(|dy|(-1..=1).any(|dx|{
+        let p=pix(frame,(cx+dx) as u32,(cy+dy) as u32);
+        p[..3].iter().all(|v|*v<195)
+    }));
+    assert!(present,"missing painted {label} on {}: {x},{y}, DPI {dpi}",c.title);
+}
+fn assert_cross(frame:&tiny_skia::Pixmap,c:&BoardCard,x:f32,y:f32,arm:f32,dpi:f32){
+    // Separate arm samples prove both horizontal and vertical strokes existed,
+    // not merely a dark pixel or the icon's intersection.
+    for (dx,dy) in [(arm,0.),(-arm,0.),(0.,arm),(0.,-arm)]{
+        assert_ink_near(frame,c,x+dx,y+dy,dpi,"plus arm");
+    }
+}
+fn rgb_matches(p:[u8;4],rgb:[u8;3],tol:u8)->bool{
+    let matches=|v:[u8;3]| p[0].abs_diff(v[0])<=tol && p[1].abs_diff(v[1])<=tol && p[2].abs_diff(v[2])<=tol;
+    matches(rgb)||matches([rgb[2],rgb[1],rgb[0]])
+}
+fn assert_light_near(frame:&tiny_skia::Pixmap,c:&BoardCard,x:f32,y:f32,dpi:f32,label:&str){
+    let at=graph_model_to_screen(Point::new(c.x as f32+x,c.y as f32+y),ZOOM,OFFSET);
+    let (cx,cy)=((at.x*dpi).round() as i32,(at.y*dpi).round() as i32);
+    let present=(-1..=1).any(|dy|(-1..=1).any(|dx|{
+        let p=pix(frame,(cx+dx) as u32,(cy+dy) as u32);
+        p[..3].iter().all(|v|*v>185)
+    }));
+    assert!(present,"missing light {label} on {}: {x},{y}, DPI {dpi}",c.title);
+}
+fn assert_flag(frame:&tiny_skia::Pixmap,c:&BoardCard,dark:bool,dpi:f32){
+    let w=card_size(c).width;
+    // A3: left-facing blue rectangular flag occupying the reserved top
+    // of the model rectangle, pole continues to the straight card edge.
+    let p=pixel_model(frame,c,w-7.,6.,dpi);
+    assert!(rgb_matches(p,[169,196,213],7),
+        "A3 flag missing or wrong palette: {p:?}, dark={dark}, DPI={dpi}");
+    let at=graph_model_to_screen(Point::new(c.x as f32+w-1.,c.y as f32+18.),ZOOM,OFFSET);
+    let (cx,cy)=((at.x*dpi).round() as i32,(at.y*dpi).round() as i32);
+    let expected=if dark{[169,196,213]}else{[103,135,150]};
+    assert!((-1..=1).any(|dx|rgb_matches(pix(frame,(cx+dx) as u32,cy as u32),expected,18)),
+        "A3 right pole missing in canvas gap");
+}
+fn assert_atlas_palette(frame:&tiny_skia::Pixmap,label:&str,cards:&[BoardCard],dpi:f32){
+    let sample=|i:usize,x:f32,y:f32,rgb:[u8;3],what:&str|{
+        let p=pixel_model(frame,&cards[i],x,y,dpi);
+        assert!(rgb_matches(p,rgb,7),"selected {what} palette missing: {:?} on {}",p,cards[i].title);
+    };
+    match label {
+        "story"=>{
+            sample(0,4.,200.,[251,250,246],"B1 paper");
+            sample(0,176.,2.5,[86,126,125],"B1 scene accent");
+            // The branch labels are deliberately separate green/red beds.
+            sample(3,25.,190.,[220,234,225],"B1 yes branch");
+            sample(3,231.,190.,[241,223,217],"B1 no branch");
+            // The chosen branch is a painted vector check, not an unsupported
+            // Unicode glyph. Samples on both strokes must contrast with the bed.
+            assert_ink_near(frame,&cards[3],51.,193.,dpi,"B1 yes check first stroke");
+            assert_ink_near(frame,&cards[3],55.,190.,dpi,"B1 yes check second stroke");
+            if std::env::var_os("WW_BOARD_REFERENCE_ART").is_some(){
+                // Ref art is opaque; both sides of the filled hub banner must
+                // contain actual illustrated pixels, not the former pale bars.
+                for (x,y) in [(14.,125.),(card_size(&cards[5]).width-14.,125.)]{
+                    let p=pixel_model(frame,&cards[5],x,y,dpi);
+                    assert!(p[..3].iter().any(|v|*v<180)&&!rgb_matches(p,[231,236,232],7),"hub banner still letterboxed: {p:?}");
+                }
+            }
+        }
+        "materials"=>{
+            sample(5,20.,100.,[49,92,96],"B1 document spine");
+            sample(6,card_size(&cards[6]).width-12.,card_size(&cards[6]).height-14.,[249,240,218],"B1 note paper");
+            if std::env::var_os("WW_BOARD_REFERENCE_ART").is_some(){
+                for x in [9.,card_size(&cards[1]).width-9.]{
+                    let p=pixel_model(frame,&cards[1],x,30.,dpi);
+                    assert!(p[..3].iter().any(|v|*v<180)&&!rgb_matches(p,[231,236,232],7),"location banner still letterboxed: {p:?}");
+                }
+            }
+        }
+        "empty"=>{
+            sample(9,20.,100.,[49,92,96],"B1 empty document spine");
+            sample(10,card_size(&cards[10]).width-12.,card_size(&cards[10]).height-14.,[249,240,218],"B1 empty note paper");
+        }
+        _=>{}
+    }
+}
+fn assert_icon_pixels(frame:&tiny_skia::Pixmap,label:&str,cards:&[BoardCard],dark:bool,dpi:f32){
+    match label{
+        "empty"=>{
+            // These fixed fixture coordinates derive from the agreed sketches,
+            // not from the production's private slot_layout/stripe helpers.
+            for (i,x,y) in [
+                (0,27.,82.4),(1,325.,82.4),(2,95.3,93.45),(2,205.2,67.725),
+                (3,128.,106.),(4,64.4,80.),(4,255.6,80.),(5,110.,137.05),
+                (7,135.,38.84),(8,60.7,80.),
+            ] {assert_cross(frame,&cards[i],x,y,4.,dpi);}
+            assert_ink_near(frame,&cards[4],160.,76.48,dpi,"transition shaft");
+            assert_light_near(frame,&cards[9],32.,33.,dpi,"document upper rule");
+            assert_light_near(frame,&cards[9],32.,39.,dpi,"document lower rule");
+        }
+        "story"=>{
+            assert_cross(frame,&cards[0],334.5,15.,1.8,dpi);
+            assert_cross(frame,&cards[1],69.,82.4,4.,dpi);
+            assert_cross(frame,&cards[1],241.,82.4,4.,dpi);
+            assert_ink_near(frame,&cards[4],160.,76.48,dpi,"populated transition shaft");
+            assert_flag(frame,&cards[7],dark,dpi);
+        }
+        "materials"=>{
+            assert_ink_near(frame,&cards[4],174.,96.,dpi,"recipe arrow shaft");
+            assert_light_near(frame,&cards[5],32.,33.,dpi,"document upper rule");
+            assert_light_near(frame,&cards[5],32.,39.,dpi,"document lower rule");
+        }
+        "empty-materials"=>{
+            assert_ink_near(frame,&cards[2],174.,96.,dpi,"empty recipe arrow shaft");
+            assert_flag(frame,&cards[3],dark,dpi);
+        }
+        _=>panic!("unexpected fixture {label}"),
+    }
+}
+/// Detect the backend order from the known non-gray dark canvas. Only the
+/// PNG export is normalized: raw raster/hit-test assertions and all production
+/// palettes remain unchanged. Fail rather than assuming a swizzle.
+fn detect_png_swizzle(frame:&tiny_skia::Pixmap)->bool{
+    match pix(frame,3,3){
+        [25,30,39,255]=>false,
+        [39,30,25,255]=>true,
+        other=>panic!("Unexpected raw dark canvas palette: {other:?}"),
+    }
+}
+fn save_capture(frame:&tiny_skia::Pixmap,path:PathBuf,swap_rb:bool,dark:bool){
+    let mut copy=tiny_skia::Pixmap::from_vec(frame.data().to_vec(),tiny_skia::IntSize::from_wh(frame.width(),frame.height()).unwrap()).unwrap();
+    if swap_rb{for px in copy.data_mut().chunks_exact_mut(4){px.swap(0,2);}}
+    assert_eq!(pix(&copy,3,3),if dark{[25,30,39,255]}else{[242,242,242,255]},"PNG palette normalization failed");
+    copy.save_png(path).unwrap();
+}
+fn assert_geometry(cards:&[BoardCard]){
+    for (i,c) in cards.iter().enumerate(){
+        let size=card_size(c);
+        let at=graph_model_to_screen(Point::new(c.x as f32,c.y as f32),ZOOM,OFFSET);
+        assert!(at.x>=0.&&at.y>=0.&&at.x+size.width*ZOOM<LOGICAL.width&&at.y+size.height*ZOOM<LOGICAL.height,"outside viewport: {}",c.title);
+        let model=Rectangle::new(Point::new(c.x as f32,c.y as f32),size);
+        assert!(cards[i+1..].iter().all(|other|!model.intersects(&Rectangle::new(Point::new(other.x as f32,other.y as f32),card_size(other)))),"overlap: {}",c.title);
+    }
+}
+fn assert_click(graph:&GraphCanvas<'_>,card:&BoardCard,x:f32,y:f32,target:BoardFieldTarget){
+    let model=Point::new(card.x as f32+x,card.y as f32+y);
+    assert_eq!(board_cards::hit_world_field(card,model),Some(target));
+    let logical=graph_model_to_screen(model,ZOOM,OFFSET);
+    let mut state=GraphCanvasState::default();
+    let cursor=mouse::Cursor::Available(logical);
+    let viewport=Rectangle::with_size(LOGICAL);
+    let (status,msg)=canvas::Program::update(graph,&mut state,canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),viewport,cursor);
+    assert_eq!(status,event::Status::Captured);assert!(msg.is_none());
+    let (status,msg)=canvas::Program::update(graph,&mut state,canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),viewport,cursor);
+    assert_eq!(status,event::Status::Captured);
+    assert!(matches!(msg,Some(Message::BoardOpenFieldPicker(id,picked)) if id==card.id&&picked==target),"{}",card.title);
+}
+fn assert_add_choice_click(graph:&GraphCanvas<'_>,card:&BoardCard,x:f32,y:f32){
+    let logical=graph_model_to_screen(Point::new(card.x as f32+x,card.y as f32+y),ZOOM,OFFSET);
+    let mut state=GraphCanvasState::default();
+    let cursor=mouse::Cursor::Available(logical);
+    let viewport=Rectangle::with_size(LOGICAL);
+    let (status,msg)=canvas::Program::update(graph,&mut state,canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),viewport,cursor);
+    assert_eq!(status,event::Status::Captured);assert!(msg.is_none());
+    let (status,msg)=canvas::Program::update(graph,&mut state,canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),viewport,cursor);
+    assert_eq!(status,event::Status::Captured);
+    assert!(matches!(msg,Some(Message::BoardAddOption(id)) if id==card.id),"actual Atlas add: {}",card.title);
+}
+#[test]
+#[ignore="Visual QA capture; run serially with WW_BOARD_REDESIGN_FRAMES set"]
+fn actual_board_redesign_evidence(){
+    let dir=PathBuf::from(std::env::var_os("WW_BOARD_REDESIGN_FRAMES").expect("set WW_BOARD_REDESIGN_FRAMES"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dark_before=is_dark();
+    struct Restore(bool);impl Drop for Restore{fn drop(&mut self){set_dark_mode(self.0);}}
+    let _restore=Restore(dark_before);
+    let images=fixture_images();
+    let (story,edges)=story();
+    let (materials,thumbs)=materials();
+    let empty=empty();
+    let empty_materials=empty_materials();
+    let no_images=Thumbnails::new();let no_edges=Vec::new();let multi=HashSet::new();
+    let viewport=std::cell::Cell::new(None);
+    let mut swap_rb=None;
+    for (label,cards,connections,thumbnails) in [("story",&story,&edges,&no_images),("materials",&materials,&no_edges,&thumbs),("empty",&empty,&no_edges,&no_images),("empty-materials",&empty_materials,&no_edges,&no_images)] {
+        assert_geometry(cards);
+        for (dark,theme,theme_name) in [(true,Theme::Dark,"dark"),(false,Theme::Light,"light")] {
+            set_dark_mode(dark);
+            let graph=program(cards,connections,&viewport,thumbnails,&images,&multi);
+            let frame=render(graph,&theme,1.,mouse::Cursor::Unavailable);
+            assert_eq!((frame.width(),frame.height()),(1760,900));
+            // Choose a point far from grid and board content; verify dark and light canvas actually differ.
+            let background=pix(&frame,3,3);
+            if dark{assert!(background[0]<100&&background[1]<100&&background[2]<100,"dark theme wasn't painted");}
+            else{assert!(background[0]>180&&background[1]>180&&background[2]>180,"light theme wasn't painted");}
+            assert!(frame.data().chunks_exact(4).any(|p|p[0]>225&&p[1]>225&&p[2]>225),"light card surfaces missing");
+            if dark{
+                let detected=detect_png_swizzle(&frame);
+                assert!(swap_rb.is_none_or(|old|old==detected),"backend changed channel order");
+                swap_rb=Some(detected);
+            }
+            assert_icon_pixels(&frame,label,cards,dark,1.);
+            assert_atlas_palette(&frame,label,cards,1.);
+            save_capture(&frame,dir.join(format!("{label}-{theme_name}-dpi100.png")),swap_rb.unwrap(),dark);
+            if label=="story"&&dark {
+                let hi=render(program(cards,connections,&viewport,thumbnails,&images,&multi),&theme,1.25,mouse::Cursor::Unavailable);
+                assert_eq!((hi.width(),hi.height()),(2200,1125));
+                // The exact same card interior is painted at the corresponding physical coordinate.
+                let a=pixel_model(&frame,&story[0],2.,200.,1.);
+                let b=pixel_model(&hi,&story[0],2.,200.,1.25);
+                assert!(a[0]>220&&a[1]>220&&a[2]>220&&b[0]>220&&b[1]>220&&b[2]>220,"physical card placement failed");
+                assert_icon_pixels(&hi,label,cards,true,1.25);
+                assert_eq!(detect_png_swizzle(&hi),swap_rb.unwrap());
+                save_capture(&hi,dir.join("story-dark-dpi125.png"),swap_rb.unwrap(),true);
+            }
+        }
+    }
+    set_dark_mode(true);
+    // Genuine pointer dispatch, not just independently calculated rectangles.
+    let graph=program(&empty,&no_edges,&viewport,&no_images,&images,&multi);
+    assert_click(&graph,&empty[0],28.,75.,BoardFieldTarget::DialogueLeft);
+    assert_click(&graph,&empty[1],324.,75.,BoardFieldTarget::DialogueRight);
+    assert_click(&graph,&empty[2],80.,70.,BoardFieldTarget::SceneImage);
+    assert_click(&graph,&empty[2],202.,51.,BoardFieldTarget::SceneParticipant);
+    assert_click(&graph,&empty[3],128.,88.,BoardFieldTarget::ConditionContext);
+    let p=Point::new(empty[0].x as f32+28.,empty[0].y as f32+75.);
+    let cursor=mouse::Cursor::Available(graph_model_to_screen(p,ZOOM,OFFSET));
+    let graph=program(&empty,&no_edges,&viewport,&no_images,&images,&multi);
+    let incompatible=GraphCanvas{dragged_world_kind:Some("location"),..graph};
+    let compatible=GraphCanvas{dragged_world_kind:Some("character"),..graph};
+    assert_eq!(incompatible.compatible_world_drop_card(p),None);
+    assert_eq!(compatible.compatible_world_drop_card(p),Some(empty[0].id));
+    assert_eq!(canvas::Program::mouse_interaction(&incompatible,&GraphCanvasState::default(),Rectangle::with_size(LOGICAL),cursor),mouse::Interaction::NotAllowed);
+    assert_eq!(canvas::Program::mouse_interaction(&compatible,&GraphCanvasState::default(),Rectangle::with_size(LOGICAL),cursor),mouse::Interaction::Copy);
+    let plain=render(GraphCanvas{dragged_world_kind:Some("location"),..graph},&Theme::Dark,1.,mouse::Cursor::Unavailable);
+    let denied=render(incompatible,&Theme::Dark,1.,cursor);
+    let allowed=render(compatible,&Theme::Dark,1.,cursor);
+    assert_eq!(pixel_model(&plain,&empty[0],14.,55.,1.),pixel_model(&denied,&empty[0],14.,55.,1.),"ineligible field highlighted");
+    assert_ne!(pixel_model(&plain,&empty[0],14.,55.,1.),pixel_model(&allowed,&empty[0],14.,55.,1.),"eligible field did not highlight");
+    save_capture(&allowed,dir.join("empty-dark-valid-drag.png"),swap_rb.unwrap(),true);
+    save_capture(&denied,dir.join("empty-dark-incompatible-drag.png"),swap_rb.unwrap(),true);
+    assert_click(&graph,&empty[4],52.,75.,BoardFieldTarget::TransitionFrom);
+    assert_click(&graph,&empty[4],265.,75.,BoardFieldTarget::TransitionTo);
+    assert_click(&graph,&empty[5],110.,125.,BoardFieldTarget::HubContext);
+    assert_click(&graph,&empty[7],135.,35.,BoardFieldTarget::LocationImage);
+    assert_click(&graph,&empty[8],50.,90.,BoardFieldTarget::Portrait);
+    // The full empty body and the next row of an already-filled choice
+    // are both real canvas controls, not merely drawn plus symbols.
+    assert_add_choice_click(&graph,&empty[6],128.,130.);
+    let story_graph=program(&story,&edges,&viewport,&no_images,&images,&multi);
+    assert_add_choice_click(&story_graph,&story[2],128.,153.);
+    let graph=program(&materials,&no_edges,&viewport,&thumbs,&images,&multi);
+    assert_click(&graph,&materials[0],50.,90.,BoardFieldTarget::Portrait);
+    // Geometry of the hub and terminal is independent from preview images.
+    let hub=&story[5];let d=graph_anchor_point(hub,"top").y;
+    assert!((graph_anchor_point(hub,"bottom").y-d)<card_size(hub).height*0.5);
+    assert_eq!(board_cards::hit_world_field(hub,graph_anchor_point(hub,"bottom")),None);
+    assert_eq!(board_cards::hit_world_field(&empty[0],Point::new(empty[0].x as f32+200.,empty[0].y as f32+80.)),None);
+    std::fs::write(dir.join("README.txt"),
+        "Фактические кадры WorldWriter GraphCanvas / Iced TinySkia, Linux, растеризация CPU.\n\
+         Персонажи, названия, текст, процедурные или выбранные референсные иллюстрации — искусственные тестовые данные.\n\
+         story: сюжетные карточки с заполненными данными, реальными связями и контекстом.\n\
+         materials: персонаж, локация, предмет, организация, крафт, страница, заметка и сохранённая старая реплика.\n\
+         empty: пустые/частично заполненные начальные состояния. empty-materials: предмет, организация, рецепт, финал без заполнения. DPI 100%: 1760×900, DPI 125%: 2200×1125.\n\
+         PNG нормализован по проверенной палитре тёмного холста; исходные цвета приложения не изменялись.\n\
+         Не является Windows GUI-проверкой.").unwrap();
+}

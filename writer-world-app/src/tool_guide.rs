@@ -69,6 +69,15 @@ pub(super) fn guide_tooltip(open:bool)->&'static str {
 }
 
 impl App {
+    pub(super) fn guide_docks_left(&self)->bool{
+        self.settings.toolbar_alignment==settings::ToolbarAlignment::Right
+    }
+    pub(super) fn guide_horizontal_edge(&self)->iced::alignment::Horizontal {
+        if self.guide_docks_left(){iced::alignment::Horizontal::Left}else{iced::alignment::Horizontal::Right}
+    }
+    pub(super) fn guide_visible(&self)->bool {
+        self.project.is_some() && if self.map_view {!self.map_studio.folded} else {self.tool_guide_open}
+    }
     pub(super) fn tool_guide_button(&self)->Element<'static,Message>{
         outlined_icon_button(include_bytes!("../assets/icons/map-inspector.svg"),guide_tooltip(self.tool_guide_open),Message::ToolGuideToggle,self.tool_guide_open,TOOL_BTN,TOOL_BTN)
     }
@@ -90,8 +99,10 @@ impl App {
             background:Some(Background::Color(pal_panel())),
             border:Border{color:pal_border(),width:1.,..Default::default()},..Default::default()
         });
-        if side {panel.height(Length::Fill).width(GUIDE_WIDTH).into()}
-        else {panel.width(Length::Fill).height((self.window_h*0.4).min(GUIDE_WIDTH)).into()}
+        let panel:Element<'_,Message>=if side {panel.height(Length::Fill).width(GUIDE_WIDTH).into()}
+        else {panel.width(Length::Fill).height((self.window_h*0.4).min(GUIDE_WIDTH)).into()};
+        let paint=self.popup_motion.guide_paint(self.tool_guide_open).unwrap_or(popup_motion::Paint::FULL);
+        popup_motion::panel(panel,paint)
     }
 
 }
@@ -314,4 +325,154 @@ mod tests{
             assert_eq!(app.map_studio.folded,folded);
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn guide_paint_finishes_without_idle_motion_and_close_is_inert() {
+    let td=tempfile::tempdir().unwrap();
+    settings::with_test_file(td.path().join("settings.json"),||{
+        let path=td.path().join("Guide motion.nw");
+        let db=ProjectDatabase::open(&path).unwrap();
+        db.create_page("Глава",PageKind::Page,None).unwrap();
+        let(mut app,_)=App::new();app.open_path(path);
+        assert!(!app.tool_guide_open);
+        let _=app.update(Message::ToolGuideToggle);
+        assert!(app.tool_guide_open);
+        let paint=app.popup_motion.guide_paint(true).unwrap();assert!(paint.interactive);
+        assert!(app.popup_motion.active());
+        let _=app.update(Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+        assert_eq!(app.popup_motion.guide_paint(true).unwrap().fraction,1.);
+        assert!(!app.popup_motion.active());
+        let _=app.update(Message::ToolGuideClose);
+        assert!(!app.tool_guide_open);
+        assert!(!app.popup_motion.guide_paint(false).unwrap().interactive);
+        let _=app.update(Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+        assert!(app.popup_motion.guide_paint(false).is_none());
+        assert!(!app.popup_motion.active());
+    });
+}
+
+/// Row positioning can be mirrored while preserving child-zero as the content
+/// subtree. Delegate everything except geometry to the standard Iced Row.
+pub(super) fn dock_row<'a>(body:Element<'a,Message>,guide:Element<'a,Message>,left:bool)->Element<'a,Message> {
+    let child:Element<'a,Message>=row![body,guide].height(Length::Fill).into();
+    Element::new(MirroredDock{child,left})
+}
+struct MirroredDock<'a>{child:Element<'a,Message>,left:bool}
+impl iced::advanced::Widget<Message,Theme,Renderer> for MirroredDock<'_>{
+    fn tag(&self)->iced::advanced::widget::tree::Tag{self.child.as_widget().tag()}
+    fn state(&self)->iced::advanced::widget::tree::State{self.child.as_widget().state()}
+    fn children(&self)->Vec<iced::advanced::widget::Tree>{self.child.as_widget().children()}
+    fn diff(&self,t:&mut iced::advanced::widget::Tree){self.child.as_widget().diff(t)}
+    fn size(&self)->Size<Length>{self.child.as_widget().size()}
+    fn size_hint(&self)->Size<Length>{self.child.as_widget().size_hint()}
+    fn layout(&self,t:&mut iced::advanced::widget::Tree,r:&Renderer,l:&iced::advanced::layout::Limits)->iced::advanced::layout::Node{
+        let node=self.child.as_widget().layout(t,r,l);
+        if !self.left || node.children().len()!=2 {return node;}
+        let mut children=node.children().to_vec();
+        let body=children[0].bounds();let guide=children[1].bounds();
+        children[0].move_to_mut(Point::new(body.x+guide.width,body.y));
+        children[1].move_to_mut(Point::new(body.x,guide.y));
+        iced::advanced::layout::Node::with_children(node.size(),children)
+    }
+    fn draw(&self,t:&iced::advanced::widget::Tree,r:&mut Renderer,theme:&Theme,s:&iced::advanced::renderer::Style,l:iced::advanced::Layout<'_>,c:mouse::Cursor,v:&Rectangle){self.child.as_widget().draw(t,r,theme,s,l,c,v)}
+    fn operate(&self,t:&mut iced::advanced::widget::Tree,l:iced::advanced::Layout<'_>,r:&Renderer,o:&mut dyn iced::advanced::widget::Operation){self.child.as_widget().operate(t,l,r,o)}
+    fn on_event(&mut self,t:&mut iced::advanced::widget::Tree,e:Event,l:iced::advanced::Layout<'_>,c:mouse::Cursor,r:&Renderer,cb:&mut dyn iced::advanced::Clipboard,sh:&mut iced::advanced::Shell<'_,Message>,v:&Rectangle)->event::Status{self.child.as_widget_mut().on_event(t,e,l,c,r,cb,sh,v)}
+    fn mouse_interaction(&self,t:&iced::advanced::widget::Tree,l:iced::advanced::Layout<'_>,c:mouse::Cursor,v:&Rectangle,r:&Renderer)->mouse::Interaction{self.child.as_widget().mouse_interaction(t,l,c,v,r)}
+    fn overlay<'b>(&'b mut self,t:&'b mut iced::advanced::widget::Tree,l:iced::advanced::Layout<'_>,r:&Renderer,translation:iced::Vector)->Option<iced::advanced::overlay::Element<'b,Message,Theme,Renderer>>{self.child.as_widget_mut().overlay(t,l,r,translation)}
+}
+
+#[cfg(test)]
+#[test]
+fn actual_guide_docks_and_toolbar_group_centers_at_native_minimum() {
+    fn dock(l:iced::advanced::Layout<'_>)->Option<(Rectangle,Rectangle)>{
+        let children:Vec<_>=l.children().collect();
+        if children.len()==2{
+            let body=children[0].bounds();let panel=children[1].bounds();
+            if (panel.width-GUIDE_WIDTH).abs()<0.5&&body.width>300.&&
+                (panel.y-body.y).abs()<0.5&&(panel.height-body.height).abs()<0.5&&
+                ((panel.x-body.x-body.width).abs()<0.5||(body.x-panel.x-panel.width).abs()<0.5){return Some((body,panel));}
+        }
+        l.children().find_map(dock)
+    }
+    let td=tempfile::tempdir().unwrap();
+    settings::with_test_file(td.path().join("settings.json"),||{
+        let path=td.path().join("Alignment.nw");
+        let db=ProjectDatabase::open(&path).unwrap();
+        let chapter=db.create_page("Глава",PageKind::Page,None).unwrap();
+        db.update_page(chapter,&PagePatch{content:Some("<p>История.</p>".into()),..PagePatch::default()}).unwrap();
+        let board=db.get_default_board().unwrap().unwrap().id;
+        db.create_board_card(board,"Сцена","scene",40.,40.).unwrap();
+        let space=db.create_space_file_verified(None).unwrap();
+        let (map,_)=db.create_map_file_verified(None,Some(MapData::default().to_value())).unwrap();
+        drop(db);
+        let(mut app,_)=App::new();app.open_path(path);app.show_pages=true;app.show_world=true;
+        let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));
+        let size=Size::new(1500.,800.);let _=app.update(Message::WindowResized(win,size.width,size.height));
+        let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+        use settings::ToolbarAlignment::{Left,Center,Right};
+        for (page,mode) in [(chapter,TabKind::Editor),(space,TabKind::Board),(map,TabKind::Map)]{
+            let _=app.update(Message::SelectTab(page));
+            assert_eq!(app.active_tab(),mode);
+            if mode==TabKind::Map{if app.map_studio.folded {let _=app.update(Message::MapFoldInspector);}}
+            else if !app.tool_guide_open {let _=app.update(Message::ToolGuideToggle);}
+            for alignment in [Left,Center,Right]{
+                let _=app.update(Message::SetToolbarAlignment(alignment));
+                let width=app.pane_width(PaneKind::Editor).unwrap_or(EDITOR_MIN_W);
+                let mut toolbar=app.toolbar();let mut tree=iced::advanced::widget::Tree::new(toolbar.as_widget());
+                let n=toolbar.as_widget().layout(&mut tree,&r,&iced::advanced::layout::Limits::new(Size::ZERO,Size::new(width,320.)));
+                let l=iced::advanced::Layout::new(&n);
+                let pane=l.children().next().unwrap().children().next().unwrap();
+                let row=if mode==TabKind::Editor{pane.children().next().unwrap()}else{pane};
+                let controls=row.children().collect::<Vec<_>>();
+                let guide=if alignment==Right{controls[0].bounds()}else{controls.last().unwrap().bounds()};
+                let (first,last)=match (mode,alignment){
+                    (TabKind::Editor,Left)=>(controls[0].bounds(),controls[10].bounds()),
+                    (TabKind::Editor,_)=>(controls[2].bounds(),controls[12].bounds()),
+                    (_,Left)=>(controls[0].bounds(),controls[controls.len()-3].bounds()),
+                    (_,_)=>{let b=controls[2].bounds();(b,b)},
+                };
+                assert!(first.x>=row.bounds().x-0.1&&last.x+last.width<=row.bounds().x+row.bounds().width+0.1);
+                assert!((first.center_y()-guide.center_y()).abs()<0.1);
+                let center=(first.x+last.x+last.width)/2.;
+                if alignment==Center{assert!((center-row.bounds().center_x()).abs()<0.51,"{mode:?} centered group {center} != {:?}",row.bounds());}
+                if alignment==Right{assert!(guide.x<first.x&&first.x>=guide.x+guide.width-0.1);}else{assert!(guide.x>=last.x+last.width-0.1);}
+                drop(toolbar);
+                let main=app.main_view();let mut tree=iced::advanced::widget::Tree::new(main.as_widget());
+                let node=main.as_widget().layout(&mut tree,&r,&iced::advanced::layout::Limits::new(size,size));
+                if mode==TabKind::Map {
+                    // Map uses Iced Responsive, whose outer layout node has no
+                    // children: its real dock is resolved during draw/events.
+                    // Inspect the painted heading from the live main view,
+                    // and compare with the actual toolbar guide button.
+                    let mut paint_renderer=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                    main.as_widget().draw(&tree,&mut paint_renderer,&app.theme(),&iced::advanced::renderer::Style::default(),
+                        iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&Rectangle::with_size(size));
+                    let Renderer::Secondary(mut skia)=paint_renderer else{panic!()};
+                    use iced_tiny_skia::graphics::text::Text as RenderedText;
+                    let heading=skia.layers().iter().flat_map(|layer|&layer.text)
+                        .find_map(|item|item.as_slice().iter().find_map(|t|{
+                            let content=match t{
+                                RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),
+                                RenderedText::Cached{content,..}=>Some(content.clone()),_=>None,
+                            };
+                            if content.as_deref()==Some("Руководство"){t.visible_bounds().map(|b|b*item.transformation())}else{None}
+                        })).expect("real map guide heading was not painted");
+                    let mut hit_tree=iced::advanced::widget::Tree::empty();
+                    let(button,_)=toolbar_dropdown::tests::locate(&app,&mut hit_tree,size,false,
+                        |b|(b.width-TOOL_BTN).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1&&b.y<140.,
+                        |m|matches!(m,Message::MapFoldInspector));
+                    // Left: heading and guide button are at the same edge.
+                    // Right: heading starts near the left of the 205px panel.
+                    let expected_x=if alignment==Right{button.x-6.+10.}else{button.x+button.width+6.-GUIDE_WIDTH+10.};
+                    assert!((heading.x-expected_x).abs()<8.,"map guide {heading:?}, expected leading edge {expected_x}, alignment {alignment:?}");
+                }else{
+                    let (body,panel)=dock(iced::advanced::Layout::new(&node)).unwrap_or_else(||panic!("actual {mode:?} guide alongside canvas for {alignment:?}"));
+                    if alignment==Right{assert!(panel.x<body.x);}else{assert!(body.x<panel.x);}
+                }
+                drop(main);
+            }
+        }
+    });
 }

@@ -4,6 +4,7 @@
 //! один и тот же `.storyproj` можно открывать и там, и там.
 
 pub mod a4_layout;
+pub mod board_fields;
 pub mod document;
 pub mod editor;
 pub mod error;

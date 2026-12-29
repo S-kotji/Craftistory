@@ -371,6 +371,94 @@ mod tests {
                 let m=messages.into_iter().find(|m|matches!(m,Message::SetWorldView(value) if *value==list)).expect("mode button emitted");
                 let _=app.update(m);
             }
+            // Full-width, compact fallback and round-trip persistence through
+            // the actual widget's divider press/move/release and user buttons.
+            fn pointer(app:&mut App,tree:&mut Tree,size:Size,position:Point,event:mouse::Event)->Vec<Message>{
+                let messages = {
+                    let mut view=app.main_view();tree.diff(view.as_widget());
+                    let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                    let n=view.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+                    let mut messages=vec![];let mut clipboard=iced::advanced::clipboard::Null;
+                    let mut shell=Shell::new(&mut messages);
+                    view.as_widget_mut().on_event(tree,Event::Mouse(event),Layout::new(&n),mouse::Cursor::Available(position),&r,&mut clipboard,&mut shell,&Rectangle::with_size(size));
+                    drop(shell);messages
+                };
+                for m in &messages{let _=app.update(m.clone());}
+                messages
+            }
+            // Inspect the actual World panel after each real divider gesture.
+            // Its right object viewport excludes the fixed 160px categories
+            // column as well as gutters; using pane width alone would produce
+            // an incorrect oracle at the minimum.
+            fn check_mode(app:&App,width:f32,expected_gallery:bool){
+                let size=Size::new(width,800.);
+                let mut panel=app.world_panel_inner(false);
+                let mut tree=Tree::new(panel.as_widget());
+                let renderer=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                let node=panel.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(size,size));
+                let mut op=ObjectViewport(None);
+                panel.as_widget().operate(&mut tree,Layout::new(&node),&renderer,&mut op);
+                let bounds=op.0.expect("actual object viewport");
+                assert_eq!(portrait_tile_width(app.world_list_view,bounds.width).is_some(),expected_gallery,
+                    "effective responsive mode at pane {width}, object viewport {bounds:?}");
+                let pos=if expected_gallery{
+                    Point::new(bounds.x+portrait_tile_width(true,bounds.width).unwrap()+GALLERY_GAP+12.,bounds.y+18.)
+                }else{Point::new(bounds.x+12.,bounds.y+CARD_TILE_H+6.+18.)};
+                let mut messages=vec![];let mut clipboard=iced::advanced::clipboard::Null;
+                let mut shell=Shell::new(&mut messages);
+                for e in [mouse::Event::CursorMoved{position:pos},mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{
+                    panel.as_widget_mut().on_event(&mut tree,Event::Mouse(e),Layout::new(&node),mouse::Cursor::Available(pos),
+                        &renderer,&mut clipboard,&mut shell,&Rectangle::with_size(size));
+                }
+                drop(shell);
+                assert!(messages.iter().any(|m|matches!(m,Message::ObjectSelect(102))),
+                    "second object actual hitbox at {width}, expected gallery={expected_gallery}: {messages:?}");
+            }
+            // Stable test fixture, no project mutation required to inspect
+            // object layout and input routing after the drag.
+            app.objects=vec![WorldObject{id:101,name:"Первый объект".into(),..Default::default()},WorldObject{id:102,name:"Второй объект".into(),..Default::default()}];
+            let size=Size::new(1920.,900.);
+            for pages in [true,false] {
+                app.show_pages=pages;
+                let _=app.update(Message::WindowResized(win,size.width,size.height));
+                click(&mut app,&mut tree,size,false);
+                assert!(!app.world_list_view);
+                let actual_width=|a:&App| a.pane_width(PaneKind::World).unwrap_or_else(||a.side_widths().1);
+                check_mode(&app,actual_width(&app),false);
+                let grab=Point::new(size.width-actual_width(&app)-if pages {0.5} else {3.},520.);
+                // Clicking without moving leaves the manually chosen view intact.
+                let _=pointer(&mut app,&mut tree,size,grab,mouse::Event::ButtonPressed(mouse::Button::Left));
+                let _=pointer(&mut app,&mut tree,size,grab,mouse::Event::ButtonReleased(mouse::Button::Left));
+                let _=app.update(Message::SplitEnd(win));
+                assert!(!app.world_list_view&&!crate::Settings::load().world_gallery);
+                let _=pointer(&mut app,&mut tree,size,grab,mouse::Event::ButtonPressed(mouse::Button::Left));
+                let wide=Point::new(size.width-WORLD_START_W-16.,grab.y);
+                let messages=pointer(&mut app,&mut tree,size,wide,mouse::Event::CursorMoved{position:wide});
+                if pages {assert!(messages.iter().any(|m|matches!(m,Message::PaneResized(_))),"grid divider was not grabbed");}
+                else {let _=app.update(Message::PointerMoved{window_id:win,x:wide.x,y:wide.y});}
+                assert!(app.world_list_view);
+                assert!(!crate::Settings::load().world_gallery,"do not persist intermediate resize");
+                assert!((actual_width(&app)-WORLD_START_W).abs()<1.0);
+                let _=pointer(&mut app,&mut tree,size,wide,mouse::Event::ButtonReleased(mouse::Button::Left));
+                let _=app.update(Message::SplitEnd(win));
+                let saved=crate::Settings::load();assert!(saved.world_gallery);
+                assert!((saved.world_width-WORLD_START_W).abs()<1.0);
+                check_mode(&app,actual_width(&app),true);
+                // Then reverse the actual divider, not a synthetic SetWorldView.
+                let grab=Point::new(size.width-actual_width(&app)-if pages {0.5} else {3.},520.);
+                let _=pointer(&mut app,&mut tree,size,grab,mouse::Event::ButtonPressed(mouse::Button::Left));
+                let narrow=Point::new(size.width-WORLD_MIN_W+8.,grab.y);
+                let messages=pointer(&mut app,&mut tree,size,narrow,mouse::Event::CursorMoved{position:narrow});
+                if pages{assert!(messages.iter().any(|m|matches!(m,Message::PaneResized(_))),"grid divider reverse");}
+                else{let _=app.update(Message::PointerMoved{window_id:win,x:narrow.x,y:narrow.y});}
+                let _=pointer(&mut app,&mut tree,size,narrow,mouse::Event::ButtonReleased(mouse::Button::Left));
+                let _=app.update(Message::SplitEnd(win));
+                let width=actual_width(&app);assert!((width-WORLD_MIN_W).abs()<1.0);
+                check_mode(&app,width,false);
+                let (reopened,_)=App::new();assert!((reopened.world_w-width).abs()<1.0);
+                assert!(reopened.world_list_view,"automatic preference persisted");
+            }
+            app.show_pages=true;
             for w in [1920.,MAIN_WINDOW_MIN_W,1920.]{
                 let size=Size::new(w,900.);let _=app.update(Message::WindowResized(win,w,size.height));
                 click(&mut app,&mut tree,size,false);

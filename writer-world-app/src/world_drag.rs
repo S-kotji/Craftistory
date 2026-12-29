@@ -12,9 +12,11 @@ pub(super) enum DropPoint {
 #[derive(Clone, Copy)]
 pub(super) enum Target {
     Editor { page_width: f32, page_height: f32, pages: usize },
-    Board { zoom: f32, offset: (f32,f32), guide: bool },
+    Board { zoom: f32, offset: (f32,f32), guide: bool, file_scope: Option<FileScope> },
     Map { zoom: f32, offset: (f32,f32) },
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FileScope { pub epoch:u64, pub space:i64, pub board:i64 }
 enum Origin {
     Editor(EditorPickContext),
     Board { space: i64, board: i64 },
@@ -23,7 +25,9 @@ enum Origin {
 pub(super) struct Gesture {
     pub request: u64,
     pub title: String,
-    object: i64,
+    pub kind: String,
+    object: WorldObject,
+    category: Category,
     epoch: u64,
     origin: Point,
     view: Origin,
@@ -95,8 +99,14 @@ impl Widget<Message,Theme,Renderer> for PointerWidget<'_> {
         self.content.as_widget().operate(&mut tree.children[0],l,r,o);
     }
     fn mouse_interaction(&self,tree:&Tree,l:Layout<'_>,c:mouse::Cursor,v:&Rectangle,r:&Renderer)->mouse::Interaction{
-        if matches!(self.role,Role::Target{request,..} if request!=0) && c.is_over(l.bounds()) && c.is_over(*v) {
-            return mouse::Interaction::Copy;
+        if let Role::Target{request,target}=self.role {
+            if request!=0 && c.is_over(l.bounds()) && c.is_over(*v) {
+                if matches!(target,Target::Board{guide:false,..}) {
+                    let child=self.content.as_widget().mouse_interaction(&tree.children[0],l,c,v,r);
+                    if matches!(child,mouse::Interaction::Copy|mouse::Interaction::NotAllowed){return child;}
+                }
+                return mouse::Interaction::Copy;
+            }
         }
         self.content.as_widget().mouse_interaction(&tree.children[0],l,c,v,r)
     }
@@ -109,6 +119,14 @@ impl Widget<Message,Theme,Renderer> for PointerWidget<'_> {
         let inside=c.is_over(*v)&&c.is_over(l.bounds());
         // Route only a real release in the active, visible drawing area.
         if let Role::Target{request,target}=&self.role {
+            if inside {
+                if let (Target::Board { file_scope:Some(scope), .. }, Event::Window(iced::window::Event::FileDropped(path)))=(target,&e) {
+                    if let Some(DropPoint::Board{x,y})=c.position_in(l.bounds()).and_then(|p|target.point(p,l.bounds().width)) {
+                        shell.publish(Message::BoardTextFileDropped{scope:*scope,path:path.clone(),x,y});
+                        return event::Status::Captured;
+                    }
+                }
+            }
             if *request!=0 && inside && matches!(&e,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))) {
                 let on_guide_button=matches!(target,Target::Board{guide:true,..})
                     && self.content.as_widget().mouse_interaction(&tree.children[0],l,c,v,r)==mouse::Interaction::Pointer;
@@ -150,6 +168,31 @@ impl App {
                 FloatKind::TreeDelete,FloatKind::BoardCard,FloatKind::BoardEdge,FloatKind::BoardDialogue,
                 FloatKind::BoardVars,FloatKind::BoardReport].iter().any(|k|self.float_kind_open(*k))
     }
+    pub(super) fn board_file_drop_scope(&self)->Option<FileScope>{
+        if self.active_tab()!=TabKind::Board || self.board_preview.is_some(){return None;}
+        let space=self.active_space?;
+        let project=self.project.as_ref()?;
+        let page=project.db.get_page(space).ok()??;
+        if page.node_type!="page"{return None;}
+        let board=page.content.strip_prefix(SPACE_MARK)?.parse().ok()?;
+        Some(FileScope{epoch:self.image_project_epoch,space,board})
+    }
+    pub(super) fn drop_board_text_file(&mut self,scope:FileScope,path:PathBuf,x:f64,y:f64){
+        if self.board_file_drop_scope()!=Some(scope) || self.world_drag_blocked()
+            || self.drag.is_some() || self.port_from.is_some() || self.ink.has_pending()
+            || !x.is_finite() || !y.is_finite() {return;}
+        if self.graph_cards.iter().any(|c|node_contains(c,Point::new(x as f32,y as f32))){
+            self.status="Перетащите документ на свободное место доски.".into();return;
+        }
+        let result=read_board_text(&path).and_then(|(title,text)|{
+            let project=self.project.as_ref().ok_or_else(||"Проект закрыт".to_string())?;
+            project.db.create_page_card_from_text_verified(scope.space,scope.board,&title,&text,x,y).map_err(|e|e.to_string())
+        });
+        match result {
+            Ok(id)=>{self.load_graph();self.selected=Some(id);self.board_multi.clear();self.selected_edge=None;self.status="Текст импортирован в карточку «Страница».".into();}
+            Err(e)=>self.status=format!("Не удалось импортировать документ: {e}"),
+        }
+    }
     pub(super) fn start_world_drag(&mut self,object_id:i64,epoch:u64,origin:Point){
         self.world_drag=None;
         self.drag_page=None;self.drag_link=None;self.hover_item=None;self.hover_page=None;self.link_hover=None;
@@ -159,6 +202,9 @@ impl App {
         if self.detached_kinds.contains(&PaneKind::World) || self.detached_kinds.contains(&PaneKind::Editor) {return;}
         let Some(project)=&self.project else{return};
         let Ok(Some(object))=project.db.get_world_object(object_id) else{return};
+        let Ok(categories)=project.db.list_categories() else{return};
+        let Some(category)=categories.into_iter().find(|c|c.id==object.category_id) else{return};
+        let kind=world_category_card_type(&category.name).to_owned();
         let view=match self.active_tab(){
             TabKind::Editor=>{
                 if self.ink.mode() || self.page_conflict_needed || self.page_recovery_needed {return;}
@@ -181,18 +227,28 @@ impl App {
             }
         };
         self.next_world_drag=self.next_world_drag.wrapping_add(1).max(1);
-        self.world_drag=Some(Gesture{request:self.next_world_drag,title:object.name,object:object_id,epoch,origin,view});
+        self.world_drag=Some(Gesture{request:self.next_world_drag,title:object.name.clone(),kind,object,category,epoch,origin,view});
         self.cursor_pos=(origin.x,origin.y);
     }
     pub(super) fn finish_world_drop(&mut self,request:u64,at:DropPoint){
         if !self.world_drag.as_ref().is_some_and(|g|g.request==request){return;}
         let g=self.world_drag.take().unwrap();
         if !g.same_view(self) || !g.travelled(self.cursor_pos) || self.world_drag_blocked(){return;}
+        // A gesture carries the exact object/category at press, not new data
+        // fetched when the pointer is released. Reject stale source before
+        // saving any unrelated map draft or mutating the destination.
+        let source_current=self.project.as_ref().is_some_and(|project|{
+            matches!(project.db.get_world_object(g.object.id),Ok(Some(current)) if current==g.object)
+                && project.db.list_categories().is_ok_and(|cats|cats.iter().any(|c|c==&g.category))
+        });
+        if !source_current {
+            self.status="Объект или категория изменились. Повторите перетаскивание.".into();return;
+        }
         if matches!(&g.view,Origin::Map(_)) && !self.rename_selected_map_connection(){return;}
         let Some(project)=&self.project else{return};
-        let object=match project.db.get_world_object(g.object) {
-            Ok(Some(object))=>object,_=>{self.status="Объект больше не существует".into();return;}
-        };
+        let object=g.object;
+        let category=g.category;
+        let kind=world_category_card_type(&category.name);
         match (g.view,at){
             (Origin::Editor(origin),DropPoint::Editor{page,x,y})=>{
                 if self.editor_pick_context()!=Some(origin) || self.ink.mode() || self.page_recovery_needed || self.page_conflict_needed {return;}
@@ -212,8 +268,25 @@ impl App {
             }
             (Origin::Board{space,board},DropPoint::Board{x,y})=>{
                 if self.board_preview.is_some() || self.drag.is_some() || self.port_from.is_some(){return;}
-                let Ok(categories)=project.db.list_categories() else{return};
-                let Some(category)=categories.iter().find(|c|c.id==object.category_id) else{return};
+                let point=Point::new(x as f32,y as f32);
+                if let Some(expected)=self.graph_cards.iter().rev().find(|c|node_contains(c,point)).cloned(){
+                    let Some(target)=board_cards::hit_world_field(&expected,point) else{
+                        self.status="Перетащите объект в поле карточки или на свободное место.".into();return;
+                    };
+                    if !target.accepts(&expected.card_type,kind) {
+                        self.status=format!("Этот объект не подходит для поля «{}».",target.label());return;
+                    }
+                    let fields=match writer_world_core::board_fields::BoardFields::read(&expected.extra_json) {
+                        Ok(fields)=>fields,Err(e)=>{self.status=format!("Не удалось заполнить поле: {e}");return;}
+                    };
+                    let choice=board_field_ui::Choice{object,category:category.name.clone(),kind};
+                    if fields.target_is_occupied(target) {
+                        self.begin_board_field_picker(expected,target,Some(choice));
+                    }else{
+                        self.copy_board_field(space,&expected,target,choice,false);
+                    }
+                    return;
+                }
                 let (kind,content,extra)=world_mirror_fields(&object,&category.name,None);
                 match project.db.create_world_linked_card_verified(space,board,&object,&category.name,kind,x,y,&content,&extra){
                     Ok(id)=>{
@@ -226,9 +299,6 @@ impl App {
             (Origin::Map(target),DropPoint::Map{x,y})=>{
                 if self.current_map_target().as_ref()!=Some(&target) || self.map_drag.is_some()
                     || self.map_studio.renaming.is_some() || !self.map_drawing_points.is_empty(){return;}
-                let Ok(categories)=project.db.list_categories() else{return};
-                let Some(category)=categories.iter().find(|c|c.id==object.category_id) else{return};
-                let kind=world_category_card_type(&category.name);
                 if !writer_world_core::map_model::MARKER_KINDS.iter().any(|(_,k)|*k==kind) {
                     self.status="Для этой категории нет типа метки карты. Используйте доску или редактор.".into();return;
                 }
@@ -242,6 +312,24 @@ impl App {
             _=>{}
         }
     }
+}
+
+fn read_board_text(path:&std::path::Path)->Result<(String,String),String>{
+    use std::{fs,io::Read};
+    use writer_world_core::board_fields::{decode_page_text,MAX_TEXT_BYTES};
+    let ext=path.extension().and_then(|s|s.to_str()).unwrap_or_default();
+    if !ext.eq_ignore_ascii_case("txt")&&!ext.eq_ignore_ascii_case("md"){return Err("Поддерживаются текстовые файлы .txt и .md".into());}
+    let max=MAX_TEXT_BYTES+3;
+    let metadata=fs::symlink_metadata(path).map_err(|e|e.to_string())?;
+    if !metadata.file_type().is_file() || metadata.len()>max as u64{return Err("Файл не является обычным текстовым документом или превышает 256 КиБ".into());}
+    let file=fs::File::open(path).map_err(|e|e.to_string())?;
+    let metadata=file.metadata().map_err(|e|e.to_string())?;
+    if !metadata.is_file() || metadata.len()>max as u64{return Err("Некорректный текстовый документ".into());}
+    let mut bytes=Vec::with_capacity(metadata.len() as usize);
+    file.take(max as u64+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+    let text=decode_page_text(&bytes).map_err(|e|e.to_string())?;
+    let title=path.file_stem().and_then(|s|s.to_str()).map(str::trim).filter(|s|!s.is_empty()).unwrap_or("Страница").chars().take(240).collect();
+    Ok((title,text))
 }
 
 #[cfg(test)]
@@ -302,9 +390,12 @@ mod tests {
             .unwrap_or_else(||panic!("no rendered label {name:?}: {ls:?}")).1
     }
     fn event(app:&mut App,tree:&mut Tree,at:Point,event:mouse::Event)->Vec<Message>{
+        dispatch_event(app,tree,at,Event::Mouse(event))
+    }
+    fn dispatch_event(app:&mut App,tree:&mut Tree,at:Point,event:Event)->Vec<Message>{
         let mut el=app.main_view();tree.diff(el.as_widget());let r=software();let node=el.as_widget().layout(tree,&r,&layout::Limits::new(SIZE,SIZE));
         let mut out=vec![];let mut sh=Shell::new(&mut out);let mut clip=iced::advanced::clipboard::Null;
-        el.as_widget_mut().on_event(tree,Event::Mouse(event),Layout::new(&node),mouse::Cursor::Available(at),&r,&mut clip,&mut sh,&Rectangle::with_size(SIZE));
+        el.as_widget_mut().on_event(tree,event,Layout::new(&node),mouse::Cursor::Available(at),&r,&mut clip,&mut sh,&Rectangle::with_size(SIZE));
         drop(sh);out
     }
     fn press(app:&mut App,tree:&mut Tree,at:Point,id:i64)->u64 {
@@ -365,7 +456,9 @@ mod tests {
             let left=app.pane_width(PaneKind::Pages).unwrap_or(0.);let right=SIZE.width-app.pane_width(PaneKind::World).unwrap_or(480.);
             let (_,t)=painted.iter().find(|(t,b)|t==name&&b.x>left&&b.x<right&&b.x.is_finite()&&b.y.is_finite())
                 .unwrap_or_else(||panic!("linked card title not painted: {name}, {painted:?}"));
-            assert!((t.x-dest.x-14.*app.board_zoom).abs()<2. && (t.y-dest.y-31.*app.board_zoom).abs()<2.,
+            let size=card_size(card);
+            assert!(t.x>=dest.x-2. && t.x<=dest.x+size.width*app.board_zoom+2.
+                && t.y>=dest.y-2. && t.y<=dest.y+size.height*app.board_zoom+2.,
                 "card screen drop mismatch: pointer {dest:?}, title {t:?}, z {}",app.board_zoom);
         }
         let board_before=db.list_board_cards(board).unwrap();
@@ -455,9 +548,27 @@ mod tests {
         let r=press(&mut app,&mut tree,src,*id);assert!(release(&mut app,&mut tree,src,r).is_none());
         assert!(app.object_window&&app.selected_object==Some(*id));
         send(&mut app,Message::ObjectWindowClose);
-        for pos in [Point::new(430.,245.),Point::new(650.,420.)]{
-            assert!(drag(&mut app,&mut tree,name,*id,pos).is_some());
-        }
+        let first=Point::new(430.,245.);
+        let Some(DropPoint::Board{x,y})=drag(&mut app,&mut tree,name,*id,first) else{panic!("first linked drop absent")};
+        let initial=db.list_board_cards(board).unwrap();
+        assert_eq!(initial.len(),1);
+        let card=&initial[0];
+        let size=card_size(card);
+        let zoom=app.board_zoom;
+        // A linked character occupies a real rectangle. The right-hand body
+        // area is not its portrait field and cannot become a second card.
+        let local=Point::new(size.width*0.8,size.height*0.75);
+        let model=Point::new(x as f32+local.x,y as f32+local.y);
+        assert!(node_contains(card,model));
+        assert_eq!(board_cards::hit_world_field(card,model),None);
+        let body=Point::new(first.x+local.x*zoom,first.y+local.y*zoom);
+        assert!(drag(&mut app,&mut tree,name,*id,body).is_some());
+        assert_eq!(db.list_board_cards(board).unwrap(),initial);
+        // The second drop is deliberately beyond the actual drawn right edge,
+        // not an old fixed coordinate that happens to overlap enlarged cards.
+        let blank=Point::new(first.x+size.width*zoom+45.,first.y+20.);
+        let Some(DropPoint::Board{x,y})=drag(&mut app,&mut tree,name,*id,blank) else{panic!("second linked drop absent")};
+        assert!(!node_contains(card,Point::new(x as f32,y as f32)));
         assert_eq!(db.list_board_cards(board).unwrap().len(),2);
         // Both drops reference the same source; no duplicate World object.
         assert_eq!(db.list_world_objects(*cat).unwrap().len(),1);
@@ -470,4 +581,128 @@ mod tests {
         assert!(db2.list_board_cards(board2).unwrap().is_empty());assert_eq!(db.list_board_cards(board).unwrap().len(),2);
         });
     }
+    #[test]
+    fn actual_file_drop_and_scope_guards(){
+        use writer_world_core::board_fields::BoardFields;
+        let(dir,path,page,space,_map,_objects)=fixture();
+        crate::settings::with_test_file(dir.path().join("file-drop-settings.json"),||{
+            let mut app=open(&path);
+            let db=ProjectDatabase::open(&path).unwrap();
+            send(&mut app,Message::TreeSelect(space));
+            let scope=app.board_file_drop_scope().unwrap();
+            let board=scope.board;
+            let file=dir.path().join("Записка.txt");std::fs::write(&file,"Первый абзац\nВторой абзац").unwrap();
+            let mut tree=Tree::new(app.main_view().as_widget());
+            let messages=dispatch_event(&mut app,&mut tree,Point::new(420.,220.),Event::Window(iced::window::Event::FileDropped(file.clone())));
+            assert!(messages.iter().any(|m|matches!(m,Message::BoardTextFileDropped{scope:s,..} if *s==scope)),"{messages:?}");
+            for m in messages {send(&mut app,m);}
+            let cards=db.list_board_cards(board).unwrap();
+            assert_eq!(cards.len(),1);
+            assert_eq!(cards[0].card_type,"page");
+            assert_eq!(cards[0].title,"Записка");
+            assert_eq!(BoardFields::read(&cards[0].extra_json).unwrap().page_text.as_deref(),Some("Первый абзац\nВторой абзац"));
+            for (name,bytes) in [("bad.txt",vec![0xff]),("huge.md",vec![65;writer_world_core::board_fields::MAX_TEXT_BYTES+4]),("script.exe",vec![65])]{
+                let p=dir.path().join(name);std::fs::write(&p,bytes).unwrap();
+                send(&mut app,Message::BoardTextFileDropped{scope,path:p,x:1000.,y:1000.});
+                assert_eq!(db.list_board_cards(board).unwrap(),cards);
+            }
+            send(&mut app,Message::TreeSelect(page));
+            send(&mut app,Message::BoardTextFileDropped{scope,path:file,x:1000.,y:1000.});
+            assert_eq!(db.list_board_cards(board).unwrap(),cards);
+        });
+    }
+
+    #[test]
+    fn field_picker_drag_scope_occupied_topmost_and_click(){
+        use writer_world_core::board_fields::{BoardFields,BoardFieldTarget};
+        use crate::board_field_ui::Action;
+        let(dir,path,_page,space,_map,objects)=fixture();
+        crate::settings::with_test_file(dir.path().join("field-drop-settings.json"),||{
+            let mut app=open(&path);let db=ProjectDatabase::open(&path).unwrap();
+            send(&mut app,Message::TreeSelect(space));let board=app.board_file_drop_scope().unwrap().board;
+            let condition=db.create_board_card(board,"Проверка","condition",75.,75.).unwrap();
+            app.load_graph();
+            let object=&objects[2];select(&mut app,object.0,false);
+            let card=app.graph_cards.iter().find(|c|c.id==condition).unwrap().clone();
+            // The chosen Atlas layout reserves a larger title header; use
+            // the central context slot rather than the old y=40 header edge.
+            let field=Point::new(card.x as f32+card_size(&card).width/2.,card.y as f32+card_size(&card).height/2.);
+            assert_eq!(board_cards::hit_world_field(&card,field),Some(BoardFieldTarget::ConditionContext));
+            let mut tree=Tree::new(app.main_view().as_widget());
+            // Use a real native file-drop event outside the card to recover
+            // the layout's model origin (no guessed toolbar or pane offsets).
+            app.board_zoom=1.;app.graph_offset=(0.,0.);
+            let probe=Point::new(900.,420.);
+            let messages=dispatch_event(&mut app,&mut tree,probe,Event::Window(iced::window::Event::FileDropped(dir.path().join("unused.txt"))));
+            let (x,y)=messages.iter().find_map(|m|match m{Message::BoardTextFileDropped{x,y,..}=>Some((*x,*y)),_=>None}).unwrap();
+            let dest=Point::new(probe.x-x as f32+field.x,probe.y-y as f32+field.y);
+            // Real World press/move/release into rendered field.
+            assert!(drag(&mut app,&mut tree,&object.2,object.1,dest).is_some());
+            let saved=db.list_board_cards(board).unwrap();
+            assert_eq!(saved.len(),1);
+            assert_eq!(BoardFields::read(&saved[0].extra_json).unwrap().condition_context.unwrap().name,object.2);
+            assert!(saved[0].linked_object_id.is_none());
+            let other=&objects[1];select(&mut app,other.0,false);
+            assert!(drag(&mut app,&mut tree,&other.2,other.1,dest).is_some());
+            let request=app.board_ux.field_picker.as_ref().unwrap().request;
+            assert_eq!(db.list_board_cards(board).unwrap(),saved);
+            send(&mut app,Message::BoardFieldPicker{request:request.wrapping_add(1),action:Action::Confirm});
+            assert_eq!(db.list_board_cards(board).unwrap(),saved);
+            send(&mut app,Message::BoardFieldPicker{request,action:Action::Close});
+            assert_eq!(db.list_board_cards(board).unwrap(),saved);
+            // Actual click on populated field opens a picker. Replace
+            // requires an explicit confirmation; editing World is not needed.
+            for e in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{
+                for m in event(&mut app,&mut tree,dest,e){send(&mut app,m);}
+            }
+            let request=app.board_ux.field_picker.as_ref().expect("field click").request;
+            send(&mut app,Message::BoardFieldPicker{request,action:Action::Choose(other.1)});
+            assert_eq!(db.list_board_cards(board).unwrap(),saved);
+            send(&mut app,Message::BoardFieldPicker{request,action:Action::Confirm});
+            let replaced=db.list_board_cards(board).unwrap();
+            assert_eq!(BoardFields::read(&replaced[0].extra_json).unwrap().condition_context.unwrap().name,other.2);
+            // Paint an overlapping note in front. A drop here must neither
+            // edit the hidden compatible field nor spawn another linked card.
+            let note=db.create_board_card(board,"Перекрытие","note",75.,75.).unwrap();
+            app.load_graph();
+            assert_eq!(app.graph_cards.last().unwrap().id,note);
+            assert!(drag(&mut app,&mut tree,&other.2,other.1,dest).is_some());
+            let after=db.list_board_cards(board).unwrap();assert_eq!(after.len(),2);assert_eq!(after[0],replaced[0]);
+        });
+    }
+
+    #[test]
+    fn exact_world_drag_source_rejects_object_and_category_changes_after_press(){
+        let(dir,path,_page,space,_map,objects)=fixture();
+        crate::settings::with_test_file(dir.path().join("drag-source-snapshot.json"),||{
+            let mut app=open(&path);let db=ProjectDatabase::open(&path).unwrap();
+            send(&mut app,Message::TreeSelect(space));let board=app.board_file_drop_scope().unwrap().board;
+            let (category,id,name,kind)=&objects[0];
+            select(&mut app,*category,false);let mut tree=Tree::new(app.main_view().as_widget());
+            let dest=Point::new(420.,220.);
+            let source=label(&app,&mut tree,name).center();move_to(&mut app,&mut tree,source);
+            let request=press(&mut app,&mut tree,source,*id);
+            assert_eq!(app.world_drag.as_ref().unwrap().kind,*kind);
+            db.update_world_object(*id,&WorldObjectPatch{short_description:Some("Изменилось после нажатия".into()),..Default::default()}).unwrap();
+            move_to(&mut app,&mut tree,dest);
+            assert!(release(&mut app,&mut tree,dest,request).is_some());
+            assert!(db.list_board_cards(board).unwrap().is_empty());
+            // Only custom category names are mutable; use the fixture's
+            // custom category for the separate category-change regression.
+            let (category,id,name,_)=objects.last().unwrap();
+            select(&mut app,*category,false);
+            let source=label(&app,&mut tree,name).center();move_to(&mut app,&mut tree,source);
+            let request=press(&mut app,&mut tree,source,*id);
+            db.rename_category(*category,"Новая категория").unwrap();
+            move_to(&mut app,&mut tree,dest);
+            assert!(release(&mut app,&mut tree,dest,request).is_some());
+            assert!(db.list_board_cards(board).unwrap().is_empty());
+            assert!(app.status.contains("изменились"));
+            // A fresh gesture captures the new exact row and may commit.
+            app.load_objects(*category);
+            assert!(drag(&mut app,&mut tree,name,*id,dest).is_some());
+            assert_eq!(db.list_board_cards(board).unwrap().len(),1);
+        });
+    }
+
 }

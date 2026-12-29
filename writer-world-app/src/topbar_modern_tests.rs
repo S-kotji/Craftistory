@@ -64,10 +64,8 @@ fn assert_button(p:&Paint,app:&App,bounds:Rectangle,menu:Menu,label:&str,status:
     let wanted=top_menu_style(app.menu_open==Some(menu),menu==Menu::Export)(&app.theme(),status);
     assert!(p.quads.iter().any(|(b,bg,border)|same_rect(*b,bounds)&&Some(*bg)==wanted.background&&*border==wanted.border),
         "missing painted button {label} {status:?} at {bounds:?}");
-    // Arrow is a separate glyph: label remains itself for accessibility and
-    // painting, not a string with an appended punctuation token.
-    assert!(p.labels.iter().any(|(name,b)|name=="\u{e800}"&&bounds.contains(b.center())&&b.center().x>label_box.center().x),
-        "missing menu arrow in {label}");
+    assert!(!p.labels.iter().any(|(name,b)|name=="\u{e800}"&&bounds.contains(b.center())),
+        "unexpected system menu arrow in {label}");
     label_box.center()
 }
 

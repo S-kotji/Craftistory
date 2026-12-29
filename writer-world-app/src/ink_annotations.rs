@@ -764,7 +764,7 @@ impl App {
         let erasing=self.ink.erasing();
         let rgb=self.ink.effective_rgb();
         let ink_icon=self.ink.pen.icon();
-        self.motion_dropdown(popup_motion::Quick::Ink,self.ink.panel_visible(),tip(button(row![
+        let pencil=self.motion_dropdown(popup_motion::Quick::Ink,self.ink.panel_visible(),tip(button(row![
             toolbar_icon(ink_icon,active),
             container(text("")).width(Length::Fixed(13.)).height(Length::Fixed(13.))
                 .style(move |_| container::Style {
@@ -776,7 +776,13 @@ impl App {
             .style(ui_btn_style(active)).on_press(Message::Ink(Action::PanelToggle)),
             if erasing {"Ластик активен — нажмите, чтобы вернуться к карандашу".to_owned()}
             else {format!("{} · #{rgb:06x}{}",if active {"Цвет и инструменты рисования"}else{"Рисование поверх текста"},if self.ink.rgb.is_none() {" (акцент темы)"}else{""})},tooltip::Position::Bottom).into(),
-            ||self.ink_panel(),PANEL_W,Message::Ink(Action::PanelClose))
+            ||self.ink_panel(),PANEL_W,Message::Ink(Action::PanelClose));
+        if active && !self.ink.panel_visible() {
+            let finish=button(row![toolbar_icon(ICON_SELECT,true),text("Закончить рисование").size(FONT_UI)].spacing(4).align_y(iced::Alignment::Center))
+                .width(Length::Fixed(164.)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
+                .style(ui_btn_style(true)).on_press_maybe((!self.ink.has_pending()).then_some(Message::Ink(Action::FinishDrawing)));
+            toolbar_dropdown::adjacent_action(pencil,finish.into())
+        } else {pencil}
     }
 
     pub(super) fn ink_panel(&self)->Element<'_,Message>{

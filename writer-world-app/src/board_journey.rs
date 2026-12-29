@@ -1,7 +1,7 @@
 //! The story-first authoring controls: append a real transition and name it in place.
 use super::*;
 use iced::widget::column;
-use writer_world_core::story_graph::{infer_connection_type, normalize_choice_options};
+use writer_world_core::story_graph::normalize_choice_options;
 
 const TITLE_INPUT: &str = "board-story-title";
 const ANSWER_INPUT: &str = "board-story-answer";
@@ -486,7 +486,7 @@ impl App {
         let pos = if let Some(id) = from {
             let Some(card) = self.graph_cards.iter().find(|c| c.id == id && c.board_id == board.id) else { return Task::none(); };
             let outgoing: Vec<_> = self.story_outgoing(id).cloned().collect();
-            let kind = infer_connection_type(card, &outgoing);
+            let kind = board_workspace::connection_kind(card,&outgoing,dropped.as_ref().map(|(menu,_)|menu.source_anchor));
             let allowed = if dropped.is_some() {
                 story_node_type(&card.card_type).is_some() && card.card_type != "ending"
             } else { can_append(card,outgoing.len()) };
@@ -525,6 +525,9 @@ impl App {
             if let Some((menu,_))=dropped {
                 spec.source_anchor=menu.source_anchor.into();
                 spec.target_anchor=menu.target_anchor.into();
+            }
+            if card.card_type=="condition" && matches!(kind,"true"|"false"){
+                spec.source_anchor=if kind=="true"{"left"}else{"right"}.into();
             }
             transition=Some((id,spec));
             if let Some((_,pos))=dropped { pos } else {

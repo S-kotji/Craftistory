@@ -5124,6 +5124,7 @@ name = "writer-world-core"
 version = "0.1.0"
 dependencies = [
  "fontdue",
+ "image",
  "rusqlite",
  "serde",
  "serde_json",

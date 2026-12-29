@@ -90,7 +90,7 @@ impl App {
             } else {
                 can_grow(card,&cards,&edges)?;
                 let fields=append_option_fields(card,value)?;
-                let height=board_cards::answer_panel_height(entries.len()+1);
+                let height=board_cards::answer_panel_height(entries.len()+1).max(card.height);
                 BoardCardPatch{width:Some(card.width.max(256.)),height:Some(height),
                     extra_json:Some(Value::Object(fields).to_string()),..Default::default()}
             };

@@ -316,3 +316,37 @@ pub(super) fn change(s: &str, vars: &Vars) -> R<(String, Scalar)> {
     };
     Ok((name.clone(), val))
 }
+
+// Export uses the *same* closed lexer and evaluator as rehearsal. Validation
+// against the initial typed variable table is static for this subset: no
+// operation changes a type, no numeric arithmetic, no side effects in tests.
+// Never pass raw expression text to a target-language interpreter.
+fn renpy_tokens(ts: &[T], ids: &BTreeMap<String,String>) -> R<String> {
+    let mut out=Vec::with_capacity(ts.len());
+    for t in ts {
+        let p=match t {
+            T::Val(v)=>super::renpy::scalar_literal(v)?,
+            T::Name(n)=>ids.get(n).ok_or_else(||format!("Неизвестная переменная «{n}»"))?.clone(),
+            T::L=>"(".into(), T::R=>")".into(), T::Not=>"not".into(),
+            T::And=>"and".into(), T::Or=>"or".into(),
+            T::Eq=>"==".into(), T::Ne=>"!=".into(),
+            T::Lt=>"<".into(), T::Le=>"<=".into(), T::Gt=>">".into(), T::Ge=>">=".into(),
+            T::Set|T::Add|T::Sub=>return Err("Недопустимый оператор в выражении Ren'Py".into()),
+        };
+        out.push(p);
+    }
+    Ok(out.join(" "))
+}
+pub(super) fn renpy_condition(s:&str, vars:&Vars, ids:&BTreeMap<String,String>)->R<String>{
+    let ts=tokens(s)?;
+    evaluate(&ts,vars)?.bool()?;
+    renpy_tokens(&ts,ids)
+}
+pub(super) fn renpy_assignment(s:&str, vars:&Vars, ids:&BTreeMap<String,String>)->R<String>{
+    let ts=tokens(s)?;
+    let [T::Name(name),op,rest @ ..]=ts.as_slice() else{return Err("Ожидалось присваивание: имя = значение".into())};
+    if !matches!(op,T::Set){return Err("Первый экспорт Ren'Py поддерживает только присваивание =, не += и -=".into());}
+    change(s,vars)?;
+    let id=ids.get(name).ok_or_else(||format!("Неизвестная переменная «{name}»"))?;
+    Ok(format!("{id} = {}",renpy_tokens(rest,ids)?))
+}

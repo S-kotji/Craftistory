@@ -5,7 +5,7 @@ use iced::{event,mouse,Event,Length,Rectangle,Size,Vector};
 
 const DURATION:Duration=Duration::from_millis(145);
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(super) enum Quick { Export,TextColor,Accent,MapColor,Ink }
+pub(super) enum Quick { Export,TextColor,Accent,MapColor,Ink,Font }
 #[derive(Clone,Copy,Debug)]
 pub(super) struct Paint{pub fraction:f32,pub interactive:bool}
 impl Paint{
@@ -41,11 +41,12 @@ pub(super) struct ContextPaint{pub entries:Vec<(String,Message)>,pub pos:(f32,f3
 #[derive(Default)]
 pub(super) struct State{
     context:Option<ContextPaint>,menu:Option<(Menu,Motion)>,quick:Option<(Quick,Motion)>,
-    cable:Option<(BoardCableMenu,Motion)>,tabs:Option<((f32,(f32,f32)),Motion)>,
+    guide:Option<Motion>,cable:Option<(BoardCableMenu,Motion)>,tabs:Option<((f32,(f32,f32)),Motion)>,
 }
 impl State{
-    pub fn active(&self)->bool{self.context.is_some()||self.menu.is_some()||self.quick.is_some()||self.cable.is_some()||self.tabs.is_some()}
+    pub fn active(&self)->bool{self.guide.is_some()||self.context.is_some()||self.menu.is_some()||self.quick.is_some()||self.cable.is_some()||self.tabs.is_some()}
     pub fn tick(&mut self,now:Instant){
+        if self.guide.as_mut().is_some_and(|x|x.tick(now)){self.guide=None;}
         if self.context.as_mut().is_some_and(|x|x.motion.tick(now)){self.context=None;}
         if self.menu.as_mut().is_some_and(|x|x.1.tick(now)){self.menu=None;}
         if self.quick.as_mut().is_some_and(|x|x.1.tick(now)){self.quick=None;}
@@ -60,6 +61,9 @@ impl State{
     pub fn cable_paint(&self,live:bool)->Paint{self.cable.filter(|(_,t)|t.opening==live).map(|(_,m)|m.paint()).unwrap_or(Paint::FULL)}
     pub fn closing_tabs(&self)->Option<(f32,(f32,f32))>{self.tabs.filter(|(_,t)|!t.opening).map(|(m,_)|m)}
     pub fn tabs_paint(&self,live:bool)->Paint{self.tabs.filter(|(_,t)|t.opening==live).map(|(_,m)|m.paint()).unwrap_or(Paint::FULL)}
+    pub fn guide_paint(&self,live:bool)->Option<Paint>{
+        self.guide.filter(|m|m.opening==live).map(|m|m.paint()).or_else(||live.then_some(Paint::FULL))
+    }
     pub fn quick_paint(&self,kind:Quick,live:bool)->Option<Paint>{
         if let Some((q,m))=self.quick.filter(|(q,m)|*q==kind&&m.opening==live){let _=q;return Some(m.paint());}
         live.then_some(Paint::FULL)
@@ -72,16 +76,17 @@ impl App{
         else if self.map_view&&self.color_window&&self.map_studio.brush_palette_open{Some(Quick::MapColor)}
         else if self.active_tab()==TabKind::Editor&&self.color_window&&!self.color_accent&&!self.map_studio.brush_palette_open{Some(Quick::TextColor)}
         else if self.active_tab()==TabKind::Editor&&self.ink.panel_visible(){Some(Quick::Ink)}
+        else if self.active_tab()==TabKind::Editor&&self.font_grid_open{Some(Quick::Font)}
         else{None}
     }
-    pub(super) fn sync_popup_motion(&mut self,epoch:u64,old_ctx:Option<CtxMenu>,old_pos:(f32,f32),old_entries:Option<Vec<(String,Message)>>,old_menu:Option<Menu>,old_quick:Option<Quick>,old_cable:Option<BoardCableMenu>,old_tabs:Option<(f32,(f32,f32))>,old_surface:TabKind,old_file:Option<i64>){
+    pub(super) fn sync_popup_motion(&mut self,epoch:u64,old_ctx:Option<CtxMenu>,old_pos:(f32,f32),old_entries:Option<Vec<(String,Message)>>,old_menu:Option<Menu>,old_quick:Option<Quick>,old_cable:Option<BoardCableMenu>,old_tabs:Option<(f32,(f32,f32))>,old_surface:TabKind,old_file:Option<i64>,old_guide:bool){
         // A selected action may open a real floating form or switch workspace.
         // Never paint a closing transient menu over the new view/form.
         let floating=[FloatKind::Publication,FloatKind::MapRemoval,FloatKind::Shortcuts,
             FloatKind::InlineName,FloatKind::BoardRename,FloatKind::Object,FloatKind::Table,FloatKind::Link,
             FloatKind::Format,FloatKind::Creation,FloatKind::TreeDelete,FloatKind::BoardCard,FloatKind::BoardEdge,
             FloatKind::BoardDialogue,FloatKind::BoardVars,FloatKind::BoardReport].iter().any(|kind|self.float_kind_open(*kind));
-        if epoch!=self.image_project_epoch || floating || old_surface!=self.active_tab() || old_file!=self.active_file(){
+        if epoch!=self.image_project_epoch || floating || self.vn_export.open() || old_surface!=self.active_tab() || old_file!=self.active_file(){
             self.popup_motion=State::default();return;
         }
         if old_ctx!=self.ctx || (self.ctx.is_some()&&old_pos!=self.ctx_pos){
@@ -92,6 +97,8 @@ impl App{
         let menu=self.menu_open.filter(|m|*m!=Menu::Export);
         let old_menu=old_menu.filter(|m|*m!=Menu::Export);
         if menu!=old_menu{self.popup_motion.menu=menu.map(|m|(m,Motion::new(true))).or_else(||old_menu.map(|m|(m,Motion::new(false))));}
+        let guide=self.guide_visible();
+        if old_guide!=guide{self.popup_motion.guide=Some(Motion::new(guide));}
         let quick=self.quick_kind();
         if quick!=old_quick{self.popup_motion.quick=quick.map(|k|(k,Motion::new(true))).or_else(||old_quick.map(|k|(k,Motion::new(false))));}
         if old_cable!=self.board_cable_menu{self.popup_motion.cable=self.board_cable_menu.map(|k|(k,Motion::new(true))).or_else(||old_cable.map(|k|(k,Motion::new(false))));}

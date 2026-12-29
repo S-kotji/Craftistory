@@ -636,7 +636,9 @@ pub fn validate_story_flow(
                 findings.push(finding(Level::Info, format!("«{title}»: текст реплики пока пуст.")));
             }
         } else if node_type == "dialogue" && node_edges.is_empty() {
-            findings.push(finding(Level::Info, format!("«{title}»: диалог пока не содержит связанных реплик или сцен.")));
+            let internal=crate::board_fields::BoardFields::read(&card.extra_json)
+                .is_ok_and(|fields|!fields.dialogue_lines.is_empty());
+            if !internal { findings.push(finding(Level::Info, format!("«{title}»: диалог пока не содержит связанных реплик или сцен."))); }
         }
     }
 

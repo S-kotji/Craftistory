@@ -2,6 +2,7 @@
 //! An instruction is applied **once on entry**. Back undoes precisely that visit;
 //! branching after Back drops the abandoned path. User expressions are data, never scripts.
 mod expr;
+pub mod renpy;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -112,6 +113,21 @@ impl Node {
         }
         // Some earlier snapshots only store the narration in content.
         add(&c.content);
+        if c.card_type=="dialogue" && data.get(crate::board_fields::KEY).is_some() {
+            match crate::board_fields::BoardFields::read(&c.extra_json) {
+                Ok(fields)=>{
+                    let speakers: std::collections::HashMap<_,_> = fields.dialogue_left.iter().chain(&fields.dialogue_right)
+                        .map(|p|(p.id,p.object.name.as_str())).collect();
+                    // Dialogue order (including deliberately repeated lines)
+                    // is authoritative, unlike the legacy summary deduplication.
+                    for line in &fields.dialogue_lines {
+                        let name=speakers.get(&line.speaker_id).copied().unwrap_or("");
+                        lines.push(format!("{name}: {}",line.text));
+                    }
+                }
+                Err(_)=>warnings.push("Типизированные реплики диалога не удалось прочитать.".into()),
+            }
+        }
         Self {
             kind: if super::story_graph::is_answer_card(c) && c.card_type == "jump" { "jump-with-choices".into() } else { c.card_type.clone() },
             title,

@@ -8,7 +8,7 @@ use iced::{event,mouse,Event,Length,Point,Rectangle,Size,Vector};
 const GAP:f32=4.;
 #[derive(Default)]
 struct State {outside_pressed:bool}
-struct Anchor<'a>{trigger:Element<'a,Message>,popup:Option<Element<'a,Message>>,paint:popup_motion::Paint,close:Message}
+struct Anchor<'a>{trigger:Element<'a,Message>,popup:Option<Element<'a,Message>>,paint:popup_motion::Paint,close:Message,passive:bool}
 
 pub(super) fn select<'a>(trigger:Element<'a,Message>,popup:Option<Element<'a,Message>>,width:f32,close:Message)->Element<'a,Message>{
     select_animated(trigger,popup.map(|body|(body,popup_motion::Paint::FULL)),width,close)
@@ -17,7 +17,12 @@ pub(super) fn select_animated<'a>(trigger:Element<'a,Message>,popup:Option<(Elem
     let paint=popup.as_ref().map(|(_,p)|*p).unwrap_or(popup_motion::Paint::FULL);
     let popup=popup.map(|(body,_)|container(scrollable(body).width(Length::Fill).height(Length::Shrink))
         .width(Length::Fixed(width)).padding(8).style(popup_box_style).into());
-    Element::new(Anchor{trigger,popup,paint,close})
+    Element::new(Anchor{trigger,popup,paint,close,passive:false})
+}
+/// A nonmodal action adjacent to the drawing trigger: the canvas keeps
+/// receiving input outside this button, including complete ink gestures.
+pub(super) fn adjacent_action<'a>(trigger:Element<'a,Message>,body:Element<'a,Message>)->Element<'a,Message>{
+    Element::new(Anchor{trigger,popup:Some(body),paint:popup_motion::Paint::FULL,close:Message::Noop,passive:true})
 }
 impl Widget<Message,Theme,Renderer> for Anchor<'_>{
     fn tag(&self)->widget::tree::Tag{widget::tree::Tag::of::<State>()}
@@ -43,11 +48,11 @@ impl Widget<Message,Theme,Renderer> for Anchor<'_>{
     fn overlay<'b>(&'b mut self,tree:&'b mut Tree,l:Layout<'_>,r:&Renderer,translation:Vector)->Option<overlay::Element<'b,Message,Theme,Renderer>>{
         if let Some(popup)=self.popup.as_mut(){
             Some(overlay::Element::new(Box::new(Popup{body:popup,state:&mut tree.children[1],outside:&mut tree.state.downcast_mut::<State>().outside_pressed,
-                anchor:l.bounds()+translation,paint:self.paint,close:self.close.clone()})))
+                anchor:l.bounds()+translation,paint:self.paint,close:self.close.clone(),passive:self.passive})))
         }else{self.trigger.as_widget_mut().overlay(&mut tree.children[0],l,r,translation)}
     }
 }
-struct Popup<'a,'b>{body:&'a mut Element<'b,Message>,state:&'a mut Tree,outside:&'a mut bool,anchor:Rectangle,paint:popup_motion::Paint,close:Message}
+struct Popup<'a,'b>{body:&'a mut Element<'b,Message>,state:&'a mut Tree,outside:&'a mut bool,anchor:Rectangle,paint:popup_motion::Paint,close:Message,passive:bool}
 impl Overlay<Message,Theme,Renderer> for Popup<'_,'_>{
     fn layout(&mut self,r:&Renderer,host:Size)->layout::Node{
         let above=(self.anchor.y-GAP).max(0.);
@@ -56,7 +61,8 @@ impl Overlay<Message,Theme,Renderer> for Popup<'_,'_>{
         let node=self.body.as_widget().layout(self.state,r,&layout::Limits::new(Size::ZERO,Size::new(host.width,height)));
         let size=node.size();
         let y=if size.height<=below+0.01{self.anchor.y+self.anchor.height+GAP}else{self.anchor.y-GAP-size.height};
-        let x=self.anchor.x.clamp(0.,(host.width-size.width).max(0.));
+        let x=if self.passive {self.anchor.x+self.anchor.width-size.width}else{self.anchor.x};
+        let x=x.clamp(0.,(host.width-size.width).max(0.));
         node.move_to(Point::new(x,y.clamp(0.,(host.height-size.height).max(0.))))
     }
     fn draw(&self,r:&mut Renderer,theme:&Theme,style:&renderer::Style,l:Layout<'_>,cursor:mouse::Cursor){
@@ -73,6 +79,20 @@ impl Overlay<Message,Theme,Renderer> for Popup<'_,'_>{
     fn on_event(&mut self,e:Event,l:Layout<'_>,cursor:mouse::Cursor,r:&Renderer,c:&mut dyn Clipboard,s:&mut Shell<'_,Message>)->event::Status{
         if !self.paint.interactive{return event::Status::Ignored;}
         let b=l.bounds();
+        if self.passive {
+            // Outside input must not dismiss the persistent action or block
+            // drawing. A press started inside is captured through release.
+            let inside=cursor.is_over(b);
+            let held=*self.outside;
+            match &e {
+                Event::Mouse(mouse::Event::ButtonPressed(_)) if inside=>*self.outside=true,
+                Event::Mouse(mouse::Event::ButtonReleased(_)|mouse::Event::CursorLeft) if held=>*self.outside=false,
+                _=>{}
+            }
+            if !matches!(&e,Event::Mouse(_)) || (!inside&&!held) {return event::Status::Ignored;}
+            let status=self.body.as_widget_mut().on_event(self.state,e,l,cursor,r,c,s,&b);
+            return if inside||held {event::Status::Captured}else{status};
+        }
         // Capture the complete outside mouse gesture so its release cannot
         // activate the canvas or another toolbar button after closing.
         match &e{
@@ -240,4 +260,123 @@ pub(crate) mod tests {
         let p=boxes.into_iter().find(|r|(r.width-240.).abs()<0.1&&r.height>0.).unwrap();assert!((p.x+p.width-host.width).abs()<0.1);assert!((p.y+p.height+GAP-(host.height-30.)).abs()<0.1);assert!(p.y>=0.);
     }
 
+}
+
+#[cfg(test)]
+#[test]
+fn view_alignment_is_persisted_and_real_editor_controls_move_with_guide() {
+    use settings::ToolbarAlignment::{Left,Center,Right};
+    let temp=tempfile::tempdir().unwrap();
+    settings::with_test_file(temp.path().join("settings.json"),||{
+        let path=temp.path().join("Alignment.nw");
+        let db=ProjectDatabase::open(&path).unwrap();
+        let chapter=db.create_page("Глава",PageKind::Page,None).unwrap();
+        db.update_page(chapter,&PagePatch{content:Some("<p>Тест</p>".into()),..Default::default()}).unwrap();
+        let(mut app,_)=App::new();
+        app.open_path(path);
+        let win=app.main_window_opening.unwrap();
+        let _=app.update(Message::MainWindowOpened(win));
+        let size=Size::new(1920.,900.);
+        let _=app.update(Message::WindowResized(win,size.width,size.height));
+        app.show_pages=false; app.show_world=false;
+        let mut positions=vec![];
+        for alignment in [Left,Center,Right]{
+            let mut tree=Tree::empty();
+            let(_,view)=tests::locate(&app,&mut tree,size,false,|b|b.y<MENU_BAR_H,|m|matches!(m,Message::ToggleMenu(Menu::View)));
+            let _=app.update(view);
+            // View is a top-level Stack menu, unlike a true anchored
+            // dropdown. Its selectable rows are in the base widget tree.
+            let(_,select)=tests::locate(&app,&mut tree,size,false,|b|b.height>15.&&b.y>=MENU_BAR_H,|m|matches!(m,Message::SetToolbarAlignment(a) if *a==alignment));
+            let _=app.update(select);
+            assert_eq!(settings::Settings::load().toolbar_alignment,alignment);
+            let (bold,_)=tests::locate(&app,&mut tree,size,false,|b|(b.width-TOOL_BTN).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,|m|matches!(m,Message::Tool(Tool::Bold)));
+            let (guide,_)=tests::locate(&app,&mut tree,size,false,|b|(b.width-TOOL_BTN).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,|m|matches!(m,Message::ToolGuideToggle));
+            assert!((bold.center_y()-guide.center_y()).abs()<0.1);
+            if alignment==Right {assert!(guide.x<bold.x);} else {assert!(guide.x>bold.x);}
+            positions.push(bold.x);
+            tests::frame(&app,&mut tree,size,1.,alignment.key());
+        }
+        assert!(positions[0]<positions[1]&&positions[1]<positions[2],"{positions:?}");
+    });
+}
+
+/// Keep Iced's native PickList keyboard, option selection, hover and overlay
+/// positioning. Only the paint of its live overlay receives a short veil.
+/// State lives in the widget tree; a closed list has no animation or timer.
+pub(super) fn animate_pick<'a>(child:impl Into<Element<'a,Message>>)->Element<'a,Message>{
+    Element::new(AnimatedPick{child:child.into()})
+}
+struct AnimatedPick<'a>{child:Element<'a,Message>}
+#[derive(Default)]
+struct PickMotion{start:Option<Instant>}
+impl Widget<Message,Theme,Renderer> for AnimatedPick<'_>{
+    fn tag(&self)->widget::tree::Tag{widget::tree::Tag::of::<PickMotion>()}
+    fn state(&self)->widget::tree::State{widget::tree::State::new(PickMotion::default())}
+    fn size(&self)->Size<Length>{self.child.as_widget().size()}
+    fn size_hint(&self)->Size<Length>{self.child.as_widget().size_hint()}
+    fn children(&self)->Vec<Tree>{vec![Tree::new(&self.child)]}
+    fn diff(&self,t:&mut Tree){t.children[0].diff(&self.child);}
+    fn layout(&self,t:&mut Tree,r:&Renderer,l:&layout::Limits)->layout::Node{self.child.as_widget().layout(&mut t.children[0],r,l)}
+    fn draw(&self,t:&Tree,r:&mut Renderer,theme:&Theme,style:&renderer::Style,l:Layout<'_>,c:mouse::Cursor,v:&Rectangle){self.child.as_widget().draw(&t.children[0],r,theme,style,l,c,v)}
+    fn operate(&self,t:&mut Tree,l:Layout<'_>,r:&Renderer,o:&mut dyn widget::Operation){self.child.as_widget().operate(&mut t.children[0],l,r,o);}
+    fn on_event(&mut self,t:&mut Tree,e:Event,l:Layout<'_>,c:mouse::Cursor,r:&Renderer,cb:&mut dyn Clipboard,sh:&mut Shell<'_,Message>,v:&Rectangle)->event::Status{
+        let status=self.child.as_widget_mut().on_event(&mut t.children[0],e.clone(),l,c,r,cb,sh,v);
+        if matches!(e,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))) && status==event::Status::Captured {
+            sh.request_redraw(iced::window::RedrawRequest::NextFrame);
+        }
+        status
+    }
+    fn mouse_interaction(&self,t:&Tree,l:Layout<'_>,c:mouse::Cursor,v:&Rectangle,r:&Renderer)->mouse::Interaction{self.child.as_widget().mouse_interaction(&t.children[0],l,c,v,r)}
+    fn overlay<'b>(&'b mut self,t:&'b mut Tree,l:Layout<'_>,r:&Renderer,translation:Vector)->Option<overlay::Element<'b,Message,Theme,Renderer>>{
+        let state=t.state.downcast_mut::<PickMotion>();
+        if let Some(child)=self.child.as_widget_mut().overlay(&mut t.children[0],l,r,translation){
+            let start=*state.start.get_or_insert_with(Instant::now);
+            Some(overlay::Element::new(Box::new(PickOverlay{child,start})))
+        }else{state.start=None;None}
+    }
+}
+struct PickOverlay<'a>{child:overlay::Element<'a,Message,Theme,Renderer>,start:Instant}
+impl PickOverlay<'_>{fn fraction(&self)->f32{
+    let t=(self.start.elapsed().as_secs_f32()/0.145).clamp(0.,1.);t*t*(3.-2.*t)
+}}
+impl Overlay<Message,Theme,Renderer> for PickOverlay<'_>{
+    fn layout(&mut self,r:&Renderer,bounds:Size)->layout::Node{self.child.layout(r,bounds)}
+    fn draw(&self,r:&mut Renderer,t:&Theme,s:&renderer::Style,l:Layout<'_>,c:mouse::Cursor){
+        self.child.draw(r,t,s,l,c);
+        popup_motion::Paint{fraction:self.fraction(),interactive:true}.veil(r,l.bounds(),&l.bounds());
+    }
+    fn operate(&mut self,l:Layout<'_>,r:&Renderer,op:&mut dyn widget::Operation){self.child.operate(l,r,op);}
+    fn on_event(&mut self,e:Event,l:Layout<'_>,c:mouse::Cursor,r:&Renderer,cb:&mut dyn Clipboard,sh:&mut Shell<'_,Message>)->event::Status{
+        if self.fraction()<1.{sh.request_redraw(iced::window::RedrawRequest::NextFrame);}
+        self.child.on_event(e,l,c,r,cb,sh)
+    }
+    fn mouse_interaction(&self,l:Layout<'_>,c:mouse::Cursor,v:&Rectangle,r:&Renderer)->mouse::Interaction{self.child.mouse_interaction(l,c,v,r)}
+    fn is_over(&self,l:Layout<'_>,r:&Renderer,p:Point)->bool{self.child.is_over(l,r,p)}
+}
+
+#[cfg(test)]
+#[test]
+fn native_pick_motion_preserves_live_layout_and_option_selection() {
+    let mut el=animate_pick(pick_list(vec!["12".to_string(),"16".to_string(),"20".to_string()],Some("12".to_string()),Message::SizePicked).width(Length::Fixed(90.)));
+    let mut tree=Tree::new(el.as_widget());
+    let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+    let size=Size::new(500.,360.);
+    let node=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(Size::ZERO,size));
+    let l=Layout::new(&node);let at=l.bounds().center();
+    let mut messages=vec![];let mut sh=Shell::new(&mut messages);let mut cb=iced::advanced::clipboard::Null;
+    let _=el.as_widget_mut().on_event(&mut tree,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),l,mouse::Cursor::Available(at),&r,&mut cb,&mut sh,&Rectangle::with_size(size));
+    let _=el.as_widget_mut().on_event(&mut tree,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),l,mouse::Cursor::Available(at),&r,&mut cb,&mut sh,&Rectangle::with_size(size));
+    {
+        let mut overlay=el.as_widget_mut().overlay(&mut tree,l,&r,Vector::ZERO).expect("native picker open");
+        let o=overlay.layout(&r,size);
+        let b=Layout::new(&o).bounds();
+        assert!(b.width>=90.&&b.height>30.);
+        let at=Point::new(b.center_x(),b.y+b.height*0.5);
+        for event in [mouse::Event::CursorMoved{position:at},mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{
+            let _=overlay.on_event(Event::Mouse(event),Layout::new(&o),mouse::Cursor::Available(at),&r,&mut cb,&mut sh);
+        }
+    }
+    drop(sh);
+    assert!(messages.into_iter().any(|m|matches!(m,Message::SizePicked(_))));
+    assert!(tree.state.downcast_ref::<PickMotion>().start.is_some());
 }

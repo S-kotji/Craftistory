@@ -13,6 +13,7 @@ mod inline_forms;
 mod toolbar_dropdown;
 mod project_creation;
 mod publication_ui;
+mod vn_export_ui;
 mod board_workspace;
 mod board_ux;
 mod board_journey;
@@ -31,6 +32,8 @@ mod ink_annotations;
 mod navigation;
 mod rich_text_drag;
 mod world_drag;
+mod board_field_ui;
+mod board_dialogue_edit;
 mod manuscript_stats;
 mod world_cards;
 mod world_form;
@@ -39,6 +42,8 @@ mod world_crafting;
 mod software_dpi_tests;
 #[cfg(test)]
 mod software_canvas_dpi_tests;
+#[cfg(test)]
+mod board_redesign_evidence;
 #[cfg(test)]
 mod hyperlink_atomic_delete_tests;
 use clipped_canvas::{clipped_canvas, clipped_frame};
@@ -82,7 +87,6 @@ const MENU_INSET_X: f32 = 8.0;
 // actual row height exactly in sync rather than relying on font metrics.
 const MENU_INSET_Y: f32 = (MENU_BAR_H - MENU_BUTTON_H - 1.0) / 2.0;
 const MENU_BUTTON_PAD_X: f32 = 10.0;
-const MENU_ARROW_GAP: f32 = 6.0;
 /// Ширина колонки дерева в широкой панели «Страницы».
 const PAGES_COLUMN_W: f32 = 220.0;
 /// Единые радиусы скруглений: элементы управления и всплывающие окна (меню, диалоги, списки).
@@ -660,13 +664,9 @@ fn top_menu_style(active: bool, primary: bool) -> impl Fn(&Theme, button::Status
     }
 }
 
-/// Shared geometry and arrow for the five top-level dropdown triggers. The
-/// arrow's ink inherits button text color, including disabled/active states.
+/// System commands are labelled without dropdown chevrons.
 fn top_menu_button(label: &'static str, menu: Menu, active: bool) -> button::Button<'static, Message> {
-    button(container(row![
-        text(label).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None),
-        text("\u{e800}").size(FONT_SMALL).font(iced::Font::with_name("Iced-Icons")),
-    ].spacing(MENU_ARROW_GAP).align_y(iced::alignment::Vertical::Center)).center(Length::Fill))
+    button(container(text(label).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None)).center(Length::Fill))
         .width(Length::Fixed(App::menu_button_w(label)))
         .height(Length::Fixed(MENU_BUTTON_H))
         .padding([0.0, MENU_BUTTON_PAD_X])
@@ -1131,7 +1131,7 @@ fn paragraph_combo<'a>(content: impl Into<Element<'a, Message>>, hint: &'static 
     if disabled {
         tip(Element::new(DisabledParagraphCombo { child: content }), CELL_PARAGRAPH_HINT, tooltip::Position::Bottom).into()
     } else {
-        tooltip_body(content, hint, tooltip::Position::Bottom).into()
+        tooltip_body(toolbar_dropdown::animate_pick(content), hint, tooltip::Position::Bottom).into()
     }
 }
 fn disabled_editor_tool(tool: Tool, hint: &'static str) -> Element<'static, Message> {
@@ -1323,7 +1323,8 @@ fn color_value(name: &str) -> Option<String> {
 }
 
 /// Вертикальный разделитель между группами кнопок.
-fn separator() -> Element<'static, Message> {
+fn separator() -> Element<'static, Message> { toolbar_separator(TOOL_GAP) }
+fn toolbar_separator(gap:f32) -> Element<'static, Message> {
     container(container(text(""))
         .width(Length::Fixed(1.0))
         .height(Length::Fixed(TOOL_BTN - 6.0))
@@ -1331,7 +1332,7 @@ fn separator() -> Element<'static, Message> {
             background: Some(Background::Color(pal_border())),
             ..Default::default()
         }))
-        .center_x(Length::Fixed(TOOL_GAP))
+        .center_x(Length::Fixed(gap))
         .center_y(Length::Fixed(TOOL_BTN))
         .into()
 }
@@ -1446,6 +1447,7 @@ enum Tool {
 
 /// Черновик редактирования карточки доски.
 struct CardEdit {
+    typed: board_dialogue_edit::Draft,
     id: i64,
     epoch: u64,
     space: Option<i64>,
@@ -1615,6 +1617,11 @@ enum Message {
     EdgeLabelInput(String),
     EdgeLabelSave,
     EdgeLabelCancel,
+    BoardDialogueEdit{scope:board_dialogue_edit::Scope,action:board_dialogue_edit::Action},
+    BoardCardEditScoped{scope:board_dialogue_edit::Scope,action:Box<Message>},
+    BoardOpenFieldPicker(i64,writer_world_core::board_fields::BoardFieldTarget),
+    BoardFieldPicker{request:u64,action:board_field_ui::Action},
+    BoardTextFileDropped{scope:world_drag::FileScope,path:PathBuf,x:f64,y:f64},
     BoardAddCard(String),
     Noop,
     CardFieldInput { index: usize, value: String },
@@ -1708,6 +1715,7 @@ enum Message {
     ToggleMenu(Menu),
     ExportGame,
     ExportGamePicked(u64, Option<PathBuf>),
+    VnExport(vn_export_ui::Action),
     AccentPicked(u32),
     MenuItem(Tool),
     Tab(TabKind),
@@ -1786,6 +1794,7 @@ enum Message {
     WorldCreateCancel,
     PaneResized(pane_grid::ResizeEvent),
     SetToolPosition(String),
+    SetToolbarAlignment(settings::ToolbarAlignment),
     PaneDragged(pane_grid::DragEvent),
     PopOutPane(PaneKind),
     ReturnDetachedGroup(iced::window::Id),
@@ -2401,7 +2410,42 @@ fn story_field_specs(card_type: &str) -> &'static [(&'static str, &'static str)]
         "jump" => &[("jump_target", "Целевой узел"), ("jump_note", "Пояснение")],
         "hub" => &[("hub_description", "Описание")],
         "ending" => &[("ending_result", "Итог")],
+        // Only the useful board-facing subset of the existing World vocabulary.
+        // Names/descriptions still use the ordinary title/content editor; no
+        // new fields are created solely by opening or saving an empty card.
+        "character" => &[("appearance","Внешность"),("personality","Характер"),("relationships","Отношения")],
+        "location" => &[("location_type","Тип местности"),("geography","География"),("atmosphere","Атмосфера")],
+        "item" => &[("item_type","Тип предмета"),("rarity","Редкость"),("properties","Свойства")],
+        "organization" => &[("organization_type","Тип организации"),("territory","Территория"),("goals","Цели")],
+        "craft" => &[("ingredients","Ресурсы"),("result_name","Результат"),("station","Станция / место")],
         _ => &[],
+    }
+}
+
+/// Ingredient records may already be structured JSON, including stable linked
+/// object IDs. Show their full compact representation rather than an empty
+/// input, and keep their original array/object representation when edited.
+fn is_typed_atlas_field(key:&str)->bool{
+    matches!(key,"appearance"|"personality"|"relationships"|"location_type"|"geography"|"atmosphere"|
+        "item_type"|"rarity"|"properties"|"organization_type"|"territory"|"goals"|"ingredients"|"result_name"|"station")
+}
+fn board_field_input_value(key:&str,value:Option<&Value>)->String{
+    match value{
+        Some(Value::String(text))=>text.clone(),
+        Some(value) if is_typed_atlas_field(key)&&!value.is_null()=>value.to_string(),
+        _=>String::new(),
+    }
+}
+fn board_field_value_for_save(key:&str,value:&str,previous:Option<&Value>)->Result<Value,String>{
+    if is_typed_atlas_field(key) && previous.is_some_and(|v|!v.is_string()&&!v.is_null()){
+        let old=previous.unwrap();
+        let parsed:Value=serde_json::from_str(value).map_err(|_|"Некорректный JSON поля. Исходные данные сохранены.".to_string())?;
+        if std::mem::discriminant(old)!=std::mem::discriminant(&parsed){
+            return Err("Сохраните исходный тип JSON поля.".into());
+        }
+        Ok(parsed)
+    }else{
+        Ok(Value::String(value.to_owned()))
     }
 }
 
@@ -2603,7 +2647,7 @@ struct App {
     window_w: f32,
     window_h: f32,
     drag_split: Option<Split>,
-    panel_resize_origin: Option<(f32, f32, Option<Value>)>,
+    panel_resize_origin: Option<(f32, f32, Option<Value>, bool)>,
     /// Поиск по страницам и по объектам мира.
     search: String,
     object_search: String,
@@ -2638,6 +2682,7 @@ struct App {
     graph_cards: Vec<BoardCard>,
     graph_edges: Vec<BoardConnection>,
     graph_image_handles: HashMap<i64, (ImageHandle, (u32, u32))>,
+    graph_snapshot_images: HashMap<String,(ImageHandle,(u32,u32))>,
     drag: Option<GraphDrag>,
     port_from: Option<i64>,
     port_pointer: Option<(f32, f32)>,
@@ -2671,6 +2716,7 @@ struct App {
     image_project_epoch: u64,
     next_export_request: u64,
     pending_export: Option<(u64,u64)>,
+    vn_export: vn_export_ui::State,
     next_image_pick: u64,
     pending_image_pick: Option<(u64, ImagePickContext)>,
     pending_paste_pick: Option<(u64, EditorPickContext)>,
@@ -2703,7 +2749,6 @@ struct App {
     shortcuts_pos:(f32,f32),
     shortcuts_open:bool,
     tool_guide_open:bool,
-    font_pos: (f32, f32),
     selected_edge: Option<i64>,
     card_edit: Option<CardEdit>,
     edge_edit: Option<EdgeEdit>,
@@ -2812,7 +2857,7 @@ impl App {
         let show_world = initial_settings.world_visible;
         let pages_w = initial_settings.pages_width.clamp(240.0, 300.0);
         // Стартовая ширина «Мира»: плитки помещаются в две колонки.
-        let world_w: f32 = WORLD_START_W;
+        let world_w: f32 = initial_settings.world_width.clamp(WORLD_MIN_W, WORLD_START_W);
         let status = "Откройте или создайте проект".to_string();
         // Базовая раскладка PaneGrid соответствует сохранённым ширинам боковых панелей.
         // Она остаётся отдельным состоянием от fallback-компоновки для скрытых панелей.
@@ -2838,11 +2883,11 @@ impl App {
         let panes = pane_grid::State::with_configuration(pane_configuration);
         let (main_window_id, open_main_window) = iced::window::open(main_window_settings());
         let world_gallery = initial_settings.world_gallery;
-        (App { publication: publication_ui::State::default(), ink: ink_annotations::State::default(), board_preview: None, board_cable_menu: None, choice_cable_label: None, board_author: BoardAuthor::default(), board_viewport: std::cell::Cell::new(None), board_port_anchor: None, editor, graph_view: false, graph_cards: Vec::new(), graph_edges: Vec::new(), graph_image_handles: HashMap::new(), drag: None, port_from: None, port_pointer: None, font_grid_open: false, object_window: false, object_rename: None, next_object_rename: 0, object_window_pos: (360.0, 90.0), table_window: false, table_float_origin: None, link_float_origin: None, image_menu_origin: None, next_editor_float_request: 0, color_window: false, color_accent: false, dialog_task: None, project_creation: None, project_creation_format: 0, creation_draft: None, creation_window_pos: (480.0, 90.0), next_creation_request: 0, pending_tree_delete: None, pending_world_delete: None, pending_board_delete: None, next_board_delete_request: 0, next_world_delete_request: 0, tree_delete_pos: (480.0, 90.0), next_tree_delete_request: 0, picked_image: None, image_project_epoch: 0, next_export_request: 0, pending_export: None, next_image_pick: 0, pending_image_pick: None, pending_paste_pick: None, font_preview: None, format_window: false, format_window_pos: (480.0, 140.0), hover_page: None, over_pages: false, drag_page: None, link_window_pos: (380.0, 160.0), hover_item: None, drag_link: None, world_drag: None, next_world_drag: 0, link_hover: None, color_hsv: (0.0, 0.8, 0.9), table_window_pos: (420.0, 140.0), table_size: (3, 3), float_drag: None, float_metrics: std::cell::RefCell::new(HashMap::new()), inline_name:None, next_inline_name:0, inline_name_pos:(480.,90.), board_rename_pos:(480.,90.), map_removal_pos:(480.,90.), shortcuts_pos:(480.,90.), shortcuts_open:false, tool_guide_open:false, font_pos: (0.0, 0.0), selected_edge: None, card_edit: None, edge_edit: None, flow_report: None, board_ux: board_ux::BoardUx::default(), modifiers: iced::keyboard::Modifiers::default(), board_multi: HashSet::new(), board_band: None, map_multi: HashSet::new(), cursor_pos: (0.0, 0.0), ctx_pos: (0.0, 0.0), selected: None, link_mode: false, link_from: None, layout, layout_revision, layout_instance, layout_is_placeholder: true, paragraph_layout_cache, goal_x: None, image_handles, map_view: false, map: MapData::default(), map_drag: None, map_selected: None, map_connection_selected: None, map_connection_title: String::new(), map_connection_source: String::new(), map_connection_target: String::new(), map_connection_world_object: String::new(), map_connection_color_input: String::new(), map_world_object_names: HashMap::new(), map_marker_color_input: String::new(), map_offset: (0.0, 0.0), map_link_mode: false, map_link_from: None, map_studio: MapStudio::default(), map_drawing_mode: false, map_drawing_points: Vec::new(), pending_map_stroke: None, map_rename_text: String::new(), map_image_handles: HashMap::new(), map_image_sizes: HashMap::new(), pages: Vec::new(), page_rows_version: None, expanded: HashSet::new(), tree_motion: None, tree_workspace:tree_workspace::State::default(), popup_motion:popup_motion::State::default(), tree_selected: None, rename_target: None, rename_text: String::new(), menu_open: None, settings: initial_settings, show_pages, show_world, ctx: None, board_zoom: 1.0, graph_offset: (0.0, 0.0), graph_pan_last: None, map_zoom: 1.0, link_input: String::new(), link_open: false, open_tabs: Vec::new(), tab_overflow: None, active_space: None, active_map_file: None, page_search_open: false, world_search_open: false, world_category_prompt: false, world_category_name: String::new(), world_category_edit_id: None, world_object_prompt: false, world_create_object_origin: None, world_create_object_name: String::new(), world_list_view: world_gallery, pages_w, world_w, window_w: MAIN_WINDOW_MIN_W, window_h: 900.0, drag_split: None, panel_resize_origin: None, panes, main_window_id: None, main_window_opening: Some(main_window_id), shutdown: ShutdownState::Running, detached_windows: HashMap::new(), detached_input_revision: 0, detached_page_sequence: 0, detached_page_drag: None, detached_kinds: HashSet::new(), saved_panel_layout: None, pending_detach: None, pending_detach_queue: VecDeque::new(), detached_position_dirty_since: None, vars_open: false, dialogue_import_open: false, dialogue_import_title: String::from("Новый диалог"), dialogue_import_purpose: String::new(), dialogue_import_script: text_editor::Content::new(), browser_open: false, map_marker_search: String::new(), map_labels_visible: true, variables: Vec::new(), var_name: String::new(), var_type: String::from("boolean"), var_initial: String::new(), var_description: String::new(), var_edit_id: None, search: String::new(), object_search: String::new(), world_mode: false, categories: Vec::new(), selected_category: None, objects: Vec::new(), selected_object: None, object_name: String::new(), object_short: String::new(), object_desc: String::new(), object_extra_json: text_editor::Content::with_text("{}"), world_form:world_form::State::default(), world_crafting:world_crafting::State::new(), object_typed_values: HashMap::new(), object_images: HashMap::new(), project: None, status, editor_dirty_since: None, editor_dirty_started_at: None, editor_saved_html: None, editor_saved_raw: None, page_recovery_needed: false, page_conflict_needed: false, object_dirty_since: None, object_form_original: None, object_discard: None, card_dirty_since: None }, open_main_window.map(Message::MainWindowOpened))
+        (App { publication: publication_ui::State::default(), ink: ink_annotations::State::default(), board_preview: None, board_cable_menu: None, choice_cable_label: None, board_author: BoardAuthor::default(), board_viewport: std::cell::Cell::new(None), board_port_anchor: None, editor, graph_view: false, graph_cards: Vec::new(), graph_edges: Vec::new(), graph_image_handles: HashMap::new(), graph_snapshot_images: HashMap::new(), drag: None, port_from: None, port_pointer: None, font_grid_open: false, object_window: false, object_rename: None, next_object_rename: 0, object_window_pos: (360.0, 90.0), table_window: false, table_float_origin: None, link_float_origin: None, image_menu_origin: None, next_editor_float_request: 0, color_window: false, color_accent: false, dialog_task: None, project_creation: None, project_creation_format: 0, creation_draft: None, creation_window_pos: (480.0, 90.0), next_creation_request: 0, pending_tree_delete: None, pending_world_delete: None, pending_board_delete: None, next_board_delete_request: 0, next_world_delete_request: 0, tree_delete_pos: (480.0, 90.0), next_tree_delete_request: 0, picked_image: None, image_project_epoch: 0, next_export_request: 0, pending_export: None, vn_export: vn_export_ui::State::default(), next_image_pick: 0, pending_image_pick: None, pending_paste_pick: None, font_preview: None, format_window: false, format_window_pos: (480.0, 140.0), hover_page: None, over_pages: false, drag_page: None, link_window_pos: (380.0, 160.0), hover_item: None, drag_link: None, world_drag: None, next_world_drag: 0, link_hover: None, color_hsv: (0.0, 0.8, 0.9), table_window_pos: (420.0, 140.0), table_size: (3, 3), float_drag: None, float_metrics: std::cell::RefCell::new(HashMap::new()), inline_name:None, next_inline_name:0, inline_name_pos:(480.,90.), board_rename_pos:(480.,90.), map_removal_pos:(480.,90.), shortcuts_pos:(480.,90.), shortcuts_open:false, tool_guide_open:false, selected_edge: None, card_edit: None, edge_edit: None, flow_report: None, board_ux: board_ux::BoardUx::default(), modifiers: iced::keyboard::Modifiers::default(), board_multi: HashSet::new(), board_band: None, map_multi: HashSet::new(), cursor_pos: (0.0, 0.0), ctx_pos: (0.0, 0.0), selected: None, link_mode: false, link_from: None, layout, layout_revision, layout_instance, layout_is_placeholder: true, paragraph_layout_cache, goal_x: None, image_handles, map_view: false, map: MapData::default(), map_drag: None, map_selected: None, map_connection_selected: None, map_connection_title: String::new(), map_connection_source: String::new(), map_connection_target: String::new(), map_connection_world_object: String::new(), map_connection_color_input: String::new(), map_world_object_names: HashMap::new(), map_marker_color_input: String::new(), map_offset: (0.0, 0.0), map_link_mode: false, map_link_from: None, map_studio: MapStudio::default(), map_drawing_mode: false, map_drawing_points: Vec::new(), pending_map_stroke: None, map_rename_text: String::new(), map_image_handles: HashMap::new(), map_image_sizes: HashMap::new(), pages: Vec::new(), page_rows_version: None, expanded: HashSet::new(), tree_motion: None, tree_workspace:tree_workspace::State::default(), popup_motion:popup_motion::State::default(), tree_selected: None, rename_target: None, rename_text: String::new(), menu_open: None, settings: initial_settings, show_pages, show_world, ctx: None, board_zoom: 1.0, graph_offset: (0.0, 0.0), graph_pan_last: None, map_zoom: 1.0, link_input: String::new(), link_open: false, open_tabs: Vec::new(), tab_overflow: None, active_space: None, active_map_file: None, page_search_open: false, world_search_open: false, world_category_prompt: false, world_category_name: String::new(), world_category_edit_id: None, world_object_prompt: false, world_create_object_origin: None, world_create_object_name: String::new(), world_list_view: world_gallery, pages_w, world_w, window_w: MAIN_WINDOW_MIN_W, window_h: 900.0, drag_split: None, panel_resize_origin: None, panes, main_window_id: None, main_window_opening: Some(main_window_id), shutdown: ShutdownState::Running, detached_windows: HashMap::new(), detached_input_revision: 0, detached_page_sequence: 0, detached_page_drag: None, detached_kinds: HashSet::new(), saved_panel_layout: None, pending_detach: None, pending_detach_queue: VecDeque::new(), detached_position_dirty_since: None, vars_open: false, dialogue_import_open: false, dialogue_import_title: String::from("Новый диалог"), dialogue_import_purpose: String::new(), dialogue_import_script: text_editor::Content::new(), browser_open: false, map_marker_search: String::new(), map_labels_visible: true, variables: Vec::new(), var_name: String::new(), var_type: String::from("boolean"), var_initial: String::new(), var_description: String::new(), var_edit_id: None, search: String::new(), object_search: String::new(), world_mode: false, categories: Vec::new(), selected_category: None, objects: Vec::new(), selected_object: None, object_name: String::new(), object_short: String::new(), object_desc: String::new(), object_extra_json: text_editor::Content::with_text("{}"), world_form:world_form::State::default(), world_crafting:world_crafting::State::new(), object_typed_values: HashMap::new(), object_images: HashMap::new(), project: None, status, editor_dirty_since: None, editor_dirty_started_at: None, editor_saved_html: None, editor_saved_raw: None, page_recovery_needed: false, page_conflict_needed: false, object_dirty_since: None, object_form_original: None, object_discard: None, card_dirty_since: None }, open_main_window.map(Message::MainWindowOpened))
     }
 
-    fn panel_resize_signature(&self) -> (f32, f32, Option<Value>) {
-        (self.pages_w, self.world_w, pane_layout_to_json(&self.panes))
+    fn panel_resize_signature(&self) -> (f32, f32, Option<Value>, bool) {
+        (self.pages_w, self.world_w, pane_layout_to_json(&self.panes), self.world_list_view)
     }
 
     fn begin_panel_resize(&mut self) {
@@ -2859,6 +2904,12 @@ impl App {
                 // A native drag returning exactly to its initial pane tree
                 // should not commit an incidental change of preferred width.
                 self.world_w = before.1;
+                self.world_list_view = before.3;
+                return;
+            }
+            // A compact split that returns to the original width is also a no-op.
+            if before.0 == after.0 && before.1 == after.1 && before.2 == after.2 {
+                self.world_list_view = before.3;
                 return;
             }
             if before != after {
@@ -2871,6 +2922,7 @@ impl App {
     fn persist_panel_layout(&mut self) {
         self.settings.pages_visible = self.show_pages;
         self.settings.world_visible = self.show_world;
+        self.settings.world_gallery = self.world_list_view;
         self.settings.pages_width = self.pages_w.clamp(240.0, 300.0);
         self.settings.world_width = self.world_w.clamp(WORLD_MIN_W, WORLD_START_W);
         if self.detached_kinds.is_empty() {
@@ -3088,6 +3140,10 @@ impl App {
                 self.finish_export_game_pick(request, path);
                 return Task::none();
             }
+            Message::VnExport(vn_export_ui::Action::Picked(request,path))=>{
+                self.finish_vn_export_pick(request,path);
+                return Task::none();
+            }
             other => other,
         };
         if self.ink.has_pending() && !matches!(&message,
@@ -3114,7 +3170,7 @@ impl App {
         let old_ctx=self.ctx.clone();let old_pos=self.ctx_pos;
         let old_entries=if old_ctx.is_some() && !matches!(&message,Message::PopupMotionTick(..)|Message::TreeMotionTick(..)|Message::AutosaveTick(..)|Message::PointerMoved{..}){self.context_entries()}else{None};
         let old_menu=self.menu_open;let old_quick=self.quick_kind();let old_cable=self.board_cable_menu;let old_tabs=self.tab_overflow;
-        let old_surface=self.active_tab();let old_file=self.active_file();
+        let old_surface=self.active_tab();let old_file=self.active_file();let old_guide=self.guide_visible();
         let task = if self.shutdown == ShutdownState::Running {
             self.update_message(message)
         } else {
@@ -3140,9 +3196,12 @@ impl App {
         if self.vars_open && !self.board_ux.vars_origin.is_some_and(|origin| self.card_variables_current(origin)) {
             self.close_card_variables();
         }
+        if self.board_ux.field_picker.as_ref().is_some_and(|p|!p.current(self)) {
+            self.board_ux.field_picker=None;
+        }
         self.refresh_ink();
         if self.world_drag.as_ref().is_some_and(|g| !g.same_view(self)) { self.world_drag = None; }
-        self.sync_popup_motion(epoch,old_ctx,old_pos,old_entries,old_menu,old_quick,old_cable,old_tabs,old_surface,old_file);
+        self.sync_popup_motion(epoch,old_ctx,old_pos,old_entries,old_menu,old_quick,old_cable,old_tabs,old_surface,old_file,old_guide);
         if let Some((id, instance)) = return_to_editor {
             // A successful same-document surface switch is navigation too.
             // Never replace a new error, conflict/recovery/reload notice or
@@ -3355,6 +3414,7 @@ impl App {
         self.pending_image_pick = None;
         self.pending_paste_pick = None;
         self.pending_export = None;
+        self.vn_export.reset();
     }
 
     fn finish_image_pick(&mut self, id: u64, retry: Message, path: Option<PathBuf>) -> Task<Message> {
@@ -3466,7 +3526,7 @@ impl App {
             || self.creation_draft.is_some() || self.project_creation.is_some()
             || self.pending_tree_delete.is_some() || self.pending_world_delete.is_some() || self.pending_board_delete.is_some()
             || self.inline_name_open() || self.object_rename.is_some() || self.world_drag.is_some()
-            || self.ink.has_pending() || self.publication.open() || self.shortcuts_open
+            || self.ink.has_pending() || self.publication.open() || self.vn_export.open() || self.shortcuts_open
             || self.board_cable_menu.is_some() || self.map_studio.confirm.is_some()
     }
 
@@ -3525,6 +3585,13 @@ impl App {
         let message=match message {
             // Validate before modal, navigation, dirty-save or rename gates:
             // a delayed callback may neither edit nor save another form.
+            Message::BoardCardEditScoped{scope,action}=>{
+                if !scope.current(self) || !matches!(&*action,Message::CardFieldInput{..}|Message::CustomFieldAdd|Message::CustomFieldLabel{..}|
+                    Message::CustomFieldValue{..}|Message::CustomFieldRemove(_)|Message::CardEditSave|Message::CardEditCancel|Message::CardEditDiscard) {
+                    return Task::none();
+                }
+                *action
+            }
             Message::WorldFormScoped{scope,message} => {
                 if !scope.current(self) {return Task::none();}
                 *message
@@ -3594,7 +3661,45 @@ impl App {
             }
         }
 
+        if let Some(request)=self.board_ux.field_picker.as_ref().map(|p|p.request) {
+            if let Message::Key(_,key,_,_)=&message {
+                if *key==Key::Named(Named::Escape){self.board_field_picker_action(request,board_field_ui::Action::Close);}
+                return Task::none();
+            }
+            if matches!(&message,Message::OpenRecent(_) | Message::NewProjectPath(_) | Message::NewProjectPrepared(_)){
+                self.board_ux.field_picker=None;
+            }else if !matches!(&message,
+                Message::BoardFieldPicker{..}
+                | Message::FloatGrab(FloatKind::BoardCard) | Message::FloatMove(_) | Message::FloatDrop
+                | Message::PointerMoved{..} | Message::ModifiersChanged(..) | Message::HeaderInputLost(_)
+                | Message::WindowResized(..) | Message::WindowMoved(..)
+                | Message::WindowCloseRequested(_) | Message::WindowClosed(_)
+                | Message::MainWindowOpened(_) | Message::DetachedWindowOpened(..)
+                | Message::AutosaveTick(_) | Message::TreeMotionTick(_) | Message::TreeMotionCancel
+                | Message::PopupMotionTick(_) | Message::SplitEnd(..) | Message::SplitCancel | Message::Noop){
+                return Task::none();
+            }
+        }
+        if let Some(request)=self.vn_export.request(){
+            if let Message::Key(_,key,_,_)=&message{
+                if *key==Key::Named(Named::Escape){return self.vn_export_action(vn_export_ui::Action::Cancel(request));}
+                return Task::none();
+            }
+            if matches!(&message,Message::OpenRecent(_) | Message::NewProjectPath(_) | Message::NewProjectPrepared(_)){
+                self.vn_export.reset();
+            }else if !matches!(&message,
+                Message::VnExport(..)
+                | Message::PointerMoved{..} | Message::ModifiersChanged(..) | Message::HeaderInputLost(_)
+                | Message::WindowResized(..) | Message::WindowMoved(..)
+                | Message::WindowCloseRequested(_) | Message::WindowClosed(_)
+                | Message::MainWindowOpened(_) | Message::DetachedWindowOpened(..)
+                | Message::AutosaveTick(_) | Message::TreeMotionTick(_) | Message::TreeMotionCancel
+                | Message::PopupMotionTick(_) | Message::SplitEnd(..) | Message::SplitCancel | Message::Noop){
+                return Task::none();
+            }
+        }
         let message=match message{
+            Message::VnExport(action)=>return self.vn_export_action(action),
             Message::Publication(action)=>return self.publication_action(action),
             other=>other,
         };
@@ -3724,7 +3829,7 @@ impl App {
         }
         let object_context_before = track_object.then(|| (self.project.as_ref().map(|p| p.db.path().to_path_buf()), self.selected_object));
         let object_values_before = track_object.then(|| (self.object_name.clone(), self.object_short.clone(), self.object_desc.clone()));
-        let track_card = matches!(&message, Message::CardEditTitle(_) | Message::CardEditAction(_) | Message::BoardChoiceLines(_) |
+        let track_card = matches!(&message, Message::BoardDialogueEdit{..} | Message::CardEditTitle(_) | Message::CardEditAction(_) | Message::BoardChoiceLines(_) |
             Message::CardFieldInput { .. } | Message::CustomFieldAdd | Message::CustomFieldLabel { .. } |
             Message::CustomFieldValue { .. } | Message::CustomFieldRemove(_));
         let card_before = track_card.then(|| self.card_edit_fingerprint()).flatten();
@@ -3736,7 +3841,7 @@ impl App {
         {
             self.ctx = None;
         }
-        if matches!(&message, Message::PopOutPane(_) | Message::CreateDetachedTabGroup | Message::SetToolPosition(_)) {
+        if matches!(&message, Message::PopOutPane(_) | Message::CreateDetachedTabGroup | Message::SetToolPosition(_) | Message::SetToolbarAlignment(_)) {
             self.menu_open = None;
         }
         let mut clip_task: Task<Message> = Task::none();
@@ -4010,6 +4115,7 @@ impl App {
             }
             Message::DeleteSelectedEdge => self.delete_selected_edge(),
             Message::OpenCardEdit => self.open_card_edit(),
+            Message::BoardDialogueEdit{scope,action}=>self.apply_board_dialogue_edit(scope,action),
             Message::CardEditTitle(value) => {
                 if let Some(edit) = self.card_edit.as_mut() {
                     edit.title = value;
@@ -4043,6 +4149,9 @@ impl App {
             }
             Message::EdgeLabelSave => { let _ = self.save_edge_label(); },
             Message::EdgeLabelCancel => self.edge_edit = None,
+            Message::BoardOpenFieldPicker(id,target)=>self.open_board_field_picker(id,target),
+            Message::BoardFieldPicker{request,action}=>self.board_field_picker_action(request,action),
+            Message::BoardTextFileDropped{scope,path,x,y}=>self.drop_board_text_file(scope,path,x,y),
             Message::BoardAddCard(key) => self.add_card_of_type(&key),
             Message::Noop => {}
             Message::AutosaveTick(now) => {
@@ -4439,6 +4548,7 @@ impl App {
                 }).map(move |path|Message::ExportGamePicked(request,path)));
             }
             Message::ExportGamePicked(..) => unreachable!("export picker completion intercepted above"),
+            Message::VnExport(..)=>unreachable!("Ren'Py actions intercepted above"),
             Message::ToggleMenu(menu) => {
                 self.menu_open = if self.menu_open == Some(menu) { None } else { Some(menu) };
             }
@@ -4470,8 +4580,6 @@ impl App {
             Message::FontPicked(name) => self.editor.set_font_family(Some(name.as_str())),
             Message::ToggleFontGrid => {
                 self.font_grid_open = !self.font_grid_open;
-                // Меню открывается прямо под кнопкой шрифта, где был клик.
-                self.font_pos = (self.cursor_pos.0 - 12.0, self.cursor_pos.1 + 14.0);
             }
             Message::CloseFontGrid => self.font_grid_open = false,
             Message::FontGridPicked(name) => {
@@ -4653,6 +4761,12 @@ impl App {
                 }
                 self.persist_panel_layout();
             }
+            Message::SetToolbarAlignment(alignment) => {
+                if self.settings.toolbar_alignment != alignment {
+                    self.settings.toolbar_alignment = alignment;
+                    self.settings.save();
+                }
+            }
             Message::SetToolPosition(position) => {
                 if matches!(position.as_str(), "top" | "bottom") {
                     self.settings.tools_position = position;
@@ -4818,11 +4932,18 @@ impl App {
                 // not send SplitStart). Intermediate frames never save.
                 self.begin_panel_resize();
                 let before = pane_layout_to_json(&self.panes);
+                let before_world = self.pane_width(PaneKind::World);
                 self.panes.resize(event.split, event.ratio);
                 self.fix_pane_sizes(self.window_w);
                 if before != pane_layout_to_json(&self.panes) {
                     if let Some(width) = self.pane_width(PaneKind::World) {
                         self.world_w = width.clamp(WORLD_MIN_W, WORLD_START_W);
+                        // Manual compact mode is not a permanent resize lock.
+                        // Once World really expands, let its actual viewport decide
+                        // when two fixed-size portraits fit. Narrowing remains responsive.
+                        if before_world.is_some_and(|old| width > old + 0.01) {
+                            self.world_list_view = true;
+                        }
                     }
                 }
             }
@@ -4894,8 +5015,11 @@ impl App {
             Message::SplitMove(x) => match self.drag_split {
                 Some(Split::Pages) => self.pages_w = x.clamp(240.0, 300.0),
                 Some(Split::World) => {
-                    let max = (self.window_w - self.pages_w - EDITOR_MIN_W - 12.0).max(WORLD_MIN_W).min(WORLD_START_W);
-                    self.world_w = (self.window_w - x - 6.0).clamp(WORLD_MIN_W, max);
+                    let pages = if self.pages_visible() && !self.detached_kinds.contains(&PaneKind::Pages) { self.pages_w + 6.0 } else { 0.0 };
+                    let max = (self.window_w - pages - EDITOR_MIN_W - 6.0).max(WORLD_MIN_W).min(WORLD_START_W);
+                    let width = (self.window_w - x - 6.0).clamp(WORLD_MIN_W, max);
+                    if width > self.world_w + 0.01 { self.world_list_view = true; }
+                    self.world_w = width;
                 }
                 None => {}
             },
@@ -5088,6 +5212,7 @@ impl App {
             }
             Message::HoverItem(item) => {if !self.detached_kinds.contains(&PaneKind::Pages) {self.hover_item=item;}}
             Message::ImagePicked(..) => unreachable!("image picker responses are handled before updates"),
+            Message::BoardCardEditScoped{..} => unreachable!("scoped card edits are handled before updates"),
             Message::FontPreview(name) => {
                 self.font_preview = self.editor.selection_range().map(|(start, end)| {
                     let mut copy = Editor::new(self.editor.document().clone());
@@ -6035,7 +6160,7 @@ impl App {
         self.var_edit_id = None; self.var_name.clear(); self.var_initial.clear(); self.var_description.clear();
         self.dialogue_import_open = false; self.dialogue_import_title.clear(); self.dialogue_import_purpose.clear();
         self.dialogue_import_script = text_editor::Content::new();
-        self.graph_view = false; self.active_space = None; self.graph_cards.clear(); self.graph_edges.clear(); self.graph_image_handles.clear();
+        self.graph_view = false; self.active_space = None; self.graph_cards.clear(); self.graph_edges.clear(); self.graph_image_handles.clear();self.graph_snapshot_images.clear();board_cards::clear_atlas_preview_cache();
         self.selected = None; self.selected_edge = None; self.board_multi.clear(); self.board_band = None; self.drag = None; self.graph_pan_last = None;
         self.map_view = false; self.active_map_file = None; self.map = MapData::default(); self.map_multi.clear();
         self.map_selected = None; self.map_connection_selected = None; self.map_rename_text.clear();
@@ -6365,7 +6490,7 @@ impl App {
         let Some(path)=path else{return;};
         if epoch!=self.image_project_epoch || self.project.is_none() || self.shutdown!=ShutdownState::Running {
             self.status="Экспорт отменён: проект изменился".into();
-        } else if self.publication.open() || self.pending_board_delete.is_some() || self.pending_tree_delete.is_some()
+        } else if self.publication.open() || self.vn_export.open() || self.pending_board_delete.is_some() || self.pending_tree_delete.is_some()
             || self.pending_world_delete.is_some() || self.creation_draft.is_some() || self.object_rename.is_some()
             || self.inline_name_open() || self.shortcuts_open || self.map_studio.removal_guard.is_some()
             || self.ink.has_pending() {
@@ -6575,7 +6700,7 @@ impl App {
     }
 
     fn card_edit_fingerprint(&self) -> Option<String> {
-        self.card_edit.as_ref().map(|edit| format!("{}\u{1f}{}\u{1f}{:?}\u{1f}{:?}", edit.title, edit.content.text(), (&edit.fields, edit.choice_lines.as_ref().map(|v| v.text())), edit.custom))
+        self.card_edit.as_ref().map(|edit| format!("{}\u{1f}{}\u{1f}{:?}\u{1f}{:?}", edit.title, if edit.original.card_type=="page"{board_dialogue_edit::plain_text(&edit.content)}else{edit.content.text()}, (&edit.fields, edit.choice_lines.as_ref().map(|v| v.text())), (&edit.custom,edit.typed.fingerprint())))
     }
 
     /// Создаёт контейнер «Диалог» и последовательность узлов «Реплика» из вставленного сценария.
@@ -7146,6 +7271,7 @@ impl App {
                 self.status = format!("Доска · карточек: {} · связей: {}", cards.len(), edges.len());
                 self.variables = variables;
                 self.graph_image_handles = self.collect_graph_image_handles(&cards);
+                self.graph_snapshot_images = self.collect_graph_snapshot_images(&cards);
                 self.graph_cards = cards;
                 self.graph_edges = edges;
                 self.tree_board_loaded();
@@ -7168,6 +7294,22 @@ impl App {
                     handles.insert(card.id, (ImageHandle::from_path(path), dimensions));
                 }
             }
+        }
+        handles
+    }
+
+    /// Snapshot images must live within this project's asset directory.
+    /// No path outside the project is read, and handles are built on load only.
+    fn collect_graph_snapshot_images(&self,cards:&[BoardCard])->HashMap<String,(ImageHandle,(u32,u32))>{
+        // Invalidate derived preview images with the authoritative board
+        // asset snapshots; a path id may be reused after replacing artwork.
+        board_cards::clear_atlas_preview_cache();
+        let Some(project)=&self.project else{return HashMap::new();};
+        let mut handles=HashMap::new();
+        for path in cards.iter().flat_map(board_cards::snapshot_paths){
+            if handles.contains_key(&path){continue;}
+            let Ok(Some(resolved))=project.db.resolve_board_snapshot_asset(&path) else{continue;};
+            if let Ok(dimensions)=image::image_dimensions(&resolved){handles.insert(path,(ImageHandle::from_path(resolved),dimensions));}
         }
         handles
     }
@@ -7276,7 +7418,7 @@ impl App {
             return;
         };
         let info = story_node_type(key);
-        let title = info.map_or("Новая карточка", |info| info.title);
+        let title = info.map_or(match key{"character"=>"Персонаж","location"=>"Локация","note"=>"Заметка","page"=>"Страница","item"=>"Предмет","organization"=>"Организация","craft"=>"Крафт",_=>"Новая карточка"}, |info| info.title);
         let (x, y) = self.board_free_position(self.board_view_origin());
         match project.db.create_board_card(board.id, title, key, x, y) {
             Ok(id) => {
@@ -7373,7 +7515,7 @@ impl App {
             .iter()
             .filter(|(key, _)| *key != "choice_options")
             .map(|(key, label)| {
-                let value = values.get(*key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let value=board_field_input_value(key,values.get(*key));
                 (key.to_string(), label.to_string(), value)
             })
             .collect();
@@ -7389,14 +7531,19 @@ impl App {
                 .collect(),
             _ => Vec::new(),
         };
-        let content = text_editor::Content::with_text(&card.content);
+        self.board_ux.card_edit_request=self.board_ux.card_edit_request.wrapping_add(1).max(1);
+        let typed=board_dialogue_edit::Draft::new(self.board_ux.card_edit_request,&card.extra_json);
+        let initial_text=if card.card_type=="page" {
+            typed.fields.as_ref().and_then(|f|f.page_text.as_deref()).unwrap_or(&card.content)
+        }else{&card.content};
+        let content = text_editor::Content::with_text(initial_text);
         let choice_lines = (card.card_type == "choice").then(|| text_editor::Content::with_text(
             &writer_world_core::story_graph::normalize_choice_options(values.get("choice_options").unwrap_or(&Value::Null)).join("\n")));
         let custom_raw = values.get("custom_fields").and_then(Value::as_array)
             .map(|items| items.iter().cloned().map(Some).collect()).unwrap_or_default();
         self.card_edit = Some(CardEdit {
-            id, epoch: self.image_project_epoch, space: self.active_space, original: card.clone(),
-            initial_title: card.title.clone(), initial_content: content.text(),
+            typed, id, epoch: self.image_project_epoch, space: self.active_space, original: card.clone(),
+            initial_title: card.title.clone(), initial_content: if card.card_type=="page"{board_dialogue_edit::plain_text(&content)}else{content.text()},
             initial_choice_lines: choice_lines.as_ref().map(|lines| lines.text()),
             initial_fields: fields.clone(),
             save_failed: false,
@@ -7414,7 +7561,7 @@ impl App {
         let Some(edit) = self.card_edit.as_ref() else { return true; };
         let result = (|| -> Result<(BoardCard, Vec<Option<Value>>, bool), String> {
             let original = &edit.original;
-            let draft_content = edit.content.text();
+            let draft_content = if original.card_type=="page"{board_dialogue_edit::plain_text(&edit.content)}else{edit.content.text()};
             let draft_choices = edit.choice_lines.as_ref().map(|lines| lines.text());
             let mut expected = original.clone();
             let mut patch = BoardCardPatch::default();
@@ -7422,8 +7569,9 @@ impl App {
                 expected.title = edit.title.trim().to_owned();
                 if expected.title != original.title { patch.title = Some(expected.title.clone()); }
             }
-            if draft_content != edit.initial_content {
-                expected.content = draft_content.trim_end().to_owned();
+            let content_changed=draft_content != edit.initial_content;
+            if content_changed {
+                expected.content = if original.card_type=="page" {draft_content.clone()}else{draft_content.trim_end().to_owned()};
                 if expected.content != original.content { patch.content = Some(expected.content.clone()); }
             }
             let mut values = card_field_values(&original.extra_json);
@@ -7448,7 +7596,7 @@ impl App {
             for ((key, _label, value), (_, _, initial)) in edit.fields.iter().zip(&edit.initial_fields) {
                 if value == initial { continue; }
                 if value.trim().is_empty() { values.remove(key); }
-                else { values.insert(key.clone(), Value::String(value.trim().to_owned())); }
+                else { let saved=board_field_value_for_save(key,value.trim(),values.get(key))?;values.insert(key.clone(),saved); }
             }
             let mut raw_slots = Vec::with_capacity(edit.custom.len());
             for ((label, value), raw) in edit.custom.iter().zip(&edit.custom_raw) {
@@ -7482,6 +7630,19 @@ impl App {
                     return Err("Старые пользовательские поля нельзя безопасно заменить".into());
                 }
                 values.insert("custom_fields".into(), Value::Array(custom));
+            }
+            let typed_changed=edit.typed.fields!=edit.typed.initial;
+            let typed_page_changed=original.card_type=="page" && content_changed;
+            if typed_changed || typed_page_changed {
+                let mut fields=edit.typed.fields.clone().ok_or("Неизвестный формат данных документа; исходный текст не изменён.")?;
+                if typed_page_changed {fields.page_text=Some(expected.content.clone());}
+                // Combine title, content, legacy fields and typed changes in
+                // the same guarded transaction below. Preserve unrelated keys.
+                if !serde_json::from_str::<Value>(&original.extra_json).is_ok_and(|v|v.is_object()) {
+                    return Err("Неизвестный формат полей карточки.".into());
+                }
+                let raw=fields.write(&Value::Object(values.clone()).to_string()).map_err(|e|e.to_string())?;
+                values=card_field_values(&raw);
             }
             if before != values {
                 if !serde_json::from_str::<Value>(&original.extra_json).is_ok_and(|v|v.is_object()) {
@@ -7525,10 +7686,11 @@ impl App {
                 self.card_dirty_since = None;
                 if close_after { self.card_edit = None; if self.vars_open { self.close_card_variables(); } }
                 else if let Some(edit) = self.card_edit.as_mut() {
+                    edit.typed.finish_save(&saved.extra_json);
                     edit.original = saved;
                     edit.save_failed = false;
                     edit.initial_title = edit.title.clone();
-                    edit.initial_content = edit.content.text();
+                    edit.initial_content = if edit.original.card_type=="page"{board_dialogue_edit::plain_text(&edit.content)}else{edit.content.text()};
                     edit.initial_choice_lines = edit.choice_lines.as_ref().map(|lines|lines.text());
                     edit.initial_fields = edit.fields.clone();
                     // Keep the display value in sync with the new raw baseline,
@@ -7571,7 +7733,7 @@ impl App {
             return;
         };
         let moved=self.port_pointer.take().is_some();
-        let hit = card_cable_target(&self.graph_cards,&self.graph_edges,Point::new(x,y),self.board_zoom,source,self.choice_cable_label.as_deref());
+        let hit = card_cable_target(&self.graph_cards,&self.graph_edges,Point::new(x,y),self.board_zoom,source,self.choice_cable_label.as_deref(),self.board_port_anchor);
         let source_anchor = self.board_port_anchor.take();
         match hit {
             Some(target) => {
@@ -9571,7 +9733,7 @@ impl App {
                     self.active_space = None;
                     self.graph_cards.clear();
                     self.graph_edges.clear();
-                    self.graph_image_handles.clear();
+                    self.graph_image_handles.clear();self.graph_snapshot_images.clear();board_cards::clear_atlas_preview_cache();
                     self.selected = None;
                     self.selected_edge = None;
                     self.board_multi.clear();
@@ -9865,9 +10027,12 @@ impl App {
                 || {
                     let (items,_,_)=Self::popup_column(vec![
                         ("Вёрстка и PDF…".into(),Message::Publication(publication_ui::Action::Open)),
-                        ("Игровые данные (JSON)…".into(),Message::ExportGame)]);
-                    column![items, text("JSON: изображения — ссылки, без файлов").size(FONT_SMALL).color(pal_muted())].spacing(5).into()
-                }, 300., Message::MenuClose),
+                        ("Игровые данные (JSON)…".into(),Message::ExportGame),
+                        ("Визуальная новелла / Ren’Py (.rpy)…".into(),Message::VnExport(vn_export_ui::Action::Open(vn_export_ui::Scope::capture(self))))]);
+                    let hint=if vn_export_ui::Scope::capture(self).is_some(){"Ren’Py: текстовый сценарий, без изображений"}else{"Ren’Py: выберите сюжетную карточку на доске"};
+                    column![items, text("JSON: изображения — ссылки, без файлов").size(FONT_SMALL).color(pal_muted()),
+                        text(hint).size(FONT_SMALL).color(pal_muted())].spacing(5).into()
+                }, 330., Message::MenuClose),
 
         ]
         .spacing(MENU_BUTTON_GAP)
@@ -10247,7 +10412,7 @@ impl App {
                 }
                 entries.push(("---".into(), Message::Noop));
                 entries.push(("Тип карточки".into(), Message::Noop));
-                for info in STORY_NODE_TYPES.iter() {
+                for info in STORY_NODE_TYPES.iter().filter(|info|info.key!="line"||card.card_type=="line") {
                     let mark = if card.card_type == info.key { "● " } else { "    " };
                     entries.push((format!("{mark}{}", info.title), Message::BoardSetCardType { id, key: info.key.to_string() }));
                 }
@@ -10508,8 +10673,8 @@ impl App {
     /// Ширина кнопки в строке меню; по ней же считается положение выпадающего списка.
     fn menu_button_w(label: &str) -> f32 {
         // The narrow estimate used elsewhere can undercount the Cyrillic fallback font.
-        // Reserve both horizontal paddings, the arrow glyph and its inter-label gap.
-        (label.chars().count() as f32 * FONT_UI * 0.75 + 2.0*MENU_BUTTON_PAD_X + FONT_SMALL + MENU_ARROW_GAP).ceil()
+        // Reserve both horizontal paddings, the label only.
+        (label.chars().count() as f32 * FONT_UI * 0.75 + 2.0*MENU_BUTTON_PAD_X).ceil()
     }
 
     fn menu_x(menu: Menu) -> f32 {
@@ -10618,6 +10783,11 @@ impl App {
                 entries.push(sep());
                 entries.push((format!("{}Светлая тема", mark(!is_dark())), Message::MenuItem(Tool::SetLight)));
                 entries.push((format!("{}Тёмная тема", mark(is_dark())), Message::MenuItem(Tool::SetDark)));
+                entries.push(sep());
+                entries.push(("Выравнивание панели инструментов".to_owned(), Message::Noop));
+                for (alignment,label) in [(settings::ToolbarAlignment::Left,"Слева"),(settings::ToolbarAlignment::Center,"По центру"),(settings::ToolbarAlignment::Right,"Справа")] {
+                    entries.push((format!("{}{label}",mark(self.settings.toolbar_alignment==alignment)), Message::SetToolbarAlignment(alignment)));
+                }
             }
             Menu::Window => {
                 entries.push((format!("{}Панель страниц", mark(self.show_pages)), Message::MenuItem(Tool::TogglePages)));
@@ -10728,6 +10898,7 @@ impl App {
         if !self.open_tabs.contains(&space) { self.open_tabs.push(space); }
         self.cancel_graph_drag();
         self.graph_image_handles = self.collect_graph_image_handles(&cards);
+                self.graph_snapshot_images = self.collect_graph_snapshot_images(&cards);
         self.graph_cards = cards;
         self.graph_edges = edges;
         self.variables = variables;
@@ -10965,6 +11136,7 @@ impl App {
                 }
                 if !changed.is_empty() {
                     self.graph_image_handles=self.collect_graph_image_handles(&self.graph_cards);
+                    self.graph_snapshot_images=self.collect_graph_snapshot_images(&self.graph_cards);
                     self.tree_refresh_world_mirror_titles(&changed);
                 }
                 true
@@ -11686,7 +11858,8 @@ impl App {
         .align_y(iced::alignment::Vertical::Center)
         .width(Length::Fill);
         // Use the actual object's column width, including in undocked windows
-        // and horizontal pane splits. The preference is never changed by a resize.
+        // and horizontal pane splits. Manual compact mode is released by an actual
+        // widening gesture; layout still uses the real viewport threshold.
         let objects_column: Element<'_, Message> = iced::widget::responsive(move |size|
             self.world_objects_column(&category_name, &filtered, size.width)).into();
         let categories_column = column![
@@ -11965,26 +12138,36 @@ impl App {
         let Some(edit) = &self.card_edit else {
             return Column::new().into();
         };
+        let typed=matches!(edit.original.card_type.as_str(),"dialogue"|"page"|"scene");
+        let scope=edit.typed.scope(edit);
+        let scoped=move |action|if typed{Message::BoardCardEditScoped{scope,action:Box::new(action)}}else{action};
         let mut body = column![
             panel_heading("Карточка"),
             text_input("Название карточки", &edit.title)
                 .padding([6.5, 8.0])
                 .style(input_style)
-                .on_input(Message::CardEditTitle)
+                .on_input(move |value|if typed{Message::BoardDialogueEdit{scope,action:board_dialogue_edit::Action::Title(value)}}else{Message::CardEditTitle(value)})
                 .width(Length::Fill),
+            text(if edit.original.card_type=="page"{"Текст документа"}else if edit.original.card_type=="dialogue"{"Описание диалога"}else{"Описание"}).size(FONT_SMALL),
             text_editor(&edit.content)
                 .height(Length::Fixed(76.0))
-                .on_action(Message::CardEditAction),
+                .on_action(move |action|if typed{Message::BoardDialogueEdit{scope,action:board_dialogue_edit::Action::Content(action)}}else{Message::CardEditAction(action)}),
         ]
         .spacing(8);
-        for (index, (_key, label, value)) in edit.fields.iter().enumerate() {
+        if edit.original.card_type=="dialogue" {body=body.push(self.board_dialogue_panel(edit));}
+        if edit.original.card_type=="scene" {body=body.push(self.board_scene_panel(edit));}
+        if edit.original.card_type=="page" && edit.typed.fields.is_none() {
+            body=body.push(text("Неизвестный формат документа. Исходные данные защищены от перезаписи.").size(FONT_SMALL).color(pal_muted()));
+        }
+        for (index, (key, label, value)) in edit.fields.iter().enumerate() {
+            let placeholder=if key=="ingredients"{"Дерево: 2; Камень: 1"}else{label.as_str()};
             body = body.push(
                 row![
                     text(label.clone()).size(FONT_SMALL).width(Length::Fixed(130.0)),
-                    text_input(label, value)
+                    text_input(placeholder, value)
                         .padding([6.5, 8.0])
                         .style(input_style)
-                        .on_input(move |v| Message::CardFieldInput { index, value: v })
+                        .on_input(move |v| scoped(Message::CardFieldInput { index, value: v }))
                         .width(Length::Fill),
                 ]
                 .spacing(6)
@@ -12001,25 +12184,25 @@ impl App {
                     text_input("Поле", label)
                         .padding([6.5, 8.0])
                         .style(input_style)
-                        .on_input(move |v| Message::CustomFieldLabel { index, value: v })
+                        .on_input(move |v| scoped(Message::CustomFieldLabel { index, value: v }))
                         .width(Length::Fixed(130.0)),
                     text_input("Значение", value)
                         .padding([6.5, 8.0])
                         .style(input_style)
-                        .on_input(move |v| Message::CustomFieldValue { index, value: v })
+                        .on_input(move |v| scoped(Message::CustomFieldValue { index, value: v }))
                         .width(Length::Fill),
-                    button(toolbar_icon(ICON_CLOSE, false)).padding(3).style(ui_btn_style(false)).on_press(Message::CustomFieldRemove(index)),
+                    button(toolbar_icon(ICON_CLOSE, false)).padding(3).style(ui_btn_style(false)).on_press(scoped(Message::CustomFieldRemove(index))),
                 ]
                 .spacing(6)
                 .align_y(iced::alignment::Vertical::Center),
             );
         }
-        let mut actions = row![text_btn("+ Поле", Message::CustomFieldAdd),horizontal_space()].spacing(4);
+        let mut actions = row![text_btn("+ Поле", scoped(Message::CustomFieldAdd)),horizontal_space()].spacing(4);
         if edit.save_failed {
-            actions = actions.push(text_btn("Отбросить черновик",Message::CardEditDiscard));
+            actions = actions.push(text_btn("Отбросить черновик",scoped(Message::CardEditDiscard)));
         }
-        let actions = actions.push(text_btn("Закрыть", Message::CardEditCancel))
-            .push(text_btn("Сохранить", Message::CardEditSave).style(ui_btn_style(true)));
+        let actions = actions.push(text_btn("Закрыть", scoped(Message::CardEditCancel)))
+            .push(text_btn("Сохранить", scoped(Message::CardEditSave)).style(ui_btn_style(true)));
         let details_height = (self.window_h * 0.27).clamp(112.0, 265.0);
         let mut details = column![scrollable(body).height(Length::Fixed(details_height))].spacing(6);
         if matches!(edit.original.card_type.as_str(), "condition" | "instruction") {
@@ -12105,6 +12288,24 @@ impl App {
         panel.into()
     }
 
+    // The guide occupies the opposing edge. Flexible space never shrinks the
+    // fixed-width control group or changes the live trigger's overlay anchor.
+    fn aligned_toolbar_start<'a>(&self, guide: Element<'a, Message>) -> Row<'a,Message> {
+        use settings::ToolbarAlignment::*;
+        let row=Row::new().align_y(iced::alignment::Vertical::Center);
+        match self.settings.toolbar_alignment {
+            Left=>row,
+            Center=>row.push(iced::widget::Space::with_width(TOOL_BTN)).push(horizontal_space()),
+            Right=>row.push(guide).push(horizontal_space()),
+        }
+    }
+    fn aligned_toolbar_end<'a>(&self, row: Row<'a,Message>, guide: Element<'a,Message>) -> Row<'a,Message> {
+        use settings::ToolbarAlignment::*;
+        match self.settings.toolbar_alignment {
+            Right=>row,
+            Left|Center=>row.push(horizontal_space()).push(guide),
+        }
+    }
     fn toolbar(&self) -> Element<'_, Message> {
         // Строка инструментов: одна строка внутри редактора, над листом.
         let in_cell = self.editor.in_cell();
@@ -12126,10 +12327,10 @@ impl App {
                     .width(Length::Fixed(toolbar_slots(4))).style(move |theme, status| paragraph_combo_style(theme, status, in_cell)).menu_style(combo_menu_style).text_size(FONT_UI).padding([5.5, 8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) }),
                 "Стиль абзаца", in_cell,
             ),
-            font_button(self.editor.cursor_font_family(), self.font_grid_open),
+            self.motion_dropdown(popup_motion::Quick::Font,self.font_grid_open,font_button(self.editor.cursor_font_family(),self.font_grid_open),||self.font_grid(),488.,Message::CloseFontGrid),
             tooltip_body(
-                pick_list(size_options(), Some(format!("{:.0}", self.editor.cursor_font_size())), Message::SizePicked)
-                    .width(Length::Fixed(toolbar_slots(2))).style(combo_style).menu_style(combo_menu_style).text_size(FONT_UI).padding([5.5, 8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) }),
+                toolbar_dropdown::animate_pick(pick_list(size_options(), Some(format!("{:.0}", self.editor.cursor_font_size())), Message::SizePicked)
+                    .width(Length::Fixed(toolbar_slots(2))).style(combo_style).menu_style(combo_menu_style).text_size(FONT_UI).padding([5.5, 8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) })),
                 "Размер шрифта в пунктах", tooltip::Position::Bottom,
             ).into(),
         ];
@@ -12189,12 +12390,16 @@ impl App {
         ];
         // Drawing and erasing share one toolbar trigger. Keep the existing
         // one-row format widths at the native minimum.
-        let mut row=Row::new().align_y(iced::alignment::Vertical::Center);
+        let mut row=self.aligned_toolbar_start(self.tool_guide_button());
+        // At the minimum width the extra reserved guide-width on the left
+        // requires 28px. Compact *only* inter-control gaps in centered mode;
+        // every button, selector, hitbox and separator keeps its normal size.
+        let gap=if self.settings.toolbar_alignment==settings::ToolbarAlignment::Center {2.}else{TOOL_GAP};
         for (index, group) in [group_history,group_style,group_format,group_paragraph,group_insert,group_media].into_iter().enumerate() {
-            if index>0 {row=row.push(separator());}
-            row=row.push(Row::with_children(group).spacing(TOOL_GAP).align_y(iced::alignment::Vertical::Center));
+            if index>0 {row=row.push(toolbar_separator(gap));}
+            row=row.push(Row::with_children(group).spacing(gap).align_y(iced::alignment::Vertical::Center));
         }
-        let format_row: Element<'_, Message> = row.push(horizontal_space()).push(self.tool_guide_button()).into();
+        let format_row: Element<'_, Message> = self.aligned_toolbar_end(row,self.tool_guide_button()).into();
         let table_row = Row::new()
             .spacing(3)
             .push(tool_button("", Tool::New))
@@ -12271,16 +12476,10 @@ impl App {
                 [Message::Tool(Tool::MapZoomOut), Message::Tool(Tool::MapZoomReset), Message::Tool(Tool::MapZoomIn)],
                 "Масштаб карты. Нажатие вернёт 100%", tooltip::Position::Top),
         };
-        let mut status = row![
+        let status = row![
             text(self.surface_statistics()).size(FONT_UI).color(pal_muted()).wrapping(iced::widget::text::Wrapping::None),
             details,
         ].width(Length::Fill).height(Length::Fixed(TOOL_BTN)).spacing(TOOL_GAP).align_y(iced::alignment::Vertical::Center);
-        if self.active_tab()==TabKind::Editor&&self.ink.mode(){
-            let finish=button(row![toolbar_icon(ICON_SELECT,true),text("Закончить рисование").size(FONT_UI)].spacing(4).align_y(iced::Alignment::Center))
-                .width(Length::Fixed(164.)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
-                .style(ui_btn_style(true)).on_press_maybe((!self.ink.has_pending()).then_some(Message::Ink(ink_annotations::Action::FinishDrawing)));
-            status=status.push(tip(finish,"Закончить рисование (Esc)",tooltip::Position::Top));
-        }
         let status=status.push(out).push(reset).push(inward);
         column![
             hline(),
@@ -12577,15 +12776,30 @@ impl App {
             column![self.editor_start_guide(), body].height(Length::Fill).into()
         } else { body };
         let body: Element<'_,Message> = if self.project.is_some() && !self.map_view {
-            // Keep the body at child zero even with the inspector closed, so
-            // opening it preserves the underlying widget/scroll state.
-            let mut workspace = row![body].height(Length::Fill);
-            if guide_open && guide_side {
-                workspace=workspace.push(self.tool_guide_panel(true));
+            let left=self.guide_docks_left();
+            // The body always occupies tree child zero. Mirroring the dock
+            // changes the positions, not the widget/scroll state.
+            let (workspace,below): (Element<'_,Message>,Option<Element<'_,Message>>)=
+                if guide_open && guide_side {
+                    (tool_guide::dock_row(body,self.tool_guide_panel(true),left),None)
+                } else {
+                    (row![body].height(Length::Fill).into(),
+                        (guide_open&&!guide_side).then(||self.tool_guide_panel(false)))
+                };
+            let workspace:Element<'_,Message>=if let Some(below)=below{
+                column![workspace,below].height(Length::Fill).into()
+            }else{workspace};
+            let mut layers=Stack::with_children(vec![workspace]).height(Length::Fill);
+            if !guide_open && self.popup_motion.guide_paint(false).is_some(){
+                // Retraction is paint-only. The closing guide is an inert
+                // ghost at its previous edge; the released canvas is live.
+                let ghost=container(self.tool_guide_panel(guide_side))
+                    .width(Length::Fill).height(Length::Fill)
+                    .align_x(self.guide_horizontal_edge())
+                    .align_y(iced::alignment::Vertical::Bottom);
+                layers=layers.push(ghost);
             }
-            if guide_open && !guide_side {
-                column![workspace, self.tool_guide_panel(false)].height(Length::Fill).into()
-            } else { workspace.into() }
+            layers.into()
         } else { body };
         let toolbar = self.toolbar();
         let main = if self.settings.tools_position == "bottom" {
@@ -12662,11 +12876,6 @@ impl App {
             divider_drag::compact(row.height(Length::Fill).into(), pages, world)
         };
         let base: Element<'_, Message> = column![self.menu_bar(), container(body).height(Length::Fill)].into();
-        if self.font_grid_open {
-            let (x, y) = self.font_pos;
-            let x = x.min((self.window_w - 472.0).max(0.0));
-            return divider_drag::header_root(self.overlay_at(base, self.font_grid(), (x, y), Message::CloseFontGrid), grid_active);
-        }
         divider_drag::header_root(self.with_tab_overflow(self.with_context_popup(self.with_menu_popup(self.with_floats(base)))), grid_active)
     }
 
@@ -12683,7 +12892,7 @@ impl App {
             FloatKind::Format => self.format_window,
             FloatKind::Creation => self.creation_draft.is_some(),
             FloatKind::TreeDelete => self.pending_tree_delete.is_some() || self.pending_world_delete.is_some() || self.pending_board_delete.is_some(),
-            FloatKind::BoardCard => self.graph_view && self.card_edit.is_some() && !self.vars_open,
+            FloatKind::BoardCard => self.graph_view && (self.card_edit.is_some() || self.board_ux.field_picker.is_some()) && !self.vars_open,
             FloatKind::BoardEdge => self.graph_view && self.edge_edit.is_some(),
             FloatKind::BoardDialogue => self.graph_view && self.dialogue_import_open,
             FloatKind::BoardVars => self.graph_view && self.vars_open,
@@ -12880,7 +13089,7 @@ impl App {
         // Leave the active dialogue's own overlays intact.
         if self.creation_draft.is_some() || self.pending_tree_delete.is_some()
             || self.pending_world_delete.is_some() || self.pending_board_delete.is_some() || self.float_kind_open(FloatKind::MapRemoval)
-            || self.shortcuts_open || self.publication.open() {
+            || self.shortcuts_open || self.publication.open() || self.vn_export.open() {
             for layer in &mut layers {
                 let child=std::mem::replace(layer,text("").into());
                 *layer=overlay_guard::Guard::suppress(child);
@@ -12924,6 +13133,11 @@ impl App {
             layers.push(self.shortcuts_window());
         }
         if let Some(window)=self.publication_window(){
+            layers.push(mouse_area(container(text("")).width(Length::Fill).height(Length::Fill))
+                .on_press(Message::Noop).on_release(Message::Noop).on_right_press(Message::Noop).on_right_release(Message::Noop).into());
+            layers.push(window);
+        }
+        if let Some(window)=self.vn_export_window(){
             layers.push(mouse_area(container(text("")).width(Length::Fill).height(Length::Fill))
                 .on_press(Message::Noop).on_release(Message::Noop).on_right_press(Message::Noop).on_right_release(Message::Noop).into());
             layers.push(window);
@@ -13873,6 +14087,8 @@ fn graph_grid_origin(offset: f32, step: f32) -> f32 {
 }
 
 /// Холст графа сюжета: узлы из доски, связи, перетаскивание мышью, масштаб.
+#[cfg(test)]
+static EMPTY_BOARD_SNAPSHOT_IMAGES: std::sync::LazyLock<HashMap<String,(ImageHandle,(u32,u32))>>=std::sync::LazyLock::new(HashMap::new);
 #[derive(Clone, Copy)]
 struct GraphCanvas<'a> {
     cards: &'a [BoardCard],
@@ -13883,6 +14099,8 @@ struct GraphCanvas<'a> {
     offset: (f32, f32),
     pan_active: bool,
     image_handles: &'a HashMap<i64, (ImageHandle, (u32, u32))>,
+    snapshot_images: &'a HashMap<String,(ImageHandle,(u32,u32))>,
+    dragged_world_kind: Option<&'a str>,
     /// Карточка, от выхода которой тянется новая связь, и текущая точка указателя (модель).
     port_from: Option<i64>,
     port_pointer: Option<(f32, f32)>,
@@ -13944,7 +14162,7 @@ fn write_world_mirror_card_verified(db:&ProjectDatabase, current:&BoardCard,expe
 fn preserve_board_local_fields(source: &mut Value, card: &Value) {
     let (Some(source), Some(card)) = (source.as_object_mut(), card.as_object()) else { return; };
     for (key, value) in card {
-        if key.starts_with("board_") || matches!(key.as_str(), "board_note" | "board_caption" | "local_notes") {
+        if key == writer_world_core::board_fields::KEY || key.starts_with("board_") || matches!(key.as_str(), "board_note" | "board_caption" | "local_notes") {
             source.insert(key.clone(), value.clone());
         }
     }
@@ -14032,6 +14250,7 @@ fn normalize_graph_anchor(anchor: &str) -> &'static str {
 
 /// Координата точки привязки на границе карточки.
 fn graph_anchor_point(card: &BoardCard, anchor: &str) -> Point {
+    if let Some(p)=board_cards::special_anchor(card,normalize_graph_anchor(anchor)){return p;}
     let size = card_size(card);
     let x = card.x as f32;
     let y = card.y as f32;
@@ -14158,26 +14377,34 @@ fn arrow_head_before_port(control: Point, endpoint: Point, zoom: f32) -> canvas:
 }
 
 fn node_contains(card: &BoardCard, p: Point) -> bool {
+    if let Some(contains)=board_cards::special_contains(card,p){return contains;}
     let x = card.x as f32;
     let y = card.y as f32;
     let size = card_size(card);
     p.x >= x && p.x <= x + size.width && p.y >= y && p.y <= y + size.height
 }
 
-fn card_cable_target(cards:&[BoardCard],edges:&[BoardConnection],point:Point,z:f32,src:i64,label:Option<&str>) -> Option<board_workspace::CableTarget> {
+fn card_cable_target(cards:&[BoardCard],edges:&[BoardConnection],point:Point,z:f32,src:i64,label:Option<&str>,source_anchor:Option<&str>) -> Option<board_workspace::CableTarget> {
     if let Some(label)=label {
         let (id,anchor)=board_workspace::board_target_at(cards,point,z,src)?;
         return Some(board_workspace::CableTarget{id,anchor,error:board_journey::choice_link_allowed(cards,edges,src,id,label).err()});
     }
-    cable_target(cards,edges,point,z,src)
+    cable_target(cards,edges,point,z,src,source_anchor)
 }
 
+fn board_edge_source_anchor<'a>(source:&BoardCard,edge:&'a BoardConnection)->&'a str{
+    if source.card_type=="condition"{
+        if edge.connection_type=="true"{return "left";}
+        if edge.connection_type=="false"{return "right";}
+    }
+    &edge.source_anchor
+}
 fn board_edge_origin(source:&BoardCard,edge:&BoardConnection,z:f32,
     outgoing:&[&BoardConnection],by_id:&HashMap<i64,&BoardCard>) -> Point {
     if edge.source_anchor==board_cards::CHOICE_ROW_ANCHOR && z>=0.44 {
         if let Some(origin)=board_cards::choice_wire_origin(source,outgoing,by_id,None,Some(edge.id)) {return origin;}
     }
-    graph_anchor_point(source,&edge.source_anchor)
+    graph_anchor_point(source,board_edge_source_anchor(source,edge))
 }
 
 /// A cubic lies inside the convex hull of its control points. The caller
@@ -14251,6 +14478,12 @@ impl BoardLabelOcclusion {
 }
 
 impl<'a> GraphCanvas<'a> {
+    fn compatible_world_drop_card(&self,point:Point)->Option<i64>{
+        let kind=self.dragged_world_kind?;
+        let card=self.cards.iter().rev().find(|c|node_contains(c,point))?;
+        board_cards::hit_world_field(card,point)
+            .filter(|target|target.accepts(&card.card_type,kind)).map(|_|card.id)
+    }
     fn inline_at(&self,m:Point,z:f32)->Option<(i64,board_cards::CardControl)> {
         if self.link_mode || self.port_from.is_some() || z<0.44 {return None;}
         let by_id:HashMap<_,_>=self.cards.iter().map(|c|(c.id,c)).collect();
@@ -14282,9 +14515,10 @@ impl<'a> GraphCanvas<'a> {
         })
     }
 
-    fn source_port_offered(&self,id:i64,_side:&str)->bool {
+    fn source_port_offered(&self,id:i64,side:&str)->bool {
         self.cards.iter().find(|c|c.id==id).is_some_and(|c|
-            c.card_type!="ending")
+            c.card_type!="ending" && (c.card_type!="condition" ||
+                matches!(side,"left"|"right")&&board_workspace::connection_kind(c,self.edges,Some(side))!="next"))
     }
 
     fn terminal_port(&self, id: i64, side: &str) -> bool {
@@ -14304,7 +14538,7 @@ impl<'a> GraphCanvas<'a> {
             let (Some(a), Some(b)) = (by_id.get(&edge.source_card_id), by_id.get(&edge.target_card_id)) else { continue };
             let from=board_edge_origin(a,edge,z,outgoing.get(&a.id).map(Vec::as_slice).unwrap_or(&[]),&by_id);
             let to = graph_anchor_point(b, &edge.target_anchor);
-            let (c1, c2) = edge_curve_for_anchors(from, to, &edge.source_anchor, &edge.target_anchor, 40.0);
+            let (c1, c2) = edge_curve_for_anchors(from, to, board_edge_source_anchor(a,edge), &edge.target_anchor, 40.0);
             if let Some(hull)=board_curve_hull(from,c1,c2,to) {
                 // Be conservative about floating-point interpolation at extreme model coordinates.
                 let roundoff=[from,c1,c2,to].iter().fold(0.01_f32,|v,p|v.max(p.x.abs().max(p.y.abs())*f32::EPSILON*8.));
@@ -14503,6 +14737,7 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                         let (id,kind)=action;
                         let action=match kind {
                             board_cards::CardControl::AddOption=>return (event::Status::Captured,Some(Message::BoardAddOption(id))),
+                            board_cards::CardControl::FieldPicker(target)=>return (event::Status::Captured,Some(Message::BoardOpenFieldPicker(id,target))),
                             board_cards::CardControl::EditBound(edge)=>return (event::Status::Captured,Some(Message::BoardQuickEditAnswer(edge))),
                             board_cards::CardControl::EditOption(label)=>return (event::Status::Captured,Some(Message::BoardEditOption(id,label))),
                             board_cards::CardControl::SceneText=>BoardInlineAction::OpenSceneText,
@@ -14533,9 +14768,14 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
     fn mouse_interaction(&self, _: &GraphCanvasState, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
         let Some(p) = cursor.position_in(bounds) else { return mouse::Interaction::default() };
         let m = graph_screen_to_model(p, self.zoom, self.offset);
+        if self.dragged_world_kind.is_some(){
+            return if self.cards.iter().rev().any(|c|node_contains(c,m)) && self.compatible_world_drop_card(m).is_none(){
+                mouse::Interaction::NotAllowed
+            }else{mouse::Interaction::Copy};
+        }
         if self.pan_active { return mouse::Interaction::Grabbing; }
         if let Some(source) = self.port_from {
-            return match card_cable_target(self.cards,self.edges,m,self.zoom,source,self.choice_label) {
+            return match card_cable_target(self.cards,self.edges,m,self.zoom,source,self.choice_label,self.port_anchor) {
                 Some(hit) if hit.error.is_some() => mouse::Interaction::NotAllowed,
                 Some(_) => mouse::Interaction::Pointer, None => mouse::Interaction::Crosshair,
             };
@@ -14609,7 +14849,7 @@ impl GraphCanvas<'_> {
                 let to_model = graph_anchor_point(b, &edge.target_anchor);
                 let from = Point::new(from_model.x * z, from_model.y * z);
                 let to = Point::new(to_model.x * z, to_model.y * z);
-                let (c1, c2) = edge_curve_for_anchors(from, to, &edge.source_anchor, &edge.target_anchor, 40.0 * z);
+                let (c1, c2) = edge_curve_for_anchors(from, to, board_edge_source_anchor(a,edge), &edge.target_anchor, 40.0 * z);
                 let chosen = self.selected_edge == Some(edge.id);
                 let touches = chosen || self.multi.contains(&a.id) || self.multi.contains(&b.id);
                 let base_color = board_cards::board_tone(0x818181,0x91A0B7);
@@ -14683,7 +14923,7 @@ impl GraphCanvas<'_> {
 
         // A bad target never gets a snapped tip or a lit input. The outline only explains rejection.
         let hit = self.port_from.zip(self.port_pointer).and_then(|(src, (x, y))|
-            card_cable_target(self.cards,self.edges,Point::new(x,y),z,src,self.choice_label));
+            card_cable_target(self.cards,self.edges,Point::new(x,y),z,src,self.choice_label,self.port_anchor));
         let snap=hit.as_ref().filter(|h|h.error.is_none());
         let mut rejection_mark=None;
         let target_color=if is_dark() { hex(0x87DCAF) } else { hex(0x176343) };
@@ -14718,6 +14958,7 @@ impl GraphCanvas<'_> {
         }
 
         let pointer = cursor.position_in(bounds).map(|p|graph_screen_to_model(p,z,self.offset));
+        let drag_hover_card=pointer.and_then(|m|self.compatible_world_drop_card(m));
         let visible = Rectangle::new(Point::new(view_x,view_y), bounds.size());
         let new_layer = || {
             let mut layer = clipped_frame(renderer, bounds);
@@ -14743,15 +14984,17 @@ impl GraphCanvas<'_> {
                 }
                 else if selected || self.port_from == Some(card.id) { (board_cards::board_accent(), (2.2*z).max(1.4)) }
                 else { (board_cards::board_line(), (1.0*z).max(0.9)) };
-            let surface = board_cards::draw_card(&mut frame,card,z,outline,outline_w,
+            let surface = board_cards::draw_card_with_images(&mut frame,card,z,outline,outline_w,
                 outgoing.get(&card.id).map(Vec::as_slice).unwrap_or(&[]),&by_id,self.image_handles.get(&card.id),
-                pointer,if self.port_from==Some(card.id) {self.choice_label} else {None});
+                if self.dragged_world_kind.is_none()||drag_hover_card==Some(card.id){pointer}else{None},
+                if self.port_from==Some(card.id) {self.choice_label} else {None},self.snapshot_images,self.dragged_world_kind);
             let terminal = card.card_type == "ending";
             let armed = self.port_from == Some(card.id);
-            let near = pointer.is_some_and(|p|board_workspace::near_card(card,p,z));
+            let near = self.dragged_world_kind.is_none() && pointer.is_some_and(|p|board_workspace::near_card(card,p,z));
             let nearest = pointer.map(|p|board_workspace::nearest_card_side(card,p));
-            if !near && !armed && !is_target {continue;}
+            if !near && !armed && !is_target && !(card.card_type=="condition"&&z>=0.58) {continue;}
             for side in ["top","bottom","left","right"] {
+                if !near && !armed && !is_target && !matches!(side,"left"|"right"){continue;}
                 let p=graph_anchor_point(card,side);
                 let hovered=near && nearest==Some(side);
                 let captured=snap.is_some_and(|h|h.id==card.id && h.anchor==side);
@@ -18692,7 +18935,7 @@ mod beta8_stage5_board_tests {
 
     fn program<'a>(cards:&'a[BoardCard],edges:&'a[BoardConnection],viewport:&'a std::cell::Cell<Option<Size>>,
         images:&'a HashMap<i64,(ImageHandle,(u32,u32))>,multi:&'a HashSet<i64>,zoom:f32,offset:(f32,f32)) ->GraphCanvas<'a>{
-        GraphCanvas {cards,edges,selected:Some(3),zoom,viewport,offset,pan_active:false,image_handles:images,
+        GraphCanvas {cards,edges,selected:Some(3),zoom,viewport,offset,pan_active:false,image_handles:images,snapshot_images:std::sync::LazyLock::force(&EMPTY_BOARD_SNAPSHOT_IMAGES),dragged_world_kind:None,
             port_from:None,port_pointer:None,port_anchor:None,choice_label:None,pending_target_anchor:None,
             drag_active:false,link_mode:false,selected_edge:Some(1),multi,band:None}
     }
@@ -18770,7 +19013,7 @@ mod beta8_stage5_board_tests {
             let outgoing=if edge.source_anchor==board_cards::CHOICE_ROW_ANCHOR {c.edges.iter().filter(|e|e.source_card_id==a.id).collect::<Vec<_>>()}else{Vec::new()};
             let from=board_edge_origin(a,edge,z,&outgoing,&by_id);
             let to=graph_anchor_point(b,&edge.target_anchor);
-            let (c1,c2)=edge_curve_for_anchors(from,to,&edge.source_anchor,&edge.target_anchor,40.);
+            let (c1,c2)=edge_curve_for_anchors(from,to,board_edge_source_anchor(a,edge),&edge.target_anchor,40.);
             let mut previous=from;
             for step in 1..=32 {
                 let p=bezier_point(from,c1,c2,to,step as f32/32.);
@@ -19367,12 +19610,9 @@ mod beta9_responsive_format_toolbar_tests {
         assert!(app.ink.mode()&&!app.ink.panel_visible());
         let _=app.update(Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None));assert!(!app.ink.mode());
         let _=app.update(Message::Ink(Action::PanelToggle));assert!(app.ink.mode()&&!app.ink.panel_visible());
-        // Locate and click the actual fixed-width exit button in the live footer.
-        fn exit_bounds(l:iced::advanced::Layout<'_>)->Option<Rectangle>{
-            let b=l.bounds();if (b.width-164.).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1&&b.y>700.{Some(b)}else{l.children().find_map(exit_bounds)}
-        }
-        let finish={let element=app.main_view();tree.diff(element.as_widget());let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(size,size));
-            exit_bounds(iced::advanced::Layout::new(&node)).expect("visible finish drawing button")};
+        // Locate and click the real anchored overlay immediately beneath drawing.
+        let (finish,_)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,|b|(b.width-164.).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,|m|matches!(m,Message::Ink(Action::FinishDrawing)));
+        assert!(finish.y<700.);
         let (ev,at)=press(finish.center());let _=event_at(&mut app,&mut tree,&renderer,size,ev,at);
         let (ev,at)=release(finish.center());let messages=event_at(&mut app,&mut tree,&renderer,size,ev,at);
         assert!(messages.iter().any(|m|matches!(m,Message::Ink(Action::FinishDrawing))));
@@ -20570,9 +20810,21 @@ mod beta9_toolbar_alignment_tests {
         let theme=app.theme();let palette=theme.extended_palette();
         element.as_widget().draw(&tree,&mut renderer,&theme,&renderer::Style{text_color:palette.background.base.text},iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
         let Renderer::Secondary(ref mut software)=renderer else{panic!()};
+        // Locate the actual palette relative to its painted section label.
+        // Adding legitimate View entries must not invalidate an arbitrary
+        // y=200..260 assumption from the earlier, shorter menu.
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let heading=software.layers().iter().flat_map(|layer|&layer.text)
+            .find_map(|item|item.as_slice().iter().find_map(|t|{
+                let content=match t{
+                    RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),
+                    RenderedText::Cached{content,..}=>Some(content.clone()),_=>None,
+                };
+                if content.as_deref()==Some("Акцентный цвет"){t.visible_bounds().map(|b|b*item.transformation())}else{None}
+            })).expect("painted accent section heading");
         let swatches=software.layers().iter().flat_map(|layer|&layer.quads).filter_map(|(quad,_)| {
             let b=quad.bounds;
-            (near(b.width,28.)&&near(b.height,28.)&&b.x<360.&&b.y>200.&&b.y<260.).then_some(b)
+            (near(b.width,28.)&&near(b.height,28.)&&b.y>=heading.y+heading.height-2.&&b.y<=heading.y+heading.height+24.).then_some(b)
         }).collect::<Vec<_>>();
         let mut swatches=swatches;swatches.sort_by(|a,b|a.x.total_cmp(&b.x));
         swatches.dedup_by(|a,b|near(a.x,b.x)&&near(a.y,b.y));assert_eq!(swatches.len(),8,"actual menu palette: {swatches:?}");
@@ -21060,7 +21312,7 @@ mod beta9_toolbar_alignment_tests {
                 let canvas=GraphCanvas{
                     cards:&app.graph_cards,edges:&app.graph_edges,selected:app.selected,
                     zoom:app.board_zoom,viewport:&app.board_viewport,offset:app.graph_offset,
-                    pan_active:false,image_handles:&app.graph_image_handles,port_from:None,port_pointer:None,
+                    pan_active:false,image_handles:&app.graph_image_handles,snapshot_images:&app.graph_snapshot_images,dragged_world_kind:None,port_from:None,port_pointer:None,
                     port_anchor:None,choice_label:None,pending_target_anchor:None,drag_active:false,
                     link_mode:false,selected_edge:app.selected_edge,multi:&app.board_multi,band:None,
                 };
@@ -21295,7 +21547,7 @@ mod beta9_verified_board_drag_tests {
         GraphCanvas { viewport: &app.board_viewport, cards: &app.graph_cards, edges: &app.graph_edges,
             selected: app.selected, zoom: app.board_zoom, offset: app.graph_offset,
             pan_active: app.graph_pan_last.is_some(), drag_active: app.drag.is_some() || app.port_from.is_some() || app.board_band.is_some(),
-            image_handles: &app.graph_image_handles, port_from: app.port_from.or(app.link_from).or(app.board_cable_menu.map(|m| m.from)),
+            image_handles: &app.graph_image_handles,snapshot_images:&app.graph_snapshot_images,dragged_world_kind:None, port_from: app.port_from.or(app.link_from).or(app.board_cable_menu.map(|m| m.from)),
             port_pointer: app.port_pointer.or(app.board_cable_menu.map(|m| (m.drop.x, m.drop.y))),
             port_anchor: app.board_port_anchor.or(app.board_cable_menu.map(|m| m.source_anchor)),
             choice_label: app.choice_cable_label.as_deref(),
@@ -23897,5 +24149,88 @@ mod detached_focus_lifecycle_tests {
         let _view=app.view_for_window(win); // construct the actual no-project panel
         assert_eq!(db.get_world_object(object).unwrap().unwrap().short_description,"Мой незаписанный текст");
         assert!(db.get_page(page).unwrap().unwrap().content.contains("Секрет главы"));
+    }
+}
+
+
+#[cfg(test)]
+mod atlas_board_field_editor_tests {
+    use super::*;
+    #[test]
+    fn standalone_atlas_fields_use_world_schema_and_preserve_unedited_state(){
+        let dir=tempfile::tempdir().unwrap();
+        settings::with_test_file(dir.path().join("settings.json"),||{
+            let db=ProjectDatabase::open(dir.path().join("atlas.nw")).unwrap();
+            let board=db.get_default_board().unwrap().unwrap().id;
+            let page_id=db.create_page("Глава",PageKind::Page,None).unwrap();
+            let fixtures=[
+                ("character","Лира","appearance","Высокая"),
+                ("location","Перевал","location_type","Горный"),
+                ("item","Ключ","rarity","Редкий"),
+                ("organization","Гильдия","organization_type","Гильдия"),
+                ("craft","Фонарь","result_name","Фонарь"),
+            ];
+            let ids:Vec<_>=fixtures.iter().map(|(kind,name,_,_)|db.create_board_card(board,name,kind,0.,0.).unwrap()).collect();
+            let (mut app,_)=App::new();app.project=Some(OpenProject{db,page_id});
+            app.show_tab(TabKind::Board);
+            for (i,(kind,_,key,value)) in fixtures.iter().enumerate(){
+                app.selected=Some(ids[i]);app.open_card_edit();
+                let edit=app.card_edit.as_ref().unwrap();
+                assert!(edit.fields.iter().all(|(k,_,v)|world_typed_field_schema(kind).iter().any(|(world,_)|*world==k.as_str())&&v.is_empty()));
+                let before=edit.original.clone();
+                assert!(app.persist_card_edit(true));
+                assert_eq!(&app.project.as_ref().unwrap().db.list_board_cards(board).unwrap().into_iter().find(|c|c.id==ids[i]).unwrap(),&before);
+                app.selected=Some(ids[i]);app.open_card_edit();
+                let index=app.card_edit.as_ref().unwrap().fields.iter().position(|(k,_,_)|k.as_str()==*key).unwrap();
+                let _=app.update(Message::CardFieldInput{index,value:(*value).into()});
+                let _=app.update(Message::CardEditTitle(format!("{} QA",before.title)));
+                assert!(app.persist_card_edit(true),"{}",app.status);
+                let actual=app.project.as_ref().unwrap().db.list_board_cards(board).unwrap().into_iter().find(|c|c.id==ids[i]).unwrap();
+                assert_eq!(actual.title,format!("{} QA",before.title));
+                assert_eq!(card_field_values(&actual.extra_json).get(*key),Some(&Value::String((*value).into())));
+            }
+        });
+    }
+    #[test]
+    fn actual_craft_draft_resources_and_result_preserve_legacy_json_representation(){
+        let dir=tempfile::tempdir().unwrap();
+        settings::with_test_file(dir.path().join("settings.json"),||{
+            let db=ProjectDatabase::open(dir.path().join("craft.nw")).unwrap();
+            let board=db.get_default_board().unwrap().unwrap().id;
+            let page_id=db.create_page("Глава",PageKind::Page,None).unwrap();
+            let id=db.create_board_card(board,"Рецепт","craft",0.,0.).unwrap();
+            let original=json!({"ingredients":[{"resource_id":9007199254740993i64,"quantity":2,"note":"rare"}],"result_name":"Фонарь","legacy":{"keep":true}});
+            db.update_board_card(id,&BoardCardPatch{extra_json:Some(original.to_string()),..Default::default()}).unwrap();
+            let (mut app,_)=App::new();app.project=Some(OpenProject{db,page_id});app.show_tab(TabKind::Board);
+            app.selected=Some(id);app.open_card_edit();
+            let edit=app.card_edit.as_ref().unwrap();
+            let idx=|key:&str|edit.fields.iter().position(|(k,_,_)|k==key).unwrap();
+            let ingredients=idx("ingredients");let result=idx("result_name");
+            assert_eq!(edit.fields[ingredients].2,original["ingredients"].to_string());
+            assert_eq!(edit.fields[result].2,"Фонарь");
+            // Invalid partial structured edit keeps the exact DB payload.
+            let before=edit.original.clone();
+            let _=app.update(Message::CardFieldInput{index:ingredients,value:"[".into()});
+            assert!(!app.persist_card_edit(true));
+            assert_eq!(app.project.as_ref().unwrap().db.list_board_cards(board).unwrap().into_iter().find(|c|c.id==id).unwrap(),before);
+            let mut changed=original["ingredients"].clone();
+            changed[0]["quantity"]=json!(3);
+            let _=app.update(Message::CardFieldInput{index:ingredients,value:changed.to_string()});
+            let _=app.update(Message::CardFieldInput{index:result,value:"Большой фонарь".into()});
+            assert!(app.persist_card_edit(true),"{}",app.status);
+            let saved=app.project.as_ref().unwrap().db.list_board_cards(board).unwrap().into_iter().find(|c|c.id==id).unwrap();
+            let json=card_field_values(&saved.extra_json);
+            assert_eq!(json["ingredients"],changed);
+            assert_eq!(json["result_name"],"Большой фонарь");
+            assert_eq!(json["legacy"],original["legacy"]);
+            assert_eq!(writer_world_core::recipe::parse(&json["ingredients"]).unwrap()[0].quantity,3);
+            // Plain old recipes retain their string representation.
+            assert_eq!(board_field_value_for_save("ingredients","Дерево: 2",Some(&json!("Дерево: 1"))).unwrap(),json!("Дерево: 2"));
+            // Another imported structured metadata field must not silently
+            // flatten merely because it now has a board-facing editor.
+            let props=json!({"defense":4,"effects":["light"]});
+            assert_eq!(board_field_input_value("properties",Some(&props)),props.to_string());
+            assert!(board_field_value_for_save("properties","ordinary text",Some(&props)).is_err());
+        });
     }
 }

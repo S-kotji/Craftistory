@@ -798,6 +798,7 @@ impl App {
         // confirmation belongs to the separate bounded floating layer.
         let flexible = |message:String| container(text(message).size(FONT_SMALL).color(pal_muted())
             .wrapping(iced::widget::text::Wrapping::None)).width(Length::Fill).clip(true);
+        if self.settings.toolbar_alignment==settings::ToolbarAlignment::Left {
         if self.pending_map_stroke.is_some() {
             let error = self.map_studio.save_error.as_deref().unwrap_or("Исходная карта недоступна");
             tools=tools.push(flexible(format!("Штрих не сохранён: {error}")))
@@ -811,7 +812,39 @@ impl App {
             tools=tools.push(flexible(self.map_tool_hint())).push(map_button("Отмена", Message::Tool(Tool::MapSelect)));
         }
         else { tools=tools.push(horizontal_space()); }
-        tools.push(icon(ICON_MAP_INSPECTOR, tool_guide::guide_tooltip(!self.map_studio.folded), Message::MapFoldInspector,!self.map_studio.folded)).into()
+        return tools.push(icon(ICON_MAP_INSPECTOR, tool_guide::guide_tooltip(!self.map_studio.folded), Message::MapFoldInspector,!self.map_studio.folded)).into();
+        }
+        let mode_notice = if self.pending_map_stroke.is_some() {
+            let error = self.map_studio.save_error.as_deref().unwrap_or("Исходная карта недоступна");
+            Some((format!("Штрих не сохранён: {error}"),row![map_button("Повторить", Message::MapTrySave),map_button("Отменить штрих", self.map_removal_message(MapRemoval::PendingStroke))].spacing(TOOL_GAP)))
+        } else if let Some(error) = &self.map_studio.rename_error {
+            Some((error.clone(),row![map_button("Повторить", Message::MapTrySave)].spacing(TOOL_GAP)))
+        } else if let Some(error) = &self.map_studio.save_error {
+            Some((format!("Изменение не сохранено: {error}"),row![map_button("Обновить карту", Message::MapReload)].spacing(TOOL_GAP)))
+        } else if active {
+            Some((self.map_tool_hint(),row![map_button("Отмена", Message::Tool(Tool::MapSelect))].spacing(TOOL_GAP)))
+        } else { None };
+        let guide=||icon(ICON_MAP_INSPECTOR, tool_guide::guide_tooltip(!self.map_studio.folded), Message::MapFoldInspector,!self.map_studio.folded);
+        match (self.settings.toolbar_alignment,mode_notice) {
+            (settings::ToolbarAlignment::Left,notice)=>{
+                if let Some((notice,actions))=notice {tools=tools.push(flexible(notice)).push(actions);}
+                else {tools=tools.push(horizontal_space());}
+                tools.push(guide()).into()
+            },
+            (settings::ToolbarAlignment::Right,notice)=>{
+                let mut row=Row::new().spacing(TOOL_GAP).align_y(iced::Alignment::Center).push(guide());
+                if let Some((notice,actions))=notice {row=row.push(flexible(notice)).push(tools).push(actions);}
+                else {row=row.push(horizontal_space()).push(tools);}
+                row.into()
+            },
+            (settings::ToolbarAlignment::Center,notice)=>{
+                if let Some((notice,actions))=notice {
+                    // The notice consumes only the remaining space and never
+                    // takes over the fixed-width drawing/recovery actions.
+                    self.aligned_toolbar_end(Row::new().align_y(iced::Alignment::Center).push(iced::widget::Space::with_width(TOOL_BTN)).push(flexible(notice)).push(tools).push(actions),guide()).into()
+                }else{self.aligned_toolbar_end(self.aligned_toolbar_start(guide()).push(tools),guide()).into()}
+            }
+        }
     }
 
     pub(super) fn map_workspace(&self) -> Element<'_, Message> {
@@ -868,7 +901,7 @@ impl App {
 
     fn map_panes(&self, size: Size) -> Element<'_, Message> {
         let canvas: Element<'_, Message> = iced::widget::responsive(move |canvas_size| self.map_canvas(canvas_size)).into();
-        if self.map_studio.folded { return canvas; }
+        let Some(paint)=self.popup_motion.guide_paint(!self.map_studio.folded) else {return canvas;};
         let mut fields = Column::new().spacing(8).width(Length::Fill).padding(10);
         let marker_ids: HashSet<_> = self.map.markers.iter().map(|m|m.id.as_str()).collect();
         if self.browser_open {
@@ -986,8 +1019,14 @@ impl App {
             background: Some(Background::Color(pal_panel())),
             border: Border {color: pal_border(), width: 1., ..Default::default()}, ..Default::default()
         });
-        if size.width >= 460. { row![canvas, panel.height(Length::Fill).width(205)].into() }
-        else { column![canvas, panel.width(Length::Fill).height((size.height * 0.4).min(205.))].into() }
+        let side=size.width>=460.;
+        let panel=popup_motion::panel(if side {panel.height(Length::Fill).width(205).into()}
+            else {panel.width(Length::Fill).height((size.height*0.4).min(205.)).into()},paint);
+        if self.map_studio.folded {
+            let ghost=container(panel).width(Length::Fill).height(Length::Fill)
+                .align_x(self.guide_horizontal_edge()).align_y(iced::alignment::Vertical::Bottom);
+            Stack::with_children(vec![canvas,ghost.into()]).height(Length::Fill).into()
+        } else if side { tool_guide::dock_row(canvas,panel,self.guide_docks_left()) } else { column![canvas,panel].into() }
     }
 
     fn map_swatches(&self, marker: bool) -> Element<'_, Message> {

@@ -194,8 +194,19 @@ pub fn snapshot(project: &ProjectDatabase) -> Result<Value> {
     })?;
     let boards=query(db,"SELECT id,title FROM boards ORDER BY id",[],|r|{
         let b=n(r,0)?;
-        let cards=query(db,"SELECT id,card_type,title,content,x,y,width,height,color,linked_object_type,linked_object_id,extra_json FROM board_cards WHERE board_id=?1 ORDER BY id",[b],|c|
-            Ok(json!({"id":id(c,0)?,"card_type":s(c,1)?,"title":s(c,2)?,"content":s(c,3)?,"x":f(c,4)?,"y":f(c,5)?,"width":f(c,6)?,"height":f(c,7)?,"color":s(c,8)?,"linked_object_type":s(c,9)?,"linked_object_id":ref_id(c,10)?,"extra_json":portable_extra(&s(c,11)?,&mut assets)?})))?;
+        let cards=query(db,"SELECT id,card_type,title,content,x,y,width,height,color,linked_object_type,linked_object_id,extra_json FROM board_cards WHERE board_id=?1 ORDER BY id",[b],|c|{
+            let raw=s(c,11)?;
+            let portable=portable_extra(&raw,&mut assets)?;
+            let mut item=json!({"id":id(c,0)?,"card_type":s(c,1)?,"title":s(c,2)?,"content":s(c,3)?,"x":f(c,4)?,"y":f(c,5)?,"width":f(c,6)?,"height":f(c,7)?,"color":s(c,8)?,"linked_object_type":s(c,9)?,"linked_object_id":ref_id(c,10)?,"extra_json":portable});
+            let value:Value=serde_json::from_str(&portable)?;
+            if let Some(fields)=value.get(crate::board_fields::KEY){
+                // Validate new authoritative structured data. Leave old raw
+                // extra unchanged in its established portable string shape.
+                crate::board_fields::BoardFields::read(&raw).map_err(|e|invalid(format!("Карточка {}: {e}",item["id"])))?;
+                item["board_fields"]=fields.clone();
+            }
+            Ok(item)
+        })?;
         let connections=query(db,"SELECT id,source_card_id,target_card_id,connection_type,label,source_anchor,target_anchor FROM board_connections WHERE board_id=?1 ORDER BY id",[b],|c|
             Ok(json!({"id":id(c,0)?,"source_card_id":id(c,1)?,"target_card_id":id(c,2)?,"connection_type":s(c,3)?,"label":s(c,4)?,"source_anchor":s(c,5)?,"target_anchor":s(c,6)?})))?;
         let card_ids:HashSet<_>=cards.iter().filter_map(|v|v["id"].as_str()).collect();

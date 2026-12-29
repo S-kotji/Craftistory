@@ -237,10 +237,32 @@ fn call(conn: &Connection,name:&str,args:&Map<String,Value>)->ToolResult {
         },
         "read_board_card"=>{
             let(id,o,l)=use_chunk(args,"card_id")?;
-            Ok(with_next(read_one(conn,"SELECT json_object('id',id,'board_id',board_id,'card_type',substr(card_type,1,64),
+            let mut card=read_one(conn,"SELECT json_object('id',id,'board_id',board_id,'card_type',substr(card_type,1,64),
               'title',substr(title,1,256),'content',substr(content,?2,?3),'extra_json',substr(extra_json,?2,?3),
-              'total_chars',max(length(content),length(extra_json)),'linked_object_id',linked_object_id)
-              FROM board_cards WHERE id=?1",params![id,o+1,l])?,o,l))
+              'total_chars',max(length(content),length(extra_json)),'linked_object_id',linked_object_id,
+              '_fields_raw',CASE WHEN ?2=1 AND length(CAST(extra_json AS BLOB))<=?4 THEN extra_json ELSE NULL END)
+              FROM board_cards WHERE id=?1",params![id,o+1,l,crate::board_fields::MAX_FIELDS_BYTES as i64])?;
+            let full=card.as_object_mut().and_then(|v|v.remove("_fields_raw"));
+            if let Some(Value::String(raw))=full {
+                if let Ok(value)=serde_json::from_str::<Value>(&raw) {
+                    if value.get(crate::board_fields::KEY).is_some(){
+                        match crate::board_fields::BoardFields::read(&raw) {
+                            Ok(fields)=>{
+                                let structured=serde_json::to_value(fields).map_err(|_|"Cannot read typed board fields.")?;
+                                // Preserve the existing response budget. Large
+                                // values remain reconstructible by paginating
+                                // extra_json with unchanged chunk arguments.
+                                if structured.to_string().chars().count()<=l as usize {
+                                    card["board_fields"]=structured;
+                                    card["board_fields_status"]=json!("complete");
+                                }else{ card["board_fields_status"]=json!("read_extra_json_chunks"); }
+                            },
+                            Err(_)=>{card["board_fields_status"]=json!("unsupported_data");}
+                        }
+                    }
+                }
+            }
+            Ok(with_next(card,o,l))
         },
         "list_board_cards"|"list_board_connections"|"list_story_variables"=>{
             let(o,l)=use_list(args,&["board_id","offset","limit"])?;
@@ -443,6 +465,30 @@ mod tests {
         assert_eq!(items[0]["world_object_id"],"9007199254740995");
         assert!(items[1].get("world_object_id").is_none());
         assert!(items[2].get("world_object_id").is_none());
+    }
+    #[test]
+    fn typed_board_data_is_read_only_and_bounded(){
+        use crate::board_fields::{BoardFields,WorldSnapshot};
+        let d=tempfile::tempdir().unwrap();
+        let p=d.path().join("typed.nw");
+        let writer=crate::ProjectDatabase::open(&p).unwrap();
+        let board=writer.create_board("Typed").unwrap();
+        let id=writer.create_board_card(board,"Condition","condition",10.,10.).unwrap();
+        let fields=BoardFields{condition_context:Some(WorldSnapshot{kind:"item".into(),name:"Ключ".into(),description:"Данные".into(),..Default::default()}),..Default::default()};
+        let raw=fields.write(r#"{"condition_expression":"has_key == true"}"#).unwrap();
+        writer.update_board_card(id,&crate::models::BoardCardPatch{extra_json:Some(raw.clone()),..Default::default()}).unwrap();
+        let conn=database(&p).unwrap();
+        let args=json!({"card_id":id});
+        let got=call(&conn,"read_board_card",args.as_object().unwrap()).unwrap();
+        assert_eq!(got["board_fields_status"],"complete");
+        assert_eq!(got["board_fields"]["condition_context"]["name"],"Ключ");
+        assert_eq!(got["extra_json"],raw);
+        let args=json!({"card_id":id,"limit":8});
+        let got=call(&conn,"read_board_card",args.as_object().unwrap()).unwrap();
+        assert_eq!(got["board_fields_status"],"read_extra_json_chunks");
+        assert!(got.get("board_fields").is_none());
+        assert_eq!(got["next_offset"],8);
+        assert!(conn.execute("UPDATE board_cards SET title='Wrong' WHERE id=?1",[id]).is_err());
     }
     #[test]
     fn underlying_connection_cannot_mutate() {

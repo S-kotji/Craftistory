@@ -63,6 +63,13 @@ struct SaveState {
     fail_before_replace: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolbarAlignment { #[default] Left, Center, Right }
+impl ToolbarAlignment {
+    pub fn key(self) -> &'static str { match self { Self::Left=>"left", Self::Center=>"center", Self::Right=>"right" } }
+    fn parse(value: Option<&str>) -> Self { match value { Some("center")=>Self::Center, Some("right")=>Self::Right, _=>Self::Left } }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
     persistence: RefCell<SaveState>,
@@ -89,6 +96,7 @@ pub struct Settings {
     pub panel_layout: Option<Value>,
     /// Положение панели инструментов относительно центральной рабочей области.
     pub tools_position: String,
+    pub toolbar_alignment: ToolbarAlignment,
     /// Размеры вынесенных панелей по ключам pages/world: [width, height].
     pub detached_sizes: Value,
     /// Координаты вынесенных панелей по ключам pages/world: [x, y].
@@ -165,7 +173,7 @@ impl Settings {
     }
 
     fn from_value(value: &Value) -> Settings {
-        let mut settings = Settings { accent: DARK_DEFAULT_ACCENT, pages_visible: true, world_visible: true, world_gallery: true, pages_width: 220.0, world_width: 360.0, tools_position: "top".to_string(), detached_sizes: json!({}), detached_positions: json!({}), detached_group_active: "pages".to_string(), ..Settings::default() };
+        let mut settings = Settings { accent: DARK_DEFAULT_ACCENT, pages_visible: true, world_visible: true, world_gallery: true, pages_width: 220.0, world_width: 480.0, tools_position: "top".to_string(), detached_sizes: json!({}), detached_positions: json!({}), detached_group_active: "pages".to_string(), ..Settings::default() };
         settings.dark = value.get("dark").and_then(Value::as_bool).unwrap_or(false);
         settings.accent = value.get("accent").and_then(Value::as_u64).filter(|v| *v <= 0xFFFFFF).map(|v| v as u32).unwrap_or(DARK_DEFAULT_ACCENT);
         settings.light_accent = value.get("light_accent").and_then(Value::as_u64).filter(|v| *v <= 0xFFFFFF).map(|v| v as u32);
@@ -183,7 +191,7 @@ impl Settings {
         settings.world_gallery = value.get("world_gallery").and_then(Value::as_bool).unwrap_or(true);
         settings.world_visible = value.get("world_visible").and_then(Value::as_bool).unwrap_or(true);
         settings.pages_width = value.get("pages_width").and_then(Value::as_f64).map(|v| v as f32).filter(|v| v.is_finite()).unwrap_or(220.0).clamp(180.0, 300.0);
-        settings.world_width = value.get("world_width").and_then(Value::as_f64).map(|v| v as f32).filter(|v| v.is_finite()).unwrap_or(360.0).clamp(360.0, 440.0);
+        settings.world_width = value.get("world_width").and_then(Value::as_f64).map(|v| v as f32).filter(|v| v.is_finite()).unwrap_or(480.0).clamp(360.0, 480.0);
         settings.panel_layout = value.get("panel_layout").cloned();
         settings.detached_sizes = value.get("detached_sizes").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
         settings.detached_positions = value.get("detached_positions").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
@@ -199,13 +207,14 @@ impl Settings {
         settings.tools_position = value.get("tools_position").and_then(Value::as_str)
             .filter(|position| matches!(*position, "top" | "bottom"))
             .unwrap_or("top").to_string();
+        settings.toolbar_alignment = ToolbarAlignment::parse(value.get("toolbar_alignment").and_then(Value::as_str));
         settings
     }
 
     fn serialized(&self) -> String {
         let project_contexts: serde_json::Map<String, Value> = self.project_contexts.iter()
             .map(|(key,context)| (key.clone(),context.value())).collect();
-        let value = json!({ "project_contexts": project_contexts, "dark": self.dark, "accent": self.accent, "light_accent": self.light_accent, "recent": self.recent, "last_category": self.last_category, "pages_visible": self.pages_visible, "world_visible": self.world_visible, "world_gallery": self.world_gallery, "pages_width": self.pages_width, "world_width": self.world_width, "panel_layout": self.panel_layout, "tools_position": self.tools_position, "detached_sizes": self.detached_sizes, "detached_positions": self.detached_positions, "detached_panels": self.detached_panels, "detached_group_open": self.detached_group_open, "detached_group_active": self.detached_group_active });
+        let value = json!({ "project_contexts": project_contexts, "dark": self.dark, "accent": self.accent, "light_accent": self.light_accent, "recent": self.recent, "last_category": self.last_category, "pages_visible": self.pages_visible, "world_visible": self.world_visible, "world_gallery": self.world_gallery, "pages_width": self.pages_width, "world_width": self.world_width, "panel_layout": self.panel_layout, "tools_position": self.tools_position, "toolbar_alignment": self.toolbar_alignment.key(), "detached_sizes": self.detached_sizes, "detached_positions": self.detached_positions, "detached_panels": self.detached_panels, "detached_group_open": self.detached_group_open, "detached_group_active": self.detached_group_active });
         value.to_string()
     }
 
@@ -447,4 +456,20 @@ mod persistence_tests {
             assert_eq!(app.settings.test_write_counts(), (counts.0 + 2, counts.1 + 1));
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn toolbar_alignment_legacy_and_persistent_roundtrip() {
+    assert_eq!(Settings::from_value(&json!({})).toolbar_alignment,ToolbarAlignment::Left);
+    assert_eq!(Settings::from_value(&json!({"toolbar_alignment":"bad"})).toolbar_alignment,ToolbarAlignment::Left);
+    let td=tempfile::tempdir().unwrap();
+    with_test_file(td.path().join("settings.json"),||{
+        for choice in [ToolbarAlignment::Right,ToolbarAlignment::Center,ToolbarAlignment::Left] {
+            let mut s=Settings::load();
+            s.toolbar_alignment=choice;
+            s.save();
+            assert_eq!(Settings::load().toolbar_alignment,choice);
+        }
+    });
 }

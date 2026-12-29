@@ -36,7 +36,57 @@ enum History { Normal, Undo, Redo }
 #[derive(Debug)]
 struct Pending { sheet:usize, strokes:Vec<Stroke>, history:History }
 #[derive(Debug)]
-struct Draft { point:At, points:Vec<(f32,f32)>, pen:Pen, rgb:u32,width:f32, document_instance:u64, document_revision:u64, limit_reached:bool }
+struct Draft { point:At, points:Vec<(f32,f32)>, pen:Pen, rgb:u32,width:f32, document_instance:u64, document_revision:u64, limit_reached:bool,
+    eraser_preview:Option<ErasePreview>, edge_reached:bool }
+
+/// The immutable original sheet is indexed once. A new capsule can only
+/// affect originals intersecting that segment's expanded AABB. Reclip those
+/// against the entire gesture (never the quantized preview fragments), so
+/// release commits exactly the geometry seen during dragging. Rendering
+/// simply consumes this sparse cache; no geometry clipping or DB on paint.
+#[derive(Debug)]
+struct ErasePreview {
+    bounds:Vec<Bounds>,
+    replacements:BTreeMap<usize,Vec<Stroke>>,
+    oversized:std::collections::BTreeSet<usize>,
+    w:f64,h:f64,
+}
+impl ErasePreview {
+    fn new(original:&[Stroke],w:f64,h:f64)->Self {
+        let bounds=original.iter().map(|s|point_bounds(s.points.iter().map(|&(x,y)|(x as f64*w,y as f64*h)))).collect();
+        Self{bounds,replacements:BTreeMap::new(),oversized:std::collections::BTreeSet::new(),w,h}
+    }
+    fn advance(&mut self,original:&[Stroke],gesture:&[(f32,f32)],width:f32) {
+        let Some(&end)=gesture.last()else{return;};
+        let start=gesture.get(gesture.len().saturating_sub(2)).copied().unwrap_or(end);
+        let physical=|(x,y):(f32,f32)|(x as f64*self.w,y as f64*self.h);
+        let sweep=seg_bounds(physical(start),physical(end));
+        // Construct the current sweep BVH lazily, only if something is near.
+        let mut eraser=None;
+        for (index,(stroke,bounds)) in original.iter().zip(&self.bounds).enumerate() {
+            if !bounds_overlap(*bounds,sweep,(width as f64+stroke.width as f64)*0.5){continue;}
+            let eraser=eraser.get_or_insert_with(||{
+                let points=gesture.iter().map(|&(x,y)|(x as f64,y as f64)).collect::<Vec<_>>();
+                EraserPath::new(&points,width as f64,self.w,self.h)
+            });
+            let points=stroke.points.iter().map(|&(x,y)|(x as f64,y as f64)).collect::<Vec<_>>();
+            self.oversized.remove(&index);
+            let Some(fragments)=eraser.clip(&points,stroke.width as f64) else { self.replacements.remove(&index);continue; };
+            let mut clipped=Vec::with_capacity(fragments.len());
+            for fragment in fragments {
+                let points=fragment.iter().map(|p|(p.xy.0 as f32,p.xy.1 as f32)).collect::<Vec<_>>();
+                if points.windows(2).any(|p|p[0]!=p[1]) {
+                    if points.len()>MAX_POINTS{self.oversized.insert(index);continue;}
+                    clipped.push(Stroke{rgb:stroke.rgb,width:stroke.width,opacity:stroke.opacity,points});
+                }
+            }
+            if self.oversized.contains(&index){self.replacements.remove(&index);}else{self.replacements.insert(index,clipped);}
+        }
+    }
+    fn strokes<'a>(&'a self,original:&'a [Stroke])->impl Iterator<Item=&'a Stroke> {
+        original.iter().enumerate().flat_map(|(i,stroke)|self.replacements.get(&i).map(Vec::as_slice).unwrap_or_else(||std::slice::from_ref(stroke)).iter())
+    }
+}
 #[derive(Debug)]
 pub(super) struct State {
     pub(super) enabled:bool,
@@ -61,7 +111,7 @@ impl Default for State {
 #[derive(Debug,Clone)]
 pub(super) enum Action {
     Toggle, FinishDrawing, PanelToggle, PanelClose, Tool(Pen), Color(u32), ColorAccent, ColorInput(String), ColorApply, HueSat(f32,f32), Brightness(f32), Width(f32),
-    Begin(At), Move(At), Finish(Option<At>), Cancel, Undo, Redo, Retry, Discard,
+    Begin(At), Move(At), Edge(At), Finish(Option<At>), Cancel, Undo, Redo, Retry, Discard,
 }
 
 // Keep original canonical JSON key order and f32 converted via f64 as
@@ -176,6 +226,7 @@ impl State {
         self.drawing() && (if redo { !self.redo.is_empty() } else { !self.undo.is_empty() })
     }
     pub(super) fn erasing(&self)->bool { self.drawing() && self.pen==Pen::Eraser }
+    pub(super) fn eraser_gesture_active(&self)->bool {self.draft.as_ref().is_some_and(|d|d.pen==Pen::Eraser)}
     // A failed commit must have reachable retry/discard controls, even if the
     // user hid the settings panel before starting the stroke.
     pub(super) fn panel_visible(&self)->bool { self.panel_open || self.has_pending() }
@@ -183,13 +234,20 @@ impl State {
         self.pending.as_ref().filter(|p|p.sheet==sheet).map(|p|p.strokes.as_slice())
             .or_else(||self.layer.get(&sheet).map(Vec::as_slice)).unwrap_or(&[])
     }
+    fn update_eraser_preview(&mut self) {
+        let Some(draft)=self.draft.as_mut()else{return;};
+        let Some(preview)=draft.eraser_preview.as_mut()else{return;};
+        let original=self.layer.get(&draft.point.sheet).map(Vec::as_slice).unwrap_or(&[]);
+        preview.advance(original,&draft.points,draft.width);
+    }
     fn push_point(&mut self,point:At) {
         let Some(draft)=self.draft.as_mut() else{return};
-        if point.sheet!=draft.point.sheet ||
+        if draft.edge_reached || point.sheet!=draft.point.sheet ||
             !(0.0..=1.0).contains(&point.x) || !(0.0..=1.0).contains(&point.y) {return;}
         if draft.points.last().copied()!=Some((point.x,point.y)){
             if draft.points.len()>=MAX_POINTS{draft.limit_reached=true;return;}
             draft.points.push((point.x,point.y));
+            self.update_eraser_preview();
         }
     }
     fn current_draft(&self)->Option<(usize,Stroke)> {
@@ -215,6 +273,37 @@ fn at(layout:&DocumentLayout,bounds:Rectangle,cursor:mouse::Cursor)->Option<At> 
     Some(At{sheet,x,y})
 }
 
+/// End a gesture at the actual intersection with its original sheet, not
+/// at the last sampled in-bounds point. Never join separate sheets.
+fn eraser_end_at(state:&State,layout:&DocumentLayout,bounds:Rectangle,cursor:mouse::Cursor)->Option<At> {
+    let draft=state.draft.as_ref()?;
+    if draft.pen!=Pen::Eraser{return at(layout,bounds,cursor);}
+    let p=cursor.position()?;
+    let (scale,left)=page_geometry(bounds.width,layout.config.page_width);
+    let (w,h)=(scale*layout.config.page_width,scale*layout.config.page_height);
+    if w<=0.||h<=0.||!w.is_finite()||!h.is_finite(){return None;}
+    let sheet=draft.point.sheet;
+    let top=PAGE_TOP_GAP+sheet as f32*(h+SCREEN_GAP);
+    let end=((p.x-bounds.x-left)/w,(p.y-bounds.y-top)/h);
+    if !end.0.is_finite()||!end.1.is_finite(){return None;}
+    let start=*draft.points.last()?;
+    let dx=end.0-start.0;let dy=end.1-start.1;
+    let mut t=1.0_f32;
+    if end.0<0. && dx<0. {t=t.min(-start.0/dx);}else if end.0>1. && dx>0. {t=t.min((1.-start.0)/dx);}
+    if end.1<0. && dy<0. {t=t.min(-start.1/dy);}else if end.1>1. && dy>0. {t=t.min((1.-start.1)/dy);}
+    Some(At{sheet,x:(start.0+dx*t).clamp(0.,1.),y:(start.1+dy*t).clamp(0.,1.)})
+}
+fn finish_or_cancel(state:&State,layout:&DocumentLayout,bounds:Rectangle,cursor:mouse::Cursor)->Action {
+    if state.draft.as_ref().is_some_and(|d|d.pen==Pen::Eraser) {
+        // The viewport may suppress pointer coordinates after leaving its
+        // clip. Do not silently erase an incomplete gesture in that case.
+        if state.draft.as_ref().is_some_and(|d|d.edge_reached){Action::Finish(None)}else{eraser_end_at(state,layout,bounds,cursor).map(|p|Action::Finish(Some(p))).unwrap_or(Action::Cancel)}
+    }else{
+        let p=at(layout,bounds,cursor);
+        if state.erasing()&&p.is_none(){Action::Cancel}else{Action::Finish(p)}
+    }
+}
+
 pub(super) fn pointer(state:&State,grab:&mut bool,ev:&canvas::Event,bounds:Rectangle,cursor:mouse::Cursor,layout:&DocumentLayout)
     ->Option<(event::Status,Option<Message>)> {
     if !state.mode(){*grab=false;return None;}
@@ -230,13 +319,26 @@ pub(super) fn pointer(state:&State,grab:&mut bool,ev:&canvas::Event,bounds:Recta
         }
         canvas::Event::Mouse(mouse::Event::CursorMoved{..})=>{
             if !*grab{return ignored();}
-            if let Some(p)=at(layout,bounds,cursor) {
-                if state.draft.as_ref().is_some_and(|d|d.point.sheet!=p.sheet){*grab=false;captured(Some(Action::Finish(None)))}
-                else{captured(Some(Action::Move(p)))}
+            if state.draft.is_none(){
+                // The widget may receive movement before App handles Begin.
+                // An unavailable/outside position cannot safely be bridged.
+                let p=at(layout,bounds,cursor);
+                if p.is_none()&&state.erasing(){*grab=false;return captured(Some(Action::Cancel));}
+                return captured(p.map(Action::Move));
+            }
+            if state.draft.as_ref().is_some_and(|d|d.edge_reached){return captured(None);}
+            let p=at(layout,bounds,cursor);
+            let same=p.is_some_and(|p|state.draft.as_ref().is_some_and(|d|d.point.sheet==p.sheet));
+            if same{return captured(p.map(Action::Move));}
+            if state.erasing(){
+                // Stop the path at the first page boundary; keep the visible
+                // preview and mouse grab until release. Never write on move.
+                if let Some(edge)=eraser_end_at(state,layout,bounds,cursor){captured(Some(Action::Edge(edge)))}
+                else{*grab=false;captured(Some(Action::Cancel))}
             }else{*grab=false;captured(Some(Action::Finish(None)))}
         }
         canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))=>{
-            if !std::mem::take(grab){ignored()}else{captured(Some(Action::Finish(at(layout,bounds,cursor))))}
+            if !std::mem::take(grab){ignored()}else{captured(Some(finish_or_cancel(state,layout,bounds,cursor)))}
         }
         canvas::Event::Mouse(mouse::Event::CursorLeft)=>{
             if std::mem::take(grab){captured(Some(Action::Cancel))}else{ignored()}
@@ -456,6 +558,14 @@ fn push_ink_history(stack:&mut Vec<(usize,Vec<Stroke>)>,sheet:usize,strokes:Vec<
 
 impl App {
     fn close_ink_panel(&mut self) {self.ink.panel_open=false;}
+    pub(super) fn cancel_ink_eraser_on_transform(&mut self) {
+        if self.ink.draft.as_ref().is_some_and(|d|d.pen==Pen::Eraser){self.ink.cancel();}
+    }
+    fn cancel_overlong_eraser(&mut self)->bool {
+        if self.ink.draft.as_ref().is_some_and(|d|d.pen==Pen::Eraser&&d.limit_reached) {
+            self.ink.cancel();self.status="Стирание отменено: слишком длинный жест. Начните новый.".into();true
+        }else{false}
+    }
     pub(super) fn refresh_ink(&mut self) {
         let identity=self.project.as_ref().map(|p|(self.image_project_epoch,p.page_id));
         if self.ink.identity==identity {
@@ -591,39 +701,39 @@ impl App {
             Action::Width(width) if width.is_finite()=>self.ink.width=width.clamp(1.,32.),
             Action::Begin(point) if self.ink.drawing() && point.sheet<self.layout.pages.len() &&
                 (0.0..=1.0).contains(&point.x) && (0.0..=1.0).contains(&point.y)=>{
-                self.ink.draft=Some(Draft{point,points:vec![(point.x,point.y)],pen:self.ink.pen,rgb:self.ink.effective_rgb(),width:self.ink.width,document_instance:self.editor.document_instance(),document_revision:self.editor.document_revision(),limit_reached:false});
+                let preview=(self.ink.pen==Pen::Eraser).then(||ErasePreview::new(self.ink.strokes(point.sheet),self.layout.config.page_width as f64,self.layout.config.page_height as f64));
+                self.ink.draft=Some(Draft{point,points:vec![(point.x,point.y)],pen:self.ink.pen,rgb:self.ink.effective_rgb(),width:self.ink.width,document_instance:self.editor.document_instance(),document_revision:self.editor.document_revision(),limit_reached:false,eraser_preview:preview,edge_reached:false});
+                self.ink.update_eraser_preview();
             }
             Action::Move(point)=>{
+                // An already queued move across a page before Begin was
+                // reduced has no reliable edge intersection. Cancel safely.
+                if self.ink.draft.as_ref().is_some_and(|d|d.pen==Pen::Eraser&&!d.edge_reached&&d.point.sheet!=point.sheet){self.ink.cancel();return;}
                 self.ink.push_point(point);
+                if self.cancel_overlong_eraser(){return;}
                 if self.ink.draft.as_ref().is_some_and(|d|d.limit_reached){self.status="Достигнут предел длины штриха. Начните новый штрих.".into();}
             },
+            Action::Edge(point)=>{
+                if self.ink.draft.as_ref().is_some_and(|d|d.pen==Pen::Eraser&&!d.edge_reached){
+                    self.ink.push_point(point);
+                    if self.cancel_overlong_eraser(){return;}
+                    if let Some(draft)=self.ink.draft.as_mut(){draft.edge_reached=true;}
+                }
+            }
             Action::Finish(point)=>{
+                if point.is_some_and(|p|self.ink.draft.as_ref().is_some_and(|d|d.pen==Pen::Eraser&&!d.edge_reached&&d.point.sheet!=p.sheet)){self.ink.cancel();return;}
                 if let Some(point)=point{self.ink.push_point(point);}
+                if self.cancel_overlong_eraser(){return;}
                 let Some(draft)=self.ink.draft.take() else{return;};
                 if draft.document_instance!=self.editor.document_instance() || draft.document_revision!=self.editor.document_revision(){return;}
                 let sheet=draft.point.sheet;
                 let before=self.ink.layer.get(&sheet).map(Vec::as_slice).unwrap_or(&[]);
                 let strokes=if draft.pen==Pen::Eraser {
-                    let p=draft.points.iter().map(|&(x,y)|(x as f64,y as f64)).collect::<Vec<_>>();
-                    let eraser=EraserPath::new(&p,draft.width as f64,self.layout.config.page_width as f64,self.layout.config.page_height as f64);
-                    let mut changed=false;
-                    let mut strokes=Vec::with_capacity(before.len());
-                    for stroke in before {
-                        let p=stroke.points.iter().map(|&(x,y)|(x as f64,y as f64)).collect::<Vec<_>>();
-                        if let Some(fragments)=eraser.clip(&p,stroke.width as f64) {
-                            changed=true;
-                            for fragment in fragments {
-                                let points=fragment.iter().map(|p|(p.xy.0 as f32,p.xy.1 as f32)).collect::<Vec<_>>();
-                                // In the normalized f32 layer, cuts below point
-                                // resolution cannot create useful fragments.
-                                if points.windows(2).any(|p|p[0]!=p[1]){
-                                    if points.len()>MAX_POINTS{self.status="Слишком много точек после стирания. Штрихи не изменены.".into();return;}
-                                    strokes.push(Stroke{rgb:stroke.rgb,width:stroke.width,opacity:stroke.opacity,points});
-                                }
-                            }
-                        }else{strokes.push(stroke.clone());}
-                    }
-                    if !changed||strokes.as_slice()==before {if draft.limit_reached{self.status="Достигнут предел длины штриха. Начните новый штрих.".into();}return;}
+                    let Some(preview)=draft.eraser_preview else{return;};
+                    if !preview.oversized.is_empty(){self.status="Слишком много точек после стирания. Штрихи не изменены.".into();return;}
+                    if preview.replacements.is_empty(){if draft.limit_reached{self.status="Достигнут предел длины штриха. Начните новый штрих.".into();}return;}
+                    let strokes=preview.strokes(before).cloned().collect::<Vec<_>>();
+                    if strokes.as_slice()==before {if draft.limit_reached{self.status="Достигнут предел длины штриха. Начните новый штрих.".into();}return;}
                     strokes
                 }else{
                     let mut strokes=before.to_vec();
@@ -722,14 +832,17 @@ impl App {
 
 /// One separate renderer batch above all text and images. Clip each sheet,
 /// and only visit the visible page range; no scan of distant annotations.
-pub(super) fn overlay(ink:&State,renderer:&Renderer,bounds:Rectangle,layout:&DocumentLayout,visible:Rectangle)->Vec<(Rectangle,canvas::Geometry)>{
+pub(super) fn overlay(ink:&State,renderer:&Renderer,bounds:Rectangle,layout:&DocumentLayout,visible:Rectangle,cursor:mouse::Cursor)->Vec<(Rectangle,canvas::Geometry)>{
     let(scale,left)=page_geometry(bounds.width,layout.config.page_width);
     let w=layout.config.page_width*scale;
     let h=layout.config.page_height*scale;
     let stride=h+SCREEN_GAP;
     let range=visible_page_range(layout.pages.len(),stride,visible);
     let draft=ink.current_draft();
-    let eraser=ink.draft.as_ref().filter(|d|d.pen==Pen::Eraser).and_then(|d|d.points.last().map(|&p|(d.point.sheet,p,d.width)));
+    let eraser=if ink.erasing()&&!ink.panel_visible(){
+        let width=ink.draft.as_ref().filter(|d|d.pen==Pen::Eraser).map_or(ink.width,|d|d.width);
+        at(layout,bounds,cursor).map(|p|(p.sheet,(p.x,p.y),width))
+    }else{None};
     if !range.clone().any(|sheet|!ink.strokes(sheet).is_empty() || draft.as_ref().is_some_and(|(p,_)|*p==sheet) || eraser.is_some_and(|(p,_,_)|p==sheet)){return Vec::new();}
     let mut result=Vec::new();
     for sheet in range {
@@ -773,7 +886,9 @@ pub(super) fn overlay(ink:&State,renderer:&Renderer,bounds:Rectangle,layout:&Doc
                 } else { frame.fill(&canvas::Path::circle(start,width/2.),color); }
             }
         };
-        for stroke in ink.strokes(sheet){draw(&mut frame,stroke);}
+        if let Some(preview)=ink.draft.as_ref().filter(|d|d.point.sheet==sheet).and_then(|d|d.eraser_preview.as_ref()) {
+            for stroke in preview.strokes(ink.strokes(sheet)){draw(&mut frame,stroke);}
+        }else{for stroke in ink.strokes(sheet){draw(&mut frame,stroke);}}
         if let Some((_,stroke))=draft.as_ref().filter(|(p,_)|*p==sheet){draw(&mut frame,stroke);}
         if let Some((_,(x,y),width))=eraser.filter(|(p,_,_)|*p==sheet){
             frame.stroke(&canvas::Path::circle(Point::new(left+x*w,top+y*h),width*scale*0.5),
@@ -915,6 +1030,177 @@ mod actual_ink_tests {
         click(&mut app,true);
         assert_eq!(app.editor.document(),&text);
         assert_eq!(app.ink.layer,strokes);
+    }
+
+    #[test]
+    fn actual_editor_eraser_hover_live_preview_and_release_match_at_three_zooms(){
+        use iced::advanced::graphics::geometry::Renderer as _;
+        use iced::advanced::Renderer as _;
+        let _lock=PAGE_ZOOM_TEST_LOCK.lock().unwrap();
+        let saved_zoom=PAGE_ZOOM.load(std::sync::atomic::Ordering::Relaxed);
+        struct RestoreZoom(u32);impl Drop for RestoreZoom{fn drop(&mut self){PAGE_ZOOM.store(self.0,std::sync::atomic::Ordering::Relaxed);}}
+        let _restore=RestoreZoom(saved_zoom);
+        let(_dir,path,page,_other,mut app)=fixture();
+        let manuscript=app.editor.document().to_html();
+        send(&mut app,Action::Toggle);
+        // A hover ring exists even over an otherwise empty white sheet.
+        let bounds=Rectangle::with_size(Size::new(1100.,2800.));
+        let visible=Rectangle::with_size(Size::new(1100.,900.));
+        let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+        send(&mut app,Action::Tool(Pen::Eraser));
+        PAGE_ZOOM.store(100,std::sync::atomic::Ordering::Relaxed);
+        let (scale,left)=page_geometry(bounds.width,app.layout.config.page_width);
+        let hover=mouse::Cursor::Available(Point::new(left+scale*app.layout.config.page_width*0.25,PAGE_TOP_GAP+scale*app.layout.config.page_height*0.12));
+        assert!(overlay(&app.ink,&r,bounds,&app.layout,visible,mouse::Cursor::Unavailable).is_empty());
+        assert_eq!(overlay(&app.ink,&r,bounds,&app.layout,visible,hover).len(),1);
+        assert!(app.ink.draft.is_none());
+        // Two separate centerlines, including a wide translucent marker.
+        for (pen,y) in [(Pen::Pencil,0.12),(Pen::Marker,0.17)] {
+            send(&mut app,Action::Tool(pen));send(&mut app,Action::Begin(At{sheet:0,x:0.14,y}));
+            send(&mut app,Action::Move(At{sheet:0,x:0.36,y}));send(&mut app,Action::Finish(None));
+        }
+        let original=app.ink.layer.clone();let raw=app.ink.raw.clone().unwrap();
+        send(&mut app,Action::Tool(Pen::Eraser));send(&mut app,Action::Width(18.));
+        let draw=|app:&App,cursor:mouse::Cursor,capture:Option<&str>| {
+            let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+            let program=PageCanvas{doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,
+                dragging:false,ctrl:false,hover:None,ink:Some(&app.ink)};
+            for geometry in program.draw_visible(&r,&Theme::Light,bounds,visible){r.draw_geometry(geometry);}
+            let geometries=overlay(&app.ink,&r,bounds,&app.layout,visible,cursor);
+            for (paper,g) in geometries {if let Some(clip)=paper.intersection(&visible){r.with_layer(clip,|r|r.draw_geometry(g));}}
+            let Renderer::Secondary(mut r)=r else{panic!()};let mut pix=tiny_skia::Pixmap::new(1100,900).unwrap();let mut mask=tiny_skia::Mask::new(1100,900).unwrap();
+            let vp=iced::advanced::graphics::Viewport::with_physical_size(Size::new(1100,900),1.);
+            r.draw::<&str>(&mut pix.as_mut(),&mut mask,&vp,&[visible],Color::WHITE,&[]);
+            if let (Some(dir),Some(label))=(std::env::var_os("WW_ERASER_PREVIEW_FRAME_DIR"),capture){pix.save_png(PathBuf::from(dir).join(format!("editor-eraser-{label}.png"))).unwrap();}
+            pix.data().to_vec()
+        };
+        for zoom in [50,100,200] {
+            PAGE_ZOOM.store(zoom,std::sync::atomic::Ordering::Relaxed);
+            let (s,left)=page_geometry(bounds.width,app.layout.config.page_width);
+            let (w,h)=(s*app.layout.config.page_width,s*app.layout.config.page_height);
+            let point=|x:f32,y:f32|Point::new(left+w*x,PAGE_TOP_GAP+h*y);
+            let mut grab=false;
+            let event=|app:&mut App,grab:&mut bool,event,pos| {
+                let prog=PageCanvas{doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,
+                    dragging:false,ctrl:false,hover:None,ink:Some(&app.ink)};
+                let(status,msg)=canvas::Program::update(&prog,grab,event,bounds,mouse::Cursor::Available(pos));
+                assert_eq!(status,event::Status::Captured);if let Some(msg)=msg{let _=app.update(msg);}
+            };
+            let before_frame=draw(&app,mouse::Cursor::Unavailable,None);
+            let start=point(0.25,0.09);let bend=point(0.25,0.15);let end=point(0.28,0.20);
+            if zoom==100 && std::env::var_os("WW_ERASER_PREVIEW_FRAME_DIR").is_some(){let _=draw(&app,mouse::Cursor::Available(start),Some("hover"));}
+            event(&mut app,&mut grab,canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),start);
+            for p in [bend,end] {event(&mut app,&mut grab,canvas::Event::Mouse(mouse::Event::CursorMoved{position:p}),p);}
+            let preview=app.ink.draft.as_ref().unwrap().eraser_preview.as_ref().unwrap().strokes(&original[&0]).cloned().collect::<Vec<_>>();
+            assert_eq!(preview.len(),4);assert_eq!(app.ink.layer,original);
+            assert_eq!(ProjectDatabase::open(&path).unwrap().get_page_ink_raw(page).unwrap().as_deref(),Some(raw.as_str()));
+            let live_frame=draw(&app,mouse::Cursor::Unavailable,None);assert_ne!(live_frame,before_frame);
+            let live_dpi=if zoom==100 {Some([1.25_f32,2.0].map(|dpi|raster(&app,Some(&app.ink),bounds,visible,dpi)))}else{None};
+            if zoom==100 && std::env::var_os("WW_ERASER_PREVIEW_FRAME_DIR").is_some(){let _=draw(&app,mouse::Cursor::Available(end),Some("held"));}
+            event(&mut app,&mut grab,canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),end);
+            assert_eq!(app.ink.strokes(0),preview.as_slice());assert_eq!(draw(&app,mouse::Cursor::Unavailable,None),live_frame);
+            if let Some(frames)=live_dpi {for (dpi,frame) in [1.25_f32,2.0].into_iter().zip(frames){assert_eq!(raster(&app,Some(&app.ink),bounds,visible,dpi).data(),frame.data());}}
+            if zoom==100 && std::env::var_os("WW_ERASER_PREVIEW_FRAME_DIR").is_some(){let _=draw(&app,mouse::Cursor::Available(end),Some("released"));}
+            assert_eq!(app.editor.document().to_html(),manuscript);
+            let saved=app.ink.raw.clone().unwrap();assert_eq!(decode(&saved).unwrap(),app.ink.layer);
+            send(&mut app,Action::Undo);assert_eq!(app.ink.layer,original);assert_eq!(app.ink.raw.as_deref(),Some(raw.as_str()));
+            send(&mut app,Action::Redo);assert_eq!(app.ink.strokes(0),preview.as_slice());assert_eq!(app.ink.raw.as_deref(),Some(saved.as_str()));
+            send(&mut app,Action::Undo);
+            // Cancel during preview without changing transaction history or pixels.
+            event(&mut app,&mut grab,canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),point(0.25,0.12));
+            assert_ne!(draw(&app,mouse::Cursor::Unavailable,None),before_frame);
+            event(&mut app,&mut grab,canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),point(0.25,0.12));
+            assert_eq!(draw(&app,mouse::Cursor::Unavailable,None),before_frame);assert_eq!(app.ink.raw.as_deref(),Some(raw.as_str()));
+        }
+    }
+
+    #[test]
+    fn sparse_preview_cache_matches_full_clip_with_ten_thousand_strokes(){
+        let strokes=(0..10000).map(|id|{
+            let x=(id%100)as f32/100.;let y=(id/100)as f32/100.;
+            Stroke{rgb:id as u32,width:((id%32)+1)as f32,opacity:if id%5==0{0.3}else{1.},points:(0..8).map(|p|(x+p as f32*0.0007,y+p as f32*0.0003)).collect()}
+        }).collect::<Vec<_>>();
+        let mut preview=ErasePreview::new(&strokes,800.,1100.);let mut gesture=Vec::new();
+        let start=std::time::Instant::now();let mut max_step=std::time::Duration::ZERO;
+        for p in 0..50 {
+            gesture.push((0.3+0.001*(p%2)as f32,0.2+0.003*p as f32));let t=std::time::Instant::now();
+            preview.advance(&strokes,&gesture,18.);max_step=max_step.max(t.elapsed());
+        }
+        eprintln!("editor preview 10k strokes / 80k points, 50 segments: {:?}, max step {:?}",start.elapsed(),max_step);
+        assert!(!preview.replacements.is_empty());assert!(preview.oversized.is_empty());
+        let points=gesture.iter().map(|&(x,y)|(x as f64,y as f64)).collect::<Vec<_>>();let eraser=EraserPath::new(&points,18.,800.,1100.);
+        let expected=strokes.iter().flat_map(|stroke|{
+            let points=stroke.points.iter().map(|&(x,y)|(x as f64,y as f64)).collect::<Vec<_>>();
+            eraser.clip(&points,stroke.width as f64).map_or_else(||vec![stroke.clone()],|parts|parts.into_iter().filter_map(|part|{
+                let points=part.into_iter().map(|p|(p.xy.0 as f32,p.xy.1 as f32)).collect::<Vec<_>>();
+                points.windows(2).any(|p|p[0]!=p[1]).then_some(Stroke{rgb:stroke.rgb,width:stroke.width,opacity:stroke.opacity,points})
+            }).collect())
+        }).collect::<Vec<_>>();
+        assert_eq!(preview.strokes(&strokes).cloned().collect::<Vec<_>>(),expected);
+    }
+
+    #[test]
+    fn editor_eraser_edge_preview_is_not_written_until_release_and_zoom_cancel_is_exact(){
+        let _lock=PAGE_ZOOM_TEST_LOCK.lock().unwrap();
+        let old=PAGE_ZOOM.load(std::sync::atomic::Ordering::Relaxed);
+        struct Restore(u32);impl Drop for Restore{fn drop(&mut self){PAGE_ZOOM.store(self.0,std::sync::atomic::Ordering::Relaxed);}}
+        let _restore=Restore(old);PAGE_ZOOM.store(100,std::sync::atomic::Ordering::Relaxed);
+        let(_dir,path,page,_other,mut app)=fixture();send(&mut app,Action::Toggle);send(&mut app,Action::Tool(Pen::Brush));
+        send(&mut app,Action::Begin(At{sheet:0,x:0.01,y:0.10}));send(&mut app,Action::Move(At{sheet:0,x:0.01,y:0.20}));send(&mut app,Action::Finish(None));
+        send(&mut app,Action::Begin(At{sheet:0,x:0.5,y:0.10}));send(&mut app,Action::Move(At{sheet:0,x:0.5,y:0.20}));send(&mut app,Action::Finish(None));
+        let raw=app.ink.raw.clone().unwrap();let original=app.ink.layer.clone();send(&mut app,Action::Tool(Pen::Eraser));
+        let bounds=Rectangle::with_size(Size::new(1100.,2800.));let(s,left)=page_geometry(bounds.width,app.layout.config.page_width);let(w,h)=(s*app.layout.config.page_width,s*app.layout.config.page_height);
+        let pos=|x:f32|Point::new(left+w*x,PAGE_TOP_GAP+h*0.15);let mut grab=false;
+        let evt=|app:&mut App,grab:&mut bool,e,p|{let program=PageCanvas{doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,dragging:false,ctrl:false,hover:None,ink:Some(&app.ink)};
+            let(status,msg)=canvas::Program::update(&program,grab,e,bounds,mouse::Cursor::Available(p));assert_eq!(status,event::Status::Captured);if let Some(msg)=msg{let _=app.update(msg);}};
+        evt(&mut app,&mut grab,canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),pos(0.1));
+        let edge=pos(-0.02);evt(&mut app,&mut grab,canvas::Event::Mouse(mouse::Event::CursorMoved{position:edge}),edge);
+        let draft=app.ink.draft.as_ref().unwrap();assert!(draft.edge_reached);assert_eq!(draft.points.last().unwrap().0,0.0);
+        let preview=draft.eraser_preview.as_ref().unwrap().strokes(&original[&0]).cloned().collect::<Vec<_>>();assert_ne!(preview,original[&0]);
+        assert_eq!(ProjectDatabase::open(&path).unwrap().get_page_ink_raw(page).unwrap().as_deref(),Some(raw.as_str()));
+        // Queued reentry messages after the boundary event must not extend
+        // the sweep across the untouched second stroke.
+        let edge_points=app.ink.draft.as_ref().unwrap().points.clone();
+        let reentry=At{sheet:0,x:0.7,y:0.15};
+        send(&mut app,Action::Move(reentry));assert_eq!(app.ink.draft.as_ref().unwrap().points,edge_points);
+        assert_eq!(app.ink.draft.as_ref().unwrap().eraser_preview.as_ref().unwrap().strokes(&original[&0]).cloned().collect::<Vec<_>>(),preview);
+        send(&mut app,Action::Finish(Some(reentry)));grab=false;assert_eq!(app.ink.strokes(0),preview.as_slice());
+        assert_eq!(app.ink.strokes(0).last(),original[&0].last());
+        send(&mut app,Action::Undo);assert_eq!(app.ink.layer,original);
+        evt(&mut app,&mut grab,canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),pos(0.01));assert!(app.ink.draft.is_some());
+        let _=app.update(Message::PageZoom(10));assert!(app.ink.draft.is_none());assert_eq!(app.ink.raw.as_deref(),Some(raw.as_str()));
+        evt(&mut app,&mut grab,canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),pos(0.01));assert_eq!(app.ink.layer,original);
+    }
+
+    #[test]
+    fn editor_eraser_focus_loss_and_point_limit_cancel_without_persisting(){
+        let _lock=PAGE_ZOOM_TEST_LOCK.lock().unwrap();
+        let(_dir,path,page,_other,mut app)=fixture();send(&mut app,Action::Toggle);
+        send(&mut app,Action::Begin(At{sheet:0,x:0.2,y:0.2}));send(&mut app,Action::Finish(None));
+        let raw=app.ink.raw.clone().unwrap();send(&mut app,Action::Tool(Pen::Eraser));
+        let size=Size::new(900.,800.);let viewport=Rectangle::with_size(size);
+        let(s,left)=page_geometry(size.width,app.layout.config.page_width);
+        let p=Point::new(left+0.2*app.layout.config.page_width*s,PAGE_TOP_GAP+0.2*app.layout.config.page_height*s);
+        let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+        let messages={
+            let program=PageCanvas{doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,
+                dragging:false,ctrl:false,hover:None,ink:Some(&app.ink)};
+            let mut widget=ViewportPageCanvas{program,width:Length::Fill,height:Length::Fill,revision:0};
+            let mut tree=Tree::new(&widget as &dyn Widget<Message,Theme,Renderer>);
+            let node=widget.layout(&mut tree,&r,&layout::Limits::new(size,size));let mut msgs=Vec::new();let mut clipboard=iced::advanced::clipboard::Null;
+            for ev in [Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),Event::Window(iced::window::Event::Unfocused)] {
+                let mut shell=iced::advanced::Shell::new(&mut msgs);widget.on_event(&mut tree,ev,iced::advanced::Layout::new(&node),mouse::Cursor::Available(p),&r,&mut clipboard,&mut shell,&viewport);
+            }
+            msgs
+        };
+        assert!(matches!(messages.as_slice(),[Message::Ink(Action::Begin(_)),Message::Ink(Action::Cancel)]));
+        for msg in messages {let _=app.update(msg);}assert!(app.ink.draft.is_none());
+        send(&mut app,Action::Begin(At{sheet:0,x:0.2,y:0.2}));assert!(app.ink.draft.is_some());
+        app.ink.draft.as_mut().unwrap().points.resize(MAX_POINTS,(0.2,0.2));
+        send(&mut app,Action::Move(At{sheet:0,x:0.3,y:0.3}));assert!(app.ink.draft.is_none());
+        send(&mut app,Action::Finish(None));
+        assert_eq!(ProjectDatabase::open(path).unwrap().get_page_ink_raw(page).unwrap().as_deref(),Some(raw.as_str()));
+        assert_eq!(app.ink.raw.as_deref(),Some(raw.as_str()));
     }
 
     #[test]

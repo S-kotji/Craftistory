@@ -1756,7 +1756,6 @@ enum Message {
     WorldDragCancel(u64),
     DropLink { page: usize, x: f32, y: f32 },
     LinkHover(Option<String>),
-    LinkInput(String),
     LinkFloatInput(u64, String),
     LinkFloatInsert(u64),
     LinkFloatClose(u64),
@@ -3219,6 +3218,7 @@ impl App {
     fn close_link_float(&mut self) {
         self.link_open=false;
         self.link_float_origin=None;
+        self.link_input.clear();
     }
 
     fn valid_editor_float(&self, origin: Option<&(u64,EditorPickContext)>, request:u64) -> bool {
@@ -3245,7 +3245,7 @@ impl App {
         }
         let url=self.link_input.trim().to_owned();
         if url.is_empty() {
-            self.status="Введите адрес ссылки в поле рядом с кнопкой «Ссылка»".into();
+            self.status="Введите адрес ссылки.".into();
             return;
         }
         self.editor.insert_link(&url,&url);
@@ -4232,12 +4232,14 @@ impl App {
                 if self.map_view && self.map_drawing_mode && self.map_mutation_allowed() && x.is_finite() && y.is_finite() {
                     self.map_studio.stroke_color = Some(self.map_studio.brush_color().into_owned());
                     self.map_drawing_points.clear(); self.map_drawing_points.push((x,y));
+                    if self.map_studio.erasing{self.start_map_eraser_preview();}
+                    else{self.map_studio.eraser_preview=None;}
                 }
             },
             Message::MapDrawMove { x, y } => {
                 if self.map_view && self.map_drawing_mode && self.pending_map_stroke.is_none() && x.is_finite() && y.is_finite() {
                     if !self.map_drawing_points.is_empty() {
-                        if self.map_studio.erasing{map_ink::capped_point(&mut self.map_drawing_points,(x,y));}
+                        if self.map_studio.erasing{self.extend_map_eraser_preview((x,y));}
                         else if let Some((px, py)) = self.map_drawing_points.last().copied() {
                             let dx = x - px; let dy = y - py;
                             if dx * dx + dy * dy >= 1.0 { self.map_drawing_points.push((x, y)); }
@@ -4251,10 +4253,7 @@ impl App {
                     if x.is_finite() && y.is_finite(){
                         // The final release may be farther than the last delivered move.
                         // Keep the entire swept segment even on a click-release gesture.
-                        if self.map_drawing_points.len()<8192 && self.map_drawing_points.last()!=Some(&(x,y)) {
-                            self.map_drawing_points.push((x,y));
-                        }
-                        self.finish_map_eraser();
+                        if self.extend_map_eraser_preview((x,y)){self.finish_map_eraser();}
                     } else {self.cancel_map_drawing_gesture();}
                 }
             },
@@ -4487,7 +4486,6 @@ impl App {
             }
             Message::AlignPicked(name) => self.apply_paragraph_pick(ParagraphPick::Align(name)),
             Message::ListPicked(name) => self.apply_paragraph_pick(ParagraphPick::List(name)),
-            Message::LinkInput(value) => {if self.link_open{self.link_input=value;}},
             Message::LinkFloatInput(request,value) => {
                 if self.link_open && self.valid_editor_float(self.link_float_origin.as_ref(),request){self.link_input=value;}
             }
@@ -4813,6 +4811,7 @@ impl App {
                 }
             }
             Message::PaneResized(event) => {
+                self.cancel_ink_eraser_on_transform();
                 self.tab_overflow=None;
                 if !event.ratio.is_finite() { return Task::none(); }
                 // Lazy origin also covers native PaneGrid resize (which does
@@ -4827,7 +4826,7 @@ impl App {
                     }
                 }
             }
-            Message::SplitStart(which) => {self.tab_overflow=None;self.begin_panel_resize();self.drag_split = Some(which);},
+            Message::SplitStart(which) => {self.cancel_ink_eraser_on_transform();self.tab_overflow=None;self.begin_panel_resize();self.drag_split = Some(which);},
             Message::SplitEnd(window_id) => {
                 if self.main_window_id!=Some(window_id) {
                     // A release may arrive before the painted widget message.
@@ -4876,6 +4875,7 @@ impl App {
             Message::WindowResized(window_id, width, height) => {
                 self.tab_overflow=None;
                 if self.main_window_id == Some(window_id) {
+                    if self.window_w!=width||self.window_h!=height{self.cancel_ink_eraser_on_transform();}
                     // Боковые панели сохраняют заданную ширину; свободное место получает редактор.
                     self.pages_w = self.pages_w.clamp(220.0, 300.0);
                     self.world_w = self.world_w.clamp(WORLD_MIN_W, WORLD_START_W);
@@ -5102,11 +5102,13 @@ impl App {
             Message::PageZoom(step) => {
                 let current = page_zoom_percent();
                 let next = if step == 0 { 100 } else { (current + step).clamp(50, 200) };
+                if next!=current{self.cancel_ink_eraser_on_transform();}
                 PAGE_ZOOM.store(next as u32, std::sync::atomic::Ordering::Relaxed);
             }
             Message::FontPreviewEnd => self.font_preview = None,
             Message::FormatWindow(open) => self.format_window = open,
             Message::PageFormat(index) => {
+                self.cancel_ink_eraser_on_transform();
                 if let Some(project) = &self.project {
                     if let Err(error) = project.db.set_project_setting("page_format", &json!(index)) {
                         self.status = error.to_string();
@@ -5452,7 +5454,7 @@ impl App {
             Tool::Shortcuts => { self.shortcuts_open=true;self.shortcuts_pos=(480.,90.); }
             Tool::InsertLink => {
                 if self.link_open {self.close_link_float();}
-                else if let Some(origin)=self.next_editor_float(){self.link_open=true;self.link_float_origin=Some(origin);}
+                else if let Some(origin)=self.next_editor_float(){self.link_input.clear();self.link_open=true;self.link_float_origin=Some(origin);}
             }
             Tool::LinkInsertNow => {self.status="Ссылка не добавлена: откройте инструмент снова.".into();}
             Tool::BoardZoomIn => self.board_zoom = clamp_board_zoom(self.board_zoom * 1.25),
@@ -6041,7 +6043,7 @@ impl App {
         self.map_connection_world_object.clear(); self.map_connection_color_input.clear(); self.map_marker_color_input.clear();
         self.map_image_handles.clear(); self.map_image_sizes.clear(); self.map_world_object_names.clear();
         self.map_studio.loaded_workspace = None; self.map_studio.save_snapshot = None; self.map_studio.read_error = None; self.map_studio.save_error = None;
-        self.map_studio.ink_history = map_ink::History::default(); self.map_studio.details = false; self.map_studio.needs_file = false;
+        self.map_studio.ink_history = map_ink::History::default(); self.map_studio.eraser_preview=None; self.map_studio.details = false; self.map_studio.needs_file = false;
         self.browser_open = false; self.map_marker_search.clear();
     }
 
@@ -7843,7 +7845,7 @@ impl App {
         self.tree_map_before_load();
         self.refresh_pages_if_changed();
         self.cancel_map_tool();
-        self.map_studio.ink_history=map_ink::History::default();
+        self.map_studio.ink_history=map_ink::History::default();self.map_studio.eraser_preview=None;
         self.map_selected = None; self.map_connection_selected = None; self.map_multi.clear();
         self.map_connection_title.clear();
         self.map_studio.route_name_revision = self.map_studio.route_name_revision.wrapping_add(1);
@@ -9750,7 +9752,7 @@ impl App {
         self.map_connection_selected = None;
         self.map_multi.clear();
         self.map_link_from = None;
-        self.map_drawing_points.clear();
+        self.map_drawing_points.clear();self.map_studio.eraser_preview=None;
         if self.row_kind(id) == Some(RowKind::Space) {
             self.active_space = Some(id);
             self.graph_offset = (0.0, 0.0);
@@ -10117,6 +10119,20 @@ impl App {
             unique_titles.insert(option.label.clone());
         }
         options.into_iter().map(|(_, option)| option).collect()
+    }
+
+    fn external_link_submit(&self) -> Option<Message> {
+        let (request, origin)=self.link_float_origin.as_ref()?;
+        // Rendering must not query SQLite; finish_link_float rechecks the row.
+        (self.link_open && !self.link_input.trim().is_empty()
+            && self.editor_scope_matches(origin))
+            .then_some(Message::LinkFloatInsert(*request))
+    }
+
+    fn external_link_button(&self) -> button::Button<'static, Message> {
+        button(text("Вставить").size(FONT_UI))
+            .height(Length::Fixed(TOOL_BTN)).padding([4,10])
+            .style(ui_btn_style(false)).on_press_maybe(self.external_link_submit())
     }
 
     fn page_link_picker(&self) -> Element<'_, Message> {
@@ -12820,8 +12836,8 @@ impl App {
                 self.page_link_picker(),
                 text("или адрес").size(FONT_SMALL),
                 text_input("Адрес ссылки", &self.link_input).padding([6.5, 8.0]).style(input_style)
-                    .on_input(move |value|Message::LinkFloatInput(request,value)).on_submit(Message::LinkFloatInsert(request)),
-                text_btn("Вставить", Message::LinkFloatInsert(request)),
+                    .on_input(move |value|Message::LinkFloatInput(request,value)).on_submit_maybe(self.external_link_submit()),
+                self.external_link_button(),
             ].spacing(6);
             layers.push(self.float_window(FloatKind::Link, "Гиперссылка", 320.0, self.link_window_pos, Message::LinkFloatClose(request), form.into()));
         }
@@ -13388,7 +13404,20 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for ViewportPageCanvas<'_>
         let ink_active=self.program.ink.is_some_and(|ink|ink.mode());
         if ink_active {
             state.cancel();
-            if matches!(event,Event::Window(iced::window::Event::Unfocused)) {state.ink_grab=false;return event::Status::Ignored;}
+            // Cursor rings are rendered directly from the widget cursor, so
+            // hover must invalidate even without an application message.
+            if self.program.ink.is_some_and(|ink|ink.erasing()) && matches!(event,Event::Mouse(mouse::Event::CursorMoved{..}|mouse::Event::CursorLeft)) {
+                shell.request_redraw(iced::window::RedrawRequest::NextFrame);
+            }
+            if matches!(event,Event::Window(iced::window::Event::Unfocused)) {
+                // A gesture can be queued before App sees Begin. Cancel on
+                // lost focus even in that batched case; don't touch the DB.
+                let grabbed=std::mem::take(&mut state.ink_grab);
+                if self.program.ink.is_some_and(|ink|ink.erasing()&&(grabbed||ink.eraser_gesture_active())) {
+                    shell.publish(Message::Ink(ink_annotations::Action::Cancel));
+                }
+                return event::Status::Ignored;
+            }
         } else {state.ink_grab=false;}
         if !ink_active { if let Some((status, msg)) = state.on_event(self.revision, &self.program, &event, layout.bounds(), cursor) {
             shell.request_redraw(iced::window::RedrawRequest::NextFrame);
@@ -13425,7 +13454,7 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for ViewportPageCanvas<'_>
 
     fn draw(&self, tree: &iced::advanced::widget::Tree, renderer: &mut Renderer, theme: &Theme,
             _style: &iced::advanced::renderer::Style, layout: iced::advanced::Layout<'_>,
-            _cursor: mouse::Cursor, viewport: &Rectangle) {
+            cursor: mouse::Cursor, viewport: &Rectangle) {
         use iced::advanced::graphics::geometry::Renderer as _;
         use iced::advanced::Renderer as _;
         let bounds = layout.bounds();
@@ -13447,7 +13476,7 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for ViewportPageCanvas<'_>
             });
         });
         if let Some(ink)=self.program.ink {
-            for (paper,geometry) in ink_annotations::overlay(ink,renderer,bounds,self.program.layout,visible) {
+            for (paper,geometry) in ink_annotations::overlay(ink,renderer,bounds,self.program.layout,visible,if cursor.is_over(*viewport){cursor}else{mouse::Cursor::Unavailable}) {
                 if let Some(paper_clip)=paper.intersection(&clip) {
                     renderer.with_layer(paper_clip,|renderer|{
                         renderer.with_translation(iced::Vector::new(bounds.x,bounds.y),|renderer|renderer.draw_geometry(geometry));
@@ -14886,6 +14915,7 @@ struct MapCanvas<'a> {
     drawing_mode: bool,
     erasing: bool,
     drawing_preview: &'a [(f64, f64)],
+    eraser_preview: Option<&'a map_ink::EraserPreview>,
     drawing_preview_color: &'a str,
     image_handles: &'a HashMap<String, ImageHandle>,
     world_object_names: &'a HashMap<i64, String>,
@@ -14931,6 +14961,8 @@ fn marker_contains(marker: &writer_world_core::map_model::MapMarker, p: Point, z
 #[derive(Debug, Default)]
 struct MapCanvasState {
     drawing_active: bool,
+    // Begin/move/release may all be queued before App acknowledges Begin.
+    drawing_seen: bool,
     pan_active: bool,
     last_pan_cursor: Option<Point>,
     left_panning: bool,
@@ -14948,7 +14980,9 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
     ) -> (event::Status, Option<Message>) {
         let z = self.zoom;
         self.viewport.set(Some(bounds.size()));
-        if !self.drawing_mode || self.drawing_preview.is_empty() { state.drawing_active = false; }
+        if !self.drawing_mode || (state.drawing_seen && self.drawing_preview.is_empty()) {
+            state.drawing_active=false;state.drawing_seen=false;
+        }else if state.drawing_active&&!self.drawing_preview.is_empty(){state.drawing_seen=true;}
         match event {
             canvas::Event::Mouse(mouse::Event::CursorLeft) if state.drawing_active=>{
                 state.drawing_active=false;(event::Status::Captured,Some(Message::MapDrawCancel))
@@ -15021,6 +15055,7 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if self.drawing_mode => {
                 if let Some(p) = cursor.position_in(bounds) {
                     state.drawing_active = true;
+                    state.drawing_seen = false;
                     return (event::Status::Captured, Some(Message::MapDrawStart { x: ((p.x - self.offset.0) / z) as f64, y: ((p.y - self.offset.1) / z) as f64 }));
                 }
                 (event::Status::Ignored, None)
@@ -15033,7 +15068,7 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
                 } else { (event::Status::Ignored, None) }
             }
             canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if self.drawing_mode && state.drawing_active => {
-                state.drawing_active = false;
+                state.drawing_active = false;state.drawing_seen=false;
                 if self.erasing {
                     let msg=cursor.position_in(bounds).map(|p|Message::MapEraseFinishAt{x:((p.x-self.offset.0)/z) as f64,y:((p.y-self.offset.1)/z) as f64})
                         .unwrap_or(Message::MapDrawCancel);
@@ -15122,6 +15157,24 @@ impl MapMarkerLayout {
     }
 }
 
+// TinySkia culls strokes against their raw path bounds, so an exactly
+// horizontal/vertical path (zero area) disappears. Render its equivalent
+// butt-capped rectangle instead, including live pencil preview. Preserve
+// ordinary noncollinear strokes and original map styling.
+fn draw_map_ink_line(frame:&mut canvas::Frame,points:&[Point],color:Color,width:f32){
+    if points.len()<2{return;}
+    if let Some(hull)=map_workspace::map_point_bounds(points){
+        if hull.height==0. && hull.width>0. {
+            frame.fill(&canvas::Path::rectangle(Point::new(hull.x,hull.y-width*0.5),Size::new(hull.width,width)),color);return;
+        }
+        if hull.width==0. && hull.height>0. {
+            frame.fill(&canvas::Path::rectangle(Point::new(hull.x-width*0.5,hull.y),Size::new(width,hull.height)),color);return;
+        }
+    }
+    let path=canvas::Path::new(|b|{b.move_to(points[0]);for &p in &points[1..]{b.line_to(p);}});
+    frame.stroke(&path,canvas::Stroke::default().with_color(color).with_width(width));
+}
+
 impl MapCanvas<'_> {
     fn draw_clipped(&self,_state:&MapCanvasState,renderer:&Renderer,_theme:&Theme,
         bounds:Rectangle,cursor:mouse::Cursor,clip:Rectangle)->Vec<canvas::Geometry>{
@@ -15138,7 +15191,12 @@ impl MapCanvas<'_> {
         frame.translate(iced::Vector::new(self.offset.0, self.offset.1));
         let visible=Rectangle::new(Point::new(clip.x-bounds.x-self.offset.0,clip.y-bounds.y-self.offset.1),clip.size());
 
-        for drawing in &self.map.drawings {
+        // Preview borrows the same sparse fragments as the eventual commit.
+        // No second full scan, JSON clones, or clipping math in the paint loop.
+        let preview=if self.erasing && !self.drawing_preview.is_empty(){self.eraser_preview}else{None};
+        let drawings=self.map.drawings.iter().enumerate().flat_map(|(i,drawing)|
+            preview.and_then(|p|p.fragments(i)).unwrap_or_else(||std::slice::from_ref(drawing)).iter());
+        for drawing in drawings {
             let points: Vec<Point> = drawing_points(drawing)
                 .into_iter()
                 .map(|(x, y)| Point::new(x as f32 * z, y as f32 * z))
@@ -15149,15 +15207,15 @@ impl MapCanvas<'_> {
             if points.len() == 1 {
                 frame.fill(&canvas::Path::circle(points[0], ((drawing_width(drawing) as f32) * z * 0.5).max(0.8)), parse_color(&drawing_color(drawing)));
             } else if points.len() >= 2 {
-                let path = canvas::Path::new(|b| {
-                    b.move_to(points[0]);
-                    for p in &points[1..] {
-                        b.line_to(*p);
-                    }
-                });
-                frame.stroke(&path, canvas::Stroke::default()
-                    .with_color(parse_color(&drawing_color(drawing)))
-                    .with_width((drawing_width(drawing) as f32 * z).max(0.5)));
+                let color=parse_color(&drawing_color(drawing));
+                let width=(drawing_width(drawing) as f32*z).max(0.5);
+                draw_map_ink_line(&mut frame,&points,color,width);
+                // Existing endpoints remain butt; only generated cut ends are
+                // rounded. The same renderer handles the cached preview.
+                if let Some((start,end))=map_ink::cut_caps(drawing){
+                    if start{frame.fill(&canvas::Path::circle(points[0],width*0.5),color);}
+                    if end{frame.fill(&canvas::Path::circle(*points.last().unwrap(),width*0.5),color);}
+                }
             }
         }
 
@@ -15169,19 +15227,7 @@ impl MapCanvas<'_> {
             if preview_points.len() == 1 {
                 frame.fill(&canvas::Path::circle(preview_points[0], 1.8 * z), stroke_color);
             } else {
-                let preview = canvas::Path::new(|builder| {
-                    builder.move_to(preview_points[0]);
-                    for point in &preview_points[1..] { builder.line_to(*point); }
-                });
-                frame.stroke(&preview, canvas::Stroke::default().with_color(stroke_color).with_width(4.0 * z));
-            }
-        }
-
-        if self.erasing {
-            if let Some(p)=cursor.position_in(bounds) {
-                let center=Point::new(p.x-self.offset.0,p.y-self.offset.1);
-                frame.stroke(&canvas::Path::circle(center,map_ink::ERASER_SCREEN_WIDTH/2.),
-                    canvas::Stroke::default().with_color(pal_muted()).with_width(1.));
+                draw_map_ink_line(&mut frame,&preview_points,stroke_color,4.0*z);
             }
         }
 
@@ -15334,7 +15380,16 @@ impl MapCanvas<'_> {
             }
         }
 
-        vec![frame.into_geometry()]
+        let mut layers=vec![frame.into_geometry()];
+        // Cursor feedback belongs above routes, portraits and text. Separate
+        // geometry prevents the WGPU renderer from batching images over it.
+        if self.erasing {if let Some(center)=cursor.position_in(bounds){
+            let mut cursor_frame=clipped_frame(renderer,bounds);
+            cursor_frame.stroke(&canvas::Path::circle(center,map_ink::ERASER_SCREEN_WIDTH/2.),
+                canvas::Stroke::default().with_color(pal_muted()).with_width(1.));
+            layers.push(cursor_frame.into_geometry());
+        }}
+        layers
     }
 }
 
@@ -16256,7 +16311,7 @@ mod map_cluster_tests {
             selected_route: None,
             viewport: &std::cell::Cell::new(None),
             drawing_mode: false, erasing:false,
-            drawing_preview: &[],
+            drawing_preview: &[],eraser_preview:None,
             drawing_preview_color: writer_world_core::map_model::DRAWING_COLOR,
             image_handles: &HashMap::new(),
             world_object_names: &HashMap::new(),
@@ -19664,7 +19719,7 @@ mod beta9_page_link_picker_tests {
     }
 
     #[test]
-    fn link_float_escape_after_drag_release_preserves_document_selection_and_draft() {
+    fn link_float_escape_after_drag_release_preserves_document_and_selection() {
         use iced::advanced::Widget;
         let td=tempfile::tempdir().unwrap();
         let path=td.path().join("link-float-escape.nw");
@@ -19680,7 +19735,8 @@ mod beta9_page_link_picker_tests {
         let selection=app.editor.selection_range();let rev=app.editor.document_revision();
         let html=app.editor.document().to_html();
         send(&mut app,Message::Tool(Tool::InsertLink));
-        send(&mut app,Message::LinkInput("https://example.org/draft".into()));
+        let request=app.link_float_origin.as_ref().unwrap().0;
+        send(&mut app,Message::LinkFloatInput(request,"https://example.org/draft".into()));
         let renderer=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
         let size=Size::new(1500.,800.);let mut tree=Tree::empty();
         fn event_at(app:&mut App,tree:&mut Tree,renderer:&Renderer,size:Size,ev:Event,at:Point)->Vec<Message>{
@@ -19719,7 +19775,7 @@ mod beta9_page_link_picker_tests {
         assert!(app.float_drag.is_none()&&app.link_open);
         send(&mut app,Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None));
         assert!(!app.link_open);
-        assert_eq!(app.link_input,"https://example.org/draft");
+        assert!(app.link_input.is_empty());
         assert_eq!(app.editor.document().to_html(),html);
         assert_eq!(app.editor.document_revision(),rev);
         assert_eq!(app.editor.selection_range(),selection);
@@ -19731,6 +19787,85 @@ mod beta9_page_link_picker_tests {
         send(&mut app,Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None));
         assert!(!app.link_open);
         assert_eq!(app.editor.selection_range(),selection);
+    }
+
+    #[test]
+    fn external_link_reopens_blank_and_blank_insert_button_is_inert() {
+        let td=tempfile::tempdir().unwrap();
+        let path=td.path().join("external-link-scope.nw");
+        let db=ProjectDatabase::open(&path).unwrap();
+        let page=db.create_page("Источник",PageKind::Page,None).unwrap();
+        db.update_page(page,&PagePatch{content:Some("<p>Черновик автора</p>".into()),..Default::default()}).unwrap();
+        drop(db);
+        let mut app=open(&path);
+        let win=app.main_window_id.unwrap();
+        let original=app.editor.document().to_html();
+        let cursor=app.editor.visual_cursor();
+        let revision=app.editor.document_revision();
+        fn click(app:&App)->Vec<Message> {
+            let mut element:Element<'_,Message>=app.external_link_button().into();
+            let mut tree=Tree::new(element.as_widget());
+            let renderer=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+            let size=Size::new(320.,60.);
+            let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(Size::ZERO,size));
+            let layout=iced::advanced::Layout::new(&node);
+            let cursor=mouse::Cursor::Available(layout.bounds().center());
+            let mut clipboard=iced::advanced::clipboard::Null;
+            let mut messages=Vec::new();
+            let mut shell=iced::advanced::Shell::new(&mut messages);
+            for e in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)] {
+                element.as_widget_mut().on_event(&mut tree,Event::Mouse(e),layout,cursor,&renderer,&mut clipboard,&mut shell,&Rectangle::with_size(size));
+            }
+            drop(shell);
+            messages
+        }
+        for close in 0..3 {
+            send(&mut app,Message::Tool(Tool::InsertLink));
+            let id=app.link_float_origin.as_ref().unwrap().0;
+            assert!(app.link_input.is_empty());
+            assert!(app.external_link_submit().is_none());
+            assert!(click(&app).is_empty());
+            send(&mut app,Message::LinkFloatInput(id,"   ".into()));
+            assert!(app.external_link_submit().is_none());
+            assert!(click(&app).is_empty());
+            send(&mut app,Message::LinkFloatInput(id,"https://old.invalid/".into()));
+            assert!(matches!(click(&app).as_slice(),[Message::LinkFloatInsert(r)] if *r==id));
+            match close {
+                0=>send(&mut app,Message::LinkFloatClose(id)),
+                1=>send(&mut app,Message::Tool(Tool::InsertLink)),
+                _=>send(&mut app,Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None)),
+            }
+            assert!(!app.link_open && app.link_input.is_empty());
+            assert_eq!(app.editor.document().to_html(),original);
+            assert_eq!(app.editor.visual_cursor(),cursor);
+            assert_eq!(app.editor.document_revision(),revision);
+            send(&mut app,Message::Tool(Tool::InsertLink));
+            let fresh=app.link_float_origin.as_ref().unwrap().0;
+            assert_ne!(fresh,id);
+            send(&mut app,Message::LinkFloatInput(id,"https://stale.invalid/".into()));
+            send(&mut app,Message::LinkFloatInsert(id));
+            send(&mut app,Message::LinkFloatClose(id));
+            assert!(app.link_open && app.link_input.is_empty());
+            assert!(click(&app).is_empty());
+            send(&mut app,Message::LinkFloatInsert(fresh));
+            assert_eq!(app.editor.document().to_html(),original);
+            send(&mut app,Message::LinkFloatClose(fresh));
+        }
+        send(&mut app,Message::Tool(Tool::InsertLink));
+        let fresh=app.link_float_origin.as_ref().unwrap().0;
+        send(&mut app,Message::LinkFloatInput(fresh,"  https://new.invalid/  ".into()));
+        let messages=click(&app);
+        assert_eq!(messages.len(),1);
+        send(&mut app,messages.into_iter().next().unwrap());
+        assert!(!app.link_open && app.link_input.is_empty());
+        assert_eq!(links(&app),vec![("https://new.invalid/".into(),"https://new.invalid/".into())]);
+        send(&mut app,Message::Tool(Tool::InsertLink));
+        assert!(click(&app).is_empty());
+        send(&mut app,Message::Tool(Tool::InsertLink));
+        send(&mut app,Message::Tool(Tool::Save));
+        let expected=app.editor.document().to_html();
+        drop(app);
+        assert_eq!(ProjectDatabase::open(&path).unwrap().get_page(page).unwrap().unwrap().content,expected);
     }
 
     #[test]
@@ -20721,7 +20856,7 @@ mod beta9_toolbar_alignment_tests {
                     zoom:app.map_zoom, offset:app.map_offset, show_labels:app.map_labels_visible,
                     name_preview:None, placing:app.map_studio.placing, linking:app.map_link_mode,
                     link_from:app.map_link_from.as_deref(), selected_route:None, viewport:&app.map_studio.viewport,
-                    drawing_mode:app.map_drawing_mode,erasing:app.map_studio.erasing,drawing_preview:&app.map_drawing_points,
+                    drawing_mode:app.map_drawing_mode,erasing:app.map_studio.erasing,drawing_preview:&app.map_drawing_points,eraser_preview:app.map_studio.eraser_preview.as_ref(),
                     drawing_preview_color:app.map_studio.stroke_color(), image_handles:&app.map_image_handles,
                     world_object_names:&app.map_world_object_names,
                 }, &mut state, canvas::Event::Mouse(event), bounds, mouse::Cursor::Available(at));

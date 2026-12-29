@@ -8,6 +8,7 @@
     <a href="https://github.com/S-kotji/World-Writer/releases/download/v0.81/WriterWorld.exe"><strong>Отдельный EXE · Windows x64</strong></a>
     <br>
     <a href="https://github.com/S-kotji/World-Writer/releases/download/v0.80/WorldWriter-Windows-x64-v0.80.zip">Предыдущая стабильная 0.80 · 8,31 МБ</a> ·
+    <a href="https://github.com/S-kotji/World-Writer/releases/tag/v0.82-beta.1">0.82 Beta 1 (предварительная)</a> ·
     <a href="https://github.com/S-kotji/World-Writer/releases">Все версии</a> ·
     <a href="CHANGELOG-RU.md">Список изменений</a>
   </p>

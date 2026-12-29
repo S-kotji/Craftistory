@@ -268,6 +268,7 @@ pub(super) struct MapStudio {
     pub selected_brush_color: Option<String>,
     pub stroke_color: Option<String>,
     pub erasing: bool,
+    pub eraser_preview: Option<map_ink::EraserPreview>,
     pub ink_history: map_ink::History,
     /// Identity of a successful, coherent load (or first materialization).
     /// No map record or undo snapshot is duplicated here.
@@ -522,7 +523,7 @@ impl App {
             self.map_studio.brush_palette_open = false;
             self.color_window = false;
         }
-        if self.pending_map_stroke.is_none() { self.map_drawing_points.clear(); }
+        self.cancel_map_drawing_gesture();
         self.cancel_map_drag();
         self.invalidate_map_removal();
     }
@@ -825,7 +826,7 @@ impl App {
             map: &self.map, offset: self.map_offset, selected: self.map_selected.as_deref(),
             multi: &self.map_multi, zoom: self.map_zoom, show_labels: self.map_labels_visible,
             name_preview: self.marker_name_preview(),
-            drawing_mode: self.map_drawing_mode, erasing:self.map_studio.erasing, drawing_preview: &self.map_drawing_points,
+            drawing_mode: self.map_drawing_mode, erasing:self.map_studio.erasing, drawing_preview: &self.map_drawing_points,eraser_preview:self.map_studio.eraser_preview.as_ref(),
             drawing_preview_color: self.map_studio.stroke_color(),
             placing: self.map_studio.placing, linking: self.map_link_mode, link_from: self.map_link_from.as_deref(),
             selected_route: self.map_connection_selected.as_deref(), viewport: &self.map_studio.viewport,
@@ -1418,7 +1419,7 @@ mod tests {
                 zoom:app.map_zoom, offset:app.map_offset, show_labels:false, name_preview:None,
                 placing:false, linking:app.map_link_mode, link_from:app.map_link_from.as_deref(),
                 selected_route:app.map_connection_selected.as_deref(), viewport:&app.map_studio.viewport,
-                drawing_mode:false, erasing:false, drawing_preview:&[],
+                drawing_mode:false, erasing:false, drawing_preview:&[],eraser_preview:None,
                 drawing_preview_color:writer_world_core::map_model::DRAWING_COLOR,
                 image_handles:&app.map_image_handles, world_object_names:&app.map_world_object_names,
             };
@@ -1932,11 +1933,14 @@ mod beta9_map_perf_tests {
         viewport:&'a std::cell::Cell<Option<Size>>,images:&'a HashMap<String,ImageHandle>,multi:&'a HashSet<String>,
         names:&'a HashMap<i64,String>,preview:&'a [(f64,f64)],zoom:f32,offset:(f32,f32),show_labels:bool)->MapCanvas<'a>{
         MapCanvas{map,selected,multi,zoom,offset,show_labels,name_preview:None,placing:false,linking:false,
-            link_from:None,selected_route,viewport,drawing_mode:false,erasing:false,drawing_preview:preview,drawing_preview_color:writer_world_core::map_model::DRAWING_COLOR,image_handles:images,world_object_names:names}
+            link_from:None,selected_route,viewport,drawing_mode:false,erasing:false,drawing_preview:preview,eraser_preview:None,drawing_preview_color:writer_world_core::map_model::DRAWING_COLOR,image_handles:images,world_object_names:names}
     }
 
     fn actual_pixels(c:MapCanvas<'_>,background:bool,optimize:bool,bounds:Rectangle,clip:Rectangle,cursor:mouse::Cursor)->Vec<u8> {
-        let physical=Size::new(1040u32,820u32);
+        actual_pixels_dpi(c,background,optimize,bounds,clip,cursor,1.)
+    }
+    fn actual_pixels_dpi(c:MapCanvas<'_>,background:bool,optimize:bool,bounds:Rectangle,clip:Rectangle,cursor:mouse::Cursor,dpi:f32)->Vec<u8> {
+        let physical=Size::new((1040.*dpi) as u32,(820.*dpi) as u32);
         let background=clipped_canvas(MapBackground {
             zoom:c.zoom,offset:c.offset,
             image:background.then(||(c.image_handles.get("bg").unwrap(),(280,160))),
@@ -1951,10 +1955,118 @@ mod beta9_map_perf_tests {
         let Renderer::Secondary(mut r)=r else{panic!()};
         let mut pixmap=tiny_skia::Pixmap::new(physical.width,physical.height).unwrap();
         let mut mask=tiny_skia::Mask::new(physical.width,physical.height).unwrap();
-        let viewport=iced::advanced::graphics::Viewport::with_physical_size(physical,1.);
-        let screen=Rectangle::with_size(Size::new(physical.width as f32,physical.height as f32));
+        let viewport=iced::advanced::graphics::Viewport::with_physical_size(physical,dpi as f64);
+        let screen=Rectangle::with_size(Size::new(1040.,820.));
         r.draw::<&str>(&mut pixmap.as_mut(),&mut mask,&viewport,&[screen],Color::WHITE,&[]);
         pixmap.data().to_vec()
+    }
+
+    #[test]
+    fn actual_map_eraser_held_preview_matches_released_pixels_and_never_writes_early(){
+        let td=tempfile::tempdir().unwrap();let path=td.path().join("map-eraser-preview.nw");
+        let db=ProjectDatabase::open(&path).unwrap();db.create_page("Глава",PageKind::Page,None).unwrap();
+        let mut map=MapData::default();
+        map.drawings.push(json!({"points":[[0,100],[1000,100]],"width":4.,"color":"#ce3322","meta":{"preserve":"this"}}));
+        // A nearby second line must stay untouched on a one-line sweep.
+        map.drawings.push(json!({"points":[[0,200],[1000,200]],"width":2.,"color":"#224477"}));
+        let (mapfile,_)=db.create_map_file_verified(None,Some(map.to_value())).unwrap();drop(db);
+        let (mut app,_)=App::new();app.open_path(path);let _=app.update(Message::SelectTab(mapfile));
+        assert!(app.map_view);assert_eq!(app.map.drawings,map.drawings);
+        let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));
+        let _=app.update(Message::WindowResized(win,1500.,800.));
+        // Select the real palette entry through its painted control.
+        let _=app.update(Message::MapBrushPalette);let _=app.update(Message::MapBrushPalette);
+        let mut tree=Tree::empty();let (_,m)=toolbar_dropdown::tests::locate(&app,&mut tree,Size::new(1500.,800.),true,
+            |b|(b.height-TOOL_BTN).abs()<0.2&&b.width>100.,|m|matches!(m,Message::MapEraserToggle));
+        let _=app.update(m);assert!(app.map_studio.erasing&&app.map_drawing_mode);
+        let bounds=Rectangle::new(Point::new(31.,37.),Size::new(900.,720.));
+        let center=Point::new(bounds.x+450.,bounds.y+320.);
+        fn current(app:&App)->MapCanvas<'_>{
+            MapCanvas{map:&app.map,selected:None,multi:&app.map_multi,zoom:app.map_zoom,offset:app.map_offset,
+                show_labels:false,name_preview:None,placing:false,linking:false,link_from:None,selected_route:None,
+                viewport:&app.map_studio.viewport,drawing_mode:app.map_drawing_mode,erasing:app.map_studio.erasing,
+                drawing_preview:&app.map_drawing_points,eraser_preview:app.map_studio.eraser_preview.as_ref(),
+                drawing_preview_color:app.map_studio.stroke_color(),image_handles:&app.map_image_handles,world_object_names:&app.map_world_object_names}
+        }
+        let raw=|app:&App|app.project.as_ref().unwrap().db.get_project_setting(&format!("{}{}",writer_world_core::map_model::SETTING_KEY,app.project.as_ref().unwrap().db.map_suffix())).unwrap().unwrap();
+        let writes=|app:&App|app.project.as_ref().unwrap().db.connection().total_changes();
+        let original=app.map.drawings.clone();let original_raw=raw(&app);
+        for (zoom,dpi) in [(0.3f32,1.),(1.,1.25),(3.,2.)]{
+            app.map_zoom=zoom;app.map_offset=(450.-500.*zoom,320.-100.*zoom);
+            let before=actual_pixels_dpi(current(&app),false,true,bounds,bounds,mouse::Cursor::Unavailable,dpi);
+            let writes_before=writes(&app);let mut state=MapCanvasState::default();
+            let send=|app:&mut App,state:&mut MapCanvasState,at:Point,event:mouse::Event|{
+                let (status,msg)=canvas::Program::update(&current(app),state,canvas::Event::Mouse(event),bounds,mouse::Cursor::Available(at));
+                assert_eq!(status,event::Status::Captured);let _=app.update(msg.expect("actual canvas gesture"));
+            };
+            // Fast move crosses the center line, then a short turn. No extra
+            // movement event is required for a release at the delivered endpoint.
+            let start=Point::new(center.x,center.y-20.);let end=Point::new(center.x,center.y+12.);
+            send(&mut app,&mut state,start,mouse::Event::ButtonPressed(mouse::Button::Left));
+            assert_eq!(writes(&app),writes_before);assert_eq!(raw(&app),original_raw);
+            let turned=Point::new(start.x+0.25,start.y+0.25);
+            send(&mut app,&mut state,turned,mouse::Event::CursorMoved{position:turned});
+            assert_eq!(app.map_drawing_points.len(),2,"subpixel move must not be discarded at {zoom}x");
+            send(&mut app,&mut state,end,mouse::Event::CursorMoved{position:end});
+            assert!(app.map_studio.eraser_preview.as_ref().unwrap().fragments(0).is_some());
+            assert!(app.map_studio.eraser_preview.as_ref().unwrap().fragments(1).is_none());
+            assert_eq!(app.map.drawings,original);assert_eq!(writes(&app),writes_before);assert_eq!(raw(&app),original_raw);
+            let held=actual_pixels_dpi(current(&app),false,true,bounds,bounds,mouse::Cursor::Unavailable,dpi);
+            assert_ne!(before,held,"eraser must visibly remove ink before release at {zoom}x");
+            let pixel=|pixels:&[u8],x:f32,y:f32|{let row=(y*dpi) as usize;let col=(x*dpi) as usize;let width=(1040.*dpi) as usize;let i=(row*width+col)*4;pixels[i..i+4].to_vec()};
+            // Ink at the center disappears, nearby ink survives outside the 18px diameter.
+            assert_ne!(pixel(&before,center.x,center.y),pixel(&held,center.x,center.y));
+            for dx in [-14.,14.]{assert_eq!(pixel(&before,center.x+dx,center.y),pixel(&held,center.x+dx,center.y));}
+            assert_eq!(pixel(&before,center.x-12.,center.y),pixel(&held,center.x-12.,center.y));
+            // An optional actual Iced frame with the same hover cursor on both
+            // sides of release (the circle is not a painted replacement layer).
+            let hover=mouse::Cursor::Available(end);
+            let held_hover=actual_pixels_dpi(current(&app),false,true,bounds,bounds,hover,dpi);
+            send(&mut app,&mut state,end,mouse::Event::ButtonReleased(mouse::Button::Left));
+            assert!(app.map_studio.eraser_preview.is_none()&&app.map_drawing_points.is_empty());
+            assert_eq!(app.map.drawings.len(),3);assert_eq!(app.map.drawings[2],original[1]);
+            assert!(writes(&app)>writes_before);assert_eq!(MapData::load(&app.project.as_ref().unwrap().db).unwrap().drawings,app.map.drawings);
+            let committed=actual_pixels_dpi(current(&app),false,true,bounds,bounds,mouse::Cursor::Unavailable,dpi);
+            let commit_hover=actual_pixels_dpi(current(&app),false,true,bounds,bounds,hover,dpi);
+            assert_eq!(held,committed,"held preview and commit pixels differ at zoom {zoom}, DPI {dpi}");
+            assert_eq!(held_hover,commit_hover,"held hover and commit pixels differ at zoom {zoom}, DPI {dpi}");
+            if zoom==1. {if let Some(dir)=std::env::var_os("WW_MAP_ERASER_PREVIEW_FRAME_DIR"){
+                let dir=PathBuf::from(dir);let width=(1040.*dpi) as u32;let height=(820.*dpi) as u32;
+                for (name,data) in [("map-before",before),("map-held",held_hover),("map-released",commit_hover)]{
+                    tiny_skia::Pixmap::from_vec(data,tiny_skia::IntSize::from_wh(width,height).unwrap()).unwrap().save_png(dir.join(format!("{name}.png"))).unwrap();
+                }
+            }}
+            let erased=app.map.drawings.clone();app.on_key(Key::Character("z".into()),Modifiers::CTRL,None);
+            assert_eq!(app.map.drawings,original);assert_eq!(raw(&app),original_raw);
+            app.on_key(Key::Character("y".into()),Modifiers::CTRL,None);assert_eq!(app.map.drawings,erased);
+            app.on_key(Key::Character("z".into()),Modifiers::CTRL,None);assert_eq!(app.map.drawings,original);
+            // Clicking, then cancelling an eraser preview, must leave raw data
+            // and undo stack untouched even with a non-default pan/zoom.
+            let writes_before=writes(&app);let mut state=MapCanvasState::default();
+            send(&mut app,&mut state,center,mouse::Event::ButtonPressed(mouse::Button::Left));
+            assert!(app.map_studio.eraser_preview.as_ref().unwrap().fragments(0).is_some());
+            send(&mut app,&mut state,center,mouse::Event::ButtonPressed(mouse::Button::Right));
+            assert!(app.map_studio.eraser_preview.is_none());assert_eq!(app.map.drawings,original);assert_eq!(writes(&app),writes_before);
+        }
+        // Real Canvas can queue fast events before App processes Start.
+        // The empty preview in that batch cannot reset the pointer grab.
+        app.map_zoom=1.;app.map_offset=(450.-500.,320.-100.);
+        let mut state=MapCanvasState::default();let mut messages=Vec::new();
+        let start=Point::new(center.x,center.y-20.);let end=Point::new(center.x,center.y+12.);
+        let writes_before=writes(&app);
+        {
+            let canvas=current(&app);
+            for (event,at) in [(mouse::Event::ButtonPressed(mouse::Button::Left),start),
+                (mouse::Event::CursorMoved{position:end},end),(mouse::Event::ButtonReleased(mouse::Button::Left),end)] {
+                let (status,msg)=canvas::Program::update(&canvas,&mut state,canvas::Event::Mouse(event),bounds,mouse::Cursor::Available(at));
+                assert_eq!(status,event::Status::Captured);messages.push(msg.expect("batched eraser gesture"));
+            }
+        }
+        assert!(matches!(messages.as_slice(),[Message::MapDrawStart{..},Message::MapDrawMove{..},Message::MapEraseFinishAt{..}]));
+        assert_eq!(writes(&app),writes_before);assert_eq!(raw(&app),original_raw);
+        for msg in messages {let _=app.update(msg);}
+        assert_eq!(app.map.drawings.len(),3);assert_eq!(app.map.drawings[2],original[1]);
+        app.on_key(Key::Character("z".into()),Modifiers::CTRL,None);assert_eq!(app.map.drawings,original);
     }
 
     #[test]

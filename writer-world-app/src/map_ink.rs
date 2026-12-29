@@ -122,37 +122,136 @@ impl History{
         self.bind(target);self.redo.clear();push(&mut self.undo,change);
     }
 }
-pub(super) fn capped_point(points:&mut Vec<(f64,f64)>,point:(f64,f64)){
-    if points.len()<MAX_POINTS&&point.0.is_finite()&&point.1.is_finite(){
-        if points.last().is_none_or(|(x,y)|(x-point.0).powi(2)+(y-point.1).powi(2)>=1.0){points.push(point);}
-    }
+// Only fragments produced by the partial eraser may carry these endpoint flags.
+// A legacy stroke without them keeps its original butt caps and miter joins.
+// Unknown data at the same key is unsupported, not silently overwritten.
+const CUT_CAPS_KEY:&str="ww_ink_cut_caps_v1";
+pub(super) fn cut_caps(record:&Value)->Option<(bool,bool)> {
+    let Some(value)=record.get(CUT_CAPS_KEY)else{return Some((false,false));};
+    let fields=value.as_object()?;
+    if fields.len()!=2{return None;}
+    Some((fields.get("start")?.as_bool()?,fields.get("end")?.as_bool()?))
+}
+fn validated_coords(record:&Value)->Option<Vec<(f64,f64)>> {
+    cut_caps(record)?;
+    let raw=record.get("points")?.as_array()?;
+    if raw.is_empty(){return None;}
+    raw.iter().map(|p|{
+        let p=p.as_array()?;if p.len()!=2{return None;}
+        let (x,y)=(p[0].as_f64()?,p[1].as_f64()?);
+        (x.is_finite()&&y.is_finite()&&(x as f32).is_finite()&&(y as f32).is_finite()).then_some((x,y))
+    }).collect::<Option<Vec<_>>>()
+}
+fn rendered_width(record:&Value,points:usize,zoom:f32)->f64 {
+    // Matches the dot and path widths at all camera scales, in map units.
+    let minimum=if points==1{1.6}else{0.5};
+    drawing_width(record).max(minimum/zoom as f64)
+}
+fn clip_record(i:usize,record:&Value,path:&ink_annotations::EraserPath,zoom:f32)->Result<Option<Replacement>,()> {
+    let coords=validated_coords(record).ok_or(())?;
+    let raw=record["points"].as_array().expect("validated point array");
+    let width=rendered_width(record,coords.len(),zoom);
+    let Some(parts)=path.clip(&coords,width)else{return Ok(None);};
+    let (old_start,old_end)=cut_caps(record).expect("validated cap flags");
+    let fragments=parts.into_iter().map(|part|{
+        let mut fragment=record.clone();
+        // Round only artificial cut ends: expansion by half the stroke
+        // width then matches the visible eraser circle on a straight line.
+        // Re-erasing retains true original caps only if that end survived.
+        let start=part.first().is_some_and(|p|p.original!=Some(0)||old_start);
+        let end=part.last().is_some_and(|p|p.original!=Some(coords.len()-1)||old_end);
+        if start || end || record.get(CUT_CAPS_KEY).is_some(){
+            fragment[CUT_CAPS_KEY]=serde_json::json!({"start":start,"end":end});
+        }
+        fragment["points"]=Value::Array(part.into_iter().map(|p|
+            p.original.map_or_else(||serde_json::json!([p.xy.0,p.xy.1]),|j|raw[j].clone())
+        ).collect());fragment
+    }).collect();
+    Ok(Some(Replacement{index:i,original:record.clone(),fragments}))
 }
 fn clipped_records(records:&[Value],points:&[(f64,f64)],zoom:f32)->(Vec<Replacement>,usize){
     if points.is_empty() || !zoom.is_finite() || zoom<=0.{return (Vec::new(),0);}
     let path=ink_annotations::EraserPath::new(points,ERASER_SCREEN_WIDTH as f64/zoom as f64,1.,1.);
     let mut edits=Vec::new();let mut unsupported=0;
-    for (i,record) in records.iter().enumerate() {
-        // Do not silently normalize unsupported/malformed legacy point data.
-        let Some(raw)=record.get("points").and_then(Value::as_array)else{unsupported+=1;continue;};
-        let Some(coords)=raw.iter().map(|p|{
-            let p=p.as_array()?;if p.len()!=2{return None;}
-            let (x,y)=(p[0].as_f64()?,p[1].as_f64()?);
-            (x.is_finite()&&y.is_finite()&&(x as f32).is_finite()&&(y as f32).is_finite()).then_some((x,y))
-        }).collect::<Option<Vec<_>>>() else{unsupported+=1;continue;};
-        if coords.is_empty(){unsupported+=1;continue;}
-        // The map's single-dot radius also has a minimum at small zoom.
-        let minimum=if coords.len()==1 {1.6}else{0.5};
-        let width=drawing_width(record).max(minimum/zoom as f64);
-        let Some(parts)=path.clip(&coords,width)else{continue;};
-        let fragments=parts.into_iter().map(|part|{
-            let mut fragment=record.clone();
-            fragment["points"]=Value::Array(part.into_iter().map(|p|
-                p.original.map_or_else(||serde_json::json!([p.xy.0,p.xy.1]),|j|raw[j].clone())
-            ).collect());fragment
-        }).collect();
-        edits.push(Replacement{index:i,original:record.clone(),fragments});
-    }
+    for (i,record) in records.iter().enumerate(){match clip_record(i,record,&path,zoom){
+        Ok(Some(edit))=>edits.push(edit),Ok(None)=>{},Err(())=>unsupported+=1,
+    }}
     (edits,unsupported)
+}
+
+// Press builds a model-space bounding-box index once. Each movement queries
+// only the new swept segment and recalculates those candidate records using
+// the complete gesture; the draw loop borrows the sparse replacement cache.
+// The persistent records remain immutable until the release transaction.
+type Hull=(f64,f64,f64,f64);
+fn join_hull(a:Hull,b:Hull)->Hull{(a.0.min(b.0),a.1.min(b.1),a.2.max(b.2),a.3.max(b.3))}
+fn intersects(a:Hull,b:Hull)->bool{a.0<=b.2&&b.0<=a.2&&a.1<=b.3&&b.1<=a.3}
+fn expand_hull(h:Hull,r:f64)->Hull{(h.0-r,h.1-r,h.2+r,h.3+r)}
+fn segment_hull(a:(f64,f64),b:(f64,f64))->Hull{(a.0.min(b.0),a.1.min(b.1),a.0.max(b.0),a.1.max(b.1))}
+#[derive(Debug)]
+struct StrokeIndex {hull:Hull,kind:StrokeIndexKind}
+#[derive(Debug)]
+enum StrokeIndexKind {Leaf(Vec<(usize,Hull)>),Branch(Box<StrokeIndex>,Box<StrokeIndex>)}
+impl StrokeIndex {
+    fn build(mut entries:Vec<(usize,Hull)>)->Option<Self>{
+        let hull=entries.iter().map(|e|e.1).reduce(join_hull)?;
+        let kind=if entries.len()<=8{StrokeIndexKind::Leaf(entries)}else{
+            let x=(hull.2-hull.0)>=(hull.3-hull.1);
+            let axis=|e:&(usize,Hull)|if x{e.1.0*0.5+e.1.2*0.5}else{e.1.1*0.5+e.1.3*0.5};
+            let mid=entries.len()/2;
+            entries.select_nth_unstable_by(mid,|a,b|axis(a).total_cmp(&axis(b)));
+            let right=entries.split_off(mid);
+            StrokeIndexKind::Branch(Box::new(Self::build(entries)?),Box::new(Self::build(right)?))
+        };
+        Some(Self{hull,kind})
+    }
+    fn query(&self,hull:Hull,out:&mut Vec<usize>){
+        if !intersects(hull,self.hull){return;}
+        match &self.kind{
+            StrokeIndexKind::Leaf(entries)=>out.extend(entries.iter().filter(|e|intersects(hull,e.1)).map(|e|e.0)),
+            StrokeIndexKind::Branch(a,b)=>{a.query(hull,out);b.query(hull,out);}
+        }
+    }
+}
+#[derive(Debug)]
+pub(super) struct EraserPreview {
+    index:Option<StrokeIndex>,
+    edits:std::collections::BTreeMap<usize,Replacement>,
+    source_len:usize,
+    unsupported:usize,
+    zoom:f32,
+}
+impl EraserPreview {
+    fn new(records:&[Value],zoom:f32)->Self{
+        let entries=records.iter().enumerate().filter_map(|(i,record)|{
+            let coords=validated_coords(record)?;
+            let hull=coords.iter().map(|&p|segment_hull(p,p)).reduce(join_hull)?;
+            Some((i,expand_hull(hull,rendered_width(record,coords.len(),zoom)*0.5)))
+        }).collect::<Vec<_>>();
+        let unsupported=records.len()-entries.len();
+        Self{index:StrokeIndex::build(entries),edits:std::collections::BTreeMap::new(),source_len:records.len(),unsupported,zoom}
+    }
+    /// Number of candidate records, for dense-drawing regression diagnostics.
+    fn update(&mut self,records:&[Value],points:&[(f64,f64)],zoom:f32)->usize{
+        let Some(&last)=points.last()else{return 0;};
+        let previous=points.iter().rev().nth(1).copied().unwrap_or(last);
+        let mut candidates=Vec::new();
+        if let Some(index)=&self.index{index.query(expand_hull(segment_hull(previous,last),ERASER_SCREEN_WIDTH as f64/(2.*zoom as f64)),&mut candidates);}
+        if candidates.is_empty(){return 0;}
+        let path=ink_annotations::EraserPath::new(points,ERASER_SCREEN_WIDTH as f64/zoom as f64,1.,1.);
+        for &i in &candidates{
+            if let Some(record)=records.get(i){
+                // Full path recalculation makes newly exposed ends identical
+                // to the final one-shot commit, even at turns and repeat hits.
+                match clip_record(i,record,&path,zoom){
+                    Ok(Some(edit))=>{self.edits.insert(i,edit);},
+                    _=>{self.edits.remove(&i);},
+                }
+            }
+        }
+        candidates.len()
+    }
+    pub(super) fn fragments(&self,index:usize)->Option<&[Value]>{self.edits.get(&index).map(|edit|edit.fragments.as_slice())}
 }
 impl App {
     pub(super) fn map_eraser_toggle(&mut self){
@@ -171,7 +270,32 @@ impl App {
             self.status="Масштаб или положение карты изменились. Жест ластика отменён.".into();
         }
     }
+    pub(super) fn start_map_eraser_preview(&mut self){
+        let mut preview=EraserPreview::new(&self.map.drawings,self.map_zoom);
+        preview.update(&self.map.drawings,&self.map_drawing_points,self.map_zoom);
+        self.map_studio.eraser_preview=Some(preview);
+    }
+    pub(super) fn extend_map_eraser_preview(&mut self,point:(f64,f64))->bool{
+        if !point.0.is_finite()||!point.1.is_finite(){self.cancel_map_drawing_gesture();return false;}
+        if self.map_drawing_points.last()==Some(&point){return true;}
+        if self.map_drawing_points.len()>=MAX_POINTS{
+            // Never silently stop erasing while the cursor is still moving.
+            self.cancel_map_drawing_gesture();
+            self.status="Слишком длинный жест ластика отменён. Сотрите участок несколькими движениями.".into();
+            return false;
+        }
+        self.map_drawing_points.push(point);
+        if self.map_studio.eraser_preview.as_ref().is_some_and(|p|p.source_len!=self.map.drawings.len()||p.zoom!=self.map_zoom){
+            self.cancel_map_drawing_gesture();
+            self.status="Карта изменилась. Жест ластика отменён.".into();return false;
+        }
+        if let Some(preview)=&mut self.map_studio.eraser_preview{
+            preview.update(&self.map.drawings,&self.map_drawing_points,self.map_zoom);
+        }
+        true
+    }
     pub(super) fn cancel_map_drawing_gesture(&mut self){
+        self.map_studio.eraser_preview=None;
         if self.pending_map_stroke.is_none(){self.map_drawing_points.clear();}
     }
     pub(super) fn map_drawing_added(&mut self,before:usize){
@@ -206,8 +330,18 @@ impl App {
     pub(super) fn finish_map_eraser(&mut self)->bool{
         if !self.map_view || !self.map_studio.erasing || self.pending_map_stroke.is_some(){return false;}
         let points=std::mem::take(&mut self.map_drawing_points);
+        let preview=self.map_studio.eraser_preview.take();
         if points.is_empty(){return true;}
-        let (edits,unsupported)=clipped_records(&self.map.drawings,&points,self.map_zoom);
+        // Clear/undo/reload always cancel the gesture. Each cached replacement
+        // still checks its exact original JSON in Change::planned, and the DB
+        // transaction independently verifies the entire old drawing array.
+        let (edits,unsupported)=match preview {
+            Some(p) if p.source_len==self.map.drawings.len()&&p.zoom==self.map_zoom=>(p.edits.into_values().collect(),p.unsupported),
+            Some(_)=>{self.status="Карта изменилась. Жест ластика отменён.".into();return false;},
+            // Legacy reducer-only calls with no preview keep the authoritative
+            // one-shot path; normal mouse gestures always build the index.
+            None=>clipped_records(&self.map.drawings,&points,self.map_zoom),
+        };
         if edits.is_empty(){
             if unsupported>0{self.status=format!("Неподдерживаемые старые штрихи не изменены: {unsupported}.");}
             return true;
@@ -226,7 +360,7 @@ impl App {
         if self.map.drawings.is_empty(){return true;}
         let change=Change::Removed(self.map.drawings.iter().cloned().enumerate().collect());
         if !self.commit_map_ink_change(&change,false){return false;}
-        self.map_drawing_points.clear();
+        self.cancel_map_drawing_gesture();
         let target=self.current_map_target();
         self.map_studio.ink_history.normal(target,change);
         self.status="Штрихи удалены. Ctrl+Z — отмена; Ctrl+Y — повтор.".into();
@@ -290,6 +424,56 @@ mod tests{
         let first=edits[0].fragments[0]["points"][1][0].as_f64().unwrap();
         assert!((first-44.5).abs()<1e-8);
         let (miss,_)=clipped_records(&records,&[(0.,200.)],1.);assert!(miss.is_empty());
+    }
+    #[test]
+    fn cut_caps_match_screen_gap_and_survive_repeated_erase_without_changing_original_ends(){
+        let original=serde_json::json!({"points":[[0,0],[1000,0]],"width":4,"color":"#ce3322","custom":{"kept":true}});
+        assert_eq!(cut_caps(&original),Some((false,false)));
+        for zoom in [0.3f32,1.,3.] {
+            let (edits,_)=clipped_records(&[original.clone()],&[(500.,-100.),(500.,100.)],zoom);
+            let f=&edits[0].fragments;assert_eq!(f.len(),2);
+            assert_eq!(cut_caps(&f[0]),Some((false,true)));
+            assert_eq!(cut_caps(&f[1]),Some((true,false)));
+            let left=drawing_points(&f[0]);let right=drawing_points(&f[1]);
+            // Round cut cap radius protrudes exactly to the visible eraser
+            // border. Original butt ends and their raw coordinates survive.
+            let visible_gap=(right[0].0-left.last().unwrap().0)*zoom as f64-rendered_width(&original,2,zoom)*zoom as f64;
+            assert!((visible_gap-ERASER_SCREEN_WIDTH as f64).abs()<1e-7,"gap at {zoom}: {visible_gap}");
+            assert_eq!(f[0]["points"][0],original["points"][0]);
+            assert_eq!(f[1]["points"][1],original["points"][1]);
+            assert_eq!(f[0]["custom"],original["custom"]);
+            // Erase another place on the existing fragment; a prior cut end
+            // survives only on the piece that actually contains the old end.
+            let (twice,_)=clipped_records(&[f[0].clone()],&[(200.,-100.),(200.,100.)],zoom);
+            let again=&twice[0].fragments;
+            assert_eq!(again.len(),2);assert_eq!(cut_caps(&again[0]),Some((false,true)));
+            assert_eq!(cut_caps(&again[1]),Some((true,true)));
+            assert_eq!(again[1]["points"][1],f[0]["points"][1]);
+        }
+        let mut opaque=original.clone();opaque[CUT_CAPS_KEY]=serde_json::json!({"legacy":"opaque"});
+        let (edits,unsupported)=clipped_records(&[opaque],&[(500.,0.)],1.);
+        assert!(edits.is_empty());assert_eq!(unsupported,1);
+    }
+    #[test]
+    fn dense_map_eraser_preview_queries_only_local_candidates_and_matches_final_records(){
+        let records=(0..10000).map(|i|serde_json::json!({"width":4.,"color":"#654321","custom":i,
+            "points":(0..8).map(|j|serde_json::json!([j as f64*20.-10.,i as f64*30.])).collect::<Vec<_>>()})
+        ).collect::<Vec<_>>();
+        let started=std::time::Instant::now();let mut preview=EraserPreview::new(&records,1.);
+        let build_time=started.elapsed();let started=std::time::Instant::now();
+        let mut points=Vec::new();let mut candidate_count=0;let mut max_candidates=0;
+        // Small fast input movements and a turn, touching only three nearby
+        // strokes. A far move must not invalidate earlier preview fragments.
+        for p in [(40.,-8.),(40.2,0.),(39.8,12.),(50.,29.),(70.,60.),(80.,75.),(900.,80.),(900.,100.)] {
+            points.push(p);let n=preview.update(&records,&points,1.);candidate_count+=n;max_candidates=max_candidates.max(n);
+        }
+        let update_time=started.elapsed();
+        let (edits,unsupported)=clipped_records(&records,&points,1.);
+        assert_eq!(unsupported,0);assert!(!edits.is_empty());
+        assert_eq!(preview.edits.len(),edits.len());
+        for e in &edits{assert_eq!(preview.fragments(e.index),Some(e.fragments.as_slice()));}
+        assert!(max_candidates<=3,"new sweep must not scan 10,000 records: {max_candidates}");
+        eprintln!("map eraser 10,000/80,000 index {:?}; 8 samples {:?}, {candidate_count} total records, {max_candidates} max per query",build_time,update_time);
     }
     #[test]
     fn ten_thousand_strokes_partial_eraser_hit_and_inverse_preserve_order(){

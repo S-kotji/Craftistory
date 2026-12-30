@@ -216,7 +216,7 @@ impl App {
     }
 
     pub(super) fn board_view_origin(&self)->(f64,f64) {
-        let p=graph_screen_to_model(Point::new(30.,28.),self.board_zoom,self.graph_offset);
+        let p=graph_screen_to_model(Point::new(30.,28.+board_cards::title_padding(self.board_zoom)),self.board_zoom,self.graph_offset);
         (p.x as f64,p.y as f64)
     }
     pub(super) fn board_free_position(&self,(mut x,y):(f64,f64))->(f64,f64) {
@@ -244,59 +244,82 @@ impl App {
         let (w,h) = (viewport.width.max(48.),viewport.height.max(48.));
         // Preserve the overview's preferred upper target of 125%, but use
         // the same valid range as the wheel and footer controls.
-        let zoom=clamp_board_zoom(((w-40.)/(r-l).max(1.)).min((h-40.)/(b-t).max(1.)).min(1.25));
-        self.board_zoom=zoom; self.graph_offset=((w-(r-l)*zoom)*0.5-l*zoom,(h-(b-t)*zoom)*0.5-t*zoom);
+        let height=(b-t).max(1.);
+        let zoom=clamp_board_zoom(((w-40.)/(r-l).max(1.))
+            .min((h-40.)/(height+board_cards::TITLE_BAND_H))
+            .min((h-40.-board_cards::TITLE_MIN_SCREEN)/height).min(1.25));
+        let padding=board_cards::title_padding(zoom);
+        self.board_zoom=zoom; self.graph_offset=((w-(r-l)*zoom)*0.5-l*zoom,(h-(b-t)*zoom+padding)*0.5-t*zoom);
     }
     pub(super) fn focus_board_card(&mut self,id:i64) {
         if self.graph_cards.len()<=5 {self.fit_board(); return;}
         if let Some(c)=self.graph_cards.iter().find(|c|c.id==id) {
-            self.graph_offset=(30.-c.x as f32*self.board_zoom,28.-c.y as f32*self.board_zoom);
+            self.graph_offset=(30.-c.x as f32*self.board_zoom,28.+board_cards::title_padding(self.board_zoom)-c.y as f32*self.board_zoom);
         }
     }
 
-    pub(super) fn open_board_preview(&mut self) {
+    pub(super) fn open_board_preview(&mut self) -> Task<Message> {
         if !self.graph_view || self.project.is_none() || self.graph_cards.is_empty() {
-            self.status="Добавьте первую сцену, чтобы начать прохождение".into(); return;
+            self.status="Добавьте первую сцену, чтобы начать прохождение".into(); return Task::none();
         }
         if self.card_edit.is_some() || self.edge_edit.is_some() || self.dialogue_import_open || self.vars_open {
-            self.status="Сначала завершите редактирование в открытой панели".into(); return;
+            self.status="Сначала завершите редактирование в открытой панели".into(); return Task::none();
         }
         self.cancel_board_link(); self.flow_report=None; self.ctx=None;
         self.drag=None; self.graph_pan_last=None; self.board_band=None;
         let roots=PlaySession::starts(&self.graph_cards,&self.graph_edges);
         match roots.as_slice() {
-            [id]=>{let id=*id;self.start_board_preview(id);}
-            []=>self.status="На доске нет сюжетных узлов для прохождения".into(),
-            _=>{self.board_preview=Some(BoardPreview::Choose(roots)); self.status="Выберите начальную сцену".into();}
+            [id]=>{let id=*id;self.start_board_preview(id)}
+            []=>{self.status="На доске нет сюжетных узлов для прохождения".into();Task::none()}
+            _=>{self.board_preview=Some(BoardPreview::Choose(roots)); self.status="Выберите начальную сцену".into();Self::board_reader_top()}
         }
     }
 
-    pub(super) fn start_board_preview(&mut self,id:i64) {
-        if self.project.is_none() || !self.graph_view {return;}
+    /// The reader's scroll belongs to the displayed frame, not the previous
+    /// scene. An actual successful navigation resets only this scrollable.
+    fn board_reader_top() -> Task<Message> {
+        scrollable::scroll_to(scrollable::Id::new("board-story-reader"),scrollable::AbsoluteOffset::default())
+    }
+
+    pub(super) fn start_board_preview(&mut self,id:i64) -> Task<Message> {
+        if self.project.is_none() || !self.graph_view {return Task::none();}
         match PlaySession::new(&self.graph_cards,&self.graph_edges,&self.variables,id) {
-            Ok(session)=>{self.board_preview=Some(BoardPreview::Reading{session,route:vec![id]}); self.status="Прохождение · проект не изменяется".into();}
-            Err(e)=>self.status=e,
+            Ok(session)=>{self.board_preview=Some(BoardPreview::Reading{session,route:vec![id]}); self.status="Прохождение · проект не изменяется".into();Self::board_reader_top()}
+            Err(e)=>{self.status=e;Task::none()}
         }
     }
-    pub(super) fn board_preview_step(&mut self,id:i64) {
+    pub(super) fn board_preview_step(&mut self,id:i64) -> Task<Message> {
         if let Some(BoardPreview::Reading{session,route})=&mut self.board_preview {
-            match session.advance(id) { Ok(())=>route.push(session.frame().card_id), Err(e)=>self.status=e }
+            match session.advance(id) { Ok(())=>{route.push(session.frame().card_id);return Self::board_reader_top();}, Err(e)=>self.status=e }
         }
+        Task::none()
     }
-    pub(super) fn board_preview_back(&mut self) {
+    pub(super) fn board_preview_back(&mut self) -> Task<Message> {
         if let Some(BoardPreview::Reading{session,route})=&mut self.board_preview {
-            if session.back() {route.pop();}
+            if session.back() {route.pop();return Self::board_reader_top();}
         }
+        Task::none()
     }
-    pub(super) fn board_preview_restart(&mut self) {
+    pub(super) fn board_preview_restart(&mut self) -> Task<Message> {
         if let Some(BoardPreview::Reading{session,route})=&mut self.board_preview {
-            session.restart(); route.truncate(1);
+            session.restart(); route.truncate(1);return Self::board_reader_top();
         }
+        Task::none()
     }
 
     pub(super) fn board_tools(&self) -> Element<'_,Message> {
-        if self.board_preview.is_some() {
-            return self.aligned_toolbar_end(self.aligned_toolbar_start(self.tool_guide_button()).push(row![text("Прохождение").size(FONT_UI),text_btn("Выйти",Message::BoardPlayExit)].spacing(8).align_y(iced::alignment::Vertical::Center)),self.tool_guide_button()).into();
+        if let Some(preview)=&self.board_preview {
+            // Persistent navigation even while the story/choices extend
+            // beyond the viewport. Keep the end-of-page controls as well,
+            // where the reader naturally arrives after the last choice.
+            let mut controls=row![text("Прохождение").size(FONT_UI)].spacing(8).align_y(iced::alignment::Vertical::Center);
+            if let BoardPreview::Reading{session,..}=preview {
+                controls=controls.push(button(text("Назад").size(FONT_UI)).height(Length::Fixed(TOOL_BTN)).padding([4,10])
+                    .style(ui_btn_style(false)).on_press_maybe(session.can_back().then_some(Message::BoardPlayBack)))
+                    .push(text_btn("Сначала",Message::BoardPlayRestart));
+            }
+            controls=controls.push(text_btn("Выйти",Message::BoardPlayExit));
+            return self.aligned_toolbar_end(self.aligned_toolbar_start(self.tool_guide_button()).push(controls),self.tool_guide_button()).into();
         }
         if self.graph_cards.is_empty() && self.world_drag.is_none() { return self.aligned_toolbar_end(self.aligned_toolbar_start(self.tool_guide_button()),self.tool_guide_button()).into(); }
         let ib = |bytes,hint,message,active| outlined_icon_button(bytes,hint,message,active,TOOL_BTN,TOOL_BTN);
@@ -409,7 +432,17 @@ impl App {
                 body=body.push(text("С какой сцены начать?").size(24)).push(text("Есть несколько входов или замкнутый маршрут. Выберите точку входа.").size(FONT_UI).color(pal_muted()));
                 for id in ids {
                     if let Some(c)=self.graph_cards.iter().find(|c|c.id==*id) {
-                        body=body.push(text_btn(format!("{} · №{}", c.title,id),Message::BoardPlayStart(*id)));
+                        // Root identity is part of the authored choice. A
+                        // fixed-height toolbar button hid all wrapped lines,
+                        // including the very suffix and ID distinguishing
+                        // similar titles. Natural height preserves every line
+                        // while a single line keeps the exact old padding,
+                        // label origin and 28px height (the default line
+                        // height is explicitly 1.3 times this fixed font).
+                        let padding=iced::Padding{top:4.,bottom:TOOL_BTN-4.-FONT_UI*1.3,left:10.,right:10.};
+                        body=body.push(button(text(format!("{} · №{}",c.title,id)).size(FONT_UI)
+                            .line_height(iced::widget::text::LineHeight::Relative(1.3)))
+                            .padding(padding).style(ui_btn_style(false)).on_press(Message::BoardPlayStart(*id)));
                     }
                 }
             }
@@ -434,7 +467,7 @@ impl App {
             }
         }
         scrollable(container(container(body).max_width(640).width(Length::Fill).padding(18).style(popup_box_style)).padding(12).center_x(Length::Fill))
-            .height(Length::Fill).into()
+            .id(scrollable::Id::new("board-story-reader")).height(Length::Fill).into()
     }
 }
 

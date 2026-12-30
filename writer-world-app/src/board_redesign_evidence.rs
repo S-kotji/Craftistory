@@ -257,7 +257,7 @@ fn assert_light_near(frame:&tiny_skia::Pixmap,c:&BoardCard,x:f32,y:f32,dpi:f32,l
     let (cx,cy)=((at.x*dpi).round() as i32,(at.y*dpi).round() as i32);
     let present=(-1..=1).any(|dy|(-1..=1).any(|dx|{
         let p=pix(frame,(cx+dx) as u32,(cy+dy) as u32);
-        p[..3].iter().all(|v|*v>185)
+        if board_cards::contrast_ratio(Color::BLACK,pal_accent())>=board_cards::contrast_ratio(Color::WHITE,pal_accent()){p[..3].iter().all(|v|*v<80)}else{p[..3].iter().all(|v|*v>185)}
     }));
     assert!(present,"missing light {label} on {}: {x},{y}, DPI {dpi}",c.title);
 }
@@ -266,14 +266,15 @@ fn assert_flag(frame:&tiny_skia::Pixmap,c:&BoardCard,dark:bool,dpi:f32){
     // A3: left-facing blue rectangular flag occupying the reserved top
     // of the model rectangle, pole continues to the straight card edge.
     let p=pixel_model(frame,c,w-7.,6.,dpi);
-    assert!(rgb_matches(p,[169,196,213],7),
+    assert!(rgb_matches(p,accent_rgb(pal_accent()),7),
         "A3 flag missing or wrong palette: {p:?}, dark={dark}, DPI={dpi}");
     let at=graph_model_to_screen(Point::new(c.x as f32+w-1.,c.y as f32+18.),ZOOM,OFFSET);
     let (cx,cy)=((at.x*dpi).round() as i32,(at.y*dpi).round() as i32);
-    let expected=if dark{[169,196,213]}else{[103,135,150]};
+    let expected=accent_rgb(board_cards::board_accent());
     assert!((-1..=1).any(|dx|rgb_matches(pix(frame,(cx+dx) as u32,cy as u32),expected,18)),
         "A3 right pole missing in canvas gap");
 }
+fn accent_rgb(c:Color)->[u8;3]{[(c.r*255.).round() as u8,(c.g*255.).round() as u8,(c.b*255.).round() as u8]}
 fn assert_atlas_palette(frame:&tiny_skia::Pixmap,label:&str,cards:&[BoardCard],dpi:f32){
     let sample=|i:usize,x:f32,y:f32,rgb:[u8;3],what:&str|{
         let p=pixel_model(frame,&cards[i],x,y,dpi);
@@ -282,7 +283,7 @@ fn assert_atlas_palette(frame:&tiny_skia::Pixmap,label:&str,cards:&[BoardCard],d
     match label {
         "story"=>{
             sample(0,4.,200.,[251,250,246],"B1 paper");
-            sample(0,176.,2.5,[86,126,125],"B1 scene accent");
+            sample(0,176.,2.5,accent_rgb(pal_accent()),"B1 scene accent");
             // The branch labels are deliberately separate green/red beds.
             sample(3,25.,190.,[220,234,225],"B1 yes branch");
             sample(3,231.,190.,[241,223,217],"B1 no branch");
@@ -300,7 +301,7 @@ fn assert_atlas_palette(frame:&tiny_skia::Pixmap,label:&str,cards:&[BoardCard],d
             }
         }
         "materials"=>{
-            sample(5,20.,100.,[49,92,96],"B1 document spine");
+            sample(5,20.,100.,accent_rgb(pal_accent()),"B1 document spine");
             sample(6,card_size(&cards[6]).width-12.,card_size(&cards[6]).height-14.,[249,240,218],"B1 note paper");
             if std::env::var_os("WW_BOARD_REFERENCE_ART").is_some(){
                 for x in [9.,card_size(&cards[1]).width-9.]{
@@ -310,7 +311,7 @@ fn assert_atlas_palette(frame:&tiny_skia::Pixmap,label:&str,cards:&[BoardCard],d
             }
         }
         "empty"=>{
-            sample(9,20.,100.,[49,92,96],"B1 empty document spine");
+            sample(9,20.,100.,accent_rgb(pal_accent()),"B1 empty document spine");
             sample(10,card_size(&cards[10]).width-12.,card_size(&cards[10]).height-14.,[249,240,218],"B1 empty note paper");
         }
         _=>{}
@@ -398,6 +399,193 @@ fn assert_add_choice_click(graph:&GraphCanvas<'_>,card:&BoardCard,x:f32,y:f32){
     assert_eq!(status,event::Status::Captured);
     assert!(matches!(msg,Some(Message::BoardAddOption(id)) if id==card.id),"actual Atlas add: {}",card.title);
 }
+#[test]
+fn actual_external_board_titles_follow_accent_and_accept_mouse_input(){
+    let dark_before=is_dark();
+    let old_dark=DARK_ACCENT_RGB.load(std::sync::atomic::Ordering::Relaxed);
+    let old_light=LIGHT_ACCENT_RGB.load(std::sync::atomic::Ordering::Relaxed);
+    struct Restore(bool,u32,u32);
+    impl Drop for Restore{fn drop(&mut self){
+        set_dark_mode(self.0);
+        DARK_ACCENT_RGB.store(self.1,std::sync::atomic::Ordering::Relaxed);
+        LIGHT_ACCENT_RGB.store(self.2,std::sync::atomic::Ordering::Relaxed);
+    }}
+    let _restore=Restore(dark_before,old_dark,old_light);
+    let (story,edges)=story();
+    let (materials,thumbs)=materials();
+    let images=fixture_images();
+    let no_images=Thumbnails::new();let no_edges=Vec::new();let multi=HashSet::new();
+    let viewport=std::cell::Cell::new(None);
+    for (dark,theme,accent) in [(true,Theme::Dark,0xF5A54C),(false,Theme::Light,0x663399)]{
+        set_dark_mode(dark);
+        let mut settings=settings::Settings::load();
+        settings.accent=accent;settings.light_accent=Some(accent);
+        set_accents(&settings); // same live theme API as the application
+        for (group,cards,connections,thumbnails) in [("story",&story,&edges,&no_images),("materials",&materials,&no_edges,&thumbs)]{
+            let graph=program(cards,connections,&viewport,thumbnails,&images,&multi);
+            let frame=render(program(cards,connections,&viewport,thumbnails,&images,&multi),&theme,1.,mouse::Cursor::Unavailable);
+            for c in cards{
+                let label=board_cards::external_title(c,ZOOM).expect("label");
+                let r=Rectangle::new(Point::new(label.rect.x+OFFSET.0,label.rect.y+OFFSET.1),label.rect.size());
+                let boxes=(r.x.floor() as u32,r.y.floor() as u32,(r.x+r.width).ceil() as u32,(r.y+r.height).ceil() as u32);
+                let mut count=0;
+                for y in boxes.1..boxes.3{for x in boxes.0..boxes.2{
+                    if rgb_matches(pix(&frame,x,y),accent_rgb(pal_accent()),28){count+=1;}
+                }}
+                assert!(count>=3,"outside title in selected accent not painted: {} ({count})",c.title);
+                let model=Point::new(label.rect.center().x/ZOOM,label.rect.center().y/ZOOM);
+                assert_eq!(graph.card_at_with_title(model,ZOOM).map(|card|card.id),Some(c.id));
+                // Left click on the title selects the node; right click opens its context.
+                let cursor=mouse::Cursor::Available(r.center());
+                let mut state=GraphCanvasState::default();let bounds=Rectangle::with_size(LOGICAL);
+                let (_,left)=canvas::Program::update(&graph,&mut state,canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),bounds,cursor);
+                assert!(matches!(left,Some(Message::GraphPress{id,dy,..}) if id==c.id&&
+                    if matches!(c.card_type.as_str(),"hub"|"ending"){dy>0.}else{dy<0.}),"title press: {}",c.title);
+                let (_,right)=canvas::Program::update(&graph,&mut state,canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),bounds,cursor);
+                assert!(matches!(right,Some(Message::BoardContextAt{menu:CtxMenu::BoardCard(id),..}) if id==c.id));
+            }
+            assert_atlas_palette(&frame,group,cards,1.);
+            // Change only authored titles. Actual outside glyph raster must
+            // stay bit-exact and artwork interior must display the new text.
+            let renamed:Vec<_>=cards.iter().enumerate().map(|(i,c)|{
+                let mut c=c.clone();c.title=format!("Иное авторское название {i}: переправа под вечер");c
+            }).collect();
+            let renamed_frame=render(program(&renamed,connections,&viewport,thumbnails,&images,&multi),&theme,1.,mouse::Cursor::Unavailable);
+            for (c,new) in cards.iter().zip(&renamed){
+                let label=board_cards::external_title(c,ZOOM).unwrap();
+                let new_label=board_cards::external_title(new,ZOOM).unwrap();
+                assert_eq!(label.content,new_label.content,"authored title leaked outside");
+                assert_eq!(label.rect,new_label.rect);
+                let r=Rectangle::new(Point::new(label.rect.x+OFFSET.0,label.rect.y+OFFSET.1),label.rect.size());
+                for y in r.y.floor() as u32..(r.y+r.height).ceil() as u32{for x in r.x.floor() as u32..(r.x+r.width).ceil() as u32{
+                    assert_eq!(pix(&frame,x,y),pix(&renamed_frame,x,y),"outside title pixels changed when author renamed card {}",c.id);
+                }}
+                let at=graph_model_to_screen(Point::new(c.x as f32,c.y as f32),ZOOM,OFFSET);
+                let size=card_size(c);
+                let changed=((at.y+2.).ceil() as u32..(at.y+size.height*ZOOM-2.).floor() as u32).any(|y|
+                    ((at.x+2.).ceil() as u32..(at.x+size.width*ZOOM-2.).floor() as u32).any(|x|pix(&frame,x,y)!=pix(&renamed_frame,x,y)));
+                assert!(changed,"authored name not painted inside card {}",c.id);
+            }
+            for zoom in [BOARD_ZOOM_MIN,0.40,0.50,0.65,1.0]{
+                let mut low=program(cards,connections,&viewport,thumbnails,&images,&multi);
+                low.zoom=zoom;
+                let small=render(low,&theme,1.,mouse::Cursor::Unavailable);
+                for c in cards{
+                    let label=board_cards::external_title(c,zoom).expect("overview title");
+                    assert!(label.rect.height>=13.2-0.01);
+                    let expected=match c.card_type.as_str(){
+                        "scene"=>"Сцена","dialogue"=>"Диалог","choice"=>"Выбор","condition"=>"Условие",
+                        "instruction"=>"Действие","jump"=>"Переход","hub"=>"Хаб","ending"=>"Финал",
+                        "character"=>"Персонаж","location"=>"Локация","item"=>"Предмет","organization"=>"Организация",
+                        "craft"=>"Крафт","page"=>"Страница","note"=>"Заметка","line"=>"Реплика","event"=>"Событие",_=>"Карточка"
+                    };
+                    if zoom>=0.40{assert_eq!(label.content,expected,"ordinary overview full localized type");}
+                    else{assert!(expected.starts_with(label.content.trim_end_matches('…')),"minimum overview type not author text");}
+
+                    let r=Rectangle::new(Point::new(label.rect.x+OFFSET.0,label.rect.y+OFFSET.1),label.rect.size());
+                    let count=(r.y.floor() as u32..(r.y+r.height).ceil() as u32).flat_map(|y|
+                        (r.x.floor() as u32..(r.x+r.width).ceil() as u32).map(move|x|(x,y)))
+                        .filter(|&(x,y)|rgb_matches(pix(&small,x,y),accent_rgb(pal_accent()),28)).count();
+                    assert!(count>=2,"overview title at {zoom} not painted: {} ({count})",c.title);
+                }
+                if let Some(dir)=std::env::var_os("WW_BOARD_TITLE_FRAMES"){
+                    let dir=PathBuf::from(dir);std::fs::create_dir_all(&dir).unwrap();
+                    let swap=if dark{detect_png_swizzle(&small)}else{
+                        set_dark_mode(true);
+                        let mut probe=program(cards,connections,&viewport,thumbnails,&images,&multi);probe.zoom=zoom;
+                        let probe=render(probe,&Theme::Dark,1.,mouse::Cursor::Unavailable);
+                        set_dark_mode(false);detect_png_swizzle(&probe)
+                    };
+                    save_capture(&small,dir.join(format!("{group}-overview-{}-{}.png",(zoom*100.) as u32,if dark{"dark"}else{"light"})),swap,dark);
+                }
+            }
+            if let Some(dir)=std::env::var_os("WW_BOARD_TITLE_FRAMES"){
+                let dir=PathBuf::from(dir);std::fs::create_dir_all(&dir).unwrap();
+                // Existing swizzle detector expects the dark board background.
+                // TinySkia backend channel order is identical for both themes.
+                let swap=if dark{detect_png_swizzle(&frame)}else{
+                    set_dark_mode(true);
+                    let probe=render(program(cards,connections,&viewport,thumbnails,&images,&multi),&Theme::Dark,1.,mouse::Cursor::Unavailable);
+                    set_dark_mode(false);detect_png_swizzle(&probe)
+                };
+                save_capture(&frame,dir.join(format!("{group}-accent-{}.png",if dark{"dark"}else{"light"})),swap,dark);
+            }
+        }
+    }
+}
+
+#[test]
+fn actual_every_default_card_type_not_repeated_and_dense_fit_titles_visible(){
+    let dark_before=is_dark();
+    struct Restore(bool);impl Drop for Restore{fn drop(&mut self){set_dark_mode(self.0);}}
+    let _restore=Restore(dark_before);
+    let(mut app,_)=App::new();let mut swizzle=None;
+    let(story,_)=story();let(materials,_)=materials();let mut cards:Vec<_>=story.into_iter().chain(materials).collect();
+    let no_images=Thumbnails::new();let images=Images::new();let no_edges=Vec::new();let multi=HashSet::new();
+    let viewport=std::cell::Cell::new(None);
+    for c in &mut cards{
+        c.content.clear();c.extra_json="{}".into();c.title=board_cards::external_title(c,1.).unwrap().content;
+    }
+    for (dark,theme,tag) in [(true,Theme::Dark,"dark"),(false,Theme::Light,"light")]{
+        set_dark_mode(dark);
+        // All 16 actual card forms, including legacy line. Exact default type
+        // inside must look identical to no authored name; case variants are
+        // not treated as default names and visibly change inside artwork.
+        for (group,subset) in cards.chunks(8).enumerate(){
+            let blank:Vec<_>=subset.iter().map(|c|{let mut c=c.clone();c.title.clear();c}).collect();
+            let case_names:Vec<_>=subset.iter().map(|c|{let mut c=c.clone();c.title=c.title.to_uppercase();c}).collect();
+            let default=render(program(subset,&no_edges,&viewport,&no_images,&images,&multi),&theme,1.,mouse::Cursor::Unavailable);
+            let empty=render(program(&blank,&no_edges,&viewport,&no_images,&images,&multi),&theme,1.,mouse::Cursor::Unavailable);
+            assert_eq!(default.data(),empty.data(),"default title must not be repeated in artwork");
+            let authored=render(program(&case_names,&no_edges,&viewport,&no_images,&images,&multi),&theme,1.,mouse::Cursor::Unavailable);
+            for c in subset{
+                let at=graph_model_to_screen(Point::new(c.x as f32,c.y as f32),ZOOM,OFFSET);let sz=card_size(c);
+                assert!(((at.y+2.).ceil() as u32..(at.y+sz.height*ZOOM-2.).floor() as u32).any(|y|
+                    ((at.x+2.).ceil() as u32..(at.x+sz.width*ZOOM-2.).floor() as u32).any(|x|pix(&default,x,y)!=pix(&authored,x,y))),
+                    "case-only author title discarded inside {}",c.card_type);
+            }
+            if let Some(dir)=std::env::var_os("WW_BOARD_TITLE_FRAMES"){
+                if dark{swizzle=Some(detect_png_swizzle(&default));}
+                let swap=swizzle.expect("dark backend probe");
+                save_capture(&default,PathBuf::from(dir).join(format!("defaults-{group}-{tag}.png")),swap,dark);
+            }
+        }
+        let mut dense:Vec<_>=cards.iter().enumerate().map(|(i,c)|{
+            let mut c=c.clone();c.title=format!("Авторское длинное кириллическое название {i}: переправа под северным небом");
+            c.x=26.+(i%4) as f64*391.;c.y=35.+(i/4) as f64*345.;c
+        }).collect();
+        // One outlying node forces a real fit-all to the actual 12% limit;
+        // the other 16 form closely spaced rows with 11px label floors.
+        let mut far=dense[7].clone();far.id=9001;far.x=14200.;far.y=35.;dense.push(far);
+        app.graph_cards=dense.clone();app.board_viewport.set(Some(LOGICAL));app.fit_board();
+        assert_eq!(app.board_zoom,BOARD_ZOOM_MIN);
+        let fitted=app.graph_offset;
+        for (zoom,offset,stage,visible_count) in [(0.40,OFFSET,"dense-40",16usize),(app.board_zoom,fitted,"dense-fit-min",17usize)]{
+            let mut graph=program(&dense,&no_edges,&viewport,&no_images,&images,&multi);graph.zoom=zoom;graph.offset=offset;
+            let frame=render(graph,&theme,1.,mouse::Cursor::Unavailable);
+            let mut seen=0;
+            for c in &dense{
+                let label=board_cards::external_title(c,zoom).unwrap();
+                let r=Rectangle::new(Point::new(label.rect.x+offset.0,label.rect.y+offset.1),label.rect.size());
+                if !Rectangle::with_size(LOGICAL).contains(r.center()){continue;}
+                assert!(r.x>=0.&&r.y>=0.&&r.x+r.width<=LOGICAL.width&&r.y+r.height<=LOGICAL.height,"visible label clipped by fit/viewport: {r:?}");
+                if zoom>=0.40{assert_eq!(label.content,board_cards::external_title(c,1.).unwrap().content);}
+                assert!(!label.content.contains("Авторское"));
+                let count=(r.y.floor() as u32..(r.y+r.height).ceil() as u32).flat_map(|y|
+                        (r.x.floor() as u32..(r.x+r.width).ceil() as u32).map(move|x|(x,y)))
+                    .filter(|&(x,y)|rgb_matches(pix(&frame,x,y),accent_rgb(board_cards::contrasting_accent(board_cards::board_background(),4.5)),35)).count();
+                assert!(count>=2,"{stage} {tag} type missing for {} at {r:?}",c.card_type);seen+=1;
+            }
+            assert_eq!(seen,visible_count);
+            if let Some(dir)=std::env::var_os("WW_BOARD_TITLE_FRAMES"){
+                let swap=swizzle.expect("dark backend probe");
+                save_capture(&frame,PathBuf::from(dir).join(format!("{stage}-{tag}.png")),swap,dark);
+            }
+        }
+        assert_eq!(app.graph_cards,dense,"fit must never modify data or geometry");
+    }
+}
+
 #[test]
 #[ignore="Visual QA capture; run serially with WW_BOARD_REDESIGN_FRAMES set"]
 fn actual_board_redesign_evidence(){

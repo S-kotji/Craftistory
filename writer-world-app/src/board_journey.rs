@@ -364,7 +364,7 @@ impl App {
             }
             BoardInlineAction::RehearseEnding if card.card_type == "ending" => {
                 self.cancel_board_link();
-                self.start_board_preview(card_id);
+                return self.start_board_preview(card_id);
             }
             BoardInlineAction::FollowChoice(label) if is_answer_card(card) => {
                 let mut routes = named_choice_routes(&self.graph_cards, &self.graph_edges, card, &label);
@@ -718,8 +718,8 @@ impl App {
         let (Some((request,_,_,_)),Some((_,value)))=(&q.rename_request,&q.title) else{return;};let request=*request;
         let cancel=Message::BoardRename(request,inline_forms::Action::Cancel);
         let accept=Message::BoardRename(request,inline_forms::Action::Accept);
-        let form=column![story_hint("Название карточки"),text_input("Напишите название",value).id(TITLE_INPUT)
-            .on_input(move|v|Message::BoardRename(request,inline_forms::Action::Input(v))).on_submit(accept.clone()).style(input_style).padding([5,8]),
+        let form=column![story_hint("Название карточки"),world_clipped_control(text_input("Напишите название",value).id(TITLE_INPUT)
+            .on_input(move|v|Message::BoardRename(request,inline_forms::Action::Input(v))).on_submit(accept.clone()).style(input_style).padding([5,8]).into()),
             row![horizontal_space(),story_btn("Отмена",cancel.clone(),false),story_btn("Готово",accept,true)].spacing(6)].spacing(6);
         layers.push(self.float_window(FloatKind::BoardRename,"Переименовать карточку",380.,self.board_rename_pos,cancel,form.into()));
     }

@@ -105,7 +105,7 @@ impl App{
             FloatKind::InlineName,FloatKind::BoardRename,FloatKind::Object,FloatKind::Table,FloatKind::Link,
             FloatKind::Format,FloatKind::Creation,FloatKind::TreeDelete,FloatKind::BoardCard,FloatKind::BoardEdge,
             FloatKind::BoardDialogue,FloatKind::BoardVars,FloatKind::BoardReport].iter().any(|kind|self.float_kind_open(*kind));
-        if epoch!=self.image_project_epoch || floating || self.vn_export.open() || old_surface!=self.active_tab() || old_file!=self.active_file(){
+        if epoch!=self.image_project_epoch || floating || self.vn_export.open() || self.manuscript_export.open() || old_surface!=self.active_tab() || old_file!=self.active_file(){
             self.popup_motion=State::default();return;
         }
         if old_ctx!=self.ctx || (self.ctx.is_some()&&old_pos!=self.ctx_pos){

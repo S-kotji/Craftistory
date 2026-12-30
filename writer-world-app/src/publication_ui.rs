@@ -35,7 +35,7 @@ fn print_checkbox_style(_: &Theme,status:checkbox::Status)->checkbox::Style{
 
 
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub(super) struct ScopeChoice{scope:PublicationScope,label:String}
+pub(super) struct ScopeChoice{pub(super) scope:PublicationScope,pub(super) label:String}
 impl fmt::Display for ScopeChoice{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str(&self.label)}}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub(super) struct FormatChoice(PaperFormat);
@@ -196,7 +196,7 @@ impl State{
     }
 }
 impl App{
-    fn publication_scope_choices(&self)->Vec<ScopeChoice>{
+    pub(super) fn publication_scope_choices(&self)->Vec<ScopeChoice>{
         let mut v=vec![ScopeChoice{scope:PublicationScope::All,label:"Весь проект".into()}];
         if let Some(project)=&self.project{
             if let Some(row)=self.pages.iter().find(|r|r.id==project.page_id&&r.kind==RowKind::Page){
@@ -213,7 +213,7 @@ impl App{
             labels.reverse();v.push(ScopeChoice{scope:PublicationScope::Folder(r.id),label:format!("Папка: {}",labels.join(" / "))});
         }v
     }
-    fn publication_dirty(&self)->bool{
+    pub(super) fn publication_dirty(&self)->bool{
         self.editor_dirty_since.is_some()||self.page_conflict_needed||self.page_recovery_needed
     }
     fn publication_apply(&mut self)->Task<Message>{

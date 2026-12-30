@@ -478,7 +478,7 @@ mod tests {
                 .unwrap_or_else(||panic!("linked card title not painted: {name}, {painted:?}"));
             let size=card_size(card);
             assert!(t.x>=dest.x-2. && t.x<=dest.x+size.width*app.board_zoom+2.
-                && t.y>=dest.y-2. && t.y<=dest.y+size.height*app.board_zoom+2.,
+                && t.y>=dest.y-board_cards::title_padding(app.board_zoom)-2. && t.y<=dest.y+2.,
                 "card screen drop mismatch: pointer {dest:?}, title {t:?}, z {}",app.board_zoom);
         }
         let board_before=db.list_board_cards(board).unwrap();
@@ -1532,6 +1532,278 @@ mod tests {
             let pt=button(&app,&mut tree,"Отмена");
             click(&mut app,&mut tree,pt,&|m|matches!(m,Message::BoardFieldPicker{request:r,action:Action::Close}if *r==closed_only));
             assert!(app.board_ux.field_picker.is_none());assert_eq!(db.list_board_cards(board).unwrap(),externally_changed);
+        });
+    }
+
+    #[test]
+    fn actual_world_field_picker_distinguishes_same_named_sources_and_preserves_snapshots(){
+        use crate::board_field_ui::Action;
+        use writer_world_core::board_fields::{BoardFields,BoardFieldTarget,WorldSnapshot};
+        let(dir,path,page,space,_map,objects)=fixture();
+        crate::settings::with_test_file(dir.path().join("field-copy-identity.json"),||{
+            let db=ProjectDatabase::open(&path).unwrap();
+            let cat=objects[0].0;
+            let name="Двойник QA";
+            let mut sources=Vec::new();
+            for (i,desc) in ["Северный архивариус","Южный лекарь"].iter().enumerate(){
+                let id=db.create_world_object(cat,name).unwrap();
+                let img=dir.path().join(format!("portrait-{i}.png"));
+                image::RgbaImage::from_pixel(8,12,image::Rgba([30+i as u8*150,60,90,255])).save(&img).unwrap();
+                let asset=db.add_asset(&img).unwrap();
+                db.update_world_object(id,&WorldObjectPatch{
+                    short_description:Some(desc.to_string()),description:Some(format!("Полное описание {i}")),
+                    image_path:Some(asset),extra_json:Some(format!(r#"{{"variant":{i}}}"#)),..Default::default()
+                }).unwrap();
+                sources.push(db.get_world_object(id).unwrap().unwrap());
+            }
+            let long_category=format!("Длинная категория {}", "Широкое название ".repeat(8));
+            let long_cat=db.create_category(&long_category).unwrap();
+            let long_name=format!("{name} {}", "Широкое название ".repeat(10));
+            let long_id=db.create_world_object(long_cat,&long_name).unwrap();
+            let long_source=db.get_world_object(long_id).unwrap().unwrap();
+            let mut app=open(&path);let size=Size::new(1500.,800.);let win=app.main_window_id.unwrap();
+            send(&mut app,Message::WindowResized(win,size.width,size.height));
+            send(&mut app,Message::TreeSelect(space));let board=app.board_file_drop_scope().unwrap().board;
+            let id=db.create_board_card(board,"Проверка","condition",75.,75.).unwrap();
+            app.load_graph();app.board_zoom=1.;app.graph_offset=(0.,0.);
+            let mut tree=Tree::empty();
+            let card=app.graph_cards.iter().find(|c|c.id==id).unwrap();
+            let field=Point::new(card.x as f32+card_size(card).width/2.,card.y as f32+card_size(card).height/2.);
+            let probe=Point::new(800.,420.);
+            let messages=dispatch_event_at_size(&mut app,&mut tree,size,probe,Event::Window(iced::window::Event::FileDropped(dir.path().join("unused.txt"))));
+            let(x,y)=messages.iter().find_map(|m|match m{Message::BoardTextFileDropped{x,y,..}=>Some((*x,*y)),_=>None}).unwrap();
+            let dest=Point::new(probe.x-x as f32+field.x,probe.y-y as f32+field.y);
+            let settle=|a:&mut App|send(a,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+            let click=|app:&mut App,tree:&mut Tree,point:Point|{
+                let mut out=Vec::new();
+                for event in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{
+                    for m in dispatch_event_at_size(app,tree,size,point,Event::Mouse(event)){out.push(m.clone());send(app,m);}
+                }
+                settle(app);out
+            };
+            let button=|app:&App,tree:&mut Tree,name:&str|{
+                render_at_size(app,tree,size,None).into_iter().rev()
+                    .find(|(s,b)|s==name&&b.x>=0.&&b.x+b.width<=size.width&&b.y>=0.&&b.y+b.height<=size.height)
+                    .unwrap_or_else(||panic!("actual button missing {name:?}")).1.center()
+            };
+            let open_picker=|app:&mut App,tree:&mut Tree|{
+                assert!(click(app,tree,dest).iter().any(|m|matches!(m,Message::BoardOpenFieldPicker(i,BoardFieldTarget::ConditionContext)if *i==id)));
+            };
+            let search=|app:&mut App,tree:&mut Tree|{
+                let pt=button(app,tree,"Поиск по названию или категории");
+                let click_messages=click(app,tree,pt);
+                assert!(app.board_ux.field_picker.is_some(),"search mouse release must not dismiss picker: {click_messages:?}");
+                let mut expected=String::new();
+                for ch in name.chars(){
+                    expected.push(ch);
+                    let key=keyboard::Key::Character(ch.to_string().into());
+                    let msgs=dispatch_event_at_size(app,tree,size,pt,Event::Keyboard(keyboard::Event::KeyPressed{
+                        key:key.clone(),modified_key:key,physical_key:keyboard::key::Physical::Code(keyboard::key::Code::KeyU),
+                        location:keyboard::Location::Standard,modifiers:keyboard::Modifiers::empty(),text:Some(ch.to_string().into())}));
+                    assert!(msgs.iter().any(|m|matches!(m,Message::BoardFieldPicker{action:Action::Search(q),..} if q==&expected)),"actual search {expected:?} at {pt:?}: {msgs:?}");
+                    for m in msgs{send(app,m);}settle(app);
+                }
+            };
+            let initial=db.list_board_cards(board).unwrap();
+            let page_before=db.get_page(page).unwrap().unwrap();
+            let mut missing=0;
+            for (theme,tag) in [(Tool::SetDark,"dark"),(Tool::SetLight,"light")]{
+                send(&mut app,Message::Tool(theme)); open_picker(&mut app,&mut tree);render_at_size(&app,&mut tree,size,Some(&format!("field-duplicate-before-search-{tag}")));search(&mut app,&mut tree);
+                let labels=render_at_size(&app,&mut tree,size,Some(&format!("field-duplicate-{tag}")));
+                eprintln!("duplicate {tag} labels: {:?}",labels.iter().filter(|(s,_)|s.contains(name)||s.contains("архивариус")||s.contains("лекарь")).collect::<Vec<_>>());
+                for source in &sources{
+                    let identity=format!("#{} · {}",source.id,source.short_description);
+                    if !labels.iter().any(|(s,b)|s==&identity&&b.x>=0.&&b.x+b.width<=size.width&&b.y>=0.&&b.y+b.height<=size.height){missing+=1;}
+                }
+                let long_label=format!("{} · {}",board_cards::clipped_label(&long_name,290.,FONT_UI,false),
+                    board_cards::clipped_label(&long_category,120.,FONT_UI,false));
+                assert!(long_label.contains('…'));
+                let rect=labels.iter().find(|(t,_)|t==&long_label).expect("long choice visible in filtered results").1;
+                let modal=app.float_metrics.borrow()[&FloatKind::BoardCard].rect;
+                assert!(rect.x>=modal.x&&rect.x+rect.width<=modal.x+modal.width-20.&&rect.y+rect.height<=modal.y+modal.height,
+                    "long label within picker gutter: {rect:?}, {modal:?}");
+                let pt=button(&app,&mut tree,"Отмена");click(&mut app,&mut tree,pt);
+                assert_eq!(db.list_board_cards(board).unwrap(),initial);
+            }
+            open_picker(&mut app,&mut tree);search(&mut app,&mut tree);
+            let outside=Point::new(1050.,600.);
+            assert!(click(&mut app,&mut tree,outside).iter().any(|m|matches!(m,Message::BoardFieldPicker{action:Action::Close,..})));
+            assert!(app.board_ux.field_picker.is_none());assert_eq!(db.list_board_cards(board).unwrap(),initial);
+            assert_eq!(missing,0,"same named World choices must show distinctive actual identities in both themes");
+            open_picker(&mut app,&mut tree);search(&mut app,&mut tree);
+            let identity=|source:&WorldObject|format!("#{} · {}",source.id,source.short_description);
+            let pt=button(&app,&mut tree,&identity(&sources[1]));
+            assert!(click(&mut app,&mut tree,pt).iter().any(|m|matches!(m,Message::BoardFieldPicker{action:Action::Choose(i),..}if *i==sources[1].id)));
+            let saved=db.list_board_cards(board).unwrap();
+            let snapshot=BoardFields::read(&saved[0].extra_json).unwrap().condition_context.unwrap();
+            assert_eq!(snapshot,WorldSnapshot::from_world("character",&sources[1]).unwrap());assert!(saved[0].linked_object_id.is_none());
+            open_picker(&mut app,&mut tree);search(&mut app,&mut tree);
+            let pt=button(&app,&mut tree,&identity(&sources[0]));
+            click(&mut app,&mut tree,pt);assert_eq!(db.list_board_cards(board).unwrap(),saved);
+            let labels=render_at_size(&app,&mut tree,size,Some("field-duplicate-confirm"));
+            assert!(labels.iter().any(|(s,_)|s==&format!("Заменить содержимое поля на «{name}»?")));
+            assert!(labels.iter().filter(|(s,_)|s==&identity(&sources[0])).count()>=2,"confirmation must repeat selected identity");
+            let pt=button(&app,&mut tree,"Отмена");click(&mut app,&mut tree,pt);
+            assert_eq!(db.list_board_cards(board).unwrap(),saved);
+            open_picker(&mut app,&mut tree);search(&mut app,&mut tree);
+            let pt=button(&app,&mut tree,&identity(&sources[0]));click(&mut app,&mut tree,pt);
+            let pt=button(&app,&mut tree,"Заменить");click(&mut app,&mut tree,pt);
+            let after=db.list_board_cards(board).unwrap();
+            let snapshot=BoardFields::read(&after[0].extra_json).unwrap().condition_context.unwrap();
+            assert_eq!(snapshot,WorldSnapshot::from_world("character",&sources[0]).unwrap());
+            let mut expected=initial[0].clone();expected.extra_json=after[0].extra_json.clone();assert_eq!(after[0],expected);
+            assert_eq!(db.get_world_object(long_id).unwrap().unwrap(),long_source);
+            for source in &sources{assert_eq!(db.get_world_object(source.id).unwrap().unwrap(),*source);}
+            assert_eq!(db.get_page(page).unwrap().unwrap(),page_before);
+            app.load_graph();assert_eq!(app.graph_cards,after);
+        });
+    }
+
+    #[test]
+    fn actual_long_world_categories_remain_one_row_and_exact_context(){
+        let(dir,path,page,space,_map,_objects)=fixture();
+        crate::settings::with_test_file(dir.path().join("long-category.json"),||{
+            let db=ProjectDatabase::open(&path).unwrap();
+            let prefix="Запредельно длинная категория ".repeat(5);
+            let name_a=format!("{prefix}Альфа");
+            let name_b=format!("{prefix}Бета");
+            let cat_a=db.create_category(&name_a).unwrap();let cat_b=db.create_category(&name_b).unwrap();
+            let obj_a=db.create_world_object(cat_a,"Северный герой QA").unwrap();
+            let obj_b=db.create_world_object(cat_b,"Южный герой QA").unwrap();
+            let objects_before=[db.get_world_object(obj_a).unwrap().unwrap(),db.get_world_object(obj_b).unwrap().unwrap()];
+            let original=db.list_categories().unwrap();let page_before=db.get_page(page).unwrap().unwrap();
+            let mut app=open(&path);let win=app.main_window_id.unwrap();
+            let mut tree=Tree::empty();let compact=world_cards::name_line(&name_a,128.,FONT_UI);
+            assert_eq!(compact,world_cards::name_line(&name_b,128.,FONT_UI));assert!(compact.ends_with('…'));
+            let settle=|a:&mut App|send(a,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+            let click=|app:&mut App,tree:&mut Tree,size:Size,point:Point,right:bool|{
+                let mut out=Vec::new();
+                let button=if right{mouse::Button::Right}else{mouse::Button::Left};
+                for event in [mouse::Event::CursorMoved{position:point},mouse::Event::ButtonPressed(button),mouse::Event::ButtonReleased(button)]{
+                    for m in dispatch_event_at_size(app,tree,size,point,Event::Mouse(event)){out.push(m.clone());send(app,m);}
+                }
+                settle(app);out
+            };
+            let button=|app:&App,tree:&mut Tree,size:Size,name:&str|{
+                render_at_size(app,tree,size,None).into_iter().rev()
+                    .find(|(s,b)|s==name&&b.x>=0.&&b.x+b.width<=size.width&&b.y>=0.&&b.y+b.height<=size.height)
+                    .unwrap_or_else(||panic!("actual button missing {name:?}")).1.center()
+            };
+            let mut unavailable=0;
+            for (dark,tag) in [(true,"dark"),(false,"light")]{
+                send(&mut app,Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));
+                for (width,pane,layout) in [(1500.,360.,"narrow"),(1920.,480.,"expanded")]{
+                    let size=Size::new(width,800.);
+                    send(&mut app,Message::WindowResized(win,size.width,size.height));
+                    set_world_width(&mut app.panes,width,pane);app.world_w=pane;app.fix_pane_sizes(width);settle(&mut app);
+                    let labels=render_at_size(&app,&mut tree,size,Some(&format!("category-{tag}-{layout}")));
+                    let mut matches:Vec<_>=labels.iter().filter(|(s,b)|s==&compact&&b.x>size.width-pane&&b.x+b.width<size.width-pane+170.).map(|(_,b)|*b).collect();
+                    matches.sort_by(|a,b|a.y.total_cmp(&b.y));
+                    eprintln!("category {tag}-{layout}: {:?}",labels.iter().filter(|(s,_)|s.starts_with("Запредельно")||s=="Предметы и производство"||s=="Предметы"||s=="Крафты").collect::<Vec<_>>());
+                    if matches.len()!=2{unavailable+=1;continue;}
+                    assert!((matches[1].y-matches[0].y)<30.&&matches[0].height<21.&&matches[1].height<21.,"category rows expanded: {matches:?}");
+                    assert!(labels.iter().any(|(s,b)|s=="Крафты"&&b.y+b.height<=size.height),"production group displaced");
+                    let hover=|app:&mut App,tree:&mut Tree,point:Point,expect:&str,stage:&str|{
+                        for m in dispatch_event_at_size(app,tree,size,point,Event::Mouse(mouse::Event::CursorMoved{position:point})){send(app,m);}
+                        let mut el=app.main_view();tree.diff(el.as_widget());let mut r=software();
+                        let n=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let vp=Rectangle::with_size(size);
+                        let theme=app.theme();let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};
+                        el.as_widget().draw(tree,&mut r,&theme,&style,Layout::new(&n),mouse::Cursor::Available(point),&vp);
+                        {
+                            let mut overlay=el.as_widget_mut().overlay(tree,Layout::new(&n),&r,iced::Vector::ZERO).expect("actual category tooltip overlay");
+                            let layout=overlay.layout(&r,size);
+                            overlay.draw(&mut r,&theme,&style,Layout::new(&layout),mouse::Cursor::Available(point));
+                        }
+                        let Renderer::Secondary(mut skia)=r else{panic!()};let mut actual=Vec::new();
+                        for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+                            let name=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|line|line.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+                            if let(Some(name),Some(bounds))=(name,t.visible_bounds()){actual.push((name,bounds*item.transformation()));}
+                        }}}
+                        assert!(actual.iter().any(|(s,b)|s==expect&&b.width<=360.&&b.x>=0.&&b.x+b.width<=size.width&&b.y>=0.&&b.y+b.height<=size.height),"full category tooltip clipped or missing: {actual:?}");
+                        if let Some(dir)=std::env::var_os("WW_DND_FRAME_DIR"){
+                            let(w,h)=(size.width as u32,size.height as u32);let mut pic=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();
+                            let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),1.);
+                            skia.draw::<&str>(&mut pic.as_mut(),&mut mask,&physical,&[vp],palette.background.base.color,&[]);
+                            pic.save_png(PathBuf::from(dir).join(format!("{stage}.png"))).unwrap();
+                        }
+                    };
+                    hover(&mut app,&mut tree,matches[0].center(),&name_a,&format!("category-hover-{tag}-{layout}"));
+                    hover(&mut app,&mut tree,matches[1].center(),&name_b,&format!("category-hover-b-{tag}-{layout}"));
+                    assert!(click(&mut app,&mut tree,size,matches[0].center(),false).iter().any(|m|matches!(m,Message::CategorySelect(id)if *id==cat_a)));
+                    assert_eq!(app.selected_category,Some(cat_a));assert_eq!(app.objects,vec![objects_before[0].clone()]);
+                    assert!(click(&mut app,&mut tree,size,matches[1].center(),false).iter().any(|m|matches!(m,Message::CategorySelect(id)if *id==cat_b)));
+                    assert_eq!(app.selected_category,Some(cat_b));assert_eq!(app.objects,vec![objects_before[1].clone()]);
+                    let labels=render_at_size(&app,&mut tree,size,Some(&format!("category-selected-{tag}-{layout}")));
+                    assert!(labels.iter().any(|(s,b)|s.starts_with("Запредельно")&&s.ends_with('…')&&b.x>size.width-pane+170.&&b.height<21.&&b.x+b.width<=size.width),"selected category header must be single row");
+                    let right=matches[1].center();send(&mut app,Message::PointerMoved{window_id:win,x:right.x,y:right.y});
+                    assert!(click(&mut app,&mut tree,size,right,true).iter().any(|m|matches!(m,Message::CtxOpen(CtxMenu::Category(id))if *id==cat_b)));
+                    let pt=button(&app,&mut tree,size,"Переименовать");
+                    assert!(click(&mut app,&mut tree,size,pt,false).iter().any(|m|matches!(m,Message::CtxAction(CtxAction::CategoryRename,id)if *id==cat_b)));
+                    assert_eq!(app.world_category_name,name_b,"rename must receive full stored name");
+                    let req=app.inline_name.as_ref().unwrap().request;
+                    send(&mut app,Message::InlineName(req,inline_forms::Action::Input("Не сохранять".into())));
+                    let pt=button(&app,&mut tree,size,"Отмена");click(&mut app,&mut tree,size,pt,false);
+                    assert_eq!(db.list_categories().unwrap(),original);
+                }
+            }
+            assert_eq!(unavailable,0,"long categories need a compact actual row in both themes and widths");
+            assert_eq!(db.list_categories().unwrap(),original);
+            assert_eq!(db.get_world_object(obj_a).unwrap().unwrap(),objects_before[0]);
+            assert_eq!(db.get_world_object(obj_b).unwrap().unwrap(),objects_before[1]);
+            // The unshown suffix is still searchable in the real Board
+            // field picker. A category's clipped presentation is not its key.
+            use crate::board_field_ui::Action;
+            use writer_world_core::board_fields::{BoardFields,BoardFieldTarget,WorldSnapshot};
+            let size=Size::new(1920.,800.);
+            send(&mut app,Message::TreeSelect(space));
+            let board=app.board_file_drop_scope().unwrap().board;
+            let id=db.create_board_card(board,"Проверка","condition",75.,75.).unwrap();
+            app.load_graph();app.board_zoom=1.;app.graph_offset=(0.,0.);
+            let card=app.graph_cards.iter().find(|c|c.id==id).unwrap();
+            let field=Point::new(card.x as f32+card_size(card).width/2.,card.y as f32+card_size(card).height/2.);
+            let probe=Point::new(800.,420.);
+            let messages=dispatch_event_at_size(&mut app,&mut tree,size,probe,Event::Window(iced::window::Event::FileDropped(dir.path().join("unused.txt"))));
+            let(x,y)=messages.iter().find_map(|m|match m{Message::BoardTextFileDropped{x,y,..}=>Some((*x,*y)),_=>None}).unwrap();
+            let dest=Point::new(probe.x-x as f32+field.x,probe.y-y as f32+field.y);
+            assert!(click(&mut app,&mut tree,size,dest,false).iter().any(|m|matches!(m,Message::BoardOpenFieldPicker(i,BoardFieldTarget::ConditionContext)if *i==id)));
+            let pt=button(&app,&mut tree,size,"Поиск по названию или категории");
+            click(&mut app,&mut tree,size,pt,false);
+            let mut query=String::new();
+            for ch in "Бета".chars(){
+                query.push(ch);let key=keyboard::Key::Character(ch.to_string().into());
+                let msgs=dispatch_event_at_size(&mut app,&mut tree,size,pt,Event::Keyboard(keyboard::Event::KeyPressed{
+                    key:key.clone(),modified_key:key,physical_key:keyboard::key::Physical::Code(keyboard::key::Code::KeyU),
+                    location:keyboard::Location::Standard,modifiers:keyboard::Modifiers::empty(),text:Some(ch.to_string().into())}));
+                assert!(msgs.iter().any(|m|matches!(m,Message::BoardFieldPicker{action:Action::Search(q),..} if q==&query)),"{msgs:?}");
+                for m in msgs{send(&mut app,m);}
+            }
+            let labels=render_at_size(&app,&mut tree,size,Some("category-hidden-suffix-search"));
+            assert!(labels.iter().any(|(s,_)|s.starts_with("Южный герой QA · ")));
+            assert!(!labels.iter().any(|(s,_)|s.starts_with("Северный герой QA · ")));
+            let target=labels.iter().find(|(s,_)|s.starts_with("Южный герой QA · ")).unwrap().1.center();
+            assert!(click(&mut app,&mut tree,size,target,false).iter().any(|m|matches!(m,Message::BoardFieldPicker{action:Action::Choose(i),..}if *i==obj_b)));
+            let saved=db.list_board_cards(board).unwrap();
+            let copied=BoardFields::read(&saved[0].extra_json).unwrap().condition_context.unwrap();
+            assert_eq!(copied,WorldSnapshot::from_world("note",&objects_before[1]).unwrap());assert!(saved[0].linked_object_id.is_none());
+            // Save a rename of only the exact second category. Its original
+            // full value was previously verified on open/cancel in all themes.
+            let mut positions:Vec<_>=render_at_size(&app,&mut tree,size,None).into_iter().filter(|(s,b)|s==&compact&&b.x>1440.&&b.x<1610.).map(|(_,b)|b).collect();
+            positions.sort_by(|a,b|a.y.total_cmp(&b.y));assert_eq!(positions.len(),2);
+            let right=positions[1].center();send(&mut app,Message::PointerMoved{window_id:win,x:right.x,y:right.y});
+            assert!(click(&mut app,&mut tree,size,right,true).iter().any(|m|matches!(m,Message::CtxOpen(CtxMenu::Category(i))if *i==cat_b)));
+            let pt=button(&app,&mut tree,size,"Переименовать");click(&mut app,&mut tree,size,pt,false);
+            assert_eq!(app.world_category_name,name_b);
+            let req=app.inline_name.as_ref().unwrap().request;
+            let renamed=format!("{name_b} новая");
+            send(&mut app,Message::InlineName(req,inline_forms::Action::Input(renamed.clone())));
+            let pt=button(&app,&mut tree,size,"Сохранить");
+            assert!(click(&mut app,&mut tree,size,pt,false).iter().any(|m|matches!(m,Message::InlineName(r,inline_forms::Action::Accept)if *r==req)));
+            let mut expected=original.clone();expected.iter_mut().find(|c|c.id==cat_b).unwrap().name=renamed;
+            assert_eq!(db.list_categories().unwrap(),expected);
+            assert_eq!(db.list_board_cards(board).unwrap(),saved);
+            assert_eq!(db.get_world_object(obj_a).unwrap().unwrap(),objects_before[0]);
+            assert_eq!(db.get_world_object(obj_b).unwrap().unwrap(),objects_before[1]);
+            assert_eq!(db.get_page(page).unwrap().unwrap(),page_before);
         });
     }
 

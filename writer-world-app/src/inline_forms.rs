@@ -80,8 +80,11 @@ impl App {
         let cancel=Message::InlineName(req,Action::Cancel);
         let accept=Message::InlineName(req,Action::Accept);
         let form=column![text(placeholder).size(FONT_SMALL).color(pal_muted()),
-            text_input(placeholder,value).id(text_input::Id::new(id)).padding([6.5,8.]).style(input_style)
-                .on_input(move |v|Message::InlineName(req,Action::Input(v))).on_submit(accept.clone()),
+            // TinySkia ignores the inner paragraph viewport. Use the same
+            // renderer scissor as World forms without replacing the native
+            // text input, its operations, selection or horizontal scroll.
+            world_clipped_control(text_input(placeholder,value).id(text_input::Id::new(id)).padding([6.5,8.]).style(input_style)
+                .on_input(move |v|Message::InlineName(req,Action::Input(v))).on_submit(accept.clone()).into()),
             row![horizontal_space(),text_btn("Отмена",cancel.clone()),text_btn(action,accept).style(ui_btn_style(true))].spacing(6)
         ].spacing(6);
         // Modal backdrop prevents any underlying selection from replacing the target.

@@ -45,6 +45,23 @@ fn choices_for_field(db:&ProjectDatabase,expected:&BoardCard,target:BoardFieldTa
     }
     Ok(options)
 }
+// Keep the familiar single-line label for unambiguous rows. Compare the
+// *displayed* labels (including ellipsis), before search filters the list, so
+// a query cannot change how the same object is identified.
+fn choice_label(choice:&Choice)->String{
+    let name=board_cards::clipped_label(&choice.object.name,290.,FONT_UI,false);
+    let category=board_cards::clipped_label(&choice.category,120.,FONT_UI,false);
+    format!("{name} · {category}")
+}
+fn choice_identity(choice:&Choice)->String{
+    let prefix=format!("#{}",choice.object.id);
+    let context=if !choice.object.short_description.trim().is_empty(){&choice.object.short_description}else{&choice.object.description};
+    let context=context.split_whitespace().collect::<Vec<_>>().join(" ");
+    if context.is_empty(){return prefix;}
+    let prefix=format!("{prefix} · ");
+    let context=board_cards::clipped_label(&context,(420.-board_cards::label_width(&prefix,FONT_SMALL,false)).max(0.),FONT_SMALL,false);
+    format!("{prefix}{context}")
+}
 impl Picker {
     pub fn current(&self, app: &App) -> bool {
         self.epoch == app.image_project_epoch && app.active_tab()==TabKind::Board
@@ -221,13 +238,24 @@ impl App {
             ].spacing(8).into();
         }
         let query=picker.query.trim().to_lowercase();
+        let labels:Vec<_>=picker.options.iter().map(choice_label).collect();
+        let mut counts=std::collections::HashMap::new();
+        for label in &labels {*counts.entry(label.as_str()).or_insert(0usize)+=1;}
+        let ambiguous=|label:&str|counts.get(label).copied().unwrap_or_default()>1;
         let mut options=column![].spacing(5);
         let mut found=0;
-        for choice in picker.options.iter().filter(|o|query.is_empty() || o.object.name.to_lowercase().contains(&query) || o.category.to_lowercase().contains(&query)){
+        for (choice,label) in picker.options.iter().zip(&labels).filter(|(o,_)|query.is_empty() || o.object.name.to_lowercase().contains(&query) || o.category.to_lowercase().contains(&query)){
             found+=1;
-            let name=board_cards::clipped_label(&choice.object.name,290.,FONT_UI,false);
-            let label=format!("{} · {}",name,choice.category);
-            options=options.push(text_btn(label,Message::BoardFieldPicker{request:r,action:Action::Choose(choice.object.id)}).width(Length::Fill));
+            let action=Message::BoardFieldPicker{request:r,action:Action::Choose(choice.object.id)};
+            if ambiguous(label){
+                let details=column![
+                    text(label.clone()).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None),
+                    text(choice_identity(choice)).size(FONT_SMALL).wrapping(iced::widget::text::Wrapping::None).color(pal_muted()),
+                ].spacing(2);
+                options=options.push(button(details).padding([4,10]).style(ui_btn_style(false)).on_press(action).width(Length::Fill));
+            }else{
+                options=options.push(text_btn(label,action).width(Length::Fill));
+            }
         }
         if found==0 {options=options.push(text("Нет подходящих объектов в «Мире»").size(FONT_SMALL).color(pal_muted()));}
         let mut body=column![
@@ -235,7 +263,7 @@ impl App {
             text("Выберите объект. Его данные будут скопированы в карточку, а не связаны с оригиналом.").size(FONT_SMALL).color(pal_muted()),
             text_input("Поиск по названию или категории", &picker.query).padding([6.5,8.0]).style(input_style)
                 .on_input(move |query| Message::BoardFieldPicker{request:r,action:Action::Search(query)}),
-            scrollable(options).height(Length::Fixed(205.)),
+            scrollable(options).spacing(6.).height(Length::Fixed(205.)),
         ].spacing(8);
         if picker.image_allowed {
             let label=if picker.image_occupied{"Заменить изображение с компьютера…"}else{"Добавить изображение с компьютера…"};
@@ -252,8 +280,12 @@ impl App {
                 .push(text_btn("Заменить изображение",Message::BoardFieldPicker{request:r,action:Action::ConfirmImage}));
         }
         if let Some(choice)=&picker.confirm {
-            body=body.push(text(format!("Заменить содержимое поля на «{}»?",choice.object.name)).size(FONT_UI))
-                .push(text_btn("Заменить",Message::BoardFieldPicker{request:r,action:Action::Confirm}));
+            let name=board_cards::clipped_label(&choice.object.name,380.,FONT_UI,false);
+            body=body.push(text(format!("Заменить содержимое поля на «{name}»?")).size(FONT_UI));
+            if ambiguous(&choice_label(choice)){
+                body=body.push(text(choice_identity(choice)).size(FONT_SMALL).color(pal_muted()));
+            }
+            body=body.push(text_btn("Заменить",Message::BoardFieldPicker{request:r,action:Action::Confirm}));
         }
         body.push(row![horizontal_space(),text_btn("Отмена",Message::BoardFieldPicker{request:r,action:Action::Close})]).into()
     }

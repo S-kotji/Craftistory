@@ -632,10 +632,16 @@ impl Level {
 pub struct Finding {
     pub level: Level,
     pub message: String,
+    /// Optional source of this diagnostic, independent of the authored
+    /// wording. This is report metadata, not a stored project field.
+    pub card_id: Option<i64>,
 }
 
 fn finding(level: Level, message: String) -> Finding {
-    Finding { level, message }
+    Finding { level, message, card_id: None }
+}
+fn card_finding(card_id: i64, level: Level, message: String) -> Finding {
+    Finding { level, message, card_id: Some(card_id) }
 }
 
 fn parse_extra(card: &BoardCard) -> Map<String, Value> {
@@ -710,11 +716,11 @@ pub fn validate_story_flow(
 
         if is_answer_card(card) {
             if node_edges.len() < 2 {
-                findings.push(finding(Level::Warning, format!("«{title}»: у выбора должно быть минимум два исхода.")));
+                findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: у выбора должно быть минимум два исхода.")));
             }
             let unlabeled = node_edges.iter().filter(|e| e.label.trim().is_empty()).count();
             if unlabeled > 0 {
-                findings.push(finding(Level::Warning, format!("«{title}»: {unlabeled} исход(а) без подписи варианта.")));
+                findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: {unlabeled} исход(а) без подписи варианта.")));
             }
             let options_value = extra.get("choice_options").cloned().unwrap_or(Value::Null);
             let options = normalize_choice_options(&options_value);
@@ -722,14 +728,14 @@ pub fn validate_story_flow(
             // The original board also allows authors to label connections by hand.
             // Those are real choices even if choice_options was never populated.
             if options.len() < 2 && labels.len() < 2 {
-                findings.push(finding(Level::Warning, format!("«{title}»: добавьте минимум два разных варианта ответа.")));
+                findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: добавьте минимум два разных варианта ответа.")));
             }
             if !options.is_empty() {
                 let owned_edges: Vec<BoardConnection> = node_edges.iter().map(|e| (*e).clone()).collect();
                 let missing = missing_choice_options(&options_value, &owned_edges);
                 if !missing.is_empty() {
                     let shown: Vec<&str> = missing.iter().take(4).map(String::as_str).collect();
-                    findings.push(finding(
+                    findings.push(card_finding(card.id, 
                         Level::Warning,
                         format!("«{title}»: не созданы ветки для вариантов: {}.", shown.join(", ")),
                     ));
@@ -748,44 +754,44 @@ pub fn validate_story_flow(
                 missing.push("Нет");
             }
             if !missing.is_empty() {
-                findings.push(finding(Level::Warning, format!("«{title}»: не настроены ветки «{}».", missing.join("» и «"))));
+                findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: не настроены ветки «{}».", missing.join("» и «"))));
             }
             let true_count = edge_types.iter().filter(|t| **t == "true").count();
             let false_count = edge_types.iter().filter(|t| **t == "false").count();
             if true_count > 1 || false_count > 1 {
-                findings.push(finding(Level::Warning, format!("«{title}»: у условия повторяется ветка «Да» или «Нет». Проверьте связи.")));
+                findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: у условия повторяется ветка «Да» или «Нет». Проверьте связи.")));
             }
             let expression = field_text(&extra, "condition_expression").trim().to_string();
             if expression.is_empty() {
-                findings.push(finding(Level::Warning, format!("«{title}»: не задано условие проверки.")));
+                findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: не задано условие проверки.")));
             } else if !expression_has_balanced_parentheses(&expression) {
-                findings.push(finding(Level::Warning, format!("«{title}»: проверьте скобки в условии.")));
+                findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: проверьте скобки в условии.")));
             }
         } else if node_type == "instruction" {
             let instruction = field_text(&extra, "instruction_expression").trim().to_string();
             if instruction.is_empty() {
-                findings.push(finding(Level::Info, format!("«{title}»: не описано действие над состоянием истории.")));
+                findings.push(card_finding(card.id, Level::Info, format!("«{title}»: не описано действие над состоянием истории.")));
             } else if !expression_has_balanced_parentheses(&instruction) {
-                findings.push(finding(Level::Warning, format!("«{title}»: проверьте скобки в действии.")));
+                findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: проверьте скобки в действии.")));
             }
         } else if node_type == "jump" && !node_edges.iter().any(|e| e.connection_type == "jump") {
-            findings.push(finding(Level::Warning, format!("«{title}»: переходу нужна связь типа «Переход» с целевым узлом.")));
+            findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: переходу нужна связь типа «Переход» с целевым узлом.")));
         } else if node_type == "ending" && !node_edges.is_empty() {
-            findings.push(finding(Level::Warning, format!("«{title}»: финальный узел имеет исходящие связи. Уберите их или смените тип узла.")));
+            findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: финальный узел имеет исходящие связи. Уберите их или смените тип узла.")));
         } else if node_type == "hub" && node_edges.is_empty() {
-            findings.push(finding(Level::Info, format!("«{title}»: хаб пока не имеет исходящих переходов. Подключите к нему продолжения или точки возврата.")));
+            findings.push(card_finding(card.id, Level::Info, format!("«{title}»: хаб пока не имеет исходящих переходов. Подключите к нему продолжения или точки возврата.")));
         } else if node_type == "line" {
             let mut text = field_text(&extra, "dialogue_text");
             if text.is_empty() {
                 text = card.content.clone();
             }
             if text.trim().is_empty() {
-                findings.push(finding(Level::Info, format!("«{title}»: текст реплики пока пуст.")));
+                findings.push(card_finding(card.id, Level::Info, format!("«{title}»: текст реплики пока пуст.")));
             }
         } else if node_type == "dialogue" && node_edges.is_empty() {
             let internal=crate::board_fields::BoardFields::read(&card.extra_json)
                 .is_ok_and(|fields|!fields.dialogue_lines.is_empty());
-            if !internal { findings.push(finding(Level::Info, format!("«{title}»: диалог пока не содержит связанных реплик или сцен."))); }
+            if !internal { findings.push(card_finding(card.id, Level::Info, format!("«{title}»: диалог пока не содержит связанных реплик или сцен."))); }
         }
     }
 
@@ -807,14 +813,14 @@ pub fn validate_story_flow(
     for card in &flow {
         if !visited.contains(&card.id) {
             let title = if card.title.is_empty() { "Узел" } else { card.title.as_str() };
-            findings.push(finding(Level::Warning, format!("«{title}»: узел не достижим от начальной точки.")));
+            findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: узел не достижим от начальной точки.")));
         } else if card.card_type != "ending" && outgoing.get(&card.id).is_some_and(|edges| edges.is_empty()) {
             // Atlas references are not playable edges. Match the rehearsal's
             // structural dead-end case, without executing scripts or imposing
             // a single root on a board containing several independent stories.
             let default_title = story_node_type(&card.card_type).map_or("Узел", |info| info.title);
             let title = if card.title.is_empty() { default_title } else { card.title.as_str() };
-            findings.push(finding(Level::Warning, format!("«{title}» (#{}): тупик — нет исходящих сюжетных связей. Добавьте продолжение или используйте узел «Финал».", card.id)));
+            findings.push(card_finding(card.id, Level::Warning, format!("«{title}» (#{}): тупик — нет исходящих сюжетных связей. Добавьте продолжение или используйте узел «Финал».", card.id)));
         }
     }
 
@@ -851,7 +857,7 @@ pub fn validate_story_flow(
         if !unknown.is_empty() {
             let role = if node_type == "condition" { "Условие" } else { "Действие" };
             let title = if card.title.is_empty() { role } else { card.title.as_str() };
-            findings.push(finding(Level::Warning, format!("«{title}»: неизвестные переменные: {}.", unknown.join(", "))));
+            findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: неизвестные переменные: {}.", unknown.join(", "))));
         }
     }
 

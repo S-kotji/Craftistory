@@ -13,6 +13,7 @@ pub mod game_export;
 pub mod html;
 pub mod layout;
 pub mod map_model;
+pub mod manuscript_export;
 pub mod mcp;
 pub mod models;
 pub mod publication;

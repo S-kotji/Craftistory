@@ -285,7 +285,27 @@ struct CardPaint {
 pub(super) fn board_ink() -> Color { board_tone(0x1C1C1C, 0xEEF1F7) }
 pub(super) fn board_soft_ink() -> Color { board_tone(0x606060, 0xA8B3C4) }
 pub(super) fn board_line() -> Color { board_tone(0xCCCCCC, 0x424B5B) }
-pub(super) fn board_accent() -> Color { if is_dark() { hex(0x90AEFD) } else { super::pal_accent_outline() } }
+// Use the real theme setting, not a second board-only accent. Filled decorations
+// use the exact color; fine text and strokes keep the hue and only correct
+// luminance where the chosen accent is illegible on their own surface.
+fn luminance(c:Color)->f32 {
+    let linear=|x:f32|if x<=0.04045{x/12.92}else{((x+0.055)/1.055).powf(2.4)};
+    0.2126*linear(c.r)+0.7152*linear(c.g)+0.0722*linear(c.b)
+}
+pub(super) fn contrast_ratio(a:Color,b:Color)->f32 {
+    let (a,b)=(luminance(a),luminance(b)); (a.max(b)+0.05)/(a.min(b)+0.05)
+}
+pub(super) fn contrasting_accent(background:Color, minimum:f32)->Color {
+    let color=pal_accent();
+    if contrast_ratio(color,background)>=minimum{return color;}
+    let toward=if contrast_ratio(Color::BLACK,background)>contrast_ratio(Color::WHITE,background){Color::BLACK}else{Color::WHITE};
+    let mix=|t:f32| Color::from_rgb(color.r+(toward.r-color.r)*t,color.g+(toward.g-color.g)*t,color.b+(toward.b-color.b)*t);
+    let (mut lo,mut hi)=(0.,1.);
+    for _ in 0..12 {let mid=(lo+hi)*0.5;if contrast_ratio(mix(mid),background)>=minimum{hi=mid;}else{lo=mid;}}
+    mix(hi)
+}
+pub(super) fn board_background()->Color {board_tone(0xF2F2F2,0x191E27)}
+pub(super) fn board_accent() -> Color { contrasting_accent(board_background(),3.) }
 pub(super) fn board_tone(light: u32, dark: u32) -> Color {
     hex(if is_dark() { dark } else { light })
 }
@@ -329,29 +349,6 @@ impl CardPaint {
         frame.fill_text(canvas::Text {
             content: value, position: self.point(x,y), color, size: iced::Pixels(px),
             font: board_font_styled(bold,serif), shaping: Shaping::Basic, ..canvas::Text::default()
-        });
-    }
-
-    // A zoomed-out card keeps one meaningful title, not a stack of text whose
-    // minimum readable pixel sizes exceed its scaled vertical space. Reserve
-    // the existing icon column, then fit a single title within the head area.
-    fn compact_title_layout(&self, value: &str, x: f32, width: f32, head: f32) -> Option<(String, f32, f32)> {
-        let room = head * self.zoom;
-        let px = ((room - 2.) / 1.2).min(11.);
-        if px < 9. || width <= 0. { return None; }
-        let source: String = value.chars().take(360).collect();
-        let clipped = clipped_label(&source.split_whitespace().collect::<Vec<_>>().join(" "), width * self.zoom, px, true);
-        if clipped.is_empty() || clipped == "…" { return None; }
-        let y = (room - px * 1.2) / (2. * self.zoom);
-        debug_assert!(x >= 0. && y >= 0.);
-        Some((clipped, y, px))
-    }
-
-    fn compact_title(&self, frame: &mut Frame, value: &str, x: f32, width: f32, head: f32) {
-        let Some((content,y,px)) = self.compact_title_layout(value,x,width,head) else { return; };
-        frame.fill_text(canvas::Text {
-            content, position: self.point(x,y), color: self.ink, size: iced::Pixels(px),
-            font: board_font(true), shaping: Shaping::Basic, ..canvas::Text::default()
         });
     }
 
@@ -441,6 +438,119 @@ fn title<'a>(card: &'a BoardCard, fallback: &'a str) -> &'a str {
     if card.title.trim().is_empty() { fallback } else { &card.title }
 }
 
+/// The painted title is an external label, never a new saved node or port.
+/// Keep an 11px localized type at overview zoom. At extreme zoom this
+/// screen-space band can exceed model spacing; the graph occludes labels
+/// against neighboring physical cards instead of painting through them.
+pub(super) const TITLE_BAND_H:f32=44.;
+const TITLE_FONT_MIN:f32=11.;
+const TITLE_GAP:f32=2.5;
+pub(super) const TITLE_MIN_SCREEN:f32=TITLE_FONT_MIN*1.2+TITLE_GAP;
+pub(super) fn title_padding(z:f32)->f32{(TITLE_BAND_H*z).max(TITLE_MIN_SCREEN)}
+
+fn default_card_title(card:&BoardCard)->&str {
+    story_node_type(&card.card_type).map_or(match card.card_type.as_str(){
+        "character"=>"Персонаж","location"=>"Локация","event"=>"Событие",
+        "item"=>"Предмет","organization"=>"Организация","craft"=>"Крафт",
+        "page"=>"Страница","note"=>"Заметка","action"=>"Действие","transition"=>"Переход","speech"=>"Реплика",_=>"Карточка",
+    }, |t|t.title)
+}
+pub(super) struct ExternalTitle {pub rect:Rectangle,pub(super) content:String,px:f32}
+pub(super) fn external_title_hover(frame:&mut Frame,card:&BoardCard,pointer:Point,visible:Rectangle){
+    let text=clipped_label(default_card_title(card),(visible.width-20.).max(0.),13.,true);
+    if text.is_empty(){return;}
+    let width=label_width(&text,13.,true)+12.;
+    let height=24.;
+    let point=Point::new((pointer.x+12.).min(visible.x+visible.width-width).max(visible.x),
+        (pointer.y-30.).max(visible.y).min(visible.y+visible.height-height));
+    let bg=board_background();let ink=contrasting_accent(bg,4.5);
+    let path=rounded_rect(point,Size::new(width,height),4.);
+    frame.fill(&path,bg);
+    frame.stroke(&path,canvas::Stroke::default().with_color(ink).with_width(1.));
+    frame.fill_text(canvas::Text{content:text,position:Point::new(point.x+6.,point.y+4.),color:ink,
+        size:iced::Pixels(13.),font:board_font(true),shaping:Shaping::Basic,..canvas::Text::default()});
+}
+pub(super) fn needs_title_hover(card:&BoardCard,title:&ExternalTitle)->bool{
+    title.content!=default_card_title(card)
+}
+
+pub(super) fn external_title(card:&BoardCard,z:f32)->Option<ExternalTitle>{
+    if !z.is_finite()||z<=0.{return None;}
+    // A compact type kicker at ordinary zoom, never a large headline.
+    // Keep the 11px overview floor; cap close-zoom lettering at 13px.
+    let px=(12.*z).clamp(TITLE_FONT_MIN,13.);
+    let content=clipped_label(default_card_title(card),card_size(card).width*z,px,true);
+    if content.is_empty(){return None;}
+    let width=label_width(&content,px,true).min(card_size(card).width*z);
+    let height=px*1.2;
+    let gap=if z<=0.2 {0.5}else{TITLE_GAP};
+    let left=card.x as f32*z;let top=card.y as f32*z;
+    let above=|edge:f32|Rectangle::new(Point::new(left,edge-height-gap),Size::new(width,height));
+    let rect=above(top);
+    // Hub and A3 ending have a real rectangular body below their diamond
+    // or flag. Anchor the type to that body's top-left corner, not empty
+    // canvas above the stored model bounds. At overview zoom keep the old
+    // top-left overview label when the body-adjacent space cannot fit it.
+    let attached=match card.card_type.as_str(){
+        "hub"=>{
+            let d=hub_diamond(card);
+            let shape=Rectangle::new(Point::new(d.x*z,d.y*z),Size::new(d.width*z,d.height*z)).expand(1.);
+            Some(((d.y+d.height+4.)*z,shape))
+        }
+        "ending"=>{
+            let flag=Rectangle::new(Point::new(left+(card_size(card).width-22.)*z,top+z),
+                Size::new(22.*z,(TERMINAL_FLAG_GAP-1.)*z)).expand(1.);
+            Some((top+TERMINAL_FLAG_GAP*z,flag))
+        }
+        _=>None,
+    };
+    let rect=attached.and_then(|(edge,shape)|{
+        // At moderate overview zoom an ending's top port can be close to
+        // the wider type label. Try a few extra pixels above the actual
+        // body rather than jumping back to the flag's height. Ordinary
+        // zoom retains the same short gap used by every other type.
+        let extra=if card.card_type=="ending"&&z>0.2&&z<0.58{5}else{0};
+        (0..=extra).map(|i|Rectangle::new(Point::new(left,edge-height-gap-i as f32),Size::new(width,height)))
+            .find(|candidate|{
+                if candidate.intersects(&shape){return false;}
+                // Keep the entire label outside the painted port (7.5px
+                // radius plus stroke) and its center outside the existing
+                // 13px hit/snap zone. Ports retain their original priority.
+                ["top","bottom","left","right"].into_iter().all(|side|{
+                    let p=graph_anchor_point(card,side);let p=Point::new(p.x*z,p.y*z);
+                    let nearest=Point::new(p.x.clamp(candidate.x,candidate.x+candidate.width),
+                        p.y.clamp(candidate.y,candidate.y+candidate.height));
+                    (nearest.x-p.x).hypot(nearest.y-p.y)>8.5&&
+                        (candidate.center_x()-p.x).hypot(candidate.center_y()-p.y)>13.
+                })
+            })
+    }).unwrap_or(rect);
+    Some(ExternalTitle{rect,content,px})
+}
+pub(super) fn draw_external_title(frame:&mut Frame,title:ExternalTitle){
+    frame.fill_text(canvas::Text{content:title.content,position:title.rect.position(),
+        color:contrasting_accent(board_background(),4.5),size:iced::Pixels(title.px),
+        font:board_font(true),shaping:Shaping::Basic,..canvas::Text::default()});
+}
+// Conservative culling/batching includes the above-card label band even
+// without measuring off-screen strings.
+pub(super) fn visual_card_bounds(card:&BoardCard,z:f32)->Rectangle {
+    let s=card_size(card);
+    let pad=title_padding(z);
+    Rectangle::new(Point::new(card.x as f32*z,card.y as f32*z-pad),Size::new(s.width*z,s.height*z+pad))
+}
+// Keep the author's name inside the artwork. An unchanged default type
+// title is already represented by the exterior label; names with different
+// casing are authored values and remain visible.
+fn authored_name(card:&BoardCard)->&str{
+    let name=card.title.trim();
+    if name==default_card_title(card){""}else{name}
+}
+fn authored_heading(p:&CardPaint,frame:&mut Frame,card:&BoardCard,x:f32,y:f32,w:f32,size:f32){
+    let name=authored_name(card);
+    if !name.is_empty(){p.text(frame,name,x,y,w,size,8.,p.ink,true);}
+}
+
 fn aspect_fit(container: f32, w: u32, h: u32) -> Size {
     let scale = (container/w.max(1) as f32).min(container/h.max(1) as f32);
     Size::new(w as f32 * scale,h as f32 * scale)
@@ -475,13 +585,9 @@ pub(super) fn draw_card_with_images(
     let values=card_field_values(&card.extra_json);
     let field=|k|values.get(k).and_then(Value::as_str).unwrap_or("").trim();
     let content=card.content.trim();
-    let caption=story_node_type(&card.card_type).map_or(match card.card_type.as_str() {
-        "character"=>"ПЕРСОНАЖ", "location"=>"ЛОКАЦИЯ", "event"=>"СОБЫТИЕ", "item"=>"ПРЕДМЕТ",
-        "organization"=>"ОРГАНИЗАЦИЯ", "craft"=>"КРАФТ", _=>"ЗАМЕТКА",
-    },|typ|typ.badge);
     // Low-saturation type surfaces plus readable pictograms/prefixes: distinct
     // even in either theme, without changing physical/application hit geometry.
-    let surface=p.surface; let type_ink=atlas_type_ink(&card.card_type);
+    let surface=p.surface; let type_ink=contrasting_accent(surface,3.);
     let body=rounded_rect(p.origin,p.scale(w,h),8.*z);
     let emphasized=outline!=board_line();
     let hover=hover.filter(|at|board_workspace::near_card(card,*at,z));
@@ -505,14 +611,11 @@ pub(super) fn draw_card_with_images(
             let x=14.;
             p.stripe(frame,&[(14.,9.),(26.,9.),(26.,21.),(14.,21.),(14.,9.)],type_ink);
             p.stripe(frame,&[(14.,15.),(26.,15.)],type_ink);
-            if !detailed {
-                p.compact_title(frame,title(card,"Новая сцена"),35.,w-49.,64.);
-            } else {
-                p.text(frame,"СЦЕНА",35.,11.,w-49.,10.,8.,type_ink,true);
-                let extra=p.heading(frame,title(card,"Новая сцена"),x,31.,w-2.*x,19.,if detailed {2} else {1},p.ink);
+            if detailed {
+                authored_heading(&p,frame,card,35.,9.,w-49.,13.);
                 let preview=if !field("scene_summary").is_empty() {field("scene_summary")}
                     else if !content.is_empty(){content}else{field("scene_goal")};
-                let y=61.+extra;
+                let y=34.;
                 let reserved=if detailed {42.} else {12.};
                 let n=(((h-reserved-y)/18.).floor() as usize).min(if detailed {3} else {1});
                 if n>0 {
@@ -537,18 +640,14 @@ pub(super) fn draw_card_with_images(
         CardKind::Choice => {
             // The chosen Atlas template keeps a single warm-paper surface;
             // row sockets still use the same authoritative model positions.
-            p.round(frame,1.,1.,w-2.,3.,1.5,type_ink);
+            p.round(frame,1.,1.,w-2.,3.,1.5,pal_accent());
             p.stripe(frame,&[(14.,13.),(22.,13.),(27.,9.)],type_ink);
             p.stripe(frame,&[(22.,13.),(27.,17.)],type_ink);
-            if !detailed {
-                p.compact_title(frame,title(card,"Что выбрать?"),33.,w-47.,64.);
-            } else {
-                p.text(frame,if card.card_type=="jump" {"ПЕРЕХОД / ВЫБОР"} else {"ВЫБОР"},33.,9.,w-46.,10.,8.,type_ink,true);
+            if detailed {
+                authored_heading(&p,frame,card,33.,7.,w-46.,13.);
                 let name=title(card,"Что выбрать?");
                 let prompt=field("choice_prompt");
-                let second=!prompt.is_empty()&&prompt!=name;
-                let _=p.heading(frame,name,13.,25.,w-26.,18.,if second {1} else {2},p.ink);
-                if second {p.text(frame,prompt,13.,48.,w-26.,11.,9.,p.muted,false);}
+                if !prompt.is_empty()&&prompt!=name {p.text(frame,prompt,13.,30.,w-26.,13.,9.,p.ink,false);}
             }
             let list=choice_rows(card,outgoing,cards);
             for (i,row) in list.rows.iter().enumerate() {
@@ -598,7 +697,7 @@ pub(super) fn draw_card_with_images(
             if let Some(zone)=choice_add_rect(card,&list) {
                 let x=zone.x-card.x as f32; let y=zone.y-card.y as f32;
                 p.round(frame,x,y,zone.width,zone.height,4.,if hovered(zone){p.hover}else{p.quiet});
-                atlas_dashes(&p,frame,x,y,zone.width,zone.height,hex(0x9AAEB0));
+                atlas_dashes(&p,frame,x,y,zone.width,zone.height,type_ink);
                 if detailed {
                     if list.rows.is_empty(){
                         let cx=x+zone.width*0.5;let cy=y+zone.height*0.40;
@@ -619,13 +718,10 @@ pub(super) fn draw_card_with_images(
             p.circle(frame,cx,cy,14.,surface);
             p.stripe(frame,&[(cx-5.,cy),(cx-1.6,cy+3.3),(cx+5.4,cy-4.)],type_ink);
             let x=49.;
-            if !detailed {
-                p.compact_title(frame,title(card,"Финал"),x,w-x-16.,64.);
-            } else {
-                p.text(frame,"ФИНАЛ",x,12.,w-x-16.,10.,8.,type_ink,true);
-                let extra=p.heading(frame,title(card,"Финал"),x,29.,w-x-16.,18.,if detailed{2}else{1},p.ink);
+            if detailed {
+                authored_heading(&p,frame,card,x,10.,w-x-16.,13.);
                 let result=if field("ending_result").is_empty(){content}else{field("ending_result")};
-                let y=58.+extra;
+                let y=34.;
                 let n=(((h-37.-y)/18.).floor() as usize).min(2);
                 if detailed && !result.is_empty() && n>0 {p.passage(frame,result,x,y,w-x-16.,n);}
                 local_action(frame,"Смотреть финал");
@@ -638,15 +734,12 @@ pub(super) fn draw_card_with_images(
                 b.line_to(p.point(20.,19.));b.line_to(p.point(16.,22.));b.line_to(p.point(16.,19.));
                 b.line_to(p.point(14.,19.));b.close();
             });
-            frame.stroke(&icon,canvas::Stroke::default().with_color(p.muted).with_width(z.max(1.)));
-            if !detailed {
-                p.compact_title(frame,title(card,"Заметка"),35.,w-50.,64.);
-            } else {
-                p.text(frame,caption,35.,9.,w-50.,10.,8.,p.muted,true);
+            frame.stroke(&icon,canvas::Stroke::default().with_color(type_ink).with_width(z.max(1.)));
+            if detailed {
+                authored_heading(&p,frame,card,35.,7.,w-50.,13.);
                 let x0=14.;
-                let extra=p.heading(frame,title(card,"Заметка"),x0,31.,w-2.*x0,17.,if detailed{2}else{1},p.ink);
                 if detailed {
-                    let y=56.+extra;
+                    let y=32.;
                     let x=if let Some((image,(iw,ih)))=thumbnail {
                         let fit=aspect_fit(47.,*iw,*ih);
                         frame.draw_image(Rectangle::new(p.point(x0,y+3.),p.scale(fit.width,fit.height)),image);
@@ -677,17 +770,14 @@ pub(super) fn draw_card_with_images(
                     _ => {p.stripe(frame,&[(14.,15.),(21.,8.),(28.,15.),(21.,22.),(14.,15.)],type_ink);}
                 }
             }
-            if !detailed {
-                p.compact_title(frame,title(card,caption),35.,w-48.,64.);
-            } else {
-                p.text(frame,caption,35.,9.,w-48.,10.,8.,type_ink,true);
+            if detailed {
+                authored_heading(&p,frame,card,35.,7.,w-48.,13.);
                 let x=14.;
-                let extra=p.heading(frame,title(card,caption),x,31.,w-x-12.,18.,if detailed{2}else{1},p.ink);
                 if detailed {
                     let fields=visible_card_fields(card);
                     let preview=fields.iter().find(|(key,_)|key!="Говорящий").map_or(content,|(_,v)|v.as_str());
                     let speaker=field("speaker");
-                    let y=61.+extra;
+                    let y=34.;
                     if !speaker.is_empty(){
                         p.text(frame,speaker,x,y,w-x-12.,11.,9.,p.muted,true);
                         p.passage(frame,preview,x,y+18.,w-x-14.,2);
@@ -703,7 +793,7 @@ pub(super) fn draw_card_with_images(
             }
         }
     }
-    if k!=CardKind::Choice {p.round(frame,1.,1.,w-2.,3.,1.5,type_ink);}
+    if k!=CardKind::Choice {p.round(frame,1.,1.,w-2.,3.,1.5,pal_accent());}
     frame.stroke(&body,canvas::Stroke::default().with_color(if emphasized {outline}else{hex(0xC7D0CF)}).with_width(outline_width));
     surface
 }
@@ -1006,13 +1096,6 @@ fn atlas_cover_preview(thumb:&AtlasImage,w:f32,h:f32,verified_path:bool)->Option
 fn atlas_snapshot_description(s:&WorldSnapshot)->&str{
     if s.short_description.trim().is_empty(){s.description.as_str()}else{s.short_description.as_str()}
 }
-fn atlas_type_ink(key:&str)->Color{
-    hex(match key{
-        "scene"=>0x567E7D,"dialogue"|"line"=>0x658D81,"choice"=>0x8E6E36,
-        "condition"=>0x6C5A80,"instruction"=>0x47745E,"jump"=>0x537383,
-        "note"=>0x9B7741,"ending"=>0x3E6074,_=>0x386C67,
-    })
-}
 fn atlas_center_text(p:&CardPaint,frame:&mut Frame,v:&str,x:f32,y:f32,w:f32,size:f32,color:Color,bold:bool){
     if w<=0. {return;}
     let px=p.font_px(size,8.);
@@ -1053,7 +1136,7 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
     let atlas=hex(0xFBFAF6);
     let surface=match key{"note"=>hex(0xF9F0DA),"ending"=>hex(0xFDFEFE),_=>atlas};
     let row=hex(0xEFF2ED);let ink=hex(0x1D2B2F);let muted=hex(0x64747D);
-    let accent=atlas_type_ink(key);let divider=hex(0xD4DED8);
+    let accent=contrasting_accent(surface,3.);let accent_text=contrasting_accent(surface,4.5);let divider=hex(0xD4DED8);
     let base_outline=match key{"ending"=>hex(0x7793A4),"note"=>hex(0xDDCCAB),_=>hex(0xC7D0CF)};
     let chosen_outline=if outline==board_line(){base_outline}else{outline};
     let border=canvas::Stroke::default().with_color(chosen_outline).with_width(outline_w);
@@ -1070,13 +1153,8 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
             p.styled_text(frame,s,x,y+17.*i as f32,width,13.,9.,ink,false,serif);
         }}
     };
-    let head=|frame:&mut Frame,kind:&str,name:&str,x:f32,y:f32,width:f32|{
-        if detailed{
-            p.text(frame,kind,x,y,width,9.5,8.,accent,true);
-            p.text(frame,name,x,y+12.,width,if h<180.&&matches!(key,"jump"|"craft"|"instruction"){15.}else{17.},9.,ink,true);
-        } else if z>=0.44{
-            p.text(frame,name,x,y+2.,width,12.,8.,ink,true);
-        }
+    let head=|frame:&mut Frame,x:f32,y:f32,width:f32|{
+        if detailed{authored_heading(p,frame,card,x,y+2.,width,13.);}
     };
     let image=|frame:&mut Frame,thumb:&(ImageHandle,(u32,u32)),x:f32,y:f32,width:f32,height:f32|{
         if width<=0.||height<=0. {return;}
@@ -1110,12 +1188,12 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
             let radius=if key=="location"{5.}else{4.};
             p.round(frame,x,y,width,height,radius,slot_fill);
             if empty_slot{
-                if detailed {atlas_dashes(p,frame,x,y,width,height-reserved,hex(0x9AAEB0));}
+                if detailed {atlas_dashes(p,frame,x,y,width,height-reserved,accent);}
                 if detailed{
                     let cx=x+width/2.;let cy=y+(height-reserved)/2.;
                     let r=(height.min(width)*0.17).clamp(3.,7.);
-                    p.stripe(frame,&[(cx-r,cy),(cx+r,cy)],hex(0x405B62));
-                    p.stripe(frame,&[(cx,cy-r),(cx,cy+r)],hex(0x405B62));
+                    p.stripe(frame,&[(cx-r,cy),(cx+r,cy)],accent);
+                    p.stripe(frame,&[(cx,cy-r),(cx,cy+r)],accent);
                     let caption=match s.target{
                         BoardFieldTarget::SceneImage=>"Локация",
                         BoardFieldTarget::SceneParticipant|BoardFieldTarget::DialogueLeft|BoardFieldTarget::DialogueRight=>"Участник",
@@ -1145,7 +1223,7 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
                 } else if let Some(label)=label{
                     if participant {
                         let initials=label.split_whitespace().take(2).filter_map(|s|s.chars().next()).collect::<String>().to_uppercase();
-                        atlas_center_text(p,frame,&initials,x,y+(height-reserve-17.).max(0.)/2.,width,16.,accent,true);
+                        atlas_center_text(p,frame,&initials,x,y+(height-reserve-17.).max(0.)/2.,width,16.,accent_text,true);
                     } else {
                         passage(frame,label,x+5.,y+5.,width-10.,y+height-reserve-reserved);
                         if matches!(s.target,BoardFieldTarget::ConditionContext|BoardFieldTarget::HubContext)&&height>65.{
@@ -1165,8 +1243,8 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
             }
             if show_portrait_add {
                 p.round(frame,x+1.,y+height-18.,width-2.,17.,3.,surface);
-                frame.stroke(&rounded_rect(p.point(x+1.,y+height-18.),p.scale(width-2.,17.),3.*z),canvas::Stroke::default().with_color(hex(0xB5C4C6)).with_width(z.max(0.8)));
-                if detailed {atlas_center_text(p,frame,"+ Изображение",x+2.,y+height-16.,width-4.,10.,hex(0x536D72),false);}
+                frame.stroke(&rounded_rect(p.point(x+1.,y+height-18.),p.scale(width-2.,17.),3.*z),canvas::Stroke::default().with_color(accent).with_width(z.max(0.8)));
+                if detailed {atlas_center_text(p,frame,"+ Изображение",x+2.,y+height-16.,width-4.,10.,accent_text,false);}
             }
             if hot && dragged_world_kind.is_some(){
                 let rim=rounded_rect(p.point(x,y),p.scale(width,height),radius*z);
@@ -1183,29 +1261,26 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
         frame.fill(&diamond,surface);frame.stroke(&diamond,border);
         let panel_y=size+4.;
         body(frame,0.,panel_y,w,h-panel_y,6.);
-        p.stripe(frame,&[(w/2.,size),(w/2.,panel_y)],hex(0xA0B7BC));
+        p.stripe(frame,&[(w/2.,size),(w/2.,panel_y)],accent);
         // Hand-drawn cross/loops approximate the B1 command-like hub mark;
         // it is an ornament inside the same actual diamond, not another port.
         let cy=size*0.5;let cx=w*0.5;let radius=(size*0.10).clamp(3.,7.);
         p.stripe(frame,&[(cx-radius,cy-radius),(cx-radius,cy+radius),(cx+radius,cy+radius),(cx+radius,cy-radius),(cx-radius,cy-radius)],accent);
         for (x,y) in [(cx-radius,cy-radius),(cx+radius,cy-radius),(cx-radius,cy+radius),(cx+radius,cy+radius)] {p.circle(frame,x,y,2.2,accent);}
-        if detailed {
-            p.text(frame,"ХАБ",9.,panel_y+3.,w-18.,9.,8.,accent,true);
-            p.text(frame,title(card,"Хаб"),9.,panel_y+15.,w-18.,15.,9.,ink,true);
-        }else if z>=0.44{p.text(frame,title(card,"Хаб"),9.,panel_y+3.,w-18.,11.,8.,ink,true);}
+        if detailed {authored_heading(p,frame,card,9.,panel_y+6.,w-18.,13.);}
         show_slots(frame);
         return Some(surface);
     }
     let top=if key=="ending"{TERMINAL_FLAG_GAP}else{0.};
     body(frame,0.,top,w,h-top,match key{"ending"=>0.,"note"=>4.,_=>8.});
     if matches!(key,"dialogue"|"scene"|"condition"|"jump"|"instruction"|"craft"){
-        p.round(frame,1.,1.,w-2.,3.,1.5,accent);
+        p.round(frame,1.,1.,w-2.,3.,1.5,pal_accent());
     }
     match key{
         "dialogue"=>{
             let y=atlas_head_h(h)+atlas_dialogue_h(w,h)+8.;
             let hidden=fields.dialogue_left.len().saturating_sub(3)+fields.dialogue_right.len().saturating_sub(3);
-            head(frame,"ДИАЛОГ",title(card,"Диалог"),12.,6.,if hidden>0{w-95.}else{w-24.});
+            head(frame,12.,6.,if hidden>0{w-95.}else{w-24.});
             if hidden>0&&detailed{p.text(frame,&format!("Ещё {hidden}"),w-76.,7.,66.,10.,8.,muted,true);}
             show_slots(frame);
             if detailed && !fields.dialogue_left.is_empty()&&!fields.dialogue_right.is_empty() {
@@ -1222,7 +1297,7 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
                 for line in &fields.dialogue_lines{
                     if row_y+17.>h-6.{break;}
                     let speaker=fields.dialogue_left.iter().chain(&fields.dialogue_right).find(|p|p.id==line.speaker_id).map(|p|p.object.name.as_str()).unwrap_or("Герой");
-                    p.text(frame,speaker,12.,row_y,w*0.25-9.,11.,8.,accent,true);
+                    p.text(frame,speaker,12.,row_y,w*0.25-9.,11.,8.,accent_text,true);
                     p.styled_text(frame,&line.text,w*0.28,row_y,w*0.72-12.,13.,9.,ink,false,true);
                     p.rect(frame,12.,row_y+17.,w-24.,0.6/z,hex(0xE8EDE7));
                     row_y+=21.;
@@ -1231,7 +1306,7 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
         }
         "scene"=>{
             let hidden=fields.scene_participants.len().saturating_sub(8);
-            head(frame,"СЦЕНА",title(card,"Сцена"),12.,6.,if fields.scene_participants.len()>=8{w-95.}else{w-24.});
+            head(frame,12.,6.,if fields.scene_participants.len()>=8{w-95.}else{w-24.});
             if hidden>0&&detailed{p.text(frame,&format!("Ещё {hidden}"),w-91.,7.,61.,10.,8.,muted,true);}
             show_slots(frame);
             let scene=if field("scene_summary").is_empty(){short}else{field("scene_summary")};
@@ -1245,8 +1320,13 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
         }
         "condition"=>{
             let prompt=field("condition_expression");
-            let tag=if !prompt.trim().is_empty()&&prompt!=card.title.trim(){format!("УСЛОВИЕ · {prompt}")}else{"УСЛОВИЕ".into()};
-            head(frame,&tag,title(card,"Условие"),12.,6.,w-24.);
+            let name=authored_name(card);
+            if detailed {
+                if !name.is_empty(){authored_heading(p,frame,card,12.,4.,w-24.,13.);}
+                if !prompt.is_empty()&&prompt!=card.title.trim(){
+                    p.text(frame,prompt,12.,if name.is_empty(){8.}else{21.},w-24.,10.,7.,muted,false);
+                }
+            }
             show_slots(frame);
             let no=hex(0x8F4C42);let yes=hex(0x2E6350);
             p.round(frame,8.,h-30.,w/2.-12.,22.,4.,hex(0xDCEAE1));p.round(frame,w/2.+4.,h-30.,w/2.-12.,22.,4.,hex(0xF1DFD9));
@@ -1265,13 +1345,13 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
             }
         }
         "jump"=>{
-            head(frame,"ПЕРЕХОД",title(card,"Переход"),12.,6.,w-24.);
+            head(frame,12.,6.,w-24.);
             show_slots(frame);
             let side=transition_slot_w(w)+8.;
             let y=atlas_head_h(h)+transition_slot_h(h)*0.46;
             p.stripe(frame,&[(side+7.,y),(w-side-7.,y)],accent);
             p.stripe(frame,&[(w-side-16.,y-6.),(w-side-7.,y),(w-side-16.,y+6.)],accent);
-            if detailed{atlas_center_text(p,frame,"Переход",side+2.,y+9.,w-2.*side-4.,9.,muted,false);}
+            
             let jump=if field("jump_note").is_empty(){short}else{field("jump_note")};
             p.rect(frame,8.,h-36.,w-16.,0.9/z,divider);
             let add=card_answers(card,&values,outgoing,cards).len()<MAX_AUTHORED_ANSWERS;
@@ -1279,26 +1359,25 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
             if detailed && add{
                 let b=jump_action_rect(card);let x=b.x-card.x as f32;let y=b.y-card.y as f32;
                 p.round(frame,x,y,b.width,b.height,4.,if hover.is_some_and(|m|b.contains(m)){p.hover}else{row});
-                atlas_center_text(p,frame,"+ Выбор",x+2.,y+5.,b.width-4.,11.,accent,true);
+                atlas_center_text(p,frame,"+ Выбор",x+2.,y+5.,b.width-4.,11.,accent_text,true);
             }
         }
         "ending"=>{
             // A3, not Atlas: square paper, a blue right rail extending into a
             // rectangular left-facing flag, heading rule and square button.
-            let blue=hex(0x809EB0);
-            let pole=if is_dark(){hex(0xA9C4D5)}else{hex(0x678796)};
-            p.rect(frame,w-3.,top,3.,h-top,blue);
-            p.rect(frame,w-2.,1.,2.,top-1.,pole);
-            p.rect(frame,w-22.,1.,20.,13.,hex(0xA9C4D5));
+            let flag_color=pal_accent();
+            p.rect(frame,w-3.,top,3.,h-top,flag_color);
+            p.rect(frame,w-2.,1.,2.,top-1.,contrasting_accent(board_background(),3.));
+            p.rect(frame,w-22.,1.,20.,13.,flag_color);
             let flag_path=canvas::Path::rectangle(p.point(w-22.,1.),p.scale(20.,13.));
-            frame.stroke(&flag_path,canvas::Stroke::default().with_color(hex(0x6F96AD)).with_width(z.max(0.8)));
+            frame.stroke(&flag_path,canvas::Stroke::default().with_color(contrasting_accent(board_background(),3.)).with_width(z.max(0.8)));
             if detailed{
                 p.rect(frame,11.,top+12.,8.,8.,hex(0xE6EDF2));
                 frame.stroke(&canvas::Path::rectangle(p.point(11.,top+12.),p.scale(8.,8.)),canvas::Stroke::default().with_color(accent).with_width(z.max(0.8)));
-                // Tiny flag glyph and actual card title, as A3's square cue+heading.
+                // Tiny flag glyph and the kind badge retain A3's square cue.
                 p.stripe(frame,&[(24.,top+22.),(24.,top+10.),(32.,top+10.),(30.,top+14.),(24.,top+14.)],accent);
-                p.text(frame,title(card,"Финал"),39.,top+7.,w-52.,16.,10.,hex(0x2C3B46),true);
-                p.rect(frame,8.,top+34.,w-19.,2.,accent);
+                authored_heading(p,frame,card,39.,top+8.,w-52.,13.);
+                p.rect(frame,8.,top+34.,w-19.,2.,pal_accent());
                 let result=if field("ending_result").is_empty(){short}else{field("ending_result")};
                 let y=top+40.;
                 if result.trim().is_empty(){text(frame,"Описание финала",10.,y,w-20.,false);}
@@ -1307,47 +1386,48 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
                 p.rect(frame,x,y,b.width,b.height,if hover.is_some_and(|m|b.contains(m)){hex(0xE6EDF2)}else{hex(0xFFFFFF)});
                 frame.stroke(&canvas::Path::rectangle(p.point(x,y),p.scale(b.width,b.height)),canvas::Stroke::default().with_color(accent).with_width(z.max(0.8)));
                 p.rect(frame,x,y,4.,b.height,accent);
-                p.text(frame,"Смотреть финал",x+11.,y+5.,b.width-18.,12.,9.,accent,true);
-            } else if z>=0.44 {p.text(frame,title(card,"Финал"),10.,top+4.,w-23.,12.,8.,ink,true);}
+                p.text(frame,"Смотреть финал",x+11.,y+5.,b.width-18.,12.,9.,accent_text,true);
+            }
         }
         "note"=>{
             let bookmark=canvas::Path::new(|b|{b.move_to(p.point(10.,1.));b.line_to(p.point(23.,1.));b.line_to(p.point(23.,30.));b.line_to(p.point(16.5,24.));b.line_to(p.point(10.,30.));b.close();});
-            frame.fill(&bookmark,if detailed&&hover.is_some_and(|m|Rectangle::new(local_at(card,9.,1.),Size::new(14.,31.)).contains(m)){hex(0x9B7741)}else{hex(0xC6A674)});
-            head(frame,"ЗАМЕТКА",title(card,"Заметка"),31.,6.,w-43.);
-            passage(frame,if short.trim().is_empty(){"Напишите заметку…"}else{short},12.,43.,w-24.,h-6.);
+            frame.fill(&bookmark,pal_accent());
+            if detailed&&hover.is_some_and(|m|Rectangle::new(local_at(card,9.,1.),Size::new(14.,31.)).contains(m)){frame.stroke(&bookmark,canvas::Stroke::default().with_color(accent).with_width(z.max(0.8)));}
+            head(frame,31.,6.,w-43.);
+            passage(frame,if short.trim().is_empty(){"Напишите заметку…"}else{short},12.,34.,w-24.,h-6.);
         }
         "page"=>{
             let width=(w*0.16).clamp(33.,65.);
             let spine=canvas::Path::new(|b|{b.move_to(p.point(8.,1.));b.line_to(p.point(width+8.,1.));b.line_to(p.point(width+8.,h-1.));b.line_to(p.point(8.,h-1.));b.quadratic_curve_to(p.point(1.,h-1.),p.point(1.,h-8.));b.line_to(p.point(1.,8.));b.quadratic_curve_to(p.point(1.,1.),p.point(8.,1.));b.close();});
-            frame.fill(&spine,hex(0x315C60));
-            let right=width;let fold=8.;let ivory=hex(0xF1EADB);
+            frame.fill(&spine,pal_accent());
+            let right=width;let fold=8.;let ivory=if contrast_ratio(Color::BLACK,pal_accent())>=contrast_ratio(Color::WHITE,pal_accent()){Color::BLACK}else{Color::WHITE};
             p.stripe(frame,&[(16.,20.),(right-fold,20.),(right,20.+fold),(right,46.),(16.,46.),(16.,20.)],ivory);
             p.stripe(frame,&[(right-fold,20.),(right-fold,20.+fold),(right,20.+fold)],ivory);
             for y in [33.,39.] {p.stripe(frame,&[(20.,y),(right-4.,y)],ivory);}
-            head(frame,"СТРАНИЦА",title(card,"Страница"),width+19.,10.,w-width-30.);
+            head(frame,width+19.,10.,w-width-30.);
             let page=fields.page_text.as_deref().unwrap_or(short);
-            passage(frame,if page.trim().is_empty(){"Текст страницы…"}else{page},width+19.,45.,w-width-30.,h-8.);
+            passage(frame,if page.trim().is_empty(){"Текст страницы…"}else{page},width+19.,31.,w-width-30.,h-8.);
         }
         "character"=>{
             show_slots(frame);let x=(w*0.34).min(120.)+20.;
-            head(frame,"ПЕРСОНАЖ",title(card,"Персонаж"),x,12.,w-x-10.);
+            head(frame,x,12.,w-x-10.);
             let appearance=field("appearance");
-            if !appearance.is_empty(){text(frame,appearance,x,49.,w-x-10.,false);}
+            if !appearance.is_empty(){text(frame,appearance,x,31.,w-x-10.,false);}
             let snapshot_desc=if linked_atlas{""}else{fields.portrait.as_ref().map(atlas_snapshot_description).unwrap_or("")};
             let next=if short.is_empty(){if !field("personality").is_empty(){field("personality")}else if !field("relationships").is_empty(){field("relationships")}else{snapshot_desc}}else{short};
-            passage(frame,if next.trim().is_empty(){"Описание персонажа…"}else{next},x,if appearance.is_empty(){49.}else{66.},w-x-10.,h-8.);
+            passage(frame,if next.trim().is_empty(){"Описание персонажа…"}else{next},x,if appearance.is_empty(){31.}else{48.},w-x-10.,h-8.);
         }
         "location"=>{
             show_slots(frame);let y=atlas_visual_h(h)+10.;
-            head(frame,"ЛОКАЦИЯ",title(card,"Локация"),12.,y,w-24.);
+            head(frame,12.,y,w-24.);
             let meta=[field("location_type"),field("geography")].into_iter().filter(|v|!v.is_empty()).collect::<Vec<_>>().join(" · ");
-            if !meta.is_empty(){text(frame,&meta,12.,y+34.,w-24.,false);}
+            if !meta.is_empty(){text(frame,&meta,12.,y+24.,w-24.,false);}
             let snapshot_desc=if linked_atlas{""}else{fields.location_image.as_ref().map(atlas_snapshot_description).unwrap_or("")};
             let v=if short.is_empty(){if field("atmosphere").is_empty(){snapshot_desc}else{field("atmosphere")}}else{short};
-            passage(frame,if v.trim().is_empty(){"Описание локации…"}else{v},12.,y+if meta.is_empty(){34.}else{51.},w-24.,h-5.);
+            passage(frame,if v.trim().is_empty(){"Описание локации…"}else{v},12.,y+if meta.is_empty(){24.}else{41.},w-24.,h-5.);
         }
         "instruction"=>{
-            head(frame,"ДЕЙСТВИЕ",title(card,"Что происходит?"),12.,6.,w-24.);
+            head(frame,12.,6.,w-24.);
             let y=atlas_head_h(h)+7.;
             let expression=if field("instruction_expression").is_empty(){short}else{field("instruction_expression")};
             let max_rows=if detailed{pixel_lines(expression,(w-32.)*z,p.font_px(13.,9.),false,2).len().max(1)}else{1};
@@ -1363,16 +1443,14 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
             p.round(frame,12.,12.,d,d,5.,hex(0xE7ECE8));
             if let Some(im)=thumbnail{image(frame,im,13.,13.,d-2.,d-2.);}else{
                 // No fake plus for a type without a dedicated typed field target.
-                p.stripe(frame,&[(12.+d*0.26,12.+d*0.30),(12.+d*0.74,12.+d*0.30),(12.+d*0.74,12.+d*0.70),(12.+d*0.26,12.+d*0.70),(12.+d*0.26,12.+d*0.30)],muted);
-                p.stripe(frame,&[(12.+d*0.26,12.+d*0.30),(12.+d*0.50,12.+d*0.53),(12.+d*0.74,12.+d*0.30)],muted);
+                p.stripe(frame,&[(12.+d*0.26,12.+d*0.30),(12.+d*0.74,12.+d*0.30),(12.+d*0.74,12.+d*0.70),(12.+d*0.26,12.+d*0.70),(12.+d*0.26,12.+d*0.30)],accent);
+                p.stripe(frame,&[(12.+d*0.26,12.+d*0.30),(12.+d*0.50,12.+d*0.53),(12.+d*0.74,12.+d*0.30)],accent);
             }
             let x=d+24.;
-            let mut y=48.;
+            let mut y=31.;
             if detailed {
-                p.text(frame,"ПРЕДМЕТ",x,12.,w-x-12.,9.5,8.,accent,true);
-                let extra=p.heading(frame,title(card,"Предмет"),x,24.,w-x-12.,16.,2,ink);
-                y+=extra;
-            }else if z>=0.44{p.text(frame,title(card,"Предмет"),x,12.,w-x-12.,12.,8.,ink,true);}
+                authored_heading(p,frame,card,x,10.,w-x-12.,13.);
+            }
             let rarity=field("rarity").trim();
             if !rarity.is_empty()&&detailed&&y+15.<h-8. {
                 let width=((label_width(rarity, p.font_px(10.,8.),true)/z)+14.).min(w-x-12.).max(0.);
@@ -1390,20 +1468,20 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
                 p.stripe(frame,&[(w/2.-11.,d*0.46),(w/2.,d*0.67),(w/2.+11.,d*0.46),(w/2.,d*0.23),(w/2.-11.,d*0.46)],accent);
             }
             if detailed{
-                atlas_center_text(p,frame,"ОРГАНИЗАЦИЯ",10.,d+16.,w-20.,9.5,accent,true);
-                atlas_center_text(p,frame,title(card,"Организация"),10.,d+28.,w-20.,16.,ink,true);
+                if !authored_name(card).is_empty(){atlas_center_text(p,frame,authored_name(card),10.,d+14.,w-20.,13.,ink,true);}
+                
                 let meta=[field("organization_type"),field("territory")].into_iter().filter(|v|!v.is_empty()).collect::<Vec<_>>().join(" · ");
-                let mut y=d+48.;
+                let mut y=d+34.;
                 if !meta.is_empty(){atlas_center_text(p,frame,&meta,10.,y,w-20.,10.,muted,false);y+=15.;}
                 let v=if short.is_empty(){field("goals")}else{short};
                 let n=((h-7.-y)/16.).floor().max(0.) as usize;
                 for (i,line) in pixel_lines(v,(w-20.)*z,p.font_px(12.,9.),false,n).iter().enumerate(){
                     atlas_center_text(p,frame,line,10.,y+16.*i as f32,w-20.,12.,ink,false);
                 }
-            } else if z>=0.44 {atlas_center_text(p,frame,title(card,"Организация"),8.,d+15.,w-16.,11.,ink,true);}
+            }
         }
         "craft"=>{
-            head(frame,"КРАФТ",title(card,"Крафт"),12.,6.,w-24.);
+            head(frame,12.,6.,w-24.);
             let split=w*0.58;let y=atlas_head_h(h)+6.;
             p.round(frame,split+9.,y,w-split-21.,h-y-12.,5.,hex(0xE8EEE8));
             p.stripe(frame,&[(split-7.,h*0.60),(split+6.,h*0.60)],accent);
@@ -1414,7 +1492,7 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
                 for i in ingredients{
                     if yy+17.>h-8.{break;}
                     let name=match i.resource{writer_world_core::recipe::Resource::Named(name)=>name,writer_world_core::recipe::Resource::Linked(id)=>format!("Ресурс #{id}")};
-                    p.text(frame,&format!("{}×",i.quantity),12.,yy,31.,11.,8.,accent,true);
+                    p.text(frame,&format!("{}×",i.quantity),12.,yy,31.,11.,8.,accent_text,true);
                     p.text(frame,&name,47.,yy,split-64.,12.,9.,ink,false);
                     p.rect(frame,12.,yy+17.,split-28.,0.8/z,divider);
                     yy+=21.;
@@ -1550,20 +1628,49 @@ mod tests {
     }
 
     #[test]
-    fn compact_card_title_fits_header_without_body_or_badge_overlap() {
-        for (typ,x) in [("scene",35.),("choice",37.),("ending",49.),("dialogue",35.),("condition",35.),("note",35.)] {
-            let c=card(1,typ,"Сирена над рекой и переправа");
-            for z in [0.21,0.3,0.44,0.57] {
-                let p=CardPaint::new(&c,z);
-                let width=p.size.width-x-16.;
-                let (title,y,px)=p.compact_title_layout(&c.title,x,width,64.).expect("readable title at overview zoom");
-                assert!(title.starts_with('С') && px>=9. && px<=11.);
-                assert!(label_width(&title,px,true)<=width*z);
-                assert!(y*z>=0.99 && y*z+1.2*px<=64.*z-0.99);
+    fn external_types_fit_above_all_card_types_without_body_overlap() {
+        for typ in ["scene","choice","ending","dialogue","condition","note","character","location","event","item","organization","craft","page","action","jump","hub","transition","speech"] {
+            let c=card(1,typ,"Сирена над рекой и переправа — длинное название истории с дополнительными словами");
+            for (z,expected_px) in [(0.12,11.),(0.21,11.),(0.35,11.),(0.40,11.),(0.44,11.),(0.57,11.),
+                (0.90,11.),(1.,12.),(1.05,12.6),(1.10,13.),(1.25,13.),(2.,13.),(4.,13.)] {
+                let t=external_title(&c,z).expect("readable title");
+                assert!((t.px-expected_px).abs()<0.001,"external label size at {z}: {}",t.px);
+                let kind=default_card_title(&c);
+                assert_eq!(t.content,clipped_label(kind,card_size(&c).width*z,t.px,true));
+                if z>=0.40 {assert_eq!(t.content,kind,"ordinary view shows complete localized type: {typ}");}
+                assert!(!t.content.contains("Сирена"));
+                assert!(t.px>=TITLE_FONT_MIN);
+                assert!(t.rect.width<=card_size(&c).width*z);
+                assert_eq!(t.rect.x,c.x as f32*z);
+                let max_top=match typ{"hub"=>(hub_diamond(&c).y+hub_diamond(&c).height+4.)*z,
+                    "ending"=>(c.y as f32+TERMINAL_FLAG_GAP)*z,_=>c.y as f32*z};
+                assert!(t.rect.y+t.rect.height<=max_top+0.001);
+                assert!(t.rect.y>=c.y as f32*z-title_padding(z)-0.01);
+                if matches!(typ,"hub"|"ending")&&z>=0.40{
+                    let model=Point::new(t.rect.center_x()/z,t.rect.center_y()/z);
+                    assert!(!node_contains(&c,model),"special label must be outside body");
+                    assert!(board_workspace::board_port_at(std::slice::from_ref(&c),model,z).is_none(),"special title center must not steal port");
+                    if z>=1.{assert!((t.rect.y+t.rect.height-(max_top-TITLE_GAP)).abs()<0.01,"attached to real body top: {typ} {z}");}
+                }
+                assert!(visual_card_bounds(&c,z).contains(t.rect.center()));
             }
-            let p=CardPaint::new(&c,0.12);
-            assert!(p.compact_title_layout(&c.title,x,p.size.width-x-16.,64.).is_none());
+            assert!(external_title(&c,0.).is_none());
         }
+        for typ in ["hub","ending"]{
+            let mut c=card(1,typ,"Автор");
+            (c.width,c.height)=new_story_dimensions(typ).unwrap();
+            for z in [0.40,1.,1.1]{
+                let t=external_title(&c,z).unwrap();
+                let body_top=if typ=="hub"{hub_diamond(&c).height+4.}else{TERMINAL_FLAG_GAP};
+                assert!(t.rect.y+t.rect.height>0.,"{typ} at {z} should hug actual rectangle, not flag/diamond top");
+                assert!(t.rect.y+t.rect.height<=body_top*z);
+                assert!(board_workspace::board_port_at(std::slice::from_ref(&c),Point::new(t.rect.center_x()/z,t.rect.center_y()/z),z).is_none());
+            }
+        }
+        let mut c=card(1,"scene","Сцена");
+        assert_eq!(authored_name(&c),"");
+        c.title="СЦЕНА".into();assert_eq!(authored_name(&c),"СЦЕНА");
+        c.title="Моё название".into();assert_eq!(authored_name(&c),"Моё название");
     }
 
     #[test]

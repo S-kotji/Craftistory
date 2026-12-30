@@ -129,6 +129,27 @@ fn validation_reports_missing_choice_branches_and_unknown_variables() {
 }
 
 #[test]
+fn validation_findings_retain_exact_card_identity_without_changing_messages() {
+    let cards=vec![
+        card(10,"choice","То же имя",r#"{"choice_options":["Открыть","Уйти"]}"#),
+        card(20,"choice","То же имя",r#"{"choice_options":["Открыть","Уйти"]}"#),
+        card(30,"condition","Условие",r#"{"condition_expression":"missing_key == true"}"#),
+    ];
+    let findings=validate_story_flow(&cards,&[],&[]);
+    let common="«То же имя»: у выбора должно быть минимум два исхода.";
+    let identities=findings.iter().filter(|f|f.message==common).map(|f|f.card_id).collect::<Vec<_>>();
+    assert_eq!(identities,vec![Some(10),Some(20)]);
+    assert!(findings.iter().any(|f|f.card_id==Some(30)&&f.message=="«Условие»: неизвестные переменные: missing_key."));
+    assert!(findings.iter().any(|f|f.card_id==Some(10)&&f.message.contains("не созданы ветки для вариантов: Открыть, Уйти.")));
+    assert!(findings.iter().any(|f|f.card_id==Some(20)&&f.message.contains("(#20): тупик")));
+    let empty=validate_story_flow(&[],&[],&[]);
+    assert_eq!(empty[0].card_id,None);
+    let global=validate_story_flow(&[card(1,"scene","А",""),card(2,"ending","Б","")],&[edge(1,2,"next","")],&[]);
+    assert_eq!(global[0].level,Level::Success);
+    assert_eq!(global[0].card_id,None);
+}
+
+#[test]
 fn choice_option_normalization_and_missing_branch_detection() {
     assert_eq!(
         normalize_choice_options(&json!("Открыть\n уйти \nОТКРЫТЬ\n\n")),

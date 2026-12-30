@@ -804,13 +804,14 @@ impl App {
         let mut tools = row![
             icon(ICON_MARKER_NEW, "Добавить место", Message::Tool(Tool::AddMarker), self.map_studio.placing),
             icon(ICON_LINK_CARDS, "Соединить места маршрутом", Message::Tool(Tool::MapLink), self.map_link_mode),
-            brush_color,
-            icon(include_bytes!("../assets/icons/map-clear-drawings.svg"),"Очистить штрихи…",self.map_removal_message(MapRemoval::Drawings),false),
             icon(ICON_SEARCH, "Поиск мест (Ctrl+F)", Message::MarkerBrowserToggle, self.browser_open),
             icon(if self.map_labels_visible { ICON_LABELS_ON } else { ICON_LABELS_OFF },
                 if self.map_labels_visible { "Скрыть подписи" } else { "Показать подписи" },
                 Message::ToggleMapLabels, self.map_labels_visible),
             icon(ICON_MAP_FIT, "Обзор всей карты", Message::MapFitAll, false),
+            // Drawing tools stay together at the right end of the fixed icon row.
+            brush_color,
+            icon(include_bytes!("../assets/icons/map-clear-drawings.svg"),"Очистить штрихи…",self.map_removal_message(MapRemoval::Drawings),false),
         ].spacing(TOOL_GAP).align_y(iced::Alignment::Center);
         // Keep a single tool row. The mode directions are available in the
         // bottom status/tooltip; retry notices appear on demand. Destructive
@@ -923,6 +924,38 @@ impl App {
         iced::widget::stack(layers).into()
     }
 
+    /// Marker names are authored data, not a docked-panel height constraint.
+    /// Keep a one-line heading and show the exact full name in a passive
+    /// bounded tooltip; rename continues to receive the original string.
+    fn map_marker_inspector_title<'a>(title: &'a str, available: f32, position: tooltip::Position) -> Element<'a, Message> {
+        const SIZE:f32=18.;
+        let width=|v:&str|board_cards::label_width(v,SIZE,false);
+        let mut shown=world_cards::name_line(title,available,SIZE);
+        if shown.ends_with('…') {
+            let tail=title.split_whitespace().last().unwrap_or("");
+            // Avoid shaping pathological unbroken imported names; short
+            // identifying suffixes distinguish near-identical long names.
+            if tail.chars().take(25).count()<=24 {
+                let tw=width(tail);
+                if tw>0.&&tw<=available*0.55 {
+                    let head=world_cards::name_line(title,(available-tw-width(" ")).max(0.),SIZE);
+                    if head.ends_with('…')&&head!="…" {
+                        let candidate=format!("{head} {tail}");
+                        if width(&candidate)<=available {shown=candidate;}
+                    }
+                }
+            }
+        }
+        let child=container(text(shown.clone()).size(SIZE).wrapping(iced::widget::text::Wrapping::None))
+            .width(Length::Fill).clip(true);
+        if shown==title{return child.into();}
+        let boxed=||container(text(title.to_owned()).size(FONT_SMALL)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph))
+            .max_width(360.).padding(7).style(popup_box_style);
+        let body=Stack::new().push(boxed()).push(boxed());
+        overlay_guard::Guard::tooltip(tooltip(child,body,position).gap(4)).into()
+    }
+
     fn map_panes(&self, size: Size) -> Element<'_, Message> {
         let canvas: Element<'_, Message> = iced::widget::responsive(move |canvas_size| self.map_canvas(canvas_size)).into();
         let Some(paint)=self.popup_motion.guide_paint(!self.map_studio.folded) else {return canvas;};
@@ -939,7 +972,11 @@ impl App {
         } else if let Some(m) = self.map_selected.as_deref().and_then(|id| self.map.marker(id)) {
             let title = self.marker_name_preview().filter(|(id, _)| *id == m.id)
                 .map_or(m.title.as_str(), |(_, draft)| draft);
-            fields = fields.push(hint("ВЫБРАННАЯ МЕТКА")).push(text(title).size(18))
+            // The side panel is 205px wide, including 20px padding and the
+            // scrollbar reserve. A detached/narrow workspace docks it below.
+            let title_width=if size.width>=460.{173.}else{(size.width-32.).max(1.)};
+            let tip_position=if size.width<460.{tooltip::Position::Top}else if self.guide_docks_left(){tooltip::Position::Right}else{tooltip::Position::Left};
+            fields = fields.push(hint("ВЫБРАННАЯ МЕТКА")).push(Self::map_marker_inspector_title(title,title_width,tip_position))
                 .push(map_button("Переименовать…", self.map_scoped_action(None,Message::MapBeginRename(m.id.clone()))).width(Length::Fill))
                 .push(map_button("Соединить с…",self.map_scoped_action(None,Message::MapContextStartLink(m.id.clone()))).width(Length::Fill))
                 .push(hint("Тип метки"))
@@ -994,7 +1031,7 @@ impl App {
                 .push(self.map_endpoint_picker(marker_options,false))
                 .push(hint("Объект мира"))
                 .push(pick_list(self.map_connection_world_object_options(), Some(self.map_connection_world_object.clone()), move |value| Message::MapConnectionWorldObject {value,scope:world_scope.clone()})
-                    .width(Length::Fill).style(combo_style).menu_style(combo_menu_style));
+                    .text_size(FONT_SMALL).width(Length::Fill).style(combo_style).menu_style(combo_menu_style));
             if let Some(id) = route.get("world_object_id").and_then(Value::as_i64) {
                 fields = fields.push(map_button("Открыть объект", Message::MapOpenWorldObject(id)));
             }
@@ -1082,6 +1119,258 @@ mod tests {
         assert_eq!(app.project.as_ref().unwrap().page_id,id);
         app.show_tab(TabKind::Map);
         (dir,app)
+    }
+
+    #[test]
+    fn actual_long_marker_browser_and_cluster_rows_compact_exact_search_scroll(){
+        use iced::advanced::{layout,renderer,widget::Tree,Layout,Shell};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let (_dir,mut app)=project();
+        let name="Очень длинное название северного места ".repeat(5);
+        let add=|app:&mut App,title:&str,id:&str,x:f64,y:f64|{
+            app.map.add_marker(title,"location",x,y);app.map.markers.last_mut().unwrap().id=id.into();id.to_owned()
+        };
+        let a=add(&mut app,&format!("{name}Альфа"),"long-a-abcdef",150.,180.);
+        let b=add(&mut app,&format!("{name}Альфа"),"long-b-abcdef",150.,180.);
+        let c=add(&mut app,&format!("{name}Бета"),"long-c-abcdef",150.,180.);
+        let short=add(&mut app,"Якорь","short",400.,360.);
+        let mut last=String::new();for n in 0..30 {last=add(&mut app,&format!("Шкаф {n:02}"),&format!("short-{n:02}"),400.,180.);}
+        let route=app.map.add_connection(&a,&short,"Тропа").unwrap();app.map.connections[0]["legacy"]=json!(17);
+        app.map.add_drawing(&[(20.,20.),(40.,40.)]);assert!(app.save_map());let original=app.map.clone();
+        let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));
+        let size=Size::new(1500.,800.);let viewport=Rectangle::with_size(size);
+        let _=app.update(Message::WindowResized(win,size.width,size.height));
+        app.settings.detached_panels.clear();app.settings.detached_group_open=false;
+        app.map_zoom=1.;app.map_offset=(0.,0.);app.map_labels_visible=true;
+        let settle=|a:&mut App|{let _=a.update(Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));};
+        let software=||Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+        let mut tree=Tree::empty();
+        let capture=|app:&App,tree:&mut Tree,stage:Option<&str>|{
+            let mut el=app.main_view();tree.diff(el.as_widget());let mut r=software();let node=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let l=Layout::new(&node);
+            let theme=app.theme();let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};
+            el.as_widget().draw(tree,&mut r,&theme,&style,l,mouse::Cursor::Unavailable,&viewport);
+            let Renderer::Secondary(mut skia)=r else{panic!()};let mut actual=vec![];
+            for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+                let name=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+                if let(Some(name),Some(bounds))=(name,t.visible_bounds()){actual.push((name,bounds*item.transformation()));}
+            }}}
+            if let (Some(stage),Some(dir))=(stage,std::env::var_os("WW_MAP_BROWSER_LONG_FRAMES")){
+                let mut pic=tiny_skia::Pixmap::new(1500,800).unwrap();let mut mask=tiny_skia::Mask::new(1500,800).unwrap();
+                let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(1500,800),1.);
+                skia.draw::<&str>(&mut pic.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
+                for pixel in pic.data_mut().chunks_exact_mut(4){pixel.swap(0,2);}
+                pic.save_png(PathBuf::from(dir).join(format!("{stage}.png"))).unwrap();
+            }
+            actual
+        };
+        let dispatch=|app:&App,tree:&mut Tree,at:Point,event:Event|{
+            let mut el=app.main_view();tree.diff(el.as_widget());let r=software();let node=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let l=Layout::new(&node);
+            let mut messages=vec![];let mut cb=iced::advanced::clipboard::Null;let mut shell=Shell::new(&mut messages);
+            let status=el.as_widget_mut().on_event(tree,event,l,mouse::Cursor::Available(at),&r,&mut cb,&mut shell,&viewport);drop(shell);(status,messages)
+        };
+        let click=|app:&App,tree:&mut Tree,at:Point|toolbar_dropdown::tests::click(app,tree,size,at);
+        let apply=|app:&mut App,messages:Vec<Message>|{for m in messages{let _=app.update(m);}settle(app);};
+        let find=|actual:&[(String,Rectangle)],label:&str|actual.iter().find(|(s,b)|s==label&&b.x>900.&&b.y>=148.&&b.y+b.height<=761.).unwrap_or_else(||panic!("missing browser control {label}: {actual:?}")).1.center();
+        let open=|app:&mut App,tree:&mut Tree|{
+            let (_,m)=toolbar_dropdown::tests::locate(app,tree,size,false,|r|r.width<=TOOL_BTN+2.&&r.height>=TOOL_BTN-1.,|m|matches!(m,Message::MarkerBrowserToggle));
+            let was=app.browser_open;apply(app,vec![m]);assert_eq!(app.browser_open,!was);
+        };
+        let cluster=|app:&mut App,large:bool|{
+            app.map_selected=None;app.map_multi.clear();app.map_zoom=1.;app.map_offset=(0.,0.);
+            // Right-click the actual cluster glyph on the map widget. Use
+            // the registered action, never fabricate the member ID list.
+            let msg={let mut el=app.map_canvas(Size::new(689.,613.));let mut tree=Tree::new(el.as_widget());let r=software();let sz=Size::new(689.,613.);let n=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(sz,sz));
+                let mut messages=vec![];let mut cb=iced::advanced::clipboard::Null;let mut shell=Shell::new(&mut messages);
+                el.as_widget_mut().on_event(&mut tree,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),Layout::new(&n),mouse::Cursor::Available(Point::new(if large{400.}else{150.},180.)),&r,&mut cb,&mut shell,&Rectangle::with_size(sz));drop(shell);
+                messages.into_iter().find(|m|matches!(m,Message::MapContextAt{menu:CtxMenu::MapCluster(ids),..}if ids.len()==if large{30}else{3})).expect("actual cluster context click")};
+            let msg=match msg{Message::MapContextAt{menu,..}=>Message::MapContextAt{menu,screen:if large{Point::new(1390.,730.)}else{Point::new(391.,327.)}},_=>unreachable!()};
+            apply(app,vec![msg]);assert!(matches!(&app.ctx,Some(CtxMenu::MapCluster(ids)) if ids.len()==if large{30}else{3}));
+        };
+        for (dark,tag) in [(true,"dark"),(false,"light")]{
+            let _=app.update(Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));
+            if app.browser_open{open(&mut app,&mut tree);}open(&mut app,&mut tree);
+            if !app.map_marker_search.is_empty(){let labels=capture(&app,&mut tree,None);let msgs=click(&app,&mut tree,find(&labels,"Очистить"));assert!(msgs.iter().any(|m|matches!(m,Message::MapMarkerSearchClear)));apply(&mut app,msgs);assert!(app.map_marker_search.is_empty());}
+            let initial=capture(&app,&mut tree,Some(&format!("{tag}-browser")));
+            eprintln!("{tag} browser actual long rows {:?}",initial.iter().filter(|(s,b)|s.contains('…')&&b.x>900.).collect::<Vec<_>>());
+            // Right scrollbar no longer covers the row's arrow; all three
+            // long names and the first short name are simultaneously visible.
+            assert!(initial.iter().any(|(s,r)|s=="Шкаф 00"&&r.x>900.&&r.y+r.height<440.));
+            assert!(initial.iter().filter(|(s,r)|s=="›"&&r.x>900.&&r.x<1130.).all(|(_,r)|r.x+r.width<1107.));
+            let search=find(&initial,"Название или тип…");let msgs=click(&app,&mut tree,search);apply(&mut app,msgs);
+            let enter=|app:&mut App,tree:&mut Tree,value:&str|{
+                for ch in value.chars(){let c=ch.to_string();let key=Key::Character(c.clone().into());
+                    let (_,msgs)=dispatch(app,tree,search,Event::Keyboard(keyboard::Event::KeyPressed{key:key.clone(),modified_key:key,physical_key:keyboard::key::Physical::Code(keyboard::key::Code::KeyU),location:keyboard::Location::Standard,modifiers:Modifiers::empty(),text:Some(c.into())}));
+                    assert!(msgs.iter().any(|m|matches!(m,Message::MapMarkerSearchInput(_))),"native search input {msgs:?}");apply(app,msgs);
+                }
+                assert_eq!(app.map_marker_search,value);
+            };
+            enter(&mut app,&mut tree,"Альфа");let filtered=capture(&app,&mut tree,Some(&format!("{tag}-filter-alpha")));
+            assert!(filtered.iter().any(|(s,_)|s.starts_with("Поиск мест · 2 из")));
+            // The exact rendered title is a bounded label, not a row ID.
+            let mut rows:Vec<_>=filtered.iter().filter(|(s,b)|s.contains("Альфа")&&s.contains("abcdef")&&b.x>900.).collect();rows.sort_by(|x,y|x.1.y.total_cmp(&y.1.y));
+            assert_eq!(rows.len(),2,"both long duplicate rows must fit simultaneously: {filtered:?}");
+            assert_ne!(rows[0].0,rows[1].0);assert!(rows.iter().all(|(s,r)|r.height<22.&&board_cards::label_width(s,FONT_UI,false)<=132.));
+            assert!(rows[1].1.y-rows[0].1.y<60.,"rows must not wrap or hide the second marker");
+            let at=rows.iter().find(|(s,_)|s.contains("b-abcdef")).unwrap().1.center();
+            let queued=click(&app,&mut tree,at).into_iter().find(|m|matches!(m,Message::MarkerPick{id,..}if id==&b)).expect("actual duplicate row exact ID");
+            let camera=(app.map_zoom,app.map_offset);let prev=app.map_selected.clone();open(&mut app,&mut tree);assert!(!app.browser_open);
+            apply(&mut app,vec![queued.clone()]);assert_eq!(app.map_selected,prev);assert_eq!((app.map_zoom,app.map_offset),camera);
+            open(&mut app,&mut tree);apply(&mut app,vec![queued]);assert!(app.browser_open);assert_eq!(app.map_selected,prev);
+            let initial=capture(&app,&mut tree,None);let search=find(&initial,"Название или тип…");let msgs=click(&app,&mut tree,search);apply(&mut app,msgs);
+            // Hidden distinguishing suffix remains searchable, not merely the clipped text.
+            enter(&mut app,&mut tree,"Бета");let filtered=capture(&app,&mut tree,Some(&format!("{tag}-filter-beta")));
+            assert!(filtered.iter().any(|(s,_)|s.starts_with("Поиск мест · 1 из")));
+            let (_,r)=filtered.iter().find(|(s,r)|s.contains("Бета")&&s.contains('…')&&r.x>900.).expect("visible distinct Beta row");
+            let pick=click(&app,&mut tree,r.center()).into_iter().find(|m|matches!(m,Message::MarkerPick{id,..}if id==&c)).expect("exact Beta row");apply(&mut app,vec![pick]);assert_eq!(app.map_selected.as_deref(),Some(c.as_str()));assert!(!app.browser_open);
+            let marker=app.map.marker(&c).unwrap();let vp=app.map_viewport_size();assert_eq!(app.map_offset,(vp.width*0.5-marker.x as f32*app.map_zoom,vp.height*0.5-marker.y as f32*app.map_zoom));
+            cluster(&mut app,false);
+            let entries=capture(&app,&mut tree,Some(&format!("{tag}-cluster")));
+            let mut cluster_rows:Vec<_>=entries.iter().filter(|(s,r)|s.contains('…')&&(s.ends_with("Бета")||s.contains("Альфа"))&&r.x>391.&&r.x<860.).collect();cluster_rows.sort_by(|x,y|x.1.y.total_cmp(&y.1.y));
+            eprintln!("{tag} cluster compact rows {cluster_rows:?}");assert_eq!(cluster_rows.len(),3,"all three cluster marker rows visible at once");assert!(cluster_rows.iter().all(|(s,r)|r.height<22.&&board_cards::label_width(s,FONT_UI,false)<=324.));
+            assert!(cluster_rows[2].1.y-cluster_rows[0].1.y<70.);
+            let at=cluster_rows.iter().find(|(s,_)|s.contains("b-abcdef")).unwrap().1.center();
+            let queued=click(&app,&mut tree,at).into_iter().find(|m|matches!(m,Message::MapScopedAction{action,..}if matches!(action.as_ref(),Message::MapContextSelect(id)if id==&b))).expect("actual cluster member exact ID");
+            let _=app.update(Message::CtxClose);settle(&mut app);apply(&mut app,vec![queued]);assert!(app.map_selected.is_none());
+            cluster(&mut app,false);let entries=capture(&app,&mut tree,None);let at=entries.iter().find(|(s,r)|s.contains("a-abcdef")&&r.x>391.&&r.x<860.).unwrap().1.center();
+            let pick=click(&app,&mut tree,at).into_iter().find(|m|matches!(m,Message::MapScopedAction{action,..}if matches!(action.as_ref(),Message::MapContextSelect(id)if id==&a))).unwrap();apply(&mut app,vec![pick]);assert_eq!(app.map_selected.as_deref(),Some(a.as_str()));assert!(app.ctx.is_none());
+            cluster(&mut app,true);let entries=capture(&app,&mut tree,Some(&format!("{tag}-large-cluster")));
+            let at=entries.iter().find(|(s,r)|s=="Шкаф 00"&&r.x>1000.).unwrap().1.center();
+            assert!(!entries.iter().any(|(s,r)|s=="Шкаф 29"&&r.x>1000.&&r.y+r.height<=size.height));
+            for _ in 0..8{let (_,msgs)=dispatch(&app,&mut tree,at,Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Lines{x:0.,y:-5.}}));apply(&mut app,msgs);}
+            let entries=capture(&app,&mut tree,Some(&format!("{tag}-large-scroll")));
+            let (_,r)=entries.iter().find(|(s,r)|s=="Шкаф 29"&&r.x>1000.&&r.y+r.height<=size.height).expect("last large cluster row reachable by scrolling");
+            let pick=click(&app,&mut tree,r.center()).into_iter().find(|m|matches!(m,Message::MapScopedAction{action,..}if matches!(action.as_ref(),Message::MapContextSelect(id)if id==&last))).expect("actual scrolled final row exact member");apply(&mut app,vec![pick]);assert_eq!(app.map_selected.as_deref(),Some(last.as_str()));assert!(app.ctx.is_none());
+            assert_eq!(app.map,original);assert_eq!(MapData::load(&app.project.as_ref().unwrap().db).unwrap(),original);assert_eq!(app.map.connection(&route),original.connection(&route));assert_eq!(app.map.marker(&short),original.marker(&short));
+            // Reset camera so the next theme reproduces the same real cluster.
+            app.map_selected=None;app.map_multi.clear();app.map_zoom=1.;app.map_offset=(0.,0.);tree=Tree::empty();
+        }
+    }
+
+    #[test]
+    fn actual_marker_inspector_long_heading_stays_compact_and_retains_full_rename_scope(){
+        use iced::advanced::{layout,renderer,widget::Tree,Layout,Shell};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let (_dir,mut app)=project();
+        let prefix="Очень длинное название северного места ".repeat(5);
+        let title_a=format!("{prefix}Альфа");let title_b=format!("{prefix}Бета");
+        let a=app.map.add_marker(&title_a,"location",100.,180.);
+        let b=app.map.add_marker(&title_b,"character",250.,180.);
+        let c=app.map.add_marker("Край","event",400.,180.);
+        let route=app.map.add_connection(&a,&c,"Тропа").unwrap();
+        assert!(app.save_map());let original=app.map.clone();
+        let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));
+        let size=Size::new(1500.,800.);let viewport=Rectangle::with_size(size);
+        let _=app.update(Message::WindowResized(win,size.width,size.height));
+        app.settings.detached_panels.clear();app.settings.detached_group_open=false;
+        app.map_zoom=1.;app.map_offset=(0.,0.);app.map_labels_visible=true;
+        let settle=|a:&mut App|{let _=a.update(Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));};
+        let software=||Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+        let mut tree=Tree::empty();
+        let labels=|r:&mut Renderer|{
+            let Renderer::Secondary(skia)=r else{panic!()};let mut out=Vec::new();
+            for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+                let name=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+                if let(Some(name),Some(bounds))=(name,t.visible_bounds()){out.push((name,bounds*item.transformation()));}
+            }}}
+            out
+        };
+        let draw=|app:&App,tree:&mut Tree,hover:Option<Point>,stage:Option<&str>|{
+            let mut el=app.main_view();tree.diff(el.as_widget());let mut r=software();let node=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let l=Layout::new(&node);
+            let theme=app.theme();let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};
+            let cursor=hover.map(mouse::Cursor::Available).unwrap_or(mouse::Cursor::Unavailable);
+            el.as_widget().draw(tree,&mut r,&theme,&style,l,cursor,&viewport);
+            if hover.is_some(){
+                let mut overlay=el.as_widget_mut().overlay(tree,l,&r,iced::Vector::ZERO).expect("passive title tooltip");
+                let n=overlay.layout(&r,size);overlay.draw(&mut r,&theme,&style,Layout::new(&n),cursor);
+            }
+            let actual=labels(&mut r);
+            if let (Some(stage),Some(dir))=(stage,std::env::var_os("WW_MAP_INSPECTOR_FRAMES")){
+                let Renderer::Secondary(mut skia)=r else{panic!()};let mut pic=tiny_skia::Pixmap::new(1500,800).unwrap();let mut mask=tiny_skia::Mask::new(1500,800).unwrap();
+                let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(1500,800),1.);
+                skia.draw::<&str>(&mut pic.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
+                for pixel in pic.data_mut().chunks_exact_mut(4){pixel.swap(0,2);}
+                pic.save_png(PathBuf::from(dir).join(format!("{stage}.png"))).unwrap();
+            }
+            actual
+        };
+        let dispatch=|app:&App,tree:&mut Tree,at:Point,event:Event|{
+            let mut el=app.main_view();tree.diff(el.as_widget());let r=software();let node=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let l=Layout::new(&node);
+            let mut messages=vec![];let mut cb=iced::advanced::clipboard::Null;let mut shell=Shell::new(&mut messages);
+            let status=el.as_widget_mut().on_event(tree,event,l,mouse::Cursor::Available(at),&r,&mut cb,&mut shell,&viewport);drop(shell);(status,messages)
+        };
+        let select=|app:&mut App,id:&str,x:f32|{
+            let msg={let mut el=app.map_canvas(Size::new(689.,613.));let mut tree=Tree::new(el.as_widget());let r=software();let sz=Size::new(689.,613.);let n=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(sz,sz));
+                let mut messages=vec![];let mut cb=iced::advanced::clipboard::Null;let mut shell=Shell::new(&mut messages);
+                el.as_widget_mut().on_event(&mut tree,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),Layout::new(&n),mouse::Cursor::Available(Point::new(x,180.)),&r,&mut cb,&mut shell,&Rectangle::with_size(sz));drop(shell);
+                messages.into_iter().find(|m|matches!(m,Message::MapPress{id:i,..}if i==id)).expect("actual marker click")};
+            let _=app.update(msg);let _=app.update(Message::MapRelease);settle(app);assert_eq!(app.map_selected.as_deref(),Some(id));
+        };
+        let pt=|actual:&[(String,Rectangle)],name:&str|actual.iter().find(|(s,b)|s==name&&b.x>900.&&b.y+b.height<=761.).unwrap_or_else(||panic!("missing inspector control {name}: {actual:?}")).1.center();
+        let click=|app:&App,tree:&mut Tree,at:Point|toolbar_dropdown::tests::click(app,tree,size,at);
+        let apply=|app:&mut App,messages:Vec<Message>|{for m in messages{let _=app.update(m);}settle(app);};
+        let key=|key:Key,code:keyboard::key::Code,mods:Modifiers,typed:Option<&str>|Event::Keyboard(keyboard::Event::KeyPressed{key:key.clone(),modified_key:key,
+            physical_key:keyboard::key::Physical::Code(code),location:keyboard::Location::Standard,modifiers:mods,text:typed.map(Into::into)});
+        let enter=|app:&mut App,tree:&mut Tree,at:Point,value:&str,save:bool,id:&str|{
+            apply(app,click(app,tree,at));
+            apply(app,dispatch(app,tree,at,Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::CTRL))).1);
+            apply(app,dispatch(app,tree,at,key(Key::Character("a".into()),keyboard::key::Code::KeyA,Modifiers::CTRL,None)).1);
+            apply(app,dispatch(app,tree,at,Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::empty()))).1);
+            for ch in value.chars(){let c=ch.to_string();let (_,m)=dispatch(app,tree,at,key(Key::Character(c.clone().into()),keyboard::key::Code::KeyU,Modifiers::empty(),Some(&c)));
+                assert!(m.iter().any(|m|matches!(m,Message::MapRenameInput{id:i,..}if i==id)),"actual inline typing must emit scoped name input {m:?}");apply(app,m);}
+            assert_eq!(app.map_rename_text,value);
+            if save {let (_,m)=dispatch(app,tree,at,key(Key::Named(Named::Enter),keyboard::key::Code::Enter,Modifiers::empty(),None));assert!(m.iter().any(|m|matches!(m,Message::MapFinishRename{id:i,blur:false}if i==id)),"actual Enter submit {m:?}");apply(app,m);}
+            else {app.on_key(Key::Named(Named::Escape),Modifiers::empty(),None);}
+            assert!(app.map_studio.renaming.is_none());
+        };
+        for (dark,tag) in [(true,"dark"),(false,"light")]{
+            let _=app.update(Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));
+            app.map_studio.details=false;select(&mut app,&c,400.);
+            let short=draw(&app,&mut tree,None,Some(&format!("{tag}-short")));
+            let short_heading=short.iter().find(|(s,b)|s=="Край"&&b.x>900.).unwrap().1;
+            let short_rename=pt(&short,"Переименовать…");
+            let mut stale=None;
+            for (id,full,x,suffix) in [(&a,&title_a,100.,"Альфа"),(&b,&title_b,250.,"Бета")]{
+                select(&mut app,id,x);
+                let actual=draw(&app,&mut tree,None,Some(&format!("{tag}-{suffix}")));
+                let (shown,heading)=actual.iter().find(|(s,b)|s.starts_with("Очень")&&s.contains('…')&&s.ends_with(suffix)&&b.x>900.).unwrap_or_else(||panic!("compact title missing {actual:?}"));
+                assert!(heading.height<=24.&&heading.x+board_cards::label_width(shown,18.,false)<=1124.,"actual title overflow {heading:?}");
+                assert!((heading.height-short_heading.height).abs()<0.1);assert!((pt(&actual,"Переименовать…").y-short_rename.y).abs()<0.1);
+                for name in ["Соединить с…","Тип метки","Оформление","Удалить метку…"]{let _=pt(&actual,name);}
+                eprintln!("{tag} {suffix}: header height {:.1}px, rename y {:.1}, title {shown:?}",heading.height,pt(&actual,"Переименовать…").y);
+                let at=heading.center();let (_,m)=dispatch(&app,&mut tree,at,Event::Mouse(mouse::Event::CursorMoved{position:at}));assert!(m.iter().all(|m|!matches!(m,Message::MapScopedAction{..}|Message::MapFinishRename{..})));apply(&mut app,m);
+                let hovered=draw(&app,&mut tree,Some(at),Some(&format!("{tag}-hover-{suffix}")));
+                assert!(hovered.iter().any(|(s,r)|s==full&&r.width<=360.&&r.x>=0.&&r.x+r.width<=size.width&&r.y>=0.&&r.y+r.height<=size.height),"full tooltip missing {hovered:?}");
+                assert_eq!(app.map,original);
+                let (_,m)=dispatch(&app,&mut tree,short_rename,Event::Mouse(mouse::Event::CursorMoved{position:short_rename}));apply(&mut app,m);
+                let messages=click(&app,&mut tree,pt(&actual,"Переименовать…"));
+                let rename=messages.iter().find(|m|matches!(m,Message::MapScopedAction{action,..}if matches!(action.as_ref(),Message::MapBeginRename(i)if i==id))).expect("actual rename action").clone();
+                if id==&a{stale=Some(rename.clone());}else{let _=app.update(stale.take().unwrap());assert!(app.map_studio.renaming.is_none());}
+                apply(&mut app,messages);assert_eq!(app.map_studio.renaming.as_deref(),Some(id.as_str()));assert_eq!(&app.map_rename_text,full);
+                let _=draw(&app,&mut tree,None,Some(&format!("{tag}-rename-{suffix}")));
+                // The input is positioned above the marker in the actual canvas
+                // (canvas origin 241,148 in the docked minimum layout).
+                let local=marker_name_bounds(Point::new(x,180.),app.map_studio.viewport.get().unwrap());
+                let input=Point::new(241.+local.center_x(),148.+local.center_y());
+                enter(&mut app,&mut tree,input,"QA",false,id);
+                assert_eq!(app.map,original);assert_eq!(MapData::load(&app.project.as_ref().unwrap().db).unwrap(),original);
+            }
+            // Every expanded action stays reachable, including scoped type,
+            // link, color and delete (the latter only proposes confirmation).
+            let actual=draw(&app,&mut tree,None,None);let details=click(&app,&mut tree,pt(&actual,"Оформление"));assert!(details.iter().any(|m|matches!(m,Message::MapToggleDetails)));apply(&mut app,details);
+            let expanded=draw(&app,&mut tree,None,Some(&format!("{tag}-expanded")));
+            for name in ["Цвет метки","Выбрать картинку…","Применить","По типу","Удалить метку…"]{let _=pt(&expanded,name);}
+            let messages=click(&app,&mut tree,pt(&expanded,"Удалить метку…"));assert!(messages.iter().any(|m|matches!(m,Message::MapRemovalPropose{removal:MapRemoval::Markers(ids),..}if ids==&vec![b.clone()])));apply(&mut app,messages);assert!(app.map_studio.confirm.is_some());app.on_key(Key::Named(Named::Escape),Modifiers::empty(),None);assert_eq!(app.map,original);
+            let expanded=draw(&app,&mut tree,None,None);let stale=click(&app,&mut tree,pt(&expanded,"Переименовать…")).into_iter().find(|m|matches!(m,Message::MapScopedAction{action,..}if matches!(action.as_ref(),Message::MapBeginRename(_)))).unwrap();
+            // Closing the map invalidates the previously painted action.
+            let _=app.update(Message::Tool(Tool::Editor));assert!(!app.map_view);let _=app.update(stale);assert!(app.map_studio.renaming.is_none());let _=app.update(Message::Tool(Tool::MapView));assert!(app.map_view);assert_eq!(app.map,original);
+        }
+        select(&mut app,&b,250.);app.map_studio.details=false;
+        let actual=draw(&app,&mut tree,None,None);let rename=click(&app,&mut tree,pt(&actual,"Переименовать…"));apply(&mut app,rename);
+        assert_eq!(app.map_rename_text,title_b);let _=draw(&app,&mut tree,None,None);
+        let local=marker_name_bounds(Point::new(250.,180.),app.map_studio.viewport.get().unwrap());
+        enter(&mut app,&mut tree,Point::new(241.+local.center_x(),148.+local.center_y()),"QA",true,&b);
+        let mut expected=original.clone();expected.rename_marker(&b,"QA");assert_eq!(app.map,expected);assert_eq!(MapData::load(&app.project.as_ref().unwrap().db).unwrap(),expected);assert_eq!(expected.connection(&route),original.connection(&route));
+        let reopened=ProjectDatabase::open(app.project.as_ref().unwrap().db.path()).unwrap();assert_eq!(MapData::load(&reopened).unwrap(),expected);
     }
 
     #[test]
@@ -1827,6 +2116,379 @@ mod tests {
         assert_eq!(app.map.to_value(),before);
         assert_eq!(MapData::load(&external).unwrap(),remote);
         assert!(app.status.contains("изменились"));
+    }
+
+    #[test]
+    fn actual_route_world_picker_long_labels_show_ids_and_save_exact_link(){
+        use iced::advanced::{layout,renderer,widget::Tree,Layout,Shell};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let (_dir,mut app)=project();
+        let db=ProjectDatabase::open(app.project.as_ref().unwrap().db.path()).unwrap();
+        let category=format!("Длинная категория {}", "Путеводитель северной дороги ".repeat(5));
+        let cat=db.create_category(&category).unwrap();
+        let base="Путешественник очень длинное имя ".repeat(5);
+        let object_a=db.create_world_object(cat,&format!("{base}Альфа")).unwrap();
+        let object_b=db.create_world_object(cat,&format!("{base}Бета")).unwrap();
+        let object_c=db.create_world_object(cat,&format!("{base}Бета")).unwrap();
+        let originals=[object_a,object_b,object_c].map(|id|db.get_world_object(id).unwrap().unwrap());
+        let a=app.map.add_marker("Начало","location",100.,100.);
+        let b=app.map.add_marker("Конец","location",400.,100.);
+        let c=app.map.add_marker("Второй путь","location",100.,300.);
+        let d=app.map.add_marker("Другой конец","location",400.,300.);
+        let first=app.map.add_connection(&a,&b,"Главный маршрут").unwrap();
+        let other=app.map.add_connection(&c,&d,"Другой маршрут").unwrap();
+        app.map.connections[0]["legacy"]=json!({"custom":42});
+        assert!(app.save_map());
+        let original_map=app.map.clone();
+        let win=app.main_window_opening.unwrap();
+        let _=app.update(Message::MainWindowOpened(win));
+        let size=Size::new(1500.,800.);let viewport=Rectangle::with_size(size);
+        let _=app.update(Message::WindowResized(win,size.width,size.height));
+        app.settings.detached_panels.clear();app.settings.detached_group_open=false;
+        app.map_zoom=1.;app.map_offset=(0.,0.);
+        let settle=|a:&mut App|{let _=a.update(Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));};
+        let software=||Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+        let labels=|r:&mut Renderer|{
+            let Renderer::Secondary(skia)=r else{panic!()};let mut out=Vec::new();
+            for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+                let name=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+                if let(Some(name),Some(bounds))=(name,t.visible_bounds()){out.push((name,bounds*item.transformation()));}
+            }}}
+            out
+        };
+        let capture=|r:&mut Renderer,stage:&str|{
+            if let Some(dir)=std::env::var_os("WW_MAP_WORLD_PICKER_FRAMES"){
+                let Renderer::Secondary(skia)=r else{panic!()};
+                let(w,h)=(size.width as u32,size.height as u32);
+                let mut pic=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();
+                let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),1.);
+                skia.draw::<&str>(&mut pic.as_mut(),&mut mask,&physical,&[viewport],Color::WHITE,&[]);
+                for pixel in pic.data_mut().chunks_exact_mut(4){pixel.swap(0,2);}
+                pic.save_png(PathBuf::from(dir).join(format!("{stage}.png"))).unwrap();
+            }
+        };
+        // Same actual MapCanvas widget as the workspace, click a route
+        // midpoint through Iced rather than setting selected ID directly.
+        let select_route=|app:&mut App,id:&str,y:f32|{
+            let msg={
+                let mut el=app.map_canvas(Size::new(900.,600.));let mut tree=Tree::new(el.as_widget());
+                let r=software();let sz=Size::new(900.,600.);
+                let n=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(sz,sz));
+                let at=Point::new(250.,y);let mut out=Vec::new();let mut clipboard=iced::advanced::clipboard::Null;
+                let mut shell=Shell::new(&mut out);
+                el.as_widget_mut().on_event(&mut tree,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),Layout::new(&n),mouse::Cursor::Available(at),&r,&mut clipboard,&mut shell,&Rectangle::with_size(sz));
+                drop(shell);out.into_iter().find(|m|matches!(m,Message::MapContextSelectConnection(i)if i==id)).expect("actual route canvas click")
+            };
+            let _=app.update(msg);settle(app);assert_eq!(app.map_connection_selected.as_deref(),Some(id));
+        };
+        let mut failures=Vec::new();
+        // Inspect the actual native pick-list overlay inside the full host at
+        // the minimum size, then click its displayed row. Stable ID is read
+        // only from the actual emitted callback, never forged.
+        let mut pick=|app:&App,target:Option<i64>,stage:&str|{
+            let selected=app.map_connection_world_object.clone();
+            let options=app.map_connection_world_object_options();
+            let wanted=target.map_or("Без привязки".into(),|id|options.iter().find(|s|s.ends_with(&format!("[#{id}]"))).unwrap().clone());
+            let mut el=app.main_view();let mut tree=Tree::new(el.as_widget());let mut r=software();
+            let n=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));let l=Layout::new(&n);
+            let theme=app.theme();let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};
+            el.as_widget().draw(&tree,&mut r,&theme,&style,l,mouse::Cursor::Unavailable,&viewport);
+            let old=labels(&mut r);
+            let field=old.iter().find(|(s,_)|s==&selected).unwrap_or_else(||panic!("actual selected field {selected:?} missing: {old:?}")).1;
+            let at=Point::new(field.x+5.,field.center_y());
+            let width=board_cards::label_width(&selected,FONT_SMALL,false);
+            if selected!="Без привязки" && width>140.{failures.push(format!("{stage} selected width {width:.1}"));}
+            capture(&mut r,&format!("{stage}-closed"));
+            let mut messages=vec![];let mut cb=iced::advanced::clipboard::Null;let mut shell=Shell::new(&mut messages);
+            let down=Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+            assert_eq!(el.as_widget_mut().on_event(&mut tree,down.clone(),l,mouse::Cursor::Available(at),&r,&mut cb,&mut shell,&viewport),event::Status::Captured);
+            let mut overlay=el.as_widget_mut().overlay(&mut tree,l,&r,iced::Vector::ZERO).expect("actual World-object overlay opened");
+            let menu=overlay.layout(&r,size);let ml=Layout::new(&menu);
+            overlay.draw(&mut r,&theme,&style,ml,mouse::Cursor::Available(at));
+            let shown=labels(&mut r);
+            for id in [object_a,object_b,object_c]{
+                let option=options.iter().find(|s|s.ends_with(&format!("[#{id}]"))).unwrap();
+                let (_,rect)=shown.iter().rev().find(|(s,_)|s==option).expect("actual menu row");
+                let width=board_cards::label_width(option,FONT_SMALL,false);
+                eprintln!("{stage} #{id} width {width:.1}, rendered {rect:?}, menu {:?}",ml.bounds());
+                // Cached native menu text reports the remaining scroll clip
+                // height rather than glyph height. Width of the actual
+                // displayed string, its right edge, and its suffix are the
+                // relevant single-line visibility oracle.
+                if width>140.||width>rect.width||rect.x+width>field.x+160.{failures.push(format!("{stage} #{id} clipped ({width:.1})"));}
+                let tail=if id==object_a{"Альфа"}else{"Бета"};
+                assert!(option.contains(tail),"long-name distinguishing suffix lost: {option:?}");
+            }
+            capture(&mut r,&format!("{stage}-open"));
+            let rect=shown.iter().rev().find(|(s,_)|s==&wanted).expect("real row").1;
+            let at=Point::new(rect.x+5.,rect.center_y());let cursor=mouse::Cursor::Available(at);
+            overlay.on_event(Event::Mouse(mouse::Event::CursorMoved{position:at}),ml,cursor,&r,&mut cb,&mut shell);
+            assert_eq!(overlay.on_event(down,ml,cursor,&r,&mut cb,&mut shell),event::Status::Captured);
+            drop(overlay);drop(shell);
+            let msg=messages.into_iter().find(|m|matches!(m,Message::MapConnectionWorldObject{value,..}if value==&wanted)).expect("actual picked ID");
+            msg
+        };
+        for (dark,tag) in [(true,"dark"),(false,"light")]{
+            let _=app.update(Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));
+            select_route(&mut app,&first,100.);
+            for (step,target) in [Some(object_a),Some(object_b),Some(object_c),None].into_iter().enumerate(){
+                let before=app.map.clone();
+                let msg=pick(&app,target,&format!("{tag}-{step}"));
+                assert_eq!(app.map,before);
+                let _=app.update(msg);
+                let mut expected=before.clone();assert!(expected.set_connection_world_object(&first,target));
+                assert_eq!(app.map,expected);assert_eq!(MapData::load(&app.project.as_ref().unwrap().db).unwrap(),expected);
+            }
+            let stale=pick(&app,Some(object_b),&format!("{tag}-stale"));
+            select_route(&mut app,&other,300.);
+            let before=app.map.clone();let _=app.update(stale);assert_eq!(app.map,before);
+            assert!(app.status.contains("изменились"));
+            assert_eq!(app.map.connection(&other),original_map.connection(&other));
+        }
+        // Every source object remains exact; the route snapshots are linked,
+        // not copied, and clearing the route never deletes the World objects.
+        for source in &originals{assert_eq!(db.get_world_object(source.id).unwrap().unwrap(),*source);}
+        assert!(failures.is_empty(),"World object ID suffix exceeds actual narrow control: {failures:?}");
+    }
+
+    #[test]
+    fn actual_route_endpoint_long_marker_labels_fit_and_select_exact_both_ends(){
+        use iced::advanced::{layout,renderer,widget::Tree,Layout,Shell};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let (_dir,mut app)=project();
+        let start=app.map.add_marker("Начало","location",100.,100.);
+        let end=app.map.add_marker("Конец","location",400.,100.);
+        let other_a=app.map.add_marker("Другой старт","location",100.,300.);
+        let other_b=app.map.add_marker("Другой финиш","location",400.,300.);
+        let title="Очень длинное название северного места ".repeat(5);
+        let add=|app:&mut App,title:&str,id:&str,x:f64|{
+            app.map.add_marker(title,"location",x,480.);
+            app.map.markers.last_mut().unwrap().id=id.into();id.to_owned()
+        };
+        let a=add(&mut app,&format!("{title}Альфа"),"long-a-abcdef",100.);
+        let b=add(&mut app,&format!("{title}Альфа"),"long-b-abcdef",250.);
+        let c=add(&mut app,&format!("{title}Бета"),"long-c-abcdef",400.);
+        let first=app.map.add_connection(&start,&end,"Главный маршрут").unwrap();
+        let other=app.map.add_connection(&other_a,&other_b,"Другой маршрут").unwrap();
+        app.map.connections[0]["legacy"]=json!({"custom":42});
+        app.map.connections[0]["color"]=json!("#4C91C7");
+        assert!(app.save_map());
+        let original_map=app.map.clone();
+        let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));
+        let size=Size::new(1500.,800.);let viewport=Rectangle::with_size(size);
+        let _=app.update(Message::WindowResized(win,size.width,size.height));
+        app.settings.detached_panels.clear();app.settings.detached_group_open=false;
+        app.map_zoom=1.;app.map_offset=(0.,0.);
+        let settle=|a:&mut App|{let _=a.update(Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));};
+        let software=||Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+        let labels=|r:&mut Renderer|{
+            let Renderer::Secondary(skia)=r else{panic!()};let mut out=Vec::new();
+            for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+                let name=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+                if let(Some(name),Some(bounds))=(name,t.visible_bounds()){out.push((name,bounds*item.transformation()));}
+            }}}
+            out
+        };
+        let capture=|r:&mut Renderer,stage:&str|{
+            if let Some(dir)=std::env::var_os("WW_MAP_ENDPOINT_FRAMES"){
+                let Renderer::Secondary(skia)=r else{panic!()};
+                let(w,h)=(size.width as u32,size.height as u32);
+                let mut pic=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();
+                let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),1.);
+                skia.draw::<&str>(&mut pic.as_mut(),&mut mask,&physical,&[viewport],Color::WHITE,&[]);
+                for pixel in pic.data_mut().chunks_exact_mut(4){pixel.swap(0,2);}
+                pic.save_png(PathBuf::from(dir).join(format!("{stage}.png"))).unwrap();
+            }
+        };
+        let select_route=|app:&mut App,id:&str,y:f32|{
+            let msg={
+                let mut el=app.map_canvas(Size::new(900.,600.));let mut tree=Tree::new(el.as_widget());
+                let r=software();let sz=Size::new(900.,600.);
+                let n=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(sz,sz));
+                let at=Point::new(250.,y);let mut out=Vec::new();let mut clipboard=iced::advanced::clipboard::Null;
+                let mut shell=Shell::new(&mut out);
+                el.as_widget_mut().on_event(&mut tree,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),Layout::new(&n),mouse::Cursor::Available(at),&r,&mut clipboard,&mut shell,&Rectangle::with_size(sz));
+                drop(shell);out.into_iter().find(|m|matches!(m,Message::MapContextSelectConnection(i)if i==id)).expect("actual route canvas click")
+            };
+            let _=app.update(msg);settle(app);assert_eq!(app.map_connection_selected.as_deref(),Some(id));
+        };
+        let mut failures=Vec::new();
+        let mut pick=|app:&App,source_end:bool,target:&str,stage:&str|{
+            let options=app.map_marker_options();
+            let index=options.iter().position(|o|o.id==target).unwrap();
+            let mut el=app.main_view();let mut tree=Tree::new(el.as_widget());let mut r=software();
+            let n=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));let l=Layout::new(&n);
+            let theme=app.theme();let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};
+            el.as_widget().draw(&tree,&mut r,&theme,&style,l,mouse::Cursor::Unavailable,&viewport);
+            let old=labels(&mut r);
+            let heading=if source_end{"Первая метка"}else{"Вторая метка"};
+            let h=old.iter().find(|(s,_)|s==heading).expect("actual route endpoint heading").1;
+            let at=Point::new(h.x+15.,h.y+h.height+12.);
+            capture(&mut r,&format!("{stage}-closed"));
+            let mut messages=vec![];let mut cb=iced::advanced::clipboard::Null;let mut shell=Shell::new(&mut messages);
+            let down=Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+            assert_eq!(el.as_widget_mut().on_event(&mut tree,down.clone(),l,mouse::Cursor::Available(at),&r,&mut cb,&mut shell,&viewport),event::Status::Captured);
+            let mut overlay=el.as_widget_mut().overlay(&mut tree,l,&r,iced::Vector::ZERO).expect("actual endpoint overlay opened");
+            let menu=overlay.layout(&r,size);let ml=Layout::new(&menu);
+            let mut overlay_renderer=software();
+            overlay.draw(&mut overlay_renderer,&theme,&style,ml,mouse::Cursor::Available(at));
+            let mut shown=labels(&mut overlay_renderer);
+            shown.sort_by(|a,b|a.1.center_y().total_cmp(&b.1.center_y()));
+            assert_eq!(shown.len(),options.len(),"actual menu rows: {shown:?}");
+            let unique=shown.iter().map(|(s,_)|s.as_str()).collect::<HashSet<_>>();
+            assert_eq!(unique.len(),shown.len(),"rendered endpoint options must be distinct");
+            for (option,(label,rect)) in options.iter().zip(&shown){
+                let width=board_cards::label_width(label,FONT_SMALL,false);
+                if width>140.||width>rect.width||rect.x+width>h.x+160.{failures.push(format!("{stage} {} clipped ({width:.1})",option.id));}
+                if option.id==start{assert_eq!(label,"Начало");}
+                if option.id==end{assert_eq!(label,"Конец");}
+                if option.id==a||option.id==b{
+                    assert!(label.contains("Альфа"),"distinguishing name suffix lost: {label}");
+                    let suffix=label.rsplit_once(" (").and_then(|(_,tail)|tail.strip_suffix(')')).expect("duplicate marker ID suffix");
+                    assert!(option.id.ends_with(suffix)&&options.iter().filter(|o|o.id.ends_with(suffix)).count()==1,
+                        "visible ID suffix must uniquely resolve marker {}, got {suffix:?}",option.id);
+                }
+                if option.id==c{
+                    assert!(label.contains("Бета"),"near-identical name suffix lost: {label}");
+                    assert!(!label.contains('('),"unique shortened name needs no ID: {label}");
+                }
+                eprintln!("{stage} {} label {label:?}, measured {width:.1}, row {rect:?}",option.id);
+            }
+            // The chosen field paints the same exact label as its menu row.
+            let selected_id=if source_end{&app.map_connection_source}else{&app.map_connection_target};
+            let selected_index=options.iter().position(|o|&o.id==selected_id).unwrap();
+            let selected=&shown[selected_index].0;
+            let field=old.iter().filter(|(s,b)|s==selected&&b.x>=h.x-2.&&b.x<h.x+30.)
+                .min_by(|a,b|(a.1.center_y()-at.y).abs().total_cmp(&(b.1.center_y()-at.y).abs()))
+                .expect("actual selected label equals native picker row").1;
+            if board_cards::label_width(selected,FONT_SMALL,false)>140.||field.x+board_cards::label_width(selected,FONT_SMALL,false)>h.x+160.{
+                failures.push(format!("{stage} selected label clipped"));
+            }
+            overlay.draw(&mut r,&theme,&style,ml,mouse::Cursor::Available(at));
+            capture(&mut r,&format!("{stage}-open"));
+            let rect=shown[index].1;
+            let at=Point::new(rect.x+5.,rect.center_y());let cursor=mouse::Cursor::Available(at);
+            overlay.on_event(Event::Mouse(mouse::Event::CursorMoved{position:at}),ml,cursor,&r,&mut cb,&mut shell);
+            assert_eq!(overlay.on_event(down,ml,cursor,&r,&mut cb,&mut shell),event::Status::Captured);
+            drop(overlay);drop(shell);
+            messages.into_iter().find(|m|match m{
+                Message::MapConnectionSource{marker_id,..}=>source_end&&marker_id==target,
+                Message::MapConnectionTarget{marker_id,..}=>!source_end&&marker_id==target,_=>false
+            }).expect("actual endpoint row emitted exact stable ID")
+        };
+        for (dark,tag) in [(true,"dark"),(false,"light")]{
+            let _=app.update(Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));
+            select_route(&mut app,&first,100.);
+            for (step,source_end,target) in [(0,true,a.as_str()),(1,false,b.as_str()),(2,false,c.as_str()),(3,true,start.as_str()),(4,false,end.as_str())]{
+                let before=app.map.clone();let msg=pick(&app,source_end,target,&format!("{tag}-{step}"));
+                assert_eq!(app.map,before);
+                let mut expected=before.clone();
+                let old=before.connection(&first).unwrap();
+                let source=if source_end{target}else{old["source_id"].as_str().unwrap()};
+                let dest=if source_end{old["target_id"].as_str().unwrap()}else{target};
+                assert!(expected.retarget_connection(&first,source,dest));
+                let _=app.update(msg);assert_eq!(app.map,expected);assert_eq!(MapData::load(&app.project.as_ref().unwrap().db).unwrap(),expected);
+            }
+            let before=app.map.clone();
+            let invalid=pick(&app,true,&end,&format!("{tag}-same"));
+            let _=app.update(invalid);assert_eq!(app.map,before);assert!(app.status.contains("саму с собой"));
+            let stale=pick(&app,false,&b,&format!("{tag}-stale"));
+            select_route(&mut app,&other,300.);
+            let _=app.update(stale);assert_eq!(app.map,before);assert!(app.status.contains("изменились"));
+            assert_eq!(app.map,original_map);
+        }
+        assert!(failures.is_empty(),"endpoint native labels overflow actual narrow picker: {failures:?}");
+    }
+
+    #[test]
+    fn actual_dense_marker_captions_avoid_symbols_and_other_names_preserve_drag_and_data(){
+        use iced::advanced::{layout,renderer,widget::Tree,Layout};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let (_dir,mut app)=project();
+        let prefix="Очень длинное название северного места ".repeat(5);
+        let a=app.map.add_marker(&format!("{prefix}Альфа"),"location",100.,180.);
+        let b=app.map.add_marker(&format!("{prefix}Альфа"),"character",250.,180.);
+        let c=app.map.add_marker(&format!("{prefix}Бета"),"event",400.,180.);
+        let short=app.map.add_marker("Край","location",100.,40.);
+        let d=app.map.add_marker("Лес","location",400.,430.);
+        let route=app.map.add_connection(&a,&d,"Тропа").unwrap();
+        assert!(app.save_map());let original=app.map.clone();
+        let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));
+        let size=Size::new(1500.,800.);let viewport=Rectangle::with_size(size);
+        let _=app.update(Message::WindowResized(win,size.width,size.height));
+        app.settings.detached_panels.clear();app.settings.detached_group_open=false;
+        fn canvas(a:&App)->MapCanvas<'_>{MapCanvas{map:&a.map,selected:a.map_selected.as_deref(),multi:&a.map_multi,
+            zoom:a.map_zoom,offset:a.map_offset,show_labels:a.map_labels_visible,name_preview:None,placing:false,linking:false,link_from:None,
+            selected_route:a.map_connection_selected.as_deref(),viewport:&a.map_studio.viewport,drawing_mode:false,erasing:false,
+            drawing_preview:&[],eraser_preview:None,drawing_preview_color:writer_world_core::map_model::DRAWING_COLOR,
+            image_handles:&a.map_image_handles,world_object_names:&a.map_world_object_names}}
+        let frame=|app:&App,stage:&str|{
+            let el=app.main_view();let mut tree=Tree::new(el.as_widget());let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+            let node=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));let theme=app.theme();let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};
+            el.as_widget().draw(&tree,&mut r,&theme,&style,Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+            let Renderer::Secondary(mut skia)=r else{panic!()};let mut actual=vec![];
+            for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){if let RenderedText::Cached{content,..}=t{actual.push(content.clone());}}}}
+            let mut pic=tiny_skia::Pixmap::new(1500,800).unwrap();let mut mask=tiny_skia::Mask::new(1500,800).unwrap();
+            let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(1500,800),1.);
+            skia.draw::<&str>(&mut pic.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
+            for pixel in pic.data_mut().chunks_exact_mut(4){pixel.swap(0,2);}
+            if let Some(dir)=std::env::var_os("WW_MAP_CAPTION_FRAMES"){pic.save_png(PathBuf::from(dir).join(format!("{stage}.png"))).unwrap();}
+            actual
+        };
+        for (dark,tag) in [(true,"dark"),(false,"light")]{
+            let _=app.update(Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));
+            app.map_selected=None;app.map_multi.clear();app.map_labels_visible=true;
+            for z in [1.,0.4,0.3]{
+                app.map_zoom=z;app.map_offset=(0.,0.);
+                let painted=frame(&app,&format!("{tag}-{z}"));
+                let v=app.map_studio.viewport.get().unwrap();let cv=canvas(&app);let layout=cv.marker_layout();let captions=cv.marker_captions(&layout,None,v);
+                let scale=z.clamp(0.6,1.6);let label_rects=captions.iter().filter_map(|l|l.as_ref()).collect::<Vec<_>>();
+                for (i,l) in label_rects.iter().enumerate(){
+                    assert!(painted.contains(&l.text),"caption {} not painted by actual main view",l.text);
+                    assert!(board_cards::label_width(&l.text,11.*scale,false)<=l.bounds.width-10.*scale+0.01);
+                    for other in &label_rects[i+1..]{assert!(!l.bounds.expand(scale*0.5).intersects(&other.bounds.expand(scale*0.5)));}
+                    for (n,m) in app.map.markers.iter().enumerate(){if !layout.hidden.contains(&n){let radius=10.*scale+1.5;let box_=Rectangle::new(Point::new(m.x as f32*z-radius,m.y as f32*z-radius),Size::new(radius*2.,radius*2.));assert!(!l.bounds.intersects(&box_));}}
+                    for (p,_) in &layout.clusters{assert!(!l.bounds.intersects(&Rectangle::new(Point::new(p.x-22.,p.y-22.),Size::new(44.,44.))));}
+                }
+                if z==1.{
+                    assert_eq!(label_rects.len(),5,"all visible sparse/dense names fit by relocation");
+                    assert_eq!(captions[3].as_ref().unwrap().text,"Край");assert_eq!(captions[4].as_ref().unwrap().text,"Лес");
+                    assert!(captions[..3].iter().all(|l|l.as_ref().unwrap().text.contains('…')));
+                    assert!(captions[2].as_ref().unwrap().text.contains("Бета"));
+                }
+                // Hover and selected captions allocated before ordinary labels.
+                let hover=cv.marker_captions(&layout,Some(&b),v);
+                if !layout.hidden.contains(&1){assert!(hover[1].is_some(),"hover priority");}
+                assert_eq!(app.map,original);
+                eprintln!("{tag} {z}x: {} visible captions, {} clusters",label_rects.len(),layout.clusters.len());
+            }
+            app.map_zoom=1.;app.map_labels_visible=false;let _=frame(&app,&format!("{tag}-off"));app.map_labels_visible=true;
+            let canvas_bounds=Rectangle::with_size(app.map_studio.viewport.get().unwrap());let mut state=MapCanvasState::default();
+            let send=|app:&mut App,state:&mut MapCanvasState,at:Point,event:mouse::Event|{
+                let (_,m)=canvas::Program::update(&canvas(app),state,canvas::Event::Mouse(event),canvas_bounds,mouse::Cursor::Available(at));
+                let _=app.update(m.expect("real mouse action"));
+            };
+            let start=Point::new(250.,180.);let end=Point::new(280.,220.);
+            send(&mut app,&mut state,start,mouse::Event::ButtonPressed(mouse::Button::Left));assert_eq!(app.map_selected.as_deref(),Some(b.as_str()));
+            let _=frame(&app,&format!("{tag}-selected"));
+            send(&mut app,&mut state,end,mouse::Event::CursorMoved{position:end});
+            send(&mut app,&mut state,end,mouse::Event::ButtonReleased(mouse::Button::Left));
+            let mut expected=original.clone();expected.move_marker(&b,280.,220.);assert_eq!(app.map,expected);assert_eq!(MapData::load(&app.project.as_ref().unwrap().db).unwrap(),expected);
+            assert_eq!(expected.connection(&route),original.connection(&route));assert_eq!(expected.marker(&a),original.marker(&a));assert_eq!(expected.marker(&c),original.marker(&c));assert_eq!(expected.marker(&short),original.marker(&short));
+            app.on_key(Key::Character("z".into()),Modifiers::CTRL,None); // map drag undo isn't defined in every version; restore by actual inverse drag.
+            if app.map!=original {
+                send(&mut app,&mut state,end,mouse::Event::ButtonPressed(mouse::Button::Left));
+                send(&mut app,&mut state,start,mouse::Event::CursorMoved{position:start});
+                send(&mut app,&mut state,start,mouse::Event::ButtonReleased(mouse::Button::Left));
+            }
+            assert_eq!(app.map,original);assert_eq!(MapData::load(&app.project.as_ref().unwrap().db).unwrap(),original);
+        }
+        // Bounded 2000-marker layout: 60px separation means no clustering.
+        for n in 0..2000{app.map.add_marker("Очень длинная подпись места Альфа","location",(n%50)as f64*70.,(n/50)as f64*70.);}
+        app.map_selected=None;app.map_multi.clear();app.map_zoom=1.;let cv=canvas(&app);let layout=cv.marker_layout();let started=Instant::now();let labels=cv.marker_captions(&layout,None,Size::new(3500.,2800.));
+        eprintln!("2000 marker caption layout: {:?}; {} labels",started.elapsed(),labels.iter().flatten().count());
+        assert!(labels.iter().flatten().count()>500);
+        assert!(started.elapsed()<Duration::from_secs(8),"layout should remain bounded at 2000 markers");
     }
 
     #[test]

@@ -53,6 +53,43 @@ pub(super) fn parent_labels<'a>(pages:&'a[PageRow],rows:impl IntoIterator<Item=&
     }).collect()
 }
 
+/// A short authored title stays exactly as before. In a narrow row retain
+/// the last word as well as a readable beginning; a stable ID is visible
+/// whenever clipping or an identical sibling would otherwise hide identity.
+pub(super) fn page_title(value:&str,id:i64,available:f32,duplicate:bool)->String {
+    let width=|s:&str|board_cards::label_width(s,FONT_UI,false);
+    if !duplicate&&value.chars().take(129).count()<=128&&!value.chars().any(|c|c.is_control())&&width(value)<=available{return value.to_owned();}
+    let id_label=format!("#{id}");
+    let suffix=format!(" · {id_label}");
+    let room=available-width(&suffix);
+    if room<width("…"){return world_cards::name_line(&id_label,available,FONT_UI);}
+    let mut compact=world_cards::name_line(value,room,FONT_UI);
+    if compact.ends_with('…'){
+        let tail=value.split_whitespace().last().unwrap_or("");
+        if !tail.is_empty()&&tail.chars().take(65).count()<=64&&width(tail)+width("… ")<=room{
+            let prefix=world_cards::name_line(value,(room-width(tail)-width(" ")).max(0.),FONT_UI);
+            compact=if prefix.is_empty()||prefix=="…"{format!("… {tail}")}else{format!("{prefix} {tail}")};
+        }
+    }
+    let label=format!("{compact}{suffix}");
+    if width(&label)<=available{label}else{format!("{}{suffix}",world_cards::name_line(value,room,FONT_UI))}
+}
+
+/// Very narrow tabs may not fit both the beginning and the useful last
+/// word. Prefer the latter (plus the same stable identity) over an identical
+/// two-letter prefix. The full title remains in the tab's existing tooltip.
+pub(super) fn tab_title(value:&str,id:i64,available:f32,duplicate:bool)->String {
+    let shown=page_title(value,id,available,duplicate);
+    let tail=value.split_whitespace().last().unwrap_or("");
+    if shown==value||tail.is_empty()||tail==value||shown.contains(tail)||tail.chars().take(65).count()>64{return shown;}
+    let suffix=format!(" #{id}");
+    let width=|s:&str|board_cards::label_width(s,FONT_UI,false);
+    let room=available-width(&suffix);
+    let compact=world_cards::name_line(tail,room,FONT_UI);
+    let label=format!("{compact}{suffix}");
+    if !compact.is_empty()&&compact!="…"&&width(&label)<=available{label}else{shown}
+}
+
 /// Prefer the closest parent / ID when a deep breadcrumb needs ellipsis.
 pub(super) fn clipped_path(value:&str,available:f32)->String {
     if board_cards::label_width(value,FONT_SMALL,false)<=available{return value.into();}
@@ -153,6 +190,110 @@ mod tests {
         }
     }
 
+    #[test]
+    fn actual_long_tabs_overflow_compact_distinguishable_scroll_exact_modes() {
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let d=tempfile::tempdir().unwrap();let path=d.path().join("long-tabs.nw");let db=ProjectDatabase::open(&path).unwrap();
+        let folder=db.create_page(&"Длинная папка путешествий по островам ".repeat(9),PageKind::Folder,None).unwrap();
+        let prefix="Очень длинное название рукописи о забытых приключениях капитана и его необыкновенных друзьях ".repeat(4);
+        let mut groups=Vec::new();
+        for kind in [RowKind::Page,RowKind::Space,RowKind::Map]{
+            let mut ids=Vec::new();
+            for n in 0..13{
+                let title=if n==0{"Кратко".into()}else{format!("{prefix}{}",if n==12||n==2{"Бета"}else{"Альфа"})};
+                let id=match kind{
+                    RowKind::Page=>db.create_page(&title,PageKind::Page,Some(folder)).unwrap(),
+                    RowKind::Space=>db.create_space_file_verified(Some(folder)).unwrap(),
+                    RowKind::Map=>db.create_map_file_verified(Some(folder),None).unwrap().0,
+                    _=>unreachable!(),
+                };
+                if kind==RowKind::Page {db.update_page(id,&PagePatch{content:Some(format!("<p>Точный текст {n}</p>")),..Default::default()}).unwrap();}
+                else{db.update_page(id,&PagePatch{title:Some(title),..Default::default()}).unwrap();}
+                ids.push(id);
+            }
+            groups.push((kind,ids));
+        }
+        let before=db.list_pages().unwrap();
+        let(mut app,_)=App::new();app.settings.detached_panels.clear();app.settings.detached_group_open=false;app.settings.tools_position="top".into();
+        app.open_path(path.clone());let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));layout_fixture(&mut app,win,false);
+        let size=Size::new(1500.,800.);let viewport=Rectangle::with_size(size);
+        let capture=|app:&App,tree:&mut Tree,stage:&str|{
+            let e=app.main_view();tree.diff(e.as_widget());let mut r=software();let node=e.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let theme=app.theme();let palette=theme.extended_palette();
+            e.as_widget().draw(tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+            let Renderer::Secondary(mut skia)=r else{panic!()};let mut labels=Vec::new();
+            for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+                let name=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|line|line.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+                if let(Some(name),Some(bounds))=(name,t.visible_bounds()){labels.push((name,bounds*item.transformation()));}
+            }}}
+            if let Some(dir)=std::env::var_os("WW_LONG_TABS_FRAMES"){
+                let mut pix=tiny_skia::Pixmap::new(1500,800).unwrap();let mut mask=tiny_skia::Mask::new(1500,800).unwrap();let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(1500,800),1.);
+                skia.draw::<&str>(&mut pix.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);pix.save_png(PathBuf::from(dir).join(format!("{stage}.png"))).unwrap();
+            }
+            labels
+        };
+        for (kind,ids) in groups {
+            for id in &ids{let _=app.update(Message::SelectTab(*id));}
+            assert_eq!(app.mode_kind(),kind);assert_eq!(app.active_file(),Some(*ids.last().unwrap()));
+            for dark in [true,false]{
+                let _=app.update(Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));
+                let label=format!("{kind:?}-{}",if dark{"dark"}else{"light"});
+                let mut tree=Tree::new(app.main_view().as_widget());
+                let (point,width)=overflow_hit(&app,size);let part=app.tab_partition(width);
+                assert!(part.visible.contains(&app.active_file().unwrap()));
+                let bar=capture(&app,&mut tree,&format!("{label}-strip"));
+                let tab_labels=bar.iter().filter(|(s,r)|r.x>430.&&r.x<1100.&&r.y>35.&&r.y<102.&&(s.contains('…')||s.starts_with('#')||s.contains(" #")||s=="Кратко")).collect::<Vec<_>>();
+                eprintln!("{label} strip: {tab_labels:?} partition width={} visible={:?}",part.width,part.visible);
+                assert_eq!(tab_labels.len(),part.visible.len(),"{bar:?}");
+                assert!(tab_labels.iter().any(|(s,_)|s.starts_with("Бета")||s.contains(" Бета")));
+                assert_eq!(tab_labels.iter().map(|(s,_)|s.as_str()).collect::<HashSet<_>>().len(),tab_labels.len());
+                app.cursor_pos=(point.x,point.y);let _=app.update(Message::TabOverflowOpen(width));
+                assert!(app.tab_overflow.is_some());
+                let popup=capture(&app,&mut tree,&format!("{label}-popup"));
+                let _=app.update(Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                capture(&app,&mut tree,&format!("{label}-popup-settled"));
+                let origin=origin(&app,width,point);
+                let items=popup.iter().filter(|(s,r)|r.x>origin.x&&r.x<origin.x+350.&&r.y>origin.y+40.&&r.y<origin.y+514.&&(s.starts_with("Очень")||s.starts_with("…")||s.starts_with('#'))).collect::<Vec<_>>();
+                eprintln!("{label} popup origin={origin:?}, visible titles/breadcrumbs: {items:?}");
+                assert!(items.len()>=8,"expected more visible compact rows");assert!(items.iter().all(|(_,r)|r.height<20.));
+                {
+                    let first=part.hidden[0];let old_active=app.active_file();
+                    let (_,m)=crate::toolbar_dropdown::tests::locate(&app,&mut tree,size,false,
+                        |r|r.x>origin.x+300.&&r.x<origin.x+380.&&r.y>origin.y+45.&&r.y<origin.y+110.,
+                        |m|matches!(m,Message::CloseTab(id)if *id==first));
+                    let _=app.update(m);assert!(!app.open_tabs.contains(&first));assert_eq!(app.active_file(),old_active);assert!(app.tab_overflow.is_some());
+                    let last=*app.tab_partition(width).hidden.last().unwrap();
+                    let mut e=app.main_view();tree.diff(e.as_widget());let r=software();let n=e.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));let mut msgs=Vec::new();let mut shell=iced::advanced::Shell::new(&mut msgs);let mut cb=iced::advanced::clipboard::Null;
+                    let wheel=Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Lines{x:0.,y:-100.}});
+                    e.as_widget_mut().on_event(&mut tree,wheel,iced::advanced::Layout::new(&n),mouse::Cursor::Available(Point::new(origin.x+140.,origin.y+220.)),&r,&mut cb,&mut shell,&viewport);
+                    drop(shell);drop(e);for m in msgs{let _=app.update(m);}
+                    let scrolled=capture(&app,&mut tree,&format!("{label}-scroll"));
+                    let suffix=format!("#{last}");
+                    let target=scrolled.iter().find(|(s,r)|s.ends_with(&suffix)&&r.x>origin.x&&r.x<origin.x+350.&&r.y>origin.y+40.&&r.y<origin.y+514.).unwrap_or_else(||panic!("last row {last} after scroll: {scrolled:?}")).1.center();
+                    let m=crate::toolbar_dropdown::tests::click(&app,&mut tree,size,target).into_iter().find(|m|matches!(m,Message::SelectTab(id)if *id==last)).expect("actual scroll selection");
+                    let _=app.update(m);assert_eq!(app.active_file(),Some(last));assert!(app.tab_overflow.is_none());assert!(app.tab_partition(width).visible.contains(&last));
+                    let _=app.update(Message::SelectTab(first));
+                    // Actual visible tab close must target exactly the clicked
+                    // nonactive tab, without switching the content underneath.
+                    let nonactive=app.tab_partition(width).visible.iter().copied().find(|id|Some(*id)!=app.active_file()).unwrap();
+                    let old_active=app.active_file();
+                    // Responsive children are laid out during draw, not in
+                    // the outer Layout tree; locate the actual painted tab
+                    // border, then click its visible right-hand close button.
+                    let tw=app.tab_partition(width).width;
+                    let candidates=painted_quads(&app,size).into_iter().filter(|r|r.x>475.&&r.x<1100.&&r.y>65.&&r.y<102.&&(r.width-tw).abs()<0.2&&r.height>20.).collect::<Vec<_>>();
+                    let m=candidates.iter().find_map(|r|click(app.main_view(),size,Point::new(r.x+r.width-13.,r.center_y())).into_iter().find(|m|matches!(m,Message::CloseTab(id)if *id==nonactive))).unwrap_or_else(||panic!("no actual tab close hitbox {candidates:?}"));
+                    let _=app.update(m);assert!(!app.open_tabs.contains(&nonactive));assert_eq!(app.active_file(),old_active);
+                    let _=app.update(Message::SelectTab(nonactive));
+                    // Restore fixture sequence without changing any persisted row.
+                    app.open_tabs.retain(|id|!ids.contains(id));
+                    app.open_tabs.extend(ids.iter().copied());
+                    let _=app.update(Message::SelectTab(*ids.last().unwrap()));
+                }
+                assert_eq!(db.list_pages().unwrap(),before);
+            }
+        }
+        assert_eq!(ProjectDatabase::open(&path).unwrap().list_pages().unwrap(),before);set_dark_mode(false);
+    }
     #[test]
     fn real_tab_overflow_and_duplicate_search_open_exact_ids_at_min_width(){
         let _lock=PAGE_ZOOM_TEST_LOCK.lock().unwrap();

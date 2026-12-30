@@ -57,6 +57,9 @@ pub struct PublicationSnapshot {
 }
 impl PublicationSnapshot {
     pub fn chapters(&self)->&[Chapter] {&self.chapters}
+    /// Identity of the selected saved manuscript rows, including raw authored
+    /// content, order, titles and ancestor paths. Used to reject stale exports.
+    pub fn content_identity(&self)->[u8;20] {self.identity}
 
     pub fn read(project:&ProjectDatabase,scope:PublicationScope)->Result<Self> {
         Self::from_pages(project.list_pages()?,scope)

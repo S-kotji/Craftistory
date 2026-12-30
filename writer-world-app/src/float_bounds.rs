@@ -19,9 +19,9 @@ fn clamp_axis(pos:f32,host:f32,actual:f32)->f32 {
 
 pub(super) fn place<'a>(
     child:Element<'a,Message>, kind:FloatKind, requested:(f32,f32),
-    metrics:&'a RefCell<HashMap<FloatKind,Metrics>>,
+    metrics:&'a RefCell<HashMap<FloatKind,Metrics>>, capture_picker_pointer:bool,
 )->Element<'a,Message> {
-    Element::new(BoundedFloat {child,kind,requested,metrics})
+    Element::new(BoundedFloat {child,kind,requested,metrics,capture_picker_pointer})
 }
 
 struct BoundedFloat<'a> {
@@ -29,6 +29,7 @@ struct BoundedFloat<'a> {
     kind:FloatKind,
     requested:(f32,f32),
     metrics:&'a RefCell<HashMap<FloatKind,Metrics>>,
+    capture_picker_pointer:bool,
 }
 
 impl Widget<Message,Theme,Renderer> for BoundedFloat<'_> {
@@ -58,16 +59,16 @@ impl Widget<Message,Theme,Renderer> for BoundedFloat<'_> {
     fn on_event(&mut self,tree:&mut Tree,event:Event,layout:Layout<'_>,cursor:mouse::Cursor,renderer:&Renderer,
         clipboard:&mut dyn Clipboard,shell:&mut Shell<'_,Message>,viewport:&Rectangle)->event::Status {
         let child=layout.children().next().unwrap();
-        let object_pointer=matches!(self.kind,FloatKind::Object)
+        let form_pointer=(matches!(self.kind,FloatKind::Object)||self.capture_picker_pointer)
             && cursor.is_over(child.bounds()) && cursor.is_over(*viewport)
             && matches!(&event,Event::Mouse(mouse::Event::ButtonPressed(_)|mouse::Event::ButtonReleased(_)|mouse::Event::CursorMoved{..}|mouse::Event::WheelScrolled{..}));
         let clip=child.bounds().intersection(viewport).unwrap_or(Rectangle::new(Point::ORIGIN,Size::ZERO));
-        let viewport=if self.kind==FloatKind::Object{&clip}else{viewport};
+        let viewport=if self.kind==FloatKind::Object||self.capture_picker_pointer{&clip}else{viewport};
         let status=self.child.as_widget_mut().on_event(&mut tree.children[0],event,child,cursor,renderer,clipboard,shell,viewport);
         // Opaque only catches mouse presses. The full object form must also
         // absorb otherwise ignored release, movement and wheel events within
         // its painted bounds after the real child has handled them.
-        if object_pointer{event::Status::Captured}else{status}
+        if form_pointer{event::Status::Captured}else{status}
     }
     fn mouse_interaction(&self,tree:&Tree,layout:Layout<'_>,cursor:mouse::Cursor,viewport:&Rectangle,renderer:&Renderer)->mouse::Interaction {
         self.child.as_widget().mouse_interaction(&tree.children[0],layout.children().next().unwrap(),cursor,viewport,renderer)

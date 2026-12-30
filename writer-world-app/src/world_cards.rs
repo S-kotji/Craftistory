@@ -17,6 +17,13 @@ pub(super) fn content_width(column_width:f32)->f32{(column_width-SCROLL_GUTTER).
 pub(super) fn portrait_tile_width(preferred:bool,column_width:f32)->Option<f32>{
     (preferred && content_width(column_width)>=2.*WORLD_TILE_W+GALLERY_GAP).then_some(WORLD_TILE_W)
 }
+/// A single-card row uses the same right gutter as the two-tile gallery.
+/// Keep its original minimum in very narrow/cropped detached viewports and
+/// cap its maximum to the two gallery tiles, never changing portrait size.
+pub(super) fn card_tile_width(column_width:f32)->f32{
+    content_width(column_width).clamp(WORLD_TILE_W,2.*WORLD_TILE_W+GALLERY_GAP)
+}
+
 
 pub(super) fn name_line(value:&str,width:f32,font_size:f32)->String{
     let mut out=String::new();let mut space=false;let mut chars=value.chars();
@@ -288,6 +295,103 @@ mod tests {
         }
         assert_eq!(app.objects,original);
         assert!(app.world_list_view);
+    }
+    #[test]
+    fn actual_world_card_right_gutter_matches_gallery_without_resizing_portraits(){
+        let (mut app,_)=App::new();
+        app.objects=(1..=4).map(|id|WorldObject{id,name:format!("Объект {id}"),..Default::default()}).collect();
+        let pixels=[73u8,181,99,255].repeat(100*136);
+        for id in 1..=4{app.object_images.insert(id,crate::ImageHandle::from_rgba(100,136,pixels.clone()));}
+        let unchanged=app.objects.clone();let mut misses=Vec::new();
+        for dark in [true,false]{
+            let _=app.update(Message::Tool(if dark{crate::Tool::SetDark}else{crate::Tool::SetLight}));
+            let mut previous:Option<Tree>=None;
+            let mut observed=Vec::new();
+            // Deliberate one-column choice at the same width as the gallery,
+            // narrow responsive fallback, and widen/narrow round trips.
+            for (step,width,prefer_gallery,expected_gallery) in [
+                (0,360.,false,false),(1,420.,false,false),(2,480.,false,false),
+                (3,480.,true,true),(4,360.,true,false),(5,477.,true,true),
+                (6,720.,true,true),(7,720.,false,false),(8,360.,false,false),
+            ]{
+                app.world_list_view=prefer_gallery;
+                let size=Size::new(width,900.);let viewport=Rectangle::with_size(size);
+                let mut el=app.world_panel_inner(false);
+                let mut tree=previous.take().unwrap_or_else(||Tree::new(el.as_widget()));tree.diff(el.as_widget());
+                let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                let node=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));
+                let mut op=ObjectViewport(None);el.as_widget().operate(&mut tree,Layout::new(&node),&r,&mut op);
+                let bounds=op.0.expect("actual objects viewport");
+                assert_eq!(portrait_tile_width(prefer_gallery,bounds.width).is_some(),expected_gallery);
+                std::thread::sleep(MOTION+Duration::from_millis(5));
+                let theme=app.theme();let palette=theme.extended_palette();
+                el.as_widget().draw(&tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+                let Renderer::Secondary(skia)=&mut r else{panic!()};
+                use iced_tiny_skia::graphics::{Image as GraphicImage,text::Text as RenderedText};
+                let mut cards:Vec<_>=skia.layers().iter().flat_map(|l|&l.quads).filter_map(|(q,_)|
+                    ((q.bounds.height-CARD_TILE_H).abs()<0.5 && q.bounds.x>=bounds.x-0.1 && q.bounds.y>=bounds.y-0.1).then_some(q.bounds)).collect();
+                cards.sort_by(|a,b|a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+                assert!(cards.len()>=2,"actual card frame quads {cards:?}");
+                let first=cards[0];let second=cards[1];
+                assert!((first.x-bounds.x).abs()<0.5,"left edge moved: {first:?}, {bounds:?}");
+                assert_eq!((first.y-second.y).abs()<0.1,expected_gallery);
+                let actual_right=if expected_gallery{second.x+second.width}else{first.x+first.width};
+                let expected_extent=if expected_gallery{2.*WORLD_TILE_W+GALLERY_GAP}else{(bounds.width-SCROLL_GUTTER).clamp(WORLD_TILE_W,2.*WORLD_TILE_W+GALLERY_GAP)};
+                let expected_right=bounds.x+expected_extent;
+                observed.push((step,actual_right,bounds.x+bounds.width-actual_right));
+                if (actual_right-expected_right).abs()>0.5{
+                    misses.push((dark,step,width,actual_right,expected_right));
+                }
+                let mut images=Vec::new();let mut labels=Vec::new();
+                for layer in skia.layers(){
+                    for img in &layer.images{if let GraphicImage::Raster(_,rect)=img{images.push(*rect);}}
+                    for items in &layer.text{for t in items.as_slice(){
+                        let name=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|line|line.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+                        if let(Some(name),Some(rect))=(name,t.visible_bounds()){labels.push((name,rect*items.transformation()));}
+                    }}
+                }
+                images.sort_by(|a,b|a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+                assert!(images.len()>=2);
+                for rect in &images{assert!((rect.width-THUMBNAIL_W).abs()<0.5&&(rect.height-THUMBNAIL_H).abs()<0.5,"portrait resized {rect:?}");}
+                let name=labels.iter().find(|(t,_)|t=="Объект 1").unwrap().1;
+                assert_eq!(name.y<images[0].y,!expected_gallery);
+                assert!((images[0].center_x()-first.center_x()).abs()<0.5,"portrait no longer centered");
+                eprintln!("dark={dark} step={step} panel={width} gallery={expected_gallery} viewport={bounds:?} frame={first:?} right_gap={} photo={:?}",bounds.x+bounds.width-actual_right,images[0]);
+                if let Some(dir)=std::env::var_os("WW_WORLD_SPACING_FRAMES"){
+                    let(w,h)=(width as u32,900u32);let mut pic=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();
+                    let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),1.);
+                    skia.draw::<&str>(&mut pic.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
+                    for pixel in pic.data_mut().chunks_exact_mut(4){pixel.swap(0,2);}
+                    pic.save_png(std::path::PathBuf::from(dir).join(format!("{}-{step}-{width}-{}.png",if dark{"dark"}else{"light"},if expected_gallery{"list"}else{"card"}))).unwrap();
+                }
+                // Right-hand frame whitespace belongs to the card, not the
+                // blank backdrop; never let a newly widened row become dead.
+                let hit=Point::new(expected_right-3.,first.y+18.);
+                let expected_id=if expected_gallery{2}else{1};
+                let mut messages=vec![];let mut clipboard=iced::advanced::clipboard::Null;let mut shell=Shell::new(&mut messages);
+                for event in [mouse::Event::CursorMoved{position:hit},mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{
+                    el.as_widget_mut().on_event(&mut tree,Event::Mouse(event),Layout::new(&node),mouse::Cursor::Available(hit),&r,&mut clipboard,&mut shell,&viewport);
+                }
+                drop(shell);
+                if !messages.iter().any(|m|matches!(m,Message::ObjectSelect(id)if *id==expected_id)){misses.push((dark,step,width,actual_right,expected_right));}
+                previous=Some(tree);
+            }
+            // Compare actual rendered right edges, not just computed widths.
+            // A narrow gallery is deliberately unavailable, so its card gap
+            // matches the real gallery measured exactly at its 477px threshold.
+            let measurement=|step|observed.iter().find(|(i,_,_)|*i==step).copied().unwrap();
+            let minimum_list=measurement(5).2;
+            for step in [0,1,4,8]{
+                let got=measurement(step).2;
+                if (got-minimum_list).abs()>0.5{misses.push((dark,step,0.,got,minimum_list));}
+            }
+            for (card,list) in [(2,3),(7,6)]{
+                let got=measurement(card).1;let wanted=measurement(list).1;
+                if (got-wanted).abs()>0.5{misses.push((dark,card,0.,got,wanted));}
+            }
+        }
+        assert_eq!(app.objects,unchanged);
+        assert!(misses.is_empty(),"World card right edge or hit area differs from like-width gallery gutter: {misses:?}");
     }
     #[test]
     fn mode_switch_resets_old_press_and_blocks_phantom_click() {

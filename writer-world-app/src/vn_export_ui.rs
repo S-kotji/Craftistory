@@ -403,7 +403,7 @@ mod tests{
 
     #[test]
     fn actual_minimum_renpy_export_failure_shows_full_actionable_notice(){
-        use crate::toolbar_dropdown::tests::{frame,geometry};
+        use crate::toolbar_dropdown::tests::{frame,geometry,raster};
         let t=tempfile::tempdir().unwrap();let path=t.path().join("broken.nw");
         let db=ProjectDatabase::open(&path).unwrap();
         let chapter=db.create_page("Рукопись",PageKind::Page,None).unwrap();
@@ -423,7 +423,7 @@ mod tests{
             let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));
             send(&mut app,Message::Tool(Tool::SetDark));
             app.open_file_after_save(space);assert_eq!(app.active_space,Some(space));
-            let mut tree=Tree::empty();frame(&app,&mut tree,size,1.,"vn-before-selection");
+            let mut tree=Tree::empty();let _=raster(&app,&mut tree,size,1.);frame(&app,&mut tree,size,1.,"vn-before-selection");
             let view=app.board_viewport.get().unwrap();
             let canvas=geometry(&app,&mut tree,size).0.into_iter().find(|r|(r.width-view.width).abs()<0.1&&(r.height-view.height).abs()<0.1).unwrap();
             let pos=graph_model_to_screen(Point::new(60.,80.),app.board_zoom,app.graph_offset);

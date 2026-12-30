@@ -452,6 +452,50 @@ mod tests {
         send(app,Message::CategorySelect(cat));send(app,Message::SetWorldView(grid));
     }
 
+    /// Re-shape the actual cached canvas primitive with its own rendered
+    /// font, line height and alignment. Canvas text may have an unbounded
+    /// layout box; the glyph extent, not that box, must fit in the artwork.
+    fn board_caption_bounds(app:&App,tree:&mut Tree,authored:&str,localized_type:&str)->Vec<(String,Rectangle)>{
+        use iced::advanced::graphics::text::Paragraph;
+        use iced::advanced::text::{LineHeight,Paragraph as _,Text,Wrapping};
+        let el=app.main_view();tree.diff(el.as_widget());let mut r=software();
+        let n=el.as_widget().layout(tree,&r,&layout::Limits::new(SIZE,SIZE));let theme=app.theme();let palette=theme.extended_palette();
+        el.as_widget().draw(tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},Layout::new(&n),mouse::Cursor::Unavailable,&Rectangle::with_size(SIZE));
+        let Renderer::Secondary(mut skia)=r else{panic!()};let mut labels=Vec::new();
+        for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+            let RenderedText::Cached{content,bounds,size,line_height,font,horizontal_alignment,vertical_alignment,shaping,..}=t else{continue;};
+            if content!=authored&&content!=localized_type{continue;}
+            if t.visible_bounds().is_none(){continue;}
+            let measured=Paragraph::with_text(Text{content,bounds:Size::INFINITY,size:*size,line_height:LineHeight::Absolute(*line_height),font:*font,
+                horizontal_alignment:*horizontal_alignment,vertical_alignment:*vertical_alignment,shaping:*shaping,wrapping:Wrapping::None}).min_bounds();
+            let x=bounds.x-match horizontal_alignment{iced::alignment::Horizontal::Left=>0.,iced::alignment::Horizontal::Center=>measured.width/2.,iced::alignment::Horizontal::Right=>measured.width};
+            let y=bounds.y-match vertical_alignment{iced::alignment::Vertical::Top=>0.,iced::alignment::Vertical::Center=>measured.height/2.,iced::alignment::Vertical::Bottom=>measured.height};
+            let rect=Rectangle::new(Point::new(x,y),measured)*item.transformation();
+            if rect.width>0.&&rect.height>0.&&rect.x.is_finite()&&rect.y.is_finite()&&rect.intersects(&layer.bounds){labels.push((content.clone(),rect));}
+        }}}
+        labels
+    }
+    fn assert_linked_caption(app:&App,tree:&mut Tree,card:&BoardCard,top_left:Point){
+        // This is the locale-independent persisted type mapped to the
+        // actual localized external kicker, not the author's custom name.
+        let localized_type=match card.card_type.as_str(){
+            "character"=>"Персонаж","location"=>"Локация","item"=>"Предмет","organization"=>"Организация",
+            "event"=>"Событие","craft"=>"Крафт","note"=>"Заметка",other=>panic!("unexpected fixture card type {other}"),
+        };
+        let z=app.board_zoom;let size=card_size(card);
+        let body=Rectangle::new(top_left,Size::new(size.width*z,size.height*z));
+        let band=Rectangle::new(Point::new(body.x,body.y-board_cards::title_padding(z)),Size::new(body.width,board_cards::title_padding(z)));
+        let labels=board_caption_bounds(app,tree,&card.title,localized_type);
+        let inside=|r:Rectangle,area:Rectangle|r.x>=area.x-2.&&r.y>=area.y-2.&&r.x+r.width<=area.x+area.width+2.&&r.y+r.height<=area.y+area.height+2.;
+        let names=labels.iter().filter(|(s,r)|s==&card.title&&inside(*r,body)).collect::<Vec<_>>();
+        let kinds=labels.iter().filter(|(s,r)|s==localized_type&&inside(*r,band)&&r.y+r.height<=body.y+1.).collect::<Vec<_>>();
+        eprintln!("linked caption {} at {z} {}: body={body:?}, authored={names:?}, type={kinds:?}",card.id,if app.settings.dark{"dark"}else{"light"});
+        assert_eq!(names.len(),1,"expected one complete authored name inside actual card rectangle; labels={labels:?}, body={body:?}");
+        assert_eq!(kinds.len(),1,"expected separate complete localized type over actual card rectangle; labels={labels:?}, band={band:?}");
+        assert!(!labels.iter().any(|(s,r)|s==&card.title&&inside(*r,band)),"authored name must not be duplicated outside card");
+        assert!(!labels.iter().any(|(s,r)|s==localized_type&&inside(*r,body)),"localized type must not be duplicated inside card");
+    }
+
     #[test]
     fn actual_world_cards_drag_to_board_map_editor_and_reopen(){
         let(_dir,path,page,space,map,objects)=fixture();crate::settings::with_test_file(_dir.path().join("drag-settings.json"),||{let mut app=open(&path);let db=ProjectDatabase::open(&path).unwrap();
@@ -462,6 +506,7 @@ mod tests {
         assert!(app.graph_cards.is_empty());
         // Exercise the real viewport conversion while zoomed/panned.
         app.board_zoom=0.65;app.graph_offset=(25.,35.);
+        let mut canvas_origin=None;
         // Both actual World modes and several category types. The first
         // drop targets the empty board, subsequent drops the actual canvas.
         for (index,(cat,id,name,kind)) in objects.iter().enumerate(){
@@ -472,16 +517,36 @@ mod tests {
             let card=cards.last().unwrap();
             assert_eq!(cards.len(),index+1);assert_eq!((&card.title,&card.card_type),(name,kind));assert_eq!(card.linked_object_id,Some(*id));
             assert_eq!((card.x,card.y),(x,y));assert_eq!(card.linked_object_type,"world");
-            let painted=render(&app,&mut tree,None);
-            let left=app.pane_width(PaneKind::Pages).unwrap_or(0.);let right=SIZE.width-app.pane_width(PaneKind::World).unwrap_or(480.);
-            let (_,t)=painted.iter().find(|(t,b)|t==name&&b.x>left&&b.x<right&&b.x.is_finite()&&b.y.is_finite())
-                .unwrap_or_else(||panic!("linked card title not painted: {name}, {painted:?}"));
-            let size=card_size(card);
-            assert!(t.x>=dest.x-2. && t.x<=dest.x+size.width*app.board_zoom+2.
-                && t.y>=dest.y-board_cards::title_padding(app.board_zoom)-2. && t.y<=dest.y+2.,
-                "card screen drop mismatch: pointer {dest:?}, title {t:?}, z {}",app.board_zoom);
+            // The release's exact stored model point is the artwork's
+            // screen top-left. Recover the actual viewport origin from this
+            // native drag, then check the two separately painted labels.
+            let local=graph_model_to_screen(Point::new(x as f32,y as f32),app.board_zoom,app.graph_offset);
+            let origin=Point::new(dest.x-local.x,dest.y-local.y);
+            if let Some(previous)=canvas_origin{
+                let previous:Point=previous;
+                assert!((origin.x-previous.x).abs()<2.&&(origin.y-previous.y).abs()<2.,"board viewport shifted during drop");
+            }
+            canvas_origin=Some(origin);
+            assert_linked_caption(&app,&mut tree,card,dest);
         }
         let board_before=db.list_board_cards(board).unwrap();
+        // Verify the exact same persisted cards at ordinary zoom and in both
+        // themes. Pan each target fully on-screen; this changes only camera
+        // view, not any saved position or linked object.
+        let origin=canvas_origin.expect("actual board viewport origin");
+        let previous_zoom=app.board_zoom;let previous_offset=app.graph_offset;
+        for (z,dark) in [(0.65,true),(1.,false),(1.,true)]{
+            app.settings.dark=dark;set_dark_mode(dark);app.board_zoom=z;
+            for card in &board_before{
+                app.graph_offset=(100.-card.x as f32*z,150.-card.y as f32*z);
+                let local=graph_model_to_screen(Point::new(card.x as f32,card.y as f32),z,app.graph_offset);
+                let top_left=Point::new(origin.x+local.x,origin.y+local.y);
+                assert_linked_caption(&app,&mut tree,card,top_left);
+            }
+            render(&app,&mut tree,Some(if z<1.{"world-linked-captions-overview-dark"}else if dark{"world-linked-captions-close-dark"}else{"world-linked-captions-close-light"}));
+        }
+        app.board_zoom=previous_zoom;app.graph_offset=previous_offset;app.settings.dark=false;set_dark_mode(false);
+        assert_eq!(db.list_board_cards(board).unwrap(),board_before);
         render(&app,&mut tree,Some("world-linked-board"));
         send(&mut app,Message::TreeSelect(map));assert_eq!(app.active_tab(),TabKind::Map);
         for (index,(cat,id,name,kind)) in objects.iter().take(5).enumerate(){

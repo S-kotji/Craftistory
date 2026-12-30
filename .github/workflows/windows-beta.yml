@@ -2,7 +2,7 @@ name: WorldWriter 0.82 Beta 5 Windows candidate
 on:
   push:
     branches:
-      - beta/v0.82-beta.5
+      - beta/v0.82-beta.5-rc.2
 permissions:
   contents: read
 jobs:

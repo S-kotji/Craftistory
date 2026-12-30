@@ -152,7 +152,7 @@ pub(crate) mod tests {
     fn software()->Renderer{Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)))}
     fn send(app:&mut App,m:Message){let _=app.update(m);}
     fn rects(l:Layout<'_>,out:&mut Vec<Rectangle>){out.push(l.bounds());for c in l.children(){rects(c,out);}}
-    fn geometry(app:&App,tree:&mut Tree,size:Size)->(Vec<Rectangle>,Vec<Rectangle>){
+    pub(crate) fn geometry(app:&App,tree:&mut Tree,size:Size)->(Vec<Rectangle>,Vec<Rectangle>){
         let mut el=app.main_view();tree.diff(el.as_widget());let r=software();let n=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let mut base=vec![];let mut over=vec![];
         rects(Layout::new(&n),&mut base);
         if let Some(mut o)=el.as_widget_mut().overlay(tree,Layout::new(&n),&r,Vector::ZERO){let n=o.layout(&r,size);rects(Layout::new(&n),&mut over);}
@@ -195,7 +195,7 @@ pub(crate) mod tests {
         let b=over.into_iter().find(|b|(b.width-width).abs()<0.2&&b.height>100.&&b.height<size.height).expect("actual popup measured rectangle");
         assert!(b.x>=0.&&b.y>=0.&&b.x+b.width<=size.width+0.1&&b.y+b.height<=size.height+0.1,"outside viewport {b:?}");b
     }
-    fn raster(app:&App,tree:&mut Tree,size:Size,scale:f64)->tiny_skia::Pixmap{
+    pub(crate) fn raster(app:&App,tree:&mut Tree,size:Size,scale:f64)->tiny_skia::Pixmap{
         let mut el=app.main_view();tree.diff(el.as_widget());let mut r=software();let n=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let theme=app.theme();let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};let v=Rectangle::with_size(size);
         el.as_widget().draw(tree,&mut r,&theme,&style,Layout::new(&n),mouse::Cursor::Unavailable,&v);
         if let Some(mut o)=el.as_widget_mut().overlay(tree,Layout::new(&n),&r,Vector::ZERO){let n=o.layout(&r,size);let l=Layout::new(&n);r.with_layer(l.bounds(),|r|o.draw(r,&theme,&style,l,mouse::Cursor::Unavailable));}
@@ -205,6 +205,95 @@ pub(crate) mod tests {
     pub(crate) fn frame(app:&App,tree:&mut Tree,size:Size,scale:f64,name:&str){
         let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR")else{return;};
         raster(app,tree,size,scale).save_png(PathBuf::from(dir).join(format!("{name}.png"))).unwrap();
+    }
+    // The full Russian label must be visible, not merely present in the
+    // element tree. At minimum window size measure actual shaped runs and
+    // visible paint bounds in the same live anchored overlay that receives
+    // mouse events. Check both workspaces, all docking alignments/themes.
+    #[test]
+    fn actual_drawing_finish_label_is_fully_painted_and_clickable() {
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        const LABEL:&str="Закончить рисование";
+        use iced::advanced::graphics::text::Paragraph;
+        use iced::advanced::text::{LineHeight,Paragraph as _,Shaping,Text,Wrapping};
+        // Cluster indices in Basic shaping restart within words in this
+        // renderer, so compare full glyph count and measured run width
+        // to an unbounded same-font reference (not UTF-8/cluster indices).
+        let reference=Paragraph::with_text(Text{content:LABEL,bounds:Size::INFINITY,
+            size:iced::Pixels(FONT_UI),line_height:LineHeight::default(),font:iced::Font::DEFAULT,
+            horizontal_alignment:iced::alignment::Horizontal::Left,vertical_alignment:iced::alignment::Vertical::Top,
+            shaping:Shaping::Basic,wrapping:Wrapping::None});
+        let run=reference.buffer().layout_runs().next().unwrap();
+        let expected_glyphs=run.glyphs.len();
+        let expected_width=run.line_w;
+        assert!(expected_glyphs>=18&&expected_width>130.);
+        let td=tempfile::tempdir().unwrap();
+        settings::with_test_file(td.path().join("settings.json"),||{
+            let path=td.path().join("finish-label.nw");
+            let db=ProjectDatabase::open(&path).unwrap();
+            let page=db.create_page("Глава",PageKind::Page,None).unwrap();
+            db.update_page(page,&PagePatch{content:Some("<p>Тест</p>".into()),..Default::default()}).unwrap();
+            let(mapfile,_)=db.create_map_file_verified(None,Some(MapData::default().to_value())).unwrap();drop(db);
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));app.open_path(path);
+            app.show_pages=true;app.show_world=true;
+            let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));
+            let mut violations=vec![];
+            for surface in [TabKind::Editor,TabKind::Map] {
+                send(&mut app,Message::SelectTab(if surface==TabKind::Editor{page}else{mapfile}));
+                assert_eq!(app.active_tab(),surface);
+                for dark in [false,true] {
+                    send(&mut app,Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));
+                    for align in [settings::ToolbarAlignment::Center,settings::ToolbarAlignment::Left,settings::ToolbarAlignment::Right] {
+                        send(&mut app,Message::SetToolbarAlignment(align));
+                        let mut tree=Tree::empty();
+                        let is_editor=surface==TabKind::Editor;
+                        let(_,start)=locate(&app,&mut tree,size,false,
+                            |b|(b.width-48.).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,
+                            |m|if is_editor{matches!(m,Message::Ink(ink_annotations::Action::PanelToggle))}else{matches!(m,Message::MapBrushPalette)});
+                        send(&mut app,start);
+                        let finish_action=|m:&Message|if is_editor{matches!(m,Message::Ink(ink_annotations::Action::FinishDrawing))}
+                            else{matches!(m,Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::Tool(Tool::MapSelect)))};
+                        let (finish,action)=locate(&app,&mut tree,size,true,|b|b.width>=150.&&(b.height-TOOL_BTN).abs()<0.1,finish_action);
+                        let (tool,_)=locate(&app,&mut tree,size,true,|b|(b.width-TOOL_BTN).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,
+                            |m|if is_editor{matches!(m,Message::Ink(ink_annotations::Action::AdjacentTool{..}))}
+                                else{matches!(m,Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::MapAdjacentTool(_)))});
+                        assert!(tool.y+tool.height<=finish.y+0.1);
+                        assert!(finish.x>=0.&&finish.y>=0.&&finish.x+finish.width<=size.width&&finish.y+finish.height<=size.height);
+                        let result={
+                            let mut el=app.main_view();tree.diff(el.as_widget());
+                            let mut r=software();let n=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));
+                            let theme=app.theme();let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};
+                            if let Some(mut o)=el.as_widget_mut().overlay(&mut tree,Layout::new(&n),&r,Vector::ZERO){
+                                let on=o.layout(&r,size);let l=Layout::new(&on);
+                                r.with_layer(l.bounds(),|r|o.draw(r,&theme,&style,l,mouse::Cursor::Unavailable));
+                            }
+                            let Renderer::Secondary(mut skia)=r else{panic!()};
+                            skia.layers().iter().flat_map(|layer|&layer.text).find_map(|item|item.as_slice().iter().find_map(|t|{
+                                let RenderedText::Paragraph{paragraph,..}=t else{return None};
+                                let p=paragraph.upgrade()?;
+                                if p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")!=LABEL{return None;}
+                                let runs=p.buffer().layout_runs().collect::<Vec<_>>();
+                                let glyph_count=runs.iter().map(|r|r.glyphs.len()).sum::<usize>();
+                                let width=runs.iter().map(|r|r.line_w).fold(0.,f32::max);
+                                let visible=t.visible_bounds()?*item.transformation();
+                                Some((runs.len(),glyph_count,width,visible))
+                            }))
+                        };
+                        let good=result.is_some_and(|(count,glyphs,width,b)|count==1&&glyphs==expected_glyphs&&(width-expected_width).abs()<0.5
+                            &&width<=b.width+0.5&&b.x>=finish.x&&b.y>=finish.y
+                            &&b.x+b.width<=finish.x+finish.width+0.5&&b.y+b.height<=finish.y+finish.height+0.5);
+                        eprintln!("{surface:?} dark={dark} align={align:?}: finish={finish:?}, label={result:?}, reference glyphs={expected_glyphs}, width={expected_width}");
+                        if !good{violations.push(format!("{surface:?} dark={dark} {align:?}: {result:?}"));}
+                        if align==settings::ToolbarAlignment::Center{
+                            frame(&app,&mut tree,size,1.,&format!("finish-{surface:?}-dark{dark}"));
+                        }
+                        send(&mut app,action);
+                        assert!(!app.ink.mode()&&!app.map_drawing_mode);
+                    }
+                }
+            }
+            assert!(violations.is_empty(),"clipped drawing label: {violations:?}");
+        });
     }
     #[test]
     fn actual_quick_selectors_anchor_and_preserve_colors_mouse_dpi_no_clickthrough(){

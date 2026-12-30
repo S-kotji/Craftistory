@@ -659,7 +659,7 @@ impl App {
                     // Select drawing on the first click, never open a menu
                     // in the way. A second click opens its color/tool picker.
                     self.close_ink_panel();
-                    self.status="Рисование: нажмите карандаш ещё раз для настроек; Esc — выход.".into();
+                    self.status="Инструменты над «Закончить рисование». Esc — выход.".into();
                 } else {self.ink.panel_open=!self.ink.panel_open;}
                 self.ink.cancel();
             }
@@ -678,9 +678,9 @@ impl App {
             }
             Action::Tool(pen)=>{
                 self.ink.pen=pen;self.ink.width=pen.width();self.ink.cancel();
-                if pen==Pen::Eraser {
-                    self.status="Ластик: проведите по пометкам, чтобы стереть участок; отпустите кнопку. Ctrl+Z — отмена; Ctrl+Y — повтор.".into();
-                }
+                self.status=if pen==Pen::Eraser {
+                    "Ластик: проведите по пометкам, чтобы стереть участок; отпустите кнопку. Ctrl+Z — отмена; Ctrl+Y — повтор.".into()
+                }else{format!("{}: рисуйте на листе. Esc — выход.",pen.label())};
             }
             Action::Color(rgb)=>self.ink.set_rgb(rgb),
             Action::ColorAccent=>self.ink.reset_color_to_accent(),
@@ -784,8 +784,8 @@ impl App {
             else {format!("{} · #{rgb:06x}{}",if active {"Цвет и инструменты рисования"}else{"Рисование поверх текста"},if self.ink.rgb.is_none() {" (акцент темы)"}else{""})},tooltip::Position::Bottom).into(),
             ||self.ink_panel(),PANEL_W,Message::Ink(Action::PanelClose));
         if active && !self.ink.panel_visible() {
-            let finish=button(row![toolbar_icon(ICON_SELECT,true),text("Закончить рисование").size(FONT_UI)].spacing(4).align_y(iced::Alignment::Center))
-                .width(Length::Fixed(164.)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
+            let finish=button(row![toolbar_icon(ICON_SELECT,true),text("Закончить рисование").size(FONT_UI).wrapping(iced::widget::text::Wrapping::None)].spacing(4).align_y(iced::Alignment::Center))
+                .width(Length::Fixed(DRAW_FINISH_W)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
                 .style(ui_btn_style(true)).on_press_maybe((!self.ink.has_pending()).then_some(Message::Ink(Action::FinishDrawing)));
             let mut quick=Row::new().spacing(TOOL_GAP).align_y(iced::Alignment::Center);
             for pen in [Pen::Pencil,Pen::Marker,Pen::Pen,Pen::Brush,Pen::Eraser]{
@@ -1350,9 +1350,21 @@ mod actual_ink_tests {
         assert!(reopened.ink.drawing()&&!reopened.ink.erasing()&&!reopened.ink.panel_visible());
         assert_eq!(reopened.ink.pen,Pen::Pencil);
         assert_eq!(reopened.ink.layer,clipped);
-        let(_,msg)=toolbar_dropdown::tests::locate(&reopened,&mut tree,size,false,
-            |b|(b.width-164.).abs()<0.2&&(b.height-TOOL_BTN).abs()<0.2,
+        // The user requested the drawing-tools strip above Finish. Its
+        // live controls are now anchored in a nonmodal overlay, not the
+        // old embedded footer. Check the real rectangle and click route.
+        let(finish,msg)=toolbar_dropdown::tests::locate(&reopened,&mut tree,size,true,
+            |b|(b.width-DRAW_FINISH_W).abs()<0.2&&(b.height-TOOL_BTN).abs()<0.2,
             |m|matches!(m,Message::Ink(Action::FinishDrawing)));
+        assert!(finish.x>=0.&&finish.y>=0.&&finish.x+finish.width<=size.width&&finish.y+finish.height<=size.height);
+        let (tool,_)=toolbar_dropdown::tests::locate(&reopened,&mut tree,size,true,
+            |b|(b.width-TOOL_BTN).abs()<0.2&&(b.height-TOOL_BTN).abs()<0.2,
+            |m|matches!(m,Message::Ink(Action::AdjacentTool{pen:Pen::Marker,..})));
+        assert!(tool.y+tool.height<=finish.y+0.1);
+        if let Some(dir)=std::env::var_os("WW_AUDIT14_FRAME_DIR"){
+            let frame=toolbar_dropdown::tests::raster(&reopened,&mut tree,size,1.);
+            frame.save_png(PathBuf::from(dir).join("audit14-finish-reopened.png")).unwrap();
+        }
         let _=reopened.update(msg);assert!(!reopened.ink.mode());
         assert_eq!(reopened.editor.document().to_html(),before);
         drop(reopened);
@@ -1449,9 +1461,21 @@ mod actual_ink_tests {
         for msg in msgs {let _=app.update(msg);}
         assert!(!app.ink.panel_visible());
         assert_pencil_swatch(&app,0x3975b7);
-        let(_,msg)=toolbar_dropdown::tests::locate(&app,&mut tree,size,false,
-            |b|(b.width-164.).abs()<0.2&&(b.height-TOOL_BTN).abs()<0.2,
+        // The user requested the drawing-tools strip above Finish. Its
+        // live controls are now anchored in a nonmodal overlay, not the
+        // old embedded footer. Check the real rectangle and click route.
+        let(finish,msg)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,
+            |b|(b.width-DRAW_FINISH_W).abs()<0.2&&(b.height-TOOL_BTN).abs()<0.2,
             |m|matches!(m,Message::Ink(Action::FinishDrawing)));
+        assert!(finish.x>=0.&&finish.y>=0.&&finish.x+finish.width<=size.width&&finish.y+finish.height<=size.height);
+        let (tool,_)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,
+            |b|(b.width-TOOL_BTN).abs()<0.2&&(b.height-TOOL_BTN).abs()<0.2,
+            |m|matches!(m,Message::Ink(Action::AdjacentTool{pen:Pen::Marker,..})));
+        assert!(tool.y+tool.height<=finish.y+0.1);
+        if let Some(dir)=std::env::var_os("WW_AUDIT14_FRAME_DIR"){
+            let frame=toolbar_dropdown::tests::raster(&app,&mut tree,size,1.);
+            frame.save_png(PathBuf::from(dir).join("audit14-finish-app.png")).unwrap();
+        }
         let _=app.update(msg);
         assert!(!app.ink.mode());assert_eq!(app.ink.pen,Pen::Eraser);
         assert_pencil_swatch(&app,0x3975b7);
@@ -1822,7 +1846,7 @@ fn exposed_editor_tools_select_by_real_click_and_preserve_palette_at_minimum() {
             let mut tree=iced::advanced::widget::Tree::empty();
             app.ink.set_rgb(0x3975b7);
             let (initial_finish,_)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,
-                |b|(b.width-164.).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,
+                |b|(b.width-DRAW_FINISH_W).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,
                 |m|matches!(m,Message::Ink(Action::FinishDrawing)));
             for pen in [Pen::Marker,Pen::Pen,Pen::Brush,Pen::Eraser,Pen::Pencil]{
                 let (bounds,message)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,pen_rect,
@@ -1838,7 +1862,7 @@ fn exposed_editor_tools_select_by_real_click_and_preserve_palette_at_minimum() {
             let _=app.update(toggle);assert!(app.ink.panel_visible());
             let _=app.update(Message::Ink(Action::PanelClose));
             let (finish,message)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,
-                |b|(b.width-164.).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,
+                |b|(b.width-DRAW_FINISH_W).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,
                 |m|matches!(m,Message::Ink(Action::FinishDrawing)));
             assert!(finish.y<700.);let _=app.update(message);assert!(!app.ink.mode());
         }

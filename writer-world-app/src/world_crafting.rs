@@ -113,7 +113,15 @@ pub(super) fn body(app:&App)->Element<'_,Message>{
             iced::widget::column![text("Выход за изготовление").size(FONT_SMALL).color(pal_muted()),world_form::keyboard_field(text_input("1",per).on_input(move|value|Message::CraftBatch{epoch,id,value}).style(input_style).padding([6.,8.]).width(Length::Fill).into(),world_form::EditTarget::CraftBatch)].spacing(4).width(Length::Fill),
         ].spacing(10),
     ].spacing(8);
-    match result {
+    // The recipe can be perfectly valid while a temporary quantity is
+    // empty or mistyped. Identify the actual input(s) to correct, rather
+    // than steering the user toward editing their saved ingredients.
+    let wanted_invalid=amount(wanted).is_err();
+    let batch_invalid=amount(per).is_err();
+    if wanted_invalid || batch_invalid {
+        if wanted_invalid {form=form.push(text("«Нужно изделий»: введите положительное целое число.").size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph));}
+        if batch_invalid {form=form.push(text("«Выход за изготовление»: введите положительное целое число.").size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph));}
+    }else{match result {
         Ok(calc)=>{
             form=form.push(text(format!("Изготовлений: {} · Получится: {} · Остаток: {}",calc.batches,calc.produced,calc.extra)).size(FONT_UI).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
             for (name,qty) in calc.ingredients{
@@ -122,7 +130,7 @@ pub(super) fn body(app:&App)->Element<'_,Message>{
         },
         Err(message)=>form=form.push(text(message).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph))
             .push(text("В поле «Ингредиенты»: Дерево: 3 (каждый ресурс с новой строки). Количество — на одно изготовление.").size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph)),
-    }
+    }}
     form.push(text("Расчёт справочный, рецепт и запасы не изменяются.").size(FONT_SMALL).color(pal_muted())).into()
 }
 

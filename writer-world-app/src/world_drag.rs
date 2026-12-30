@@ -181,8 +181,11 @@ impl App {
         if self.board_file_drop_scope()!=Some(scope) || self.world_drag_blocked()
             || self.drag.is_some() || self.port_from.is_some() || self.ink.has_pending()
             || !x.is_finite() || !y.is_finite() {return;}
+        self.board_ux.document_drop_request=self.board_ux.document_drop_request.wrapping_add(1).max(1);
+        self.board_ux.document_drop_error_scope=None;
         if self.graph_cards.iter().any(|c|node_contains(c,Point::new(x as f32,y as f32))){
-            self.status="Перетащите документ на свободное место доски.".into();return;
+            self.status="Перетащите документ на свободное место доски.".into();
+            self.board_ux.document_drop_error_scope=Some(scope);return;
         }
         let result=read_board_text(&path).and_then(|(title,text)|{
             let project=self.project.as_ref().ok_or_else(||"Проект закрыт".to_string())?;
@@ -190,8 +193,18 @@ impl App {
         });
         match result {
             Ok(id)=>{self.load_graph();self.selected=Some(id);self.board_multi.clear();self.selected_edge=None;self.status="Текст импортирован в карточку «Страница».".into();}
-            Err(e)=>self.status=format!("Не удалось импортировать документ: {e}"),
+            Err(e)=>{
+                self.status=format!("Не удалось импортировать документ: {e}");
+                self.board_ux.document_drop_error_scope=Some(scope);
+            },
         }
+    }
+    /// Only the exact current board attempt owns this transient error.
+    pub(super) fn board_document_drop_notice(&self)->Option<(FileScope,&str)>{
+        if !(self.status.starts_with("Не удалось импортировать документ:") ||
+            self.status=="Перетащите документ на свободное место доски.") {return None;}
+        let scope=self.board_ux.document_drop_error_scope?;
+        (self.board_file_drop_scope()==Some(scope)).then_some((scope,self.status.as_str()))
     }
     pub(super) fn start_world_drag(&mut self,object_id:i64,epoch:u64,origin:Point){
         self.world_drag=None;
@@ -283,7 +296,7 @@ impl App {
                     if fields.target_is_occupied(target) {
                         self.begin_board_field_picker(expected,target,Some(choice));
                     }else{
-                        self.copy_board_field(space,&expected,target,choice,false);
+                        let _=self.copy_board_field(space,&expected,target,choice,false);
                     }
                     return;
                 }
@@ -321,12 +334,17 @@ fn read_board_text(path:&std::path::Path)->Result<(String,String),String>{
     if !ext.eq_ignore_ascii_case("txt")&&!ext.eq_ignore_ascii_case("md"){return Err("Поддерживаются текстовые файлы .txt и .md".into());}
     let max=MAX_TEXT_BYTES+3;
     let metadata=fs::symlink_metadata(path).map_err(|e|e.to_string())?;
-    if !metadata.file_type().is_file() || metadata.len()>max as u64{return Err("Файл не является обычным текстовым документом или превышает 256 КиБ".into());}
+    if !metadata.file_type().is_file(){return Err("Файл не является обычным текстовым документом".into());}
+    if metadata.len()>max as u64{return Err("Размер документа превышает 256 КиБ".into());}
     let file=fs::File::open(path).map_err(|e|e.to_string())?;
     let metadata=file.metadata().map_err(|e|e.to_string())?;
-    if !metadata.is_file() || metadata.len()>max as u64{return Err("Некорректный текстовый документ".into());}
+    if !metadata.is_file(){return Err("Некорректный текстовый документ".into());}
+    if metadata.len()>max as u64{return Err("Размер документа превышает 256 КиБ".into());}
     let mut bytes=Vec::with_capacity(metadata.len() as usize);
     file.take(max as u64+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+    if bytes.strip_prefix(&[0xEF,0xBB,0xBF]).unwrap_or(&bytes).len()>MAX_TEXT_BYTES {
+        return Err("Размер документа превышает 256 КиБ".into());
+    }
     let text=decode_page_text(&bytes).map_err(|e|e.to_string())?;
     let title=path.file_stem().and_then(|s|s.to_str()).map(str::trim).filter(|s|!s.is_empty()).unwrap_or("Страница").chars().take(240).collect();
     Ok((title,text))
@@ -366,10 +384,11 @@ mod tests {
         app.world_w=480.;set_world_width(&mut app.panes,SIZE.width,480.);app.fix_pane_sizes(SIZE.width);
         app
     }
-    fn render(app:&App,tree:&mut Tree,stage:Option<&str>)->Vec<(String,Rectangle)>{
+    fn render(app:&App,tree:&mut Tree,stage:Option<&str>)->Vec<(String,Rectangle)>{render_at_size(app,tree,SIZE,stage)}
+    fn render_at_size(app:&App,tree:&mut Tree,size:Size,stage:Option<&str>)->Vec<(String,Rectangle)>{
         let el=app.main_view();tree.diff(el.as_widget());let mut r=software();
-        let node=el.as_widget().layout(tree,&r,&layout::Limits::new(SIZE,SIZE));
-        let viewport=Rectangle::with_size(SIZE);let theme=app.theme();let palette=theme.extended_palette();
+        let node=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+        let viewport=Rectangle::with_size(size);let theme=app.theme();let palette=theme.extended_palette();
         el.as_widget().draw(tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
         let Renderer::Secondary(mut skia)=r else{panic!()};let mut labels=Vec::new();
         for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
@@ -377,7 +396,7 @@ mod tests {
             if let(Some(name),Some(bounds))=(name,t.visible_bounds()){labels.push((name,bounds*item.transformation()));}
         }}}
         if let (Some(stage),Some(dir))=(stage,std::env::var_os("WW_DND_FRAME_DIR")){
-            let(w,h)=(SIZE.width as u32,SIZE.height as u32);let mut pic=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();
+            let(w,h)=(size.width as u32,size.height as u32);let mut pic=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();
             let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),1.);
             skia.draw::<&str>(&mut pic.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
             pic.save_png(PathBuf::from(dir).join(format!("{stage}.png"))).unwrap();
@@ -392,10 +411,11 @@ mod tests {
     fn event(app:&mut App,tree:&mut Tree,at:Point,event:mouse::Event)->Vec<Message>{
         dispatch_event(app,tree,at,Event::Mouse(event))
     }
-    fn dispatch_event(app:&mut App,tree:&mut Tree,at:Point,event:Event)->Vec<Message>{
-        let mut el=app.main_view();tree.diff(el.as_widget());let r=software();let node=el.as_widget().layout(tree,&r,&layout::Limits::new(SIZE,SIZE));
+    fn dispatch_event(app:&mut App,tree:&mut Tree,at:Point,event:Event)->Vec<Message>{dispatch_event_at_size(app,tree,SIZE,at,event)}
+    fn dispatch_event_at_size(app:&mut App,tree:&mut Tree,size:Size,at:Point,event:Event)->Vec<Message>{
+        let mut el=app.main_view();tree.diff(el.as_widget());let r=software();let node=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
         let mut out=vec![];let mut sh=Shell::new(&mut out);let mut clip=iced::advanced::clipboard::Null;
-        el.as_widget_mut().on_event(tree,event,Layout::new(&node),mouse::Cursor::Available(at),&r,&mut clip,&mut sh,&Rectangle::with_size(SIZE));
+        el.as_widget_mut().on_event(tree,event,Layout::new(&node),mouse::Cursor::Available(at),&r,&mut clip,&mut sh,&Rectangle::with_size(size));
         drop(sh);out
     }
     fn press(app:&mut App,tree:&mut Tree,at:Point,id:i64)->u64 {
@@ -582,6 +602,721 @@ mod tests {
         });
     }
     #[test]
+    fn actual_document_drop_errors_readable_and_recoverable(){
+        use writer_world_core::board_fields::BoardFields;
+        let(dir,path,page,space,_map,_objects)=fixture();
+        crate::settings::with_test_file(dir.path().join("document-drop-settings.json"),||{
+            let mut app=open(&path);let db=ProjectDatabase::open(&path).unwrap();
+            let size=Size::new(1500.,800.);let win=app.main_window_id.unwrap();
+            send(&mut app,Message::WindowResized(win,size.width,size.height));
+            send(&mut app,Message::Tool(Tool::SetDark));
+            send(&mut app,Message::TreeSelect(space));
+            app.board_zoom=1.;app.graph_offset=(0.,0.);
+            let scope=app.board_file_drop_scope().unwrap();
+            let saved_page=db.get_page(page).unwrap().unwrap();
+            let saved_space=db.get_page(space).unwrap().unwrap();
+            let mut tree=Tree::empty();
+            let valid=dir.path().join("Письмо героя.txt");
+            let document=(0..35).map(|i|format!("Строка {i}: древний свиток — письмо героя.    ")).collect::<Vec<_>>().join("\n")+"\n\n";
+            std::fs::write(&valid,&document).unwrap();
+            let drop_file=|app:&mut App,tree:&mut Tree,point:Point,file:&PathBuf|{
+                let messages=dispatch_event_at_size(app,tree,size,point,Event::Window(iced::window::Event::FileDropped(file.clone())));
+                assert!(messages.iter().any(|m|matches!(m,Message::BoardTextFileDropped{scope:s,..}if *s==scope)),"actual file drop missing: {messages:?}");
+                for m in messages{send(app,m);}
+            };
+            let invalid=dir.path().join("huge.md");std::fs::write(&invalid,vec![65;writer_world_core::board_fields::MAX_TEXT_BYTES+4]).unwrap();
+            drop_file(&mut app,&mut tree,Point::new(500.,200.),&valid);
+            let cards=db.list_board_cards(scope.board).unwrap();
+            assert_eq!(cards.len(),1);assert_eq!(cards[0].card_type,"page");
+            assert_eq!(cards[0].content,document);assert_eq!(BoardFields::read(&cards[0].extra_json).unwrap().page_text.as_deref(),Some(document.as_str()));
+            drop_file(&mut app,&mut tree,Point::new(950.,470.),&invalid);
+            let notice=app.status.clone();
+            assert!(notice.contains("256 КиБ"),"actual oversized drop must be rejected: {notice}");
+            assert_eq!(db.list_board_cards(scope.board).unwrap(),cards);
+            assert_eq!(db.get_page(page).unwrap().unwrap(),saved_page);
+            assert_eq!(db.get_page(space).unwrap().unwrap(),saved_space);
+            let labels=render_at_size(&app,&mut tree,size,Some("document-drop-size-error"));
+            assert!(labels.iter().any(|(s,b)|s==&notice&&b.x>=0.&&b.x+b.width<=size.width&&b.y>=0.&&b.y+b.height<=size.height),
+                "complete message must be shown as readable document import error, not truncated to footer: {:?}",labels.iter().filter(|(s,_)|s.contains("Не удалось импортировать")).collect::<Vec<_>>());
+            assert!(labels.iter().any(|(s,_)|s=="Закрыть"),"a visible dismiss button is required without permanent clutter");
+            let click=|app:&mut App,tree:&mut Tree,point:Point,predicate:&dyn Fn(&Message)->bool|{
+                let mut selected=None;
+                for e in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{
+                    for m in dispatch_event_at_size(app,tree,size,point,Event::Mouse(e)){
+                        if predicate(&m){selected=Some(m.clone());}
+                        send(app,m);
+                    }
+                }
+                send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                selected.expect("actual visible button click")
+            };
+            let button=|app:&App,tree:&mut Tree,label:&str|{
+                render_at_size(app,tree,size,None).into_iter().rev()
+                    .find(|(s,b)|s==label&&b.x>=0.&&b.y>=0.&&b.x+b.width<=size.width&&b.y+b.height<=size.height)
+                    .unwrap_or_else(||panic!("actual button not found: {label}")).1.center()
+            };
+            let label_check=|app:&App,tree:&mut Tree,expected:&str,frame:&str|{
+                assert!(app.status.contains(expected),"unexpected status: {}",app.status);
+                let labels=render_at_size(app,tree,size,Some(frame));
+                assert!(labels.iter().any(|(s,b)|s==&app.status&&b.x>=0.&&b.x+b.width<=size.width&&b.y>=0.&&b.y+b.height<=size.height));
+                assert!(labels.iter().any(|(s,_)|s=="Закрыть"));
+            };
+            let dismissal=|app:&mut App,tree:&mut Tree|{
+                let point=button(app,tree,"Закрыть");
+                click(app,tree,point,&|m|matches!(m,Message::DismissDocumentDropNotice{..}))
+            };
+            let stale=dismissal(&mut app,&mut tree);
+            assert!(app.board_document_drop_notice().is_none());assert!(app.status.is_empty());
+            render_at_size(&app,&mut tree,size,Some("document-drop-dismissed"));
+            drop_file(&mut app,&mut tree,Point::new(950.,470.),&invalid);
+            let repeated=app.status.clone();
+            send(&mut app,stale.clone());
+            assert_eq!(app.status,repeated,"old dismiss must not close a repeated identical failure");
+            assert!(app.board_document_drop_notice().is_some());
+            // Real events for all rejection branches, including the limit
+            // boundary that previously hid behind the generic validation error.
+            let bad_encoding=dir.path().join("bad.txt");std::fs::write(&bad_encoding,[0xff,0xff]).unwrap();
+            let bad_type=dir.path().join("script.exe");std::fs::write(&bad_type,b"not a text extension").unwrap();
+            let borderline=dir.path().join("borderline.md");std::fs::write(&borderline,vec![65;writer_world_core::board_fields::MAX_TEXT_BYTES+1]).unwrap();
+            for (file,expected,frame) in [(&bad_encoding,"UTF-8","document-drop-encoding-error"),(&bad_type,".txt и .md","document-drop-extension-error"),(&borderline,"256 КиБ","document-drop-size-boundary")] {
+                drop_file(&mut app,&mut tree,Point::new(950.,470.),file);label_check(&app,&mut tree,expected,frame);
+                assert_eq!(db.list_board_cards(scope.board).unwrap(),cards);
+            }
+            drop_file(&mut app,&mut tree,Point::new(650.,300.),&valid);
+            label_check(&app,&mut tree,"свободное место доски","document-drop-occupied");
+            assert_eq!(db.list_board_cards(scope.board).unwrap(),cards);
+            // A valid BOM-marked Markdown document replaces the error with
+            // success; an old dismiss request cannot clear that newer status.
+            let second=dir.path().join("Карта.md");
+            let second_text="Заголовок\n\nСвободная строка.  \n".to_owned();
+            let mut bytes=vec![0xef,0xbb,0xbf];bytes.extend(second_text.as_bytes());std::fs::write(&second,&bytes).unwrap();
+            drop_file(&mut app,&mut tree,Point::new(940.,470.),&second);
+            assert_eq!(app.status,"Текст импортирован в карточку «Страница».");
+            assert!(app.board_document_drop_notice().is_none());
+            send(&mut app,stale);assert_eq!(app.status,"Текст импортирован в карточку «Страница».");
+            let imported=db.list_board_cards(scope.board).unwrap();assert_eq!(imported.len(),2);assert_eq!(imported[0],cards[0]);
+            assert_eq!(imported[1].content,second_text);
+            assert_eq!(BoardFields::read(&imported[1].extra_json).unwrap().page_text.as_deref(),Some(second_text.as_str()));
+
+            let open_form=|app:&mut App,tree:&mut Tree|{
+                let point=Point::new(650.,300.);
+                let msgs=dispatch_event_at_size(app,tree,size,point,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)));
+                assert!(msgs.iter().any(|m|matches!(m,Message::BoardContextAt{menu:CtxMenu::BoardCard(i),..}if *i==cards[0].id)),"actual page context: {msgs:?}");
+                for m in msgs{send(app,m);}
+                send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                let point=button(app,tree,"Текст и свойства");
+                click(app,tree,point,&|m|matches!(m,Message::BoardContextEdit{id,rename:false,..}if *id==cards[0].id));
+                assert_eq!(app.card_edit.as_ref().map(|edit|edit.id),Some(cards[0].id));
+            };
+            let content_click=|app:&mut App,tree:&mut Tree|{
+                let rect=render_at_size(app,tree,size,None).into_iter().find(|(s,_)|s=="Текст документа").expect("visible document text field label").1;
+                let point=Point::new(rect.x+35.,rect.y+rect.height+25.);
+                click(app,tree,point,&|m|matches!(m,Message::BoardDialogueEdit{action:board_dialogue_edit::Action::Content(_),..}));
+                point
+            };
+            let type_at_end=|app:&mut App,tree:&mut Tree,ch:char|{
+                let at=content_click(app,tree);
+                let end=Key::Named(Named::End);
+                let key=Key::Character(ch.to_string().into());
+                for (key,physical,modifiers,text) in [(end,keyboard::key::Code::End,Modifiers::CTRL,None),(key,keyboard::key::Code::KeyU,Modifiers::empty(),Some(ch.to_string().into()))]{
+                    let messages=dispatch_event_at_size(app,tree,size,at,Event::Keyboard(keyboard::Event::KeyPressed{
+                        key:key.clone(),modified_key:key,physical_key:keyboard::key::Physical::Code(physical),location:keyboard::Location::Standard,modifiers,text,
+                    }));
+                    assert!(messages.iter().any(|m|matches!(m,Message::BoardDialogueEdit{action:board_dialogue_edit::Action::Content(_),..})),"actual focused document input key: {messages:?}");
+                    for m in messages{send(app,m);}
+                }
+            };
+            open_form(&mut app,&mut tree);
+            assert_eq!(board_dialogue_edit::plain_text(&app.card_edit.as_ref().unwrap().content),document);
+            render_at_size(&app,&mut tree,size,Some("document-edit-open"));
+            // Close an unchanged imported document without any normalization.
+            let point=button(&app,&mut tree,"Закрыть");
+            click(&mut app,&mut tree,point,&|m|matches!(m,Message::BoardCardEditScoped{action,..}if matches!(action.as_ref(),Message::CardEditCancel)));
+            assert!(app.card_edit.is_none());assert_eq!(db.list_board_cards(scope.board).unwrap(),imported);
+            open_form(&mut app,&mut tree);
+            type_at_end(&mut app,&mut tree,'Ж');
+            let edited=document.clone()+"Ж";
+            assert_eq!(board_dialogue_edit::plain_text(&app.card_edit.as_ref().unwrap().content),edited);
+            render_at_size(&app,&mut tree,size,Some("document-edit-end"));
+            let point=button(&app,&mut tree,"Сохранить");
+            click(&mut app,&mut tree,point,&|m|matches!(m,Message::BoardCardEditScoped{action,..}if matches!(action.as_ref(),Message::CardEditSave)));
+            assert!(app.card_edit.is_none());
+            let saved=db.list_board_cards(scope.board).unwrap();assert_eq!(saved[1],imported[1]);
+            assert_eq!(saved[0].content,edited);
+            assert_eq!(BoardFields::read(&saved[0].extra_json).unwrap().page_text.as_deref(),Some(edited.as_str()));
+            let mut expected=imported[0].clone();expected.content=edited.clone();expected.extra_json=saved[0].extra_json.clone();assert_eq!(saved[0],expected);
+            // Actual fresh project reopen, then conflict and discard through
+            // the rendered card form cannot erase data from the other writer.
+            drop(app);let mut app=open(&path);let win=app.main_window_id.unwrap();send(&mut app,Message::WindowResized(win,size.width,size.height));
+            send(&mut app,Message::Tool(Tool::SetDark));send(&mut app,Message::TreeSelect(space));app.board_zoom=1.;app.graph_offset=(0.,0.);
+            let mut tree=Tree::empty();
+            open_form(&mut app,&mut tree);
+            assert_eq!(board_dialogue_edit::plain_text(&app.card_edit.as_ref().unwrap().content),edited);
+            type_at_end(&mut app,&mut tree,'Б');
+            db.update_board_card(cards[0].id,&BoardCardPatch{title:Some("Внешнее имя".into()),..Default::default()}).unwrap();
+            let external=db.list_board_cards(scope.board).unwrap();
+            let point=button(&app,&mut tree,"Сохранить");
+            click(&mut app,&mut tree,point,&|m|matches!(m,Message::BoardCardEditScoped{action,..}if matches!(action.as_ref(),Message::CardEditSave)));
+            assert!(app.card_edit.as_ref().unwrap().save_failed);assert_eq!(db.list_board_cards(scope.board).unwrap(),external);
+            let point=button(&app,&mut tree,"Отбросить черновик");
+            click(&mut app,&mut tree,point,&|m|matches!(m,Message::BoardCardEditScoped{action,..}if matches!(action.as_ref(),Message::CardEditDiscard)));
+            assert!(app.card_edit.is_none());assert_eq!(db.list_board_cards(scope.board).unwrap(),external);
+            assert_eq!(db.get_page(page).unwrap().unwrap(),saved_page);assert_eq!(db.get_page(space).unwrap().unwrap(),saved_space);
+            assert_eq!(std::fs::read(&valid).unwrap(),document.as_bytes());
+            assert_eq!(std::fs::read(&second).unwrap(),bytes);
+
+        });
+    }
+
+    fn actual_control_glyphs(app:&App,tree:&mut Tree,size:Size,names:&[&str])->Vec<(String,Vec<u16>)>{
+        let el=app.main_view();tree.diff(el.as_widget());let mut r=software();
+        let node=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+        let viewport=Rectangle::with_size(size);let theme=app.theme();let palette=theme.extended_palette();
+        el.as_widget().draw(tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+        let Renderer::Secondary(mut skia)=r else{panic!()};let mut found=Vec::new();
+        for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+            if let RenderedText::Paragraph{paragraph,..}=t{
+                if let Some(p)=paragraph.upgrade(){
+                    let name=p.buffer().lines.iter().map(|line|line.text()).collect::<Vec<_>>().join("\n");
+                    if names.iter().any(|n|*n==name){let ids=p.buffer().layout_runs().flat_map(|run|run.glyphs.iter().map(|g|g.glyph_id)).collect::<Vec<_>>();found.push((name,ids));}
+                }
+            }
+        }}}
+        found
+    }
+
+    #[test]
+    fn actual_craft_calculator_identifies_invalid_quantity_fields_and_preserves_recipe(){
+        let(dir,path,page,_space,_map,objects)=fixture();
+        crate::settings::with_test_file(dir.path().join("craft-calculator-settings.json"),||{
+            let db=ProjectDatabase::open(&path).unwrap();
+            let items=objects[2].0;let crafts=objects[5].0;
+            let name="Медная руда высшего качества с северного рудника — редкий материал для кузницы";
+            let ore=db.create_world_object(items,name).unwrap();
+            let other=db.create_world_object(items,name).unwrap();
+            let recipe=db.create_world_object(crafts,"Заготовки QA").unwrap();
+            let raw=json!({"ingredients":[{"resource_id":ore,"quantity":3},{"resource_id":other,"quantity":2},{"name":name,"quantity":5},{"name":"Уголь","quantity":7}],"result_name":"Заготовки","custom":{"keep":true}}).to_string();
+            db.update_world_object(recipe,&WorldObjectPatch{extra_json:Some(raw),description:Some("Описание  \n\n".into()),..Default::default()}).unwrap();
+            let before=db.list_world_objects(crafts).unwrap();
+            let saved_items=db.list_world_objects(items).unwrap();let saved_page=db.get_page(page).unwrap().unwrap();
+            let size=Size::new(1500.,800.);
+            let fresh=|dark|{
+                let mut app=open(&path);let win=app.main_window_id.unwrap();
+                send(&mut app,Message::WindowResized(win,size.width,size.height));
+                send(&mut app,Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));app
+            };
+            let labels=|app:&App,tree:&mut Tree|render_at_size(app,tree,size,None);
+            let locate=|app:&App,tree:&mut Tree,label:&str|labels(app,tree).into_iter().rev()
+                .find(|(s,b)|s==label&&b.x>=0.&&b.y>=0.&&b.x+b.width<=size.width&&b.y+b.height<=size.height)
+                .unwrap_or_else(||panic!("actual label not found: {label}")).1;
+            let click=|app:&mut App,tree:&mut Tree,point:Point,predicate:&dyn Fn(&Message)->bool|{
+                let mut all=vec![];
+                for event in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{
+                    for m in dispatch_event_at_size(app,tree,size,point,Event::Mouse(event)){all.push(m.clone());send(app,m);}
+                }
+                send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                if !all.iter().any(predicate){panic!("actual click missing at {point:?}: {all:?}");}
+            };
+            let open_recipe=|app:&mut App,tree:&mut Tree|{
+                if app.selected_category!=Some(crafts){
+                    let at=locate(app,tree,"Крафты").center();
+                    click(app,tree,at,&|m|matches!(m,Message::CategorySelect(id)if *id==crafts));
+                }
+                let at=locate(app,tree,"Заготовки QA").center();
+                click(app,tree,at,&|m|matches!(m,Message::ObjectSelect(id)if *id==recipe));
+                assert!(app.object_window&&app.selected_object==Some(recipe));
+            };
+            let rect=|app:&App|app.float_metrics.borrow()[&FloatKind::Object].rect;
+            let in_body=|app:&App,r:Rectangle|{
+                let o=rect(app);
+                r.x>=o.x+10.&&r.x+r.width<=o.x+o.width-10.&&r.y>=o.y+38.&&r.y+r.height<=o.y+o.height-52.
+            };
+            let scroll=|app:&mut App,tree:&mut Tree,dy:f32|{
+                let o=rect(app);let at=Point::new(o.x+o.width-15.,o.y+o.height/2.);
+                for m in dispatch_event_at_size(app,tree,size,at,Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Pixels{x:0.,y:dy}})){send(app,m);}
+            };
+            let find=|app:&mut App,tree:&mut Tree,label:&str,dy:f32|{
+                for _ in 0..18{
+                    if let Some((_,r))=labels(app,tree).into_iter().find(|(s,r)|s==label&&in_body(app,*r)){return r;}
+                    scroll(app,tree,dy);
+                }
+                panic!("could not scroll to actual {label}");
+            };
+            let field=|m:&Message,wanted:bool|matches!(m,Message::WorldFormScoped{message,..}if match message.as_ref(){Message::CraftWanted{..}=>wanted,Message::CraftBatch{..}=>!wanted,_=>false});
+            let input=|app:&mut App,tree:&mut Tree,wanted:bool,new:&str|{
+                let label=if wanted{"Нужно изделий"}else{"Выход за изготовление"};
+                let mut r=find(app,tree,label,-70.);
+                for _ in 0..5{
+                    if r.y+r.height+38.<=rect(app).y+rect(app).height-52.{break;}
+                    scroll(app,tree,-70.);r=find(app,tree,label,-70.);
+                }
+                let at=Point::new(r.x+25.,r.y+r.height+18.);
+                // Focus real native text field, then Russian-layout Ctrl+A.
+                for event in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{
+                    for m in dispatch_event_at_size(app,tree,size,at,Event::Mouse(event)){send(app,m);}
+                }
+                let press=|app:&mut App,tree:&mut Tree,key:Key,physical:keyboard::key::Code,modifiers:Modifiers,typed:Option<String>|{
+                    for m in dispatch_event_at_size(app,tree,size,at,Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers))){send(app,m);}
+                    let msgs=dispatch_event_at_size(app,tree,size,at,Event::Keyboard(keyboard::Event::KeyPressed{
+                        key:key.clone(),modified_key:key.clone(),physical_key:keyboard::key::Physical::Code(physical),location:keyboard::Location::Standard,modifiers,text:typed.map(Into::into),
+                    }));
+                    for m in msgs.iter().cloned(){send(app,m);}
+                    for m in dispatch_event_at_size(app,tree,size,at,Event::Keyboard(keyboard::Event::KeyReleased{key,location:keyboard::Location::Standard,modifiers})){send(app,m);}
+                    msgs
+                };
+                press(app,tree,Key::Character("ф".into()),keyboard::key::Code::KeyA,Modifiers::CTRL,None);
+                let mut edited=press(app,tree,Key::Named(Named::Backspace),keyboard::key::Code::Backspace,Modifiers::empty(),None);
+                assert!(edited.iter().any(|m|field(m,wanted)),"actual field clear {label}: {edited:?}");
+                for ch in new.chars(){
+                    let code=match ch{'0'=>keyboard::key::Code::Digit0,'7'=>keyboard::key::Code::Digit7,'3'=>keyboard::key::Code::Digit3,'x'=>keyboard::key::Code::KeyX,_=>unreachable!()};
+                    let ms=press(app,tree,Key::Character(ch.to_string().into()),code,Modifiers::empty(),Some(ch.to_string()));
+                    assert!(ms.iter().any(|m|field(m,wanted)),"actual input {label}: {ms:?}");edited.extend(ms);
+                }
+                let actual=if wanted{&app.world_crafting.wanted}else{&app.world_crafting.per_batch};
+                assert_eq!(actual,new,"actual editable input {label}");
+                edited.into_iter().rev().find(|m|field(m,wanted)).unwrap()
+            };
+            let valid_summary="Изготовлений: 3 · Получится: 9 · Остаток: 2";
+            let ingredients_hint="В поле «Ингредиенты»: Дерево: 3 (каждый ресурс с новой строки). Количество — на одно изготовление.";
+            let old_error="Количество должно быть положительным целым числом";
+            let wanted_error="«Нужно изделий»: введите положительное целое число.";
+            let batch_error="«Выход за изготовление»: введите положительное целое число.";
+            let mut violations=vec![];
+            for dark in [true,false]{
+                let theme=if dark{"dark"}else{"light"};
+                let mut app=fresh(dark);let mut tree=Tree::empty();
+                open_recipe(&mut app,&mut tree);
+                let count=app.project.as_ref().unwrap().db.connection().total_changes();
+                let _=labels(&app,&mut tree);assert_eq!(rect(&app).width,world_form::WIDTH,"Craft form should keep the existing width");
+                // Real scrolling below the recipe fields and keyboard quantity editing.
+                let r=find(&mut app,&mut tree,"Нужно изделий",-110.);
+                let target_y=rect(&app).y+270.;
+                if r.y>target_y{scroll(&mut app,&mut tree,target_y-r.y);}
+                let stale=input(&mut app,&mut tree,true,"7");input(&mut app,&mut tree,false,"3");
+                let summary=find(&mut app,&mut tree,valid_summary,-70.);
+                let mut row_rects=vec![];
+                for (n,q) in [(format!("{name} · объект #{ore}"),"9"),(format!("{name} · объект #{other}"),"6"),(format!("{name} · по названию"),"15"),("Уголь".into(),"21")] {
+                    let r=find(&mut app,&mut tree,&n,-45.);
+                    assert!(r.height>=if n=="Уголь"{16.}else{32.},"resource name clipped vertically: {r:?}");
+                    let ls=labels(&app,&mut tree);
+                    let amount=ls.iter().find(|(s,b)|s==q&&in_body(&app,*b)&&b.height>=16.&&(b.y-r.y).abs()<4.&&b.x>r.x+100.).unwrap_or_else(||panic!("no actual amount {q} for {n}")).1;
+                    assert!(amount.x+amount.width<=rect(&app).x+rect(&app).width-20.-15.+1.,"quantity has no visual gap from scrollbar: {amount:?}");
+                    row_rects.push((n,q,r,amount));
+                }
+                eprintln!("{theme} valid summary={summary:?}; rows={row_rects:?}");
+                render_at_size(&app,&mut tree,size,Some(&format!("craft-{theme}-valid")));
+                // Scroll back just far enough for both quantity inputs.
+                for _ in 0..16{
+                    if labels(&app,&mut tree).iter().any(|(s,r)|s=="Нужно изделий"&&in_body(&app,*r)&&r.y+r.height+35.<rect(&app).y+rect(&app).height-52.){break;}
+                    scroll(&mut app,&mut tree,60.);
+                }
+                input(&mut app,&mut tree,true,"");
+                let ls=labels(&app,&mut tree);
+                render_at_size(&app,&mut tree,size,Some(&format!("craft-{theme}-wanted-empty")));
+                let has=|app:&App,ls:&Vec<(String,Rectangle)>,label:&str|ls.iter().any(|(s,b)|s==label&&in_body(app,*b)&&b.height>=15.);
+                if !has(&app,&ls,wanted_error)||has(&app,&ls,ingredients_hint){violations.push(format!("{theme} empty wanted: generic={} irrelevant ingredient guidance={}",has(&app,&ls,old_error),has(&app,&ls,ingredients_hint)));}
+                assert!(!has(&app,&ls,valid_summary),"invalid quantity must not display stale result");
+                input(&mut app,&mut tree,true,"x");
+                let ls=labels(&app,&mut tree);
+                if !has(&app,&ls,wanted_error)||has(&app,&ls,ingredients_hint){violations.push(format!("{theme} invalid wanted text is not attributed to wanted field"));}
+                input(&mut app,&mut tree,true,"7");
+                input(&mut app,&mut tree,false,"0");
+                let ls=labels(&app,&mut tree);
+                render_at_size(&app,&mut tree,size,Some(&format!("craft-{theme}-batch-zero")));
+                if !has(&app,&ls,batch_error)||has(&app,&ls,ingredients_hint){violations.push(format!("{theme} invalid batch: generic={} irrelevant ingredient guidance={}",has(&app,&ls,old_error),has(&app,&ls,ingredients_hint)));}
+                assert!(!has(&app,&ls,valid_summary));
+                input(&mut app,&mut tree,true,"");
+                let ls=labels(&app,&mut tree);
+                render_at_size(&app,&mut tree,size,Some(&format!("craft-{theme}-both-invalid")));
+                if !has(&app,&ls,wanted_error)||!has(&app,&ls,batch_error)||has(&app,&ls,ingredients_hint){violations.push(format!("{theme} two invalid fields are not identified independently"));}
+                input(&mut app,&mut tree,true,"7");input(&mut app,&mut tree,false,"3");
+                find(&mut app,&mut tree,valid_summary,-70.);
+                assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),count);
+                assert!(app.object_dirty_since.is_none());
+                assert_eq!(db.list_world_objects(crafts).unwrap(),before);assert_eq!(db.list_world_objects(items).unwrap(),saved_items);
+                assert_eq!(db.get_page(page).unwrap().unwrap(),saved_page);
+                // Close via actual footer; old visible input callback cannot
+                // write into the next generation of the same recipe form.
+                let at=locate(&app,&mut tree,"Закрыть").center();
+                click(&mut app,&mut tree,at,&|m|matches!(m,Message::WorldFormScoped{message,..}if matches!(message.as_ref(),Message::ObjectWindowClose)));
+                assert!(!app.object_window);
+                open_recipe(&mut app,&mut tree);assert_eq!(app.world_crafting.wanted,"1");
+                send(&mut app,stale);assert_eq!(app.world_crafting.wanted,"1");assert_eq!(app.world_crafting.per_batch,"1");
+                assert!(app.object_dirty_since.is_none());assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),count);
+                assert_eq!(db.list_world_objects(crafts).unwrap(),before);assert_eq!(db.list_world_objects(items).unwrap(),saved_items);
+                // The old ingredient-format hint remains useful for an
+                // actual ingredient error with valid default quantities.
+                let at=locate(&app,&mut tree,"Закрыть").center();
+                click(&mut app,&mut tree,at,&|m|matches!(m,Message::WorldFormScoped{message,..}if matches!(message.as_ref(),Message::ObjectWindowClose)));
+                let at=locate(&app,&mut tree,&objects[5].2).center();
+                click(&mut app,&mut tree,at,&|m|matches!(m,Message::ObjectSelect(id)if *id==objects[5].1));
+                assert_eq!((&app.world_crafting.wanted,&app.world_crafting.per_batch),(&"1".to_string(),&"1".to_string()));
+                let r=find(&mut app,&mut tree,"Добавьте ингредиенты с количеством на одно изготовление",-110.);
+                let target=rect(&app).y+280.;if r.y>target{scroll(&mut app,&mut tree,target-r.y);}
+                let h=find(&mut app,&mut tree,ingredients_hint,-70.);
+                assert!(h.height>=30.,"actual ingredient hint must be readable");
+                render_at_size(&app,&mut tree,size,Some(&format!("craft-{theme}-ingredient-error")));
+                assert!(app.object_dirty_since.is_none());assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),count);
+                assert_eq!(db.list_world_objects(crafts).unwrap(),before);
+            }
+            assert!(violations.is_empty(),"actual calculator validation: {violations:?}");
+        });
+    }
+
+    #[test]
+    fn actual_dialogue_scene_form_controls_clear_scrollbar(){
+        use writer_world_core::board_fields::{BoardFields,BoardFieldTarget,DialogueLine,Participant,WorldSnapshot};
+        use crate::board_dialogue_edit::Action;
+        let(dir,path,page,space,_map,objects)=fixture();
+        crate::settings::with_test_file(dir.path().join("dialogue-controls-settings.json"),||{
+            let db=ProjectDatabase::open(&path).unwrap();
+            let board:i64=db.get_page(space).unwrap().unwrap().content.strip_prefix(SPACE_MARK).unwrap().parse().unwrap();
+            let dialogue=db.create_board_card(board,"Диалог QA","dialogue",75.,75.).unwrap();
+            let scene=db.create_board_card(board,"Сцена QA","scene",75.,380.).unwrap();
+            let person=|id,name:&str|Participant{id,object:WorldSnapshot{kind:"character".into(),name:name.into(),..Default::default()}};
+            let fields=BoardFields{
+                dialogue_left:vec![person(11,"Герой с чрезвычайно длинным именем и фамилией"),person(12,"Левый запасной участник")],
+                dialogue_right:vec![person(37,"Страж с таким же длинным именем и фамилией"),person(38,"Правый запасной участник")],
+                dialogue_lines:vec![DialogueLine{speaker_id:11,text:"Первая  \n".into()},DialogueLine{speaker_id:37,text:"Вторая\n\n".into()},DialogueLine{speaker_id:11,text:"Третья".into()}],
+                ..Default::default()
+            };
+            let scene_fields=BoardFields{scene_participants:vec![person(42,"Первый участник сцены с длинным именем и фамилией"),person(43,"Второй участник сцены с длинным именем и фамилией")],..Default::default()};
+            let legacy=r#"{"legacy":{"typed":[7,false]}}"#;
+            let description="Описание  \n\n";
+            for (id,raw) in [(dialogue,fields.write(legacy).unwrap()),(scene,scene_fields.write(legacy).unwrap())]{
+                db.update_board_card(id,&BoardCardPatch{content:Some(description.into()),extra_json:Some(raw),..Default::default()}).unwrap();
+            }
+            let initial=db.list_board_cards(board).unwrap();
+            let saved_page=db.get_page(page).unwrap().unwrap();let saved_space=db.get_page(space).unwrap().unwrap();
+            let size=Size::new(1500.,800.);
+            let fresh=|dark|{
+                let mut app=open(&path);let win=app.main_window_id.unwrap();
+                send(&mut app,Message::WindowResized(win,size.width,size.height));
+                send(&mut app,Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));
+                send(&mut app,Message::TreeSelect(space));app.board_zoom=1.;app.graph_offset=(0.,0.);app
+            };
+            let locate=|app:&App,tree:&mut Tree,label:&str|render_at_size(app,tree,size,None).into_iter().rev()
+                .find(|(s,b)|s==label&&b.x>=0.&&b.y>=0.&&b.x+b.width<=size.width&&b.y+b.height<=size.height)
+                .unwrap_or_else(||panic!("actual label not found: {label}")).1;
+            let clicks=|app:&mut App,tree:&mut Tree,point:Point|{
+                let mut all=vec![];
+                for event in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{
+                    for m in dispatch_event_at_size(app,tree,size,point,Event::Mouse(event)){all.push(m.clone());send(app,m);}
+                }
+                send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                all
+            };
+            let click=|app:&mut App,tree:&mut Tree,point:Point,predicate:&dyn Fn(&Message)->bool|{
+                let ms=clicks(app,tree,point);
+                ms.into_iter().find(|m|predicate(m)).unwrap_or_else(||panic!("actual click missing at {point:?}"))
+            };
+            let open_form=|app:&mut App,tree:&mut Tree,id:i64,point:Point|{
+                let msgs=dispatch_event_at_size(app,tree,size,point,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)));
+                assert!(msgs.iter().any(|m|matches!(m,Message::BoardContextAt{menu:CtxMenu::BoardCard(i),..}if *i==id)),"actual card context {id}: {msgs:?}");
+                for m in msgs{send(app,m);}
+                send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                let at=locate(app,tree,"Текст и свойства").center();
+                click(app,tree,at,&|m|matches!(m,Message::BoardContextEdit{id:i,rename:false,..}if *i==id));
+                assert_eq!(app.card_edit.as_ref().map(|edit|edit.id),Some(id));
+            };
+            let close=|app:&mut App,tree:&mut Tree,label:&str|{
+                let at=locate(app,tree,label).center();
+                click(app,tree,at,&|m|matches!(m,Message::BoardCardEditScoped{action,..}if matches!(action.as_ref(),Message::CardEditSave|Message::CardEditCancel)));
+                assert!(app.card_edit.is_none());
+            };
+            // The footer actions share the scrollable's right edge. The default
+            // 10px Iced track lies inside that edge; real mouse events use it.
+            let lane=|app:&App,tree:&mut Tree|{
+                let save=locate(app,tree,"Сохранить");
+                save.x+save.width // text ends exactly one 10px button padding before panel edge
+            };
+            let wheel=|app:&mut App,tree:&mut Tree,amount:f32|{
+                let at=Point::new(lane(app,tree)+5.,250.);
+                for m in dispatch_event_at_size(app,tree,size,at,Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Pixels{x:0.,y:amount}})){send(app,m);}
+            };
+            let visible=|r:Rectangle|r.y>=163.&&r.y+r.height<=376.;
+            let find=|app:&mut App,tree:&mut Tree,label:&str,dy:f32|{
+                for _ in 0..30{
+                    if let Some((_,r))=render_at_size(app,tree,size,None).into_iter().find(|(s,r)|s==label&&visible(*r)){return r;}
+                    wheel(app,tree,dy);
+                }
+                panic!("could not scroll to actual {label}");
+            };
+            let row_label=|app:&App,tree:&mut Tree,label:&str,y:f32|{
+                render_at_size(app,tree,size,None).into_iter().find(|(s,r)|s==label&&visible(*r)&&(r.center().y-y).abs()<4.).map(|(_,r)|r)
+            };
+            let mut violations=vec![];
+            for dark in [true,false]{
+                let theme=if dark{"dark"}else{"light"};
+                let mut app=fresh(dark);let mut tree=Tree::empty();
+                open_form(&mut app,&mut tree,dialogue,Point::new(400.,245.));
+                let right=lane(&app,&mut tree);
+                let add=find(&mut app,&mut tree,"+ Участник справа",-42.);
+                render_at_size(&app,&mut tree,size,Some(&format!("controls-{theme}-dialogue-add")));
+                if add.x+add.width+10.>right-4.{violations.push(format!("{theme} dialogue add touches scrollbar"));}
+                let first=find(&mut app,&mut tree,"1.",-42.);
+                let y=first.center().y;
+                let remove=row_label(&app,&mut tree,"Удалить",y).expect("reply delete visible");
+                let up=row_label(&app,&mut tree,"Вверх",y);
+                let down=row_label(&app,&mut tree,"Вниз",y);
+                render_at_size(&app,&mut tree,size,Some(&format!("controls-{theme}-dialogue-row")));
+                eprintln!("{theme} lane={right:.1}, reply delete={remove:?}, up={up:?}, down={down:?}");
+                if remove.x+remove.width+10.>right-4.{violations.push(format!("{theme} reply Delete extends into scrollbar"));}
+                if up.is_none()||down.is_none(){violations.push(format!("{theme} reorder controls have no readable labels"));}
+                let glyphs=actual_control_glyphs(&app,&mut tree,size,&["Вверх","Вниз","Удалить","↑","↓"]);
+                eprintln!("{theme} rendered glyph IDs: {glyphs:?}");
+                for (name,count) in [("Вверх",5),("Вниз",4),("Удалить",7)]{
+                    if !glyphs.iter().any(|(s,ids)|s==name&&ids.len()==count&&ids.iter().all(|id|*id!=0)){
+                        violations.push(format!("{theme} missing or incomplete control glyphs: {name}"));
+                    }
+                }
+                let labels=render_at_size(&app,&mut tree,size,None);
+                let right_crosses=labels.iter().filter(|(s,r)|s=="×"&&visible(*r)&&r.x>700.).collect::<Vec<_>>();
+                assert_eq!(right_crosses.len(),2,"both right participant rows reachable");
+                for (_,r) in right_crosses{
+                    if r.x+r.width+10.>right-4.{violations.push(format!("{theme} dialogue participant Remove extends into scrollbar"));}
+                }
+                let speaker=labels.iter().find(|(s,r)|s.ends_with(" · слева #11")&&visible(*r)).expect("full selected speaker side and ID");
+                assert!(speaker.0.contains("...")||speaker.0.contains('…'),"long name should elide without losing side/id: {}",speaker.0);
+                assert!(speaker.1.x+speaker.1.width<up.map(|r|r.x).unwrap_or(remove.x),"speaker text must not overlap row controls");
+                close(&mut app,&mut tree,"Закрыть");
+                open_form(&mut app,&mut tree,scene,Point::new(400.,565.));
+                let right=lane(&app,&mut tree);
+                let add=find(&mut app,&mut tree,"+ Участник",-42.);
+                let cross=find(&mut app,&mut tree,"×",-42.);
+                render_at_size(&app,&mut tree,size,Some(&format!("controls-{theme}-scene")));
+                eprintln!("{theme} lane={right:.1}, scene add={add:?}, remove={cross:?}");
+                if add.x+add.width+9.>right-4.{violations.push(format!("{theme} Scene Add extends into scrollbar"));}
+                if cross.x+cross.width+10.>right-4.{violations.push(format!("{theme} Scene Remove extends into scrollbar"));}
+                close(&mut app,&mut tree,"Закрыть");
+                assert_eq!(db.list_board_cards(board).unwrap(),initial);
+            }
+            assert!(violations.is_empty(),"real minimum form geometry: {violations:?}");
+
+            // Actual product action path. Use the same real rendered hit
+            // rectangles with state/generation checks on every click.
+            let mut app=fresh(true);let mut tree=Tree::empty();
+            let dpoint=Point::new(400.,245.);let spoint=Point::new(400.,565.);
+            let draft=|app:&App|app.card_edit.as_ref().unwrap().typed.fields.clone().unwrap();
+            open_form(&mut app,&mut tree,dialogue,dpoint);
+            let first=find(&mut app,&mut tree,"1.",-42.);
+            let up=row_label(&app,&mut tree,"Вверх",first.center().y).unwrap();
+            let down=row_label(&app,&mut tree,"Вниз",first.center().y).unwrap();
+            let before=draft(&app);
+            let disabled=clicks(&mut app,&mut tree,up.center());
+            assert!(!disabled.iter().any(|m|matches!(m,Message::BoardDialogueEdit{action:Action::MoveUp(_),..})));
+            assert_eq!(draft(&app),before);
+            let stale=click(&mut app,&mut tree,down.center(),&|m|matches!(m,Message::BoardDialogueEdit{action:Action::MoveDown(0),..}));
+            let mut expected=fields.clone();expected.dialogue_lines.swap(0,1);
+            assert_eq!(draft(&app),expected);send(&mut app,stale);assert_eq!(draft(&app),expected);
+            let third=find(&mut app,&mut tree,"3.",-42.);
+            let down=row_label(&app,&mut tree,"Вниз",third.center().y).unwrap();
+            render_at_size(&app,&mut tree,size,Some("controls-dark-last-disabled"));
+            assert!(!clicks(&mut app,&mut tree,down.center()).iter().any(|m|matches!(m,Message::BoardDialogueEdit{action:Action::MoveDown(_),..})));
+            assert_eq!(draft(&app),expected);
+            let up=row_label(&app,&mut tree,"Вверх",third.center().y).unwrap();
+            click(&mut app,&mut tree,up.center(),&|m|matches!(m,Message::BoardDialogueEdit{action:Action::MoveUp(2),..}));
+            expected.dialogue_lines.swap(1,2);assert_eq!(draft(&app),expected);
+            let third=find(&mut app,&mut tree,"3.",-42.);
+            let delete=row_label(&app,&mut tree,"Удалить",third.center().y).unwrap();
+            // Click very near the right border of the visible Delete button,
+            // in the area that previously sat under the floating scrollbar.
+            let x=delete.x+delete.width+7.;
+            click(&mut app,&mut tree,Point::new(x,delete.center().y),&|m|matches!(m,Message::BoardDialogueEdit{action:Action::Delete(2),..}));
+            expected.dialogue_lines.remove(2);assert_eq!(draft(&app),expected);
+            let add=find(&mut app,&mut tree,"+ Реплика",-42.);
+            click(&mut app,&mut tree,add.center(),&|m|matches!(m,Message::BoardDialogueEdit{action:Action::AddLine,..}));
+            expected.dialogue_lines.push(DialogueLine{speaker_id:11,text:String::new()});
+            assert_eq!(draft(&app),expected);
+            // Scroll back to participant rows. Right-hand second participant
+            // doesn't speak; right-edge remove must dispatch exact ID 38.
+            let _=find(&mut app,&mut tree,"+ Участник справа",42.);
+            let mut remove_at=None;
+            for _ in 0..14{
+                let labels=render_at_size(&app,&mut tree,size,None);
+                let p=labels.iter().find(|(s,r)|s.starts_with("Правый запасной")&&visible(*r));
+                if let Some((_,p))=p{
+                    remove_at=labels.iter().find(|(s,r)|s=="×"&&visible(*r)&&r.x>700.&&(r.center().y-p.center().y).abs()<5.).map(|(_,r)|Point::new(r.x+r.width+7.,r.center().y));
+                    if remove_at.is_some(){break;}
+                }
+                wheel(&mut app,&mut tree,-20.);
+            }
+            click(&mut app,&mut tree,remove_at.expect("exact participant row"),&|m|matches!(m,Message::BoardDialogueEdit{action:Action::RemoveParticipant(38),..}));
+            expected.dialogue_right.retain(|p|p.id!=38);assert_eq!(draft(&app),expected);
+            close(&mut app,&mut tree,"Сохранить");
+            let saved=db.list_board_cards(board).unwrap();
+            assert_eq!(BoardFields::read(&saved[0].extra_json).unwrap(),expected);
+            assert_eq!(saved[0].content,description);assert_eq!(saved[1],initial[1]);
+            assert_eq!(serde_json::from_str::<Value>(&saved[0].extra_json).unwrap()["legacy"],json!({"typed":[7,false]}));
+            // Actual participant Add on both forms and actual picker row.
+            open_form(&mut app,&mut tree,dialogue,dpoint);
+            let add=find(&mut app,&mut tree,"+ Участник справа",-42.);
+            click(&mut app,&mut tree,add.center(),&|m|matches!(m,Message::BoardDialogueEdit{action:Action::AddParticipant(BoardFieldTarget::DialogueRight),..}));
+            assert!(app.card_edit.is_none()&&app.board_ux.field_picker.is_some());
+            let world=&objects[0].2;
+            let label=format!("{world} · Персонажи");let at=locate(&app,&mut tree,&label).center();
+            click(&mut app,&mut tree,at,&|m|matches!(m,Message::BoardFieldPicker{action:board_field_ui::Action::Choose(id),..}if *id==objects[0].1));
+            assert!(app.board_ux.field_picker.is_none());
+            let after=db.list_board_cards(board).unwrap();let actual=BoardFields::read(&after[0].extra_json).unwrap();
+            assert_eq!(actual.dialogue_lines,expected.dialogue_lines);assert_eq!(actual.dialogue_left,expected.dialogue_left);
+            assert_eq!(actual.dialogue_right.len(),2);assert_eq!(actual.dialogue_right[0],expected.dialogue_right[0]);assert_eq!(actual.dialogue_right[1].object.name,*world);
+            assert_eq!(after[0].content,description);assert_eq!(after[1],initial[1]);
+            open_form(&mut app,&mut tree,scene,spoint);
+            let _=find(&mut app,&mut tree,"+ Участник",-42.);
+            let cross=find(&mut app,&mut tree,"×",-42.);
+            click(&mut app,&mut tree,Point::new(cross.x+cross.width+7.,cross.center().y),&|m|matches!(m,Message::BoardDialogueEdit{action:Action::RemoveSceneParticipant(42),..}));
+            let add=find(&mut app,&mut tree,"+ Участник",42.);
+            click(&mut app,&mut tree,Point::new(add.x+add.width+6.,add.center().y),&|m|matches!(m,Message::BoardDialogueEdit{action:Action::AddParticipant(BoardFieldTarget::SceneParticipant),..}));
+            let at=locate(&app,&mut tree,&label).center();
+            click(&mut app,&mut tree,at,&|m|matches!(m,Message::BoardFieldPicker{action:board_field_ui::Action::Choose(id),..}if *id==objects[0].1));
+            let final_rows=db.list_board_cards(board).unwrap();
+            let actual=BoardFields::read(&final_rows[1].extra_json).unwrap();
+            assert_eq!(actual.scene_participants.len(),2);assert_eq!(actual.scene_participants[0],scene_fields.scene_participants[1]);
+            assert_eq!(actual.scene_participants[1].object.name,*world);
+            assert_eq!(final_rows[0],after[0]);assert_eq!(final_rows[1].content,description);
+            assert_eq!(serde_json::from_str::<Value>(&final_rows[1].extra_json).unwrap()["legacy"],json!({"typed":[7,false]}));
+            drop(app);let mut app=fresh(false);let mut tree=Tree::empty();
+            open_form(&mut app,&mut tree,dialogue,dpoint);close(&mut app,&mut tree,"Закрыть");
+            open_form(&mut app,&mut tree,scene,spoint);close(&mut app,&mut tree,"Закрыть");
+            assert_eq!(db.list_board_cards(board).unwrap(),final_rows);
+            assert_eq!(db.get_page(page).unwrap().unwrap(),saved_page);assert_eq!(db.get_page(space).unwrap().unwrap(),saved_space);
+        });
+    }
+
+    #[test]
+    fn actual_dialogue_replies_and_scene_note_preserve_authored_rows(){
+        use writer_world_core::board_fields::{BoardFields,DialogueLine,Participant,WorldSnapshot};
+        let(dir,path,page,space,_map,_objects)=fixture();
+        crate::settings::with_test_file(dir.path().join("dialogue-row-settings.json"),||{
+            let db=ProjectDatabase::open(&path).unwrap();
+            let board:i64=db.get_page(space).unwrap().unwrap().content.strip_prefix(SPACE_MARK).unwrap().parse().unwrap();
+            let dialogue=db.create_board_card(board,"Две реплики","dialogue",75.,75.).unwrap();
+            let scene=db.create_board_card(board,"Сцена QA","scene",75.,75.).unwrap();
+            let note=db.create_board_card(board,"Заметка QA","note",75.,75.).unwrap();
+            let person=|id,name:&str|Participant{id,object:WorldSnapshot{kind:"character".into(),name:name.into(),..Default::default()}};
+            let reply="Ответ  \n\n".to_string();
+            let untouched="Соседняя реплика  \n".to_string();
+            let description="Описание  \n\n".to_string();
+            let fields=BoardFields{dialogue_left:vec![person(11,"Герой")],dialogue_right:vec![person(37,"Страж")],
+                dialogue_lines:vec![DialogueLine{speaker_id:11,text:reply.clone()},DialogueLine{speaker_id:37,text:untouched.clone()}],..Default::default()};
+            let scene_fields=BoardFields{scene_participants:vec![person(42,"Герой")],..Default::default()};
+            let legacy=r#"{"legacy":{"typed":[7,false]}}"#;
+            for (id,raw,x,y) in [(dialogue,fields.write(legacy).unwrap(),75.,75.),(scene,scene_fields.write(legacy).unwrap(),75.,380.),(note,legacy.into(),490.,75.)]{
+                db.update_board_card(id,&BoardCardPatch{content:Some(description.clone()),extra_json:Some(raw),x:Some(x),y:Some(y),..Default::default()}).unwrap();
+            }
+            let saved_page=db.get_page(page).unwrap().unwrap();let saved_space=db.get_page(space).unwrap().unwrap();
+            let initial=db.list_board_cards(board).unwrap();
+            let size=Size::new(1500.,800.);
+            let fresh=||{
+                let mut app=open(&path);let win=app.main_window_id.unwrap();
+                send(&mut app,Message::WindowResized(win,size.width,size.height));send(&mut app,Message::Tool(Tool::SetDark));
+                send(&mut app,Message::TreeSelect(space));app.board_zoom=1.;app.graph_offset=(0.,0.);app
+            };
+            let mut app=fresh();let mut tree=Tree::empty();
+            let button=|app:&App,tree:&mut Tree,label:&str|render_at_size(app,tree,size,None).into_iter().rev()
+                .find(|(s,b)|s==label&&b.x>=0.&&b.y>=0.&&b.x+b.width<=size.width&&b.y+b.height<=size.height)
+                .unwrap_or_else(||panic!("actual label not found: {label}")).1.center();
+            let click=|app:&mut App,tree:&mut Tree,point:Point,predicate:&dyn Fn(&Message)->bool|{
+                let mut seen=false;
+                for e in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{
+                    for m in dispatch_event_at_size(app,tree,size,point,Event::Mouse(e)){seen|=predicate(&m);send(app,m);}
+                }
+                send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                assert!(seen,"actual click missing at {point:?}");
+            };
+            let open_form=|app:&mut App,tree:&mut Tree,id:i64,point:Point|{
+                let msgs=dispatch_event_at_size(app,tree,size,point,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)));
+                assert!(msgs.iter().any(|m|matches!(m,Message::BoardContextAt{menu:CtxMenu::BoardCard(i),..}if *i==id)),"actual card context {id}: {msgs:?}");
+                for m in msgs{send(app,m);}
+                send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                let at=button(app,tree,"Текст и свойства");
+                click(app,tree,at,&|m|matches!(m,Message::BoardContextEdit{id:i,rename:false,..}if *i==id));
+                assert_eq!(app.card_edit.as_ref().map(|edit|edit.id),Some(id));
+            };
+            let typed=|m:&Message,index:Option<usize>|match index {
+                Some(index)=>matches!(m,Message::BoardDialogueEdit{action:board_dialogue_edit::Action::Text(i,_),..}if *i==index),
+                None=>matches!(m,Message::BoardDialogueEdit{action:board_dialogue_edit::Action::Content(_),..}|Message::CardEditAction(_)),
+            };
+            let append=|app:&mut App,tree:&mut Tree,at:Point,index:Option<usize>,ch:char|{
+                click(app,tree,at,&|m|typed(m,index));
+                for (key,physical,modifiers,text) in [(Key::Named(Named::End),keyboard::key::Code::End,Modifiers::CTRL,None),
+                    (Key::Character(ch.to_string().into()),keyboard::key::Code::KeyU,Modifiers::empty(),Some(ch.to_string().into()))]{
+                    let messages=dispatch_event_at_size(app,tree,size,at,Event::Keyboard(keyboard::Event::KeyPressed{
+                        key:key.clone(),modified_key:key,physical_key:keyboard::key::Physical::Code(physical),location:keyboard::Location::Standard,modifiers,text,
+                    }));
+                    assert!(messages.iter().any(|m|typed(m,index)),"actual focused key {index:?}: {messages:?}");
+                    for m in messages{send(app,m);}
+                }
+            };
+            let action=|app:&mut App,tree:&mut Tree,label:&str|{
+                let at=button(app,tree,label);
+                click(app,tree,at,&|m| match m {
+                    Message::BoardCardEditScoped{action,..}=>matches!(action.as_ref(),Message::CardEditSave|Message::CardEditCancel|Message::CardEditDiscard),
+                    Message::CardEditSave|Message::CardEditCancel|Message::CardEditDiscard=>true,_=>false
+                });
+            };
+            let dpoint=Point::new(400.,245.);
+            open_form(&mut app,&mut tree,dialogue,dpoint);
+            let dlabel=button(&app,&mut tree,"Описание диалога");
+            let description_at=Point::new(dlabel.x+400.,dlabel.y+20.);
+            // Actual wheel over title scrolls the participant and reply form.
+            let mut row_at=None;
+            for _i in 0..18 {
+                let labels=render_at_size(&app,&mut tree,size,None);
+                if let Some((_,r))=labels.iter().find(|(s,b)|s=="1."&&b.y>=145.&&b.y+b.height+65.<370.){
+                    row_at=Some(Point::new(r.x+70.,r.y+r.height+32.));break;
+                }
+                let messages=dispatch_event_at_size(&mut app,&mut tree,size,description_at,Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Pixels{x:0.,y:-45.}}));
+                for m in messages{send(&mut app,m);}
+            }
+            let at=row_at.expect("first reply reachable by actual mouse wheel");
+            render_at_size(&app,&mut tree,size,Some("dialogue-rows-before"));
+            append(&mut app,&mut tree,at,Some(0),'Ж');
+            render_at_size(&app,&mut tree,size,Some("dialogue-rows-edited"));
+            action(&mut app,&mut tree,"Сохранить");
+            let after=db.list_board_cards(board).unwrap();
+            let saved=BoardFields::read(&after[0].extra_json).unwrap();
+            assert_eq!(saved.dialogue_lines[0].text,reply.clone()+"Ж","terminal empty line in actual dialogue editor must not be lost");
+            assert_eq!(saved.dialogue_lines[1].text,untouched);
+            let mut expected=fields.clone();expected.dialogue_lines[0].text=reply.clone()+"Ж";
+            assert_eq!(saved,expected);assert_eq!(after[0].content,description);
+            assert_eq!(after[1..],initial[1..]);
+            assert_eq!(serde_json::from_str::<Value>(&after[0].extra_json).unwrap()["legacy"],json!({"typed":[7,false]}));
+            // Fresh project reopen retains the exact edited reply and no-op close.
+            drop(app);let mut app=fresh();let mut tree=Tree::empty();
+            open_form(&mut app,&mut tree,dialogue,dpoint);action(&mut app,&mut tree,"Закрыть");
+            assert_eq!(db.list_board_cards(board).unwrap(),after);
+            for (id,point,tag) in [(dialogue,dpoint,"dialogue-description"),(note,Point::new(770.,245.),"note"),(scene,Point::new(400.,565.),"scene")]{
+                open_form(&mut app,&mut tree,id,point);
+                let label=button(&app,&mut tree,if id==dialogue{"Описание диалога"}else{"Описание"});
+                let before=db.list_board_cards(board).unwrap().into_iter().find(|r|r.id==id).unwrap();
+                render_at_size(&app,&mut tree,size,Some(&format!("{tag}-rows-before")));
+                let at=Point::new(label.x,label.y+34.);
+                append(&mut app,&mut tree,at,None,'Я');
+                let newline=dispatch_event_at_size(&mut app,&mut tree,size,at,Event::Keyboard(keyboard::Event::KeyPressed{key:Key::Named(Named::Enter),modified_key:Key::Named(Named::Enter),physical_key:keyboard::key::Physical::Code(keyboard::key::Code::Enter),location:keyboard::Location::Standard,modifiers:Modifiers::empty(),text:None}));
+                assert!(newline.iter().any(|m|typed(m,None)));for m in newline{send(&mut app,m);}
+                render_at_size(&app,&mut tree,size,Some(&format!("{tag}-rows-edited")));
+                action(&mut app,&mut tree,"Сохранить");
+                let row=db.list_board_cards(board).unwrap().into_iter().find(|r|r.id==id).unwrap();
+                assert_eq!(row.content,description.clone()+"Я\n","terminal empty row lost in {tag}");
+                let mut expected=before;expected.content=description.clone()+"Я\n";assert_eq!(row,expected);
+                open_form(&mut app,&mut tree,id,point);
+                assert_eq!(board_dialogue_edit::plain_text(&app.card_edit.as_ref().unwrap().content),row.content);
+                action(&mut app,&mut tree,"Закрыть");
+                assert_eq!(db.list_board_cards(board).unwrap().into_iter().find(|r|r.id==id).unwrap(),row);
+            }
+            // Actual external change conflict; discard the unsaved draft only.
+            let point=Point::new(770.,245.);open_form(&mut app,&mut tree,note,point);
+            let label=button(&app,&mut tree,"Описание");append(&mut app,&mut tree,Point::new(label.x,label.y+34.),None,'Б');
+            db.update_board_card(note,&BoardCardPatch{title:Some("Внешнее имя".into()),..Default::default()}).unwrap();
+            let external=db.list_board_cards(board).unwrap();action(&mut app,&mut tree,"Сохранить");
+            assert!(app.card_edit.as_ref().unwrap().save_failed);action(&mut app,&mut tree,"Отбросить черновик");
+            assert!(app.card_edit.is_none());assert_eq!(db.list_board_cards(board).unwrap(),external);
+            assert_eq!(db.get_page(page).unwrap().unwrap(),saved_page);assert_eq!(db.get_page(space).unwrap().unwrap(),saved_space);
+        });
+    }
+
+    #[test]
     fn actual_file_drop_and_scope_guards(){
         use writer_world_core::board_fields::BoardFields;
         let(dir,path,page,space,_map,_objects)=fixture();
@@ -668,6 +1403,135 @@ mod tests {
             assert_eq!(app.graph_cards.last().unwrap().id,note);
             assert!(drag(&mut app,&mut tree,&other.2,other.1,dest).is_some());
             let after=db.list_board_cards(board).unwrap();assert_eq!(after.len(),2);assert_eq!(after[0],replaced[0]);
+        });
+    }
+
+    #[test]
+    fn actual_occupied_field_stale_copy_preserves_picker_and_requires_fresh_choice(){
+        use crate::board_field_ui::Action;
+        use writer_world_core::board_fields::{BoardFields,BoardFieldTarget};
+        let(dir,path,page,space,_map,objects)=fixture();
+        crate::settings::with_test_file(dir.path().join("field-copy-retry.json"),||{
+            let mut app=open(&path);let db=ProjectDatabase::open(&path).unwrap();
+            let size=Size::new(1500.,800.);let win=app.main_window_id.unwrap();
+            send(&mut app,Message::WindowResized(win,size.width,size.height));
+            send(&mut app,Message::Tool(Tool::SetDark));
+            send(&mut app,Message::TreeSelect(space));let board=app.board_file_drop_scope().unwrap().board;
+            let id=db.create_board_card(board,"Проверка","condition",75.,75.).unwrap();
+            app.load_graph();app.board_zoom=1.;app.graph_offset=(0.,0.);
+            let mut tree=Tree::empty();
+            let card=app.graph_cards.iter().find(|c|c.id==id).unwrap();
+            let field=Point::new(card.x as f32+card_size(card).width/2.,card.y as f32+card_size(card).height/2.);
+            assert_eq!(board_cards::hit_world_field(card,field),Some(BoardFieldTarget::ConditionContext));
+            let probe=Point::new(800.,420.);
+            let messages=dispatch_event_at_size(&mut app,&mut tree,size,probe,Event::Window(iced::window::Event::FileDropped(dir.path().join("unused.txt"))));
+            let(x,y)=messages.iter().find_map(|m|match m{Message::BoardTextFileDropped{x,y,..}=>Some((*x,*y)),_=>None}).unwrap();
+            let dest=Point::new(probe.x-x as f32+field.x,probe.y-y as f32+field.y);
+            let settle=|a:&mut App|send(a,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+            let drag=|app:&mut App,tree:&mut Tree,source:&str,object_id:i64,dest:Point|{
+                let left=size.width-app.pane_width(PaneKind::World).unwrap_or(360.);
+                let labels=render_at_size(app,tree,size,None);
+                let from=labels.iter().find(|(t,b)|t==source&&b.x>=left&&b.x+b.width<=size.width&&b.y>=0.&&b.y+b.height<=size.height)
+                    .unwrap_or_else(||panic!("source {source:?} not rendered: {labels:?}")).1.center();
+                for m in dispatch_event_at_size(app,tree,size,from,Event::Mouse(mouse::Event::CursorMoved{position:from})){send(app,m);}
+                send(app,Message::PointerMoved{window_id:win,x:from.x,y:from.y});
+                let messages=dispatch_event_at_size(app,tree,size,from,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+                assert!(messages.iter().any(|m|matches!(m,Message::WorldDragStart{object_id:i,..}if *i==object_id)));
+                for m in messages{send(app,m);}send(app,Message::PointerDown);
+                let request=app.world_drag.as_ref().unwrap().request;
+                for m in dispatch_event_at_size(app,tree,size,dest,Event::Mouse(mouse::Event::CursorMoved{position:dest})){send(app,m);}
+                send(app,Message::PointerMoved{window_id:win,x:dest.x,y:dest.y});
+                let messages=dispatch_event_at_size(app,tree,size,dest,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+                assert!(messages.iter().any(|m|matches!(m,Message::WorldDragDrop{request:r,at:DropPoint::Board{..}}if *r==request)));
+                for m in messages{send(app,m);}send(app,Message::SplitEnd(win));send(app,Message::WorldDragCancel(request));
+                assert!(app.world_drag.is_none());settle(app);
+            };
+            let click=|app:&mut App,tree:&mut Tree,point:Point,choose:&dyn Fn(&Message)->bool|{
+                let mut selected=None;
+                for event in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{
+                    for m in dispatch_event_at_size(app,tree,size,point,Event::Mouse(event)){
+                        if choose(&m){selected=Some(m.clone());}
+                        send(app,m);
+                    }
+                }
+                settle(app);selected.expect("actual button action")
+            };
+            let button=|app:&App,tree:&mut Tree,name:&str|{
+                let(_,b)=render_at_size(app,tree,size,None).into_iter().rev()
+                    .find(|(s,b)|s==name&&b.x.is_finite()&&b.y.is_finite()&&b.width.is_finite()&&b.height.is_finite()&&b.x>=0.&&b.x+b.width<=size.width&&b.y>=0.&&b.y+b.height<=size.height)
+                    .unwrap_or_else(||panic!("actual button {name:?} not fully in window"));
+                b.center()
+            };
+            let old=&objects[2];select(&mut app,old.0,false);
+            drag(&mut app,&mut tree,&old.2,old.1,dest);
+            let before=db.list_board_cards(board).unwrap();
+            assert_eq!(before.len(),1);assert!(before[0].linked_object_id.is_none());
+            assert_eq!(BoardFields::read(&before[0].extra_json).unwrap().condition_context.unwrap().name,old.2);
+            let new=&objects[1];select(&mut app,new.0,false);drag(&mut app,&mut tree,&new.2,new.1,dest);
+            let request=app.board_ux.field_picker.as_ref().expect("occupied drop opens picker").request;
+            assert_eq!(db.list_board_cards(board).unwrap(),before);
+            render_at_size(&app,&mut tree,size,Some("copy-stale-confirm"));
+            // Another writer changes the saved World row between the real drop
+            // and the real confirmation; the original copied field must survive.
+            db.update_world_object(new.1,&WorldObjectPatch{name:Some("Новый порт".into()),short_description:Some("Свежие данные".into()),..Default::default()}).unwrap();
+            let saved_source=db.get_world_object(new.1).unwrap().unwrap();
+            let saved_page=db.get_page(page).unwrap().unwrap();
+            let pt=button(&app,&mut tree,"Заменить");
+            let stale=click(&mut app,&mut tree,pt,&|m|matches!(m,Message::BoardFieldPicker{request:r,action:Action::Confirm}if *r==request));
+            assert_eq!(db.list_board_cards(board).unwrap(),before);
+            assert_eq!(db.get_world_object(new.1).unwrap().unwrap(),saved_source);
+            assert_eq!(db.get_page(page).unwrap().unwrap(),saved_page);
+            let failure_labels=render_at_size(&app,&mut tree,size,Some("copy-stale-failure"));
+            eprintln!("after actual rejection: picker={} status={}",app.board_ux.field_picker.is_some(),app.status);
+            assert!(app.board_ux.field_picker.is_some(),"failed copy must retain visible field picker and repair instructions, not close into status: {}",app.status);
+            assert!(failure_labels.iter().any(|(s,b)|s==&app.status&&b.y>=0.&&b.y+b.height<=size.height&&b.x>=0.&&b.x+b.width<=size.width),
+                "complete repair notice must be rendered inside the window");
+            let fresh=app.board_ux.field_picker.as_ref().unwrap().request;
+            assert_ne!(fresh,request,"stale button events must not act on refreshed options");
+            send(&mut app,stale);assert_eq!(db.list_board_cards(board).unwrap(),before);
+            assert_eq!(app.board_ux.field_picker.as_ref().unwrap().request,fresh);
+            let pt=button(&app,&mut tree,"Новый порт · Локации");
+            click(&mut app,&mut tree,pt,&|m|matches!(m,Message::BoardFieldPicker{request:r,action:Action::Choose(o)}if *r==fresh&&*o==new.1));
+            assert_eq!(db.list_board_cards(board).unwrap(),before,"fresh choice still needs explicit overwrite");
+            let pt=button(&app,&mut tree,"Отмена");
+            click(&mut app,&mut tree,pt,&|m|matches!(m,Message::BoardFieldPicker{request:r,action:Action::Close}if *r==fresh));
+            assert!(app.board_ux.field_picker.is_none());assert_eq!(db.list_board_cards(board).unwrap(),before);
+            // Real field click, fresh exact source and explicit replacement.
+            click(&mut app,&mut tree,dest,&|m|matches!(m,Message::BoardOpenFieldPicker(i,BoardFieldTarget::ConditionContext)if *i==id));
+            let reopened=app.board_ux.field_picker.as_ref().unwrap().request;
+            let pt=button(&app,&mut tree,"Новый порт · Локации");
+            click(&mut app,&mut tree,pt,&|m|matches!(m,Message::BoardFieldPicker{request:r,action:Action::Choose(o)}if *r==reopened&&*o==new.1));
+            let pt=button(&app,&mut tree,"Заменить");
+            click(&mut app,&mut tree,pt,&|m|matches!(m,Message::BoardFieldPicker{request:r,action:Action::Confirm}if *r==reopened));
+            assert!(app.board_ux.field_picker.is_none());
+            let after=db.list_board_cards(board).unwrap();assert_eq!(after.len(),1);
+            let mut exact=before[0].clone();exact.extra_json=after[0].extra_json.clone();assert_eq!(after[0],exact);
+            let copied=BoardFields::read(&after[0].extra_json).unwrap().condition_context.unwrap();
+            assert_eq!(copied.name,saved_source.name);assert_eq!(copied.short_description,saved_source.short_description);
+            assert!(after[0].linked_object_id.is_none());
+            db.update_world_object(new.1,&WorldObjectPatch{name:Some("Другой порт".into()),..Default::default()}).unwrap();
+            app.load_graph();assert_eq!(db.list_board_cards(board).unwrap(),after);assert_eq!(app.graph_cards,after);
+            assert_eq!(db.get_page(page).unwrap().unwrap(),saved_page);
+            render_at_size(&app,&mut tree,size,Some("copy-stale-success"));
+            // Stale destination is never rebound silently: old target picker
+            // closes only, and the other writer's saved title is untouched.
+            select(&mut app,old.0,false);drag(&mut app,&mut tree,&old.2,old.1,dest);
+            let request=app.board_ux.field_picker.as_ref().unwrap().request;
+            db.update_board_card(id,&writer_world_core::models::BoardCardPatch{title:Some("Другая проверка".into()),..Default::default()}).unwrap();
+            let externally_changed=db.list_board_cards(board).unwrap();
+            let pt=button(&app,&mut tree,"Заменить");
+            click(&mut app,&mut tree,pt,&|m|matches!(m,Message::BoardFieldPicker{request:r,action:Action::Confirm}if *r==request));
+            assert_eq!(db.list_board_cards(board).unwrap(),externally_changed);
+            let closed_only=app.board_ux.field_picker.as_ref().expect("safe close-only picker").request;
+            assert_ne!(closed_only,request);
+            let labels=render_at_size(&app,&mut tree,size,Some("copy-stale-target"));
+            assert!(labels.iter().any(|(s,b)|s==&app.status&&b.y>=0.&&b.y+b.height<=size.height&&b.x>=0.&&b.x+b.width<=size.width));
+            assert!(!labels.iter().any(|(s,_)|s=="Заменить"||s=="Поиск по названию или категории"));
+            send(&mut app,Message::BoardFieldPicker{request:closed_only,action:Action::Choose(old.1)});
+            assert_eq!(db.list_board_cards(board).unwrap(),externally_changed);
+            let pt=button(&app,&mut tree,"Отмена");
+            click(&mut app,&mut tree,pt,&|m|matches!(m,Message::BoardFieldPicker{request:r,action:Action::Close}if *r==closed_only));
+            assert!(app.board_ux.field_picker.is_none());assert_eq!(db.list_board_cards(board).unwrap(),externally_changed);
         });
     }
 

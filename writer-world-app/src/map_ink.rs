@@ -274,7 +274,7 @@ impl App {
         self.map_studio.erasing=eraser;
         self.map_drawing_mode=true;
         self.status=if eraser{"Ластик: проведите по участку штриха и отпустите кнопку. Ctrl+Z — отмена; Ctrl+Y — повтор."}
-            else{"Рисование: Esc — закончить."}.into();
+            else{"Карандаш: Esc — закончить."}.into();
     }
     pub(super) fn cancel_map_eraser_on_transform(&mut self){
         if self.map_studio.erasing && !self.map_drawing_points.is_empty() {

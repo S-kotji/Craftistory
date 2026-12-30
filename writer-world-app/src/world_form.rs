@@ -773,4 +773,211 @@ mod tests{
         });
     }
 
+    // Reproduce previously-open editor floats with a real World tile click
+    // and runtime physical-key relay. Only a temporary fixture is ever used.
+    fn overlapping_editor_float_fixture(which:FloatKind,check:impl FnOnce(&mut App,&ProjectDatabase,i64,i64,&mut iced::advanced::widget::Tree)){
+        let temp=tempfile::tempdir().unwrap();
+        let path=temp.path().join("World ownership.nw");
+        let db=ProjectDatabase::open(&path).unwrap();
+        let page=db.create_page("Глава",PageKind::Page,None).unwrap();
+        db.update_page(page,&PagePatch{content:Some("<p>Охраняемый текст рукописи</p>".into()),..Default::default()}).unwrap();
+        let cat=db.list_categories().unwrap().into_iter().find(|c|c.name=="Локации").unwrap().id;
+        let object=db.create_world_object(cat,"Башня QA").unwrap();
+        db.update_world_object(object,&WorldObjectPatch{short_description:Some("Старое описание".into()),..Default::default()}).unwrap();
+        crate::settings::with_test_file(temp.path().join("settings.json"),||{
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();
+            overlap_send(&mut app,Message::MainWindowOpened(win));overlap_send(&mut app,Message::WindowResized(win,1920.,900.));
+            app.settings.detached_panels.clear();app.settings.detached_group_open=false;
+            app.open_path(path);app.show_pages=true;app.show_world=true;
+            overlap_send(&mut app,Message::CategorySelect(cat));
+            app.editor.select_all();
+            assert_eq!(app.editor.selected_text(),"Охраняемый текст рукописи");
+            match which{
+                FloatKind::Format=>overlap_send(&mut app,Message::FormatWindow(true)),
+                FloatKind::Link=>{
+                    overlap_send(&mut app,Message::Tool(Tool::InsertLink));
+                    let request=app.link_float_origin.as_ref().unwrap().0;
+                    overlap_send(&mut app,Message::LinkFloatInput(request,"https://example.invalid/draft".into()));
+                }
+                FloatKind::Table=>{
+                    overlap_send(&mut app,Message::Tool(Tool::Table));
+                    overlap_send(&mut app,Message::TableSize(5,7));
+                }
+                _=>unreachable!(),
+            }
+            assert!(app.float_kind_open(which));
+            // Position the existing editor float where the World footer is
+            // going to be. This is equivalent to dragging its title bar.
+            app.object_window_pos=(360.,90.);
+            match which{FloatKind::Format=>app.format_window_pos=(660.,690.),
+                FloatKind::Link=>app.link_window_pos=(660.,690.),
+                FloatKind::Table=>app.table_window_pos=(660.,690.),_=>{}}
+            let mut tree=iced::advanced::widget::Tree::new(app.main_view().as_widget());
+            let tile=overlap_label(&app,&mut tree,"Башня QA",None);
+            let mut clipboard=iced::advanced::clipboard::Null;
+            let messages=overlap_click(&mut app,&mut tree,tile.center(),&mut clipboard);
+            assert!(messages.iter().any(|m|matches!(m,Message::ObjectSelect(id)if *id==object)),"actual World tile: {messages:?}");
+            assert!(app.object_window&&app.selected_object==Some(object));
+            assert_eq!(app.editor.selected_text(),"Охраняемый текст рукописи");
+            check(&mut app,&db,page,object,&mut tree);
+        });
+    }
+    const OVERLAP_VIEW:Size=Size::new(1920.,900.);
+    fn overlap_send(app:&mut App,m:Message){let _=app.update(m);}
+    fn overlap_label(app:&App,tree:&mut iced::advanced::widget::Tree,name:&str,within:Option<FloatKind>)->Rectangle{
+        use iced::advanced::{layout,renderer,Layout};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let el=app.main_view();tree.diff(el.as_widget());
+        let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+        let node=el.as_widget().layout(tree,&r,&layout::Limits::new(OVERLAP_VIEW,OVERLAP_VIEW));
+        let theme=app.theme();let palette=theme.extended_palette();
+        el.as_widget().draw(tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},Layout::new(&node),mouse::Cursor::Unavailable,&Rectangle::with_size(OVERLAP_VIEW));
+        let rect=within.map(|kind|app.float_metrics.borrow()[&kind].rect);
+        let Renderer::Secondary(mut skia)=r else{panic!()};
+        for layer in skia.layers().iter().rev(){for item in &layer.text{for t in item.as_slice(){
+            let actual=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+            if let(Some(actual),Some(bounds))=(actual,t.visible_bounds()){
+                let b=bounds*item.transformation();
+                if actual==name&&rect.is_none_or(|r|r.contains(b.center())){return b;}
+            }
+        }}}
+        panic!("missing painted label {name:?}");
+    }
+    fn overlap_event(app:&mut App,tree:&mut iced::advanced::widget::Tree,event:Event,cursor:mouse::Cursor,clipboard:&mut dyn iced::advanced::Clipboard)->(event::Status,Vec<Message>){
+        use iced::advanced::{layout,Layout,Shell};
+        let (status,messages)={
+            let mut el=app.main_view();tree.diff(el.as_widget());
+            let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+            let node=el.as_widget().layout(tree,&r,&layout::Limits::new(OVERLAP_VIEW,OVERLAP_VIEW));
+            let mut out=vec![];let mut shell=Shell::new(&mut out);
+            let status=el.as_widget_mut().on_event(tree,event,Layout::new(&node),cursor,&r,clipboard,&mut shell,&Rectangle::with_size(OVERLAP_VIEW));
+            drop(shell);(status,out)
+        };
+        for m in messages.iter().cloned(){overlap_send(app,m);}
+        (status,messages)
+    }
+    fn overlap_click(app:&mut App,tree:&mut iced::advanced::widget::Tree,at:Point,clipboard:&mut dyn iced::advanced::Clipboard)->Vec<Message>{
+        let win=app.main_window_id.unwrap();
+        overlap_send(app,Message::PointerMoved{window_id:win,x:at.x,y:at.y});
+        let (_,mut out)=overlap_event(app,tree,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),mouse::Cursor::Available(at),clipboard);
+        overlap_send(app,Message::PointerDownIn(win));
+        let (_,released)=overlap_event(app,tree,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),mouse::Cursor::Available(at),clipboard);
+        out.extend(released);overlap_send(app,Message::SplitEnd(win));out
+    }
+    fn overlap_key(app:&mut App,tree:&mut iced::advanced::widget::Tree,key:Key,code:keyboard::key::Code,modifiers:Modifiers,text:Option<&str>)->event::Status{
+        let win=app.main_window_id.unwrap();let mut clipboard=iced::advanced::clipboard::Null;
+        let _=overlap_event(app,tree,Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)),mouse::Cursor::Unavailable,&mut clipboard);
+        let event=Event::Keyboard(keyboard::Event::KeyPressed{key:key.clone(),modified_key:key.clone(),physical_key:keyboard::key::Physical::Code(code),
+            location:keyboard::Location::Standard,modifiers,text:text.map(Into::into)});
+        let (status,_)=overlap_event(app,tree,event.clone(),mouse::Cursor::Unavailable,&mut clipboard);
+        if let Some(message)=App::keyboard_message(&event,status,win){overlap_send(app,message);}
+        let _=overlap_event(app,tree,Event::Keyboard(keyboard::Event::KeyReleased{key,location:keyboard::Location::Standard,modifiers}),mouse::Cursor::Unavailable,&mut clipboard);
+        status
+    }
+    #[test]
+    fn actual_world_form_with_existing_format_or_link_owns_unconsumed_physical_cut(){
+        for kind in [FloatKind::Format,FloatKind::Link]{
+            overlapping_editor_float_fixture(kind,|app,db,page,object,tree|{
+                let original=app.editor.document().to_html();let selection=app.editor.selection_range();
+                let original_row=db.get_page(page).unwrap().unwrap();
+                // No field has focus yet. The physical Russian Ctrl+Ч is
+                // ignored by widgets and legitimately delivered via runtime.
+                let status=overlap_key(app,tree,Key::Character("ч".into()),keyboard::key::Code::KeyX,Modifiers::CTRL,None);
+                assert_eq!(status,event::Status::Ignored,"fixture did not exercise the unconsumed key");
+                assert_eq!(app.editor.document().to_html(),original,"hidden manuscript cut with World editor open over {kind:?}");
+                assert_eq!(app.editor.selection_range(),selection);
+                assert_eq!(db.get_page(page).unwrap().unwrap(),original_row);
+                assert_eq!(db.get_world_object(object).unwrap().unwrap().short_description,"Старое описание");
+                assert!(app.object_window);
+                // Escape closes World, not a pre-existing nonmodal editor float.
+                overlap_key(app,tree,Key::Named(Named::Escape),keyboard::key::Code::Escape,Modifiers::empty(),None);
+                assert!(!app.object_window);
+                assert!(app.float_kind_open(kind));
+                if kind==FloatKind::Link{assert_eq!(app.link_input,"https://example.invalid/draft");}
+            });
+        }
+    }
+    #[test]
+    fn actual_world_form_with_existing_table_owns_escape_and_preserves_draft(){
+        overlapping_editor_float_fixture(FloatKind::Table,|app,_db,_page,_object,tree|{
+            let original=app.editor.document().to_html();
+            overlap_key(app,tree,Key::Named(Named::Escape),keyboard::key::Code::Escape,Modifiers::empty(),None);
+            assert!(!app.object_window,"Escape did not close the active World form");
+            assert!(app.table_window,"Escape discarded the suspended Table draft");
+            assert_eq!(app.table_size,(5,7));
+            assert_eq!(app.editor.document().to_html(),original);
+        });
+    }
+    #[test]
+    fn actual_world_form_save_footer_not_blocked_by_previous_format_float(){
+        overlapping_editor_float_fixture(FloatKind::Format,|app,db,_page,object,tree|{
+            let scope=Scope::capture(app);
+            let mut clipboard=iced::advanced::clipboard::Null;
+            let short=overlap_label(app,tree,"Старое описание",Some(FloatKind::Object));
+            overlap_click(app,tree,short.center(),&mut clipboard);
+            overlap_key(app,tree,Key::Character("ф".into()),keyboard::key::Code::KeyA,Modifiers::CTRL,None);
+            overlap_key(app,tree,Key::Character("Ж".into()),keyboard::key::Code::KeyA,Modifiers::empty(),Some("Ж"));
+            assert_eq!(app.object_short,"Ж");
+            assert!(app.object_dirty_since.is_some());
+            let at=overlap_label(app,tree,"Сохранить объект",Some(FloatKind::Object)).center();
+            let events=overlap_click(app,tree,at,&mut clipboard);
+            assert!(events.iter().any(|m|matches!(m,Message::WorldFormScoped{scope:s,message}if *s==scope&&matches!(&**message,Message::WorldAction(WorldAction::SaveObject)))),"Save footer covered by previously-open Format float: {events:?}");
+            assert_eq!(db.get_world_object(object).unwrap().unwrap().short_description,"Ж");
+            assert!(app.object_dirty_since.is_none()&&app.object_window);
+            overlap_key(app,tree,Key::Named(Named::Escape),keyboard::key::Code::Escape,Modifiers::empty(),None);
+            assert!(!app.object_window&&app.format_window);
+        });
+    }
+
+    #[test]
+    fn actual_world_form_rejects_queued_callbacks_from_suspended_editor_floats(){
+        for kind in [FloatKind::Table,FloatKind::Link,FloatKind::Format]{
+            overlapping_editor_float_fixture(kind,|app,db,page,_object,tree|{
+                let original=app.editor.document().to_html();
+                let selection=app.editor.selection_range();
+                let row=db.get_page(page).unwrap().unwrap();
+                let settings=db.get_project_setting("page_format").unwrap();
+                let position=match kind{FloatKind::Table=>app.table_window_pos,FloatKind::Link=>app.link_window_pos,FloatKind::Format=>app.format_window_pos,_=>unreachable!()};
+                assert!(!app.float_kind_open(kind),"suspended editor float is still visually open");
+                // A stale header press/move and old painted controls must
+                // neither move nor close/submit the suspended draft.
+                overlap_send(app,Message::FloatGrab(kind));
+                overlap_send(app,Message::FloatMove(Point::new(1.,1.)));
+                assert!(app.float_drag.is_none());
+                match kind {
+                    FloatKind::Table=>{
+                        let request=app.table_float_origin.as_ref().unwrap().0;
+                        overlap_send(app,Message::TableSize(1,1));
+                        overlap_send(app,Message::TableFloatInsert(request,1,1));
+                        overlap_send(app,Message::TableWindowClose);
+                        assert_eq!(app.table_size,(5,7));assert!(app.table_window);
+                        assert_eq!(app.table_float_origin.as_ref().unwrap().0,request);
+                        assert_eq!(app.table_window_pos,position);
+                    }
+                    FloatKind::Link=>{
+                        let request=app.link_float_origin.as_ref().unwrap().0;
+                        overlap_send(app,Message::LinkFloatInput(request,"https://stale.invalid/".into()));
+                        overlap_send(app,Message::LinkFloatInsert(request));
+                        overlap_send(app,Message::LinkFloatClose(request));
+                        assert_eq!(app.link_input,"https://example.invalid/draft");assert!(app.link_open);
+                        assert_eq!(app.link_float_origin.as_ref().unwrap().0,request);
+                        assert_eq!(app.link_window_pos,position);
+                    }
+                    FloatKind::Format=>{
+                        overlap_send(app,Message::PageFormat(2));
+                        overlap_send(app,Message::FormatWindow(false));
+                        assert!(app.format_window);assert_eq!(app.format_window_pos,position);
+                    }
+                    _=>unreachable!(),
+                }
+                assert_eq!(app.editor.document().to_html(),original);
+                assert_eq!(app.editor.selection_range(),selection);
+                assert_eq!(db.get_page(page).unwrap().unwrap(),row);
+                assert_eq!(db.get_project_setting("page_format").unwrap(),settings);
+                overlap_key(app,tree,Key::Named(Named::Escape),keyboard::key::Code::Escape,Modifiers::empty(),None);
+                assert!(!app.object_window&&app.float_kind_open(kind));
+            });
+        }
+    }
+
 }

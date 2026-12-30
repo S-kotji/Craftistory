@@ -1393,6 +1393,123 @@ fn existing_manuscript_preserves_legacy_migration_and_reads_live_wal() {
 }
 
 #[test]
+fn world_create_verified_normal_trim_fallback_duplicate_names_and_category_order() {
+    let (_dir,db)=setup();
+    let category=db.create_category("QA creation").unwrap();
+    let other=db.create_category("Other QA creation").unwrap();
+    let outside=db.create_world_object(other,"Контроль").unwrap();
+    let outside_row=db.get_world_object(outside).unwrap().unwrap();
+    let first=db.create_world_object(category,"  Имя 🌍  ").unwrap();
+    db.update_world_object(first,&WorldObjectPatch{
+        description:Some("Старое описание".into()),image_path:Some("assets/old.png".into()),
+        extra_json:Some(r#"{"keep":true}"#.into()),..Default::default()
+    }).unwrap();
+    let first_row=db.get_world_object(first).unwrap().unwrap();
+    assert_eq!(first_row.name,"Имя 🌍");
+    let before=db.connection().total_changes();
+    let second=db.create_world_object(category,"Имя 🌍").unwrap();
+    let fallback=db.create_world_object(category," \t\n ").unwrap();
+    assert_ne!(first,second);
+    assert_ne!(second,fallback);
+    assert_eq!(db.connection().total_changes()-before,2);
+    let rows=db.list_world_objects(category).unwrap();
+    assert_eq!(rows.len(),3);
+    assert_eq!(rows[0],first_row);
+    for (row,id,name,order) in [(&rows[1],second,"Имя 🌍",1),(&rows[2],fallback,"Без названия",2)] {
+        assert_eq!((row.id,row.category_id,row.name.as_str(),row.sort_order),(id,category,name,order));
+        assert!(row.short_description.is_empty()&&row.description.is_empty()&&row.image_path.is_empty());
+        assert_eq!(row.extra_json,"{}");
+        assert!(!row.created_at.is_empty());
+        assert_eq!(row.created_at,row.updated_at);
+    }
+    assert_eq!(db.list_world_objects(other).unwrap(),vec![outside_row]);
+    let reopened=ProjectDatabase::open(db.path()).unwrap();
+    assert_eq!(reopened.list_world_objects(category).unwrap(),rows);
+}
+
+#[test]
+fn world_create_verified_ignored_insert_does_not_return_last_existing_id() {
+    let (_dir,db)=setup();
+    let category=db.create_category("QA creation").unwrap();
+    let old=db.create_world_object(category,"Старый объект").unwrap();
+    let rows=db.list_world_objects(category).unwrap();
+    assert_eq!(db.connection().last_insert_rowid(),old);
+    db.connection().execute_batch("CREATE TRIGGER reject_create BEFORE INSERT ON world_objects BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    let outcome=db.create_world_object(category,"Новый объект");
+    assert_eq!(db.list_world_objects(category).unwrap(),rows);
+    assert!(matches!(outcome,Err(Error::Validation(_))),"ignored INSERT must be an error, not stale identity: {outcome:?}, previous ID={old}");
+    db.connection().execute_batch("DROP TRIGGER reject_create").unwrap();
+    let new=db.create_world_object(category,"Новый объект").unwrap();
+    assert_ne!(new,old);
+    assert_eq!(db.get_world_object(new).unwrap().unwrap().sort_order,1);
+    assert_eq!(db.get_world_object(old).unwrap().unwrap(),rows[0]);
+}
+
+#[test]
+fn world_create_verified_abort_and_missing_category_preserve_old_rows() {
+    let (_dir,db)=setup();
+    let category=db.create_category("QA creation").unwrap();
+    db.create_world_object(category,"Старый").unwrap();
+    let rows=db.list_world_objects(category).unwrap();
+    let categories=db.list_categories().unwrap();
+    db.connection().execute_batch("CREATE TRIGGER reject_create BEFORE INSERT ON world_objects BEGIN SELECT RAISE(ABORT,'no'); END;").unwrap();
+    assert!(db.create_world_object(category,"Отклонить").is_err());
+    assert_eq!(db.list_world_objects(category).unwrap(),rows);
+    db.connection().execute_batch("DROP TRIGGER reject_create").unwrap();
+    assert!(db.create_world_object(i64::MAX,"Несуществующая категория").is_err());
+    assert!(db.list_world_objects(i64::MAX).unwrap().is_empty());
+    assert_eq!(db.list_categories().unwrap(),categories);
+    assert_eq!(db.list_world_objects(category).unwrap(),rows);
+}
+
+#[test]
+fn world_create_verified_rewrite_or_wrong_defaults_roll_back() {
+    let (_dir,db)=setup();
+    let category=db.create_category("QA creation").unwrap();
+    db.create_world_object(category,"Старый").unwrap();
+    let rows=db.list_world_objects(category).unwrap();
+    for sql in [
+        "CREATE TRIGGER rewrite_create AFTER INSERT ON world_objects BEGIN UPDATE world_objects SET name='Переписано',sort_order=999 WHERE id=NEW.id; END;",
+        "CREATE TRIGGER rewrite_create AFTER INSERT ON world_objects BEGIN UPDATE world_objects SET short_description='Не пусто',extra_json='[]' WHERE id=NEW.id; END;",
+        "CREATE TRIGGER rewrite_create AFTER INSERT ON world_objects BEGIN DELETE FROM world_objects WHERE id=NEW.id; END;",
+    ] {
+        db.connection().execute_batch(sql).unwrap();
+        let outcome=db.create_world_object(category,"Новый");
+        assert!(outcome.is_err(),"modified or missing inserted row accepted: {sql}: {outcome:?}");
+        assert_eq!(db.list_world_objects(category).unwrap(),rows);
+        db.connection().execute_batch("DROP TRIGGER rewrite_create").unwrap();
+    }
+    let id=db.create_world_object(category,"Новый").unwrap();
+    assert_eq!(db.get_world_object(id).unwrap().unwrap().sort_order,1);
+}
+
+#[test]
+fn world_create_verified_unintended_side_effects_roll_back_even_with_exact_new_row() {
+    let (_dir,db)=setup();
+    let category=db.create_category("QA creation").unwrap();
+    let other=db.create_category("Other QA creation").unwrap();
+    db.create_world_object(category,"Старый").unwrap();
+    let outside=db.create_world_object(other,"Контроль").unwrap();
+    let rows=db.list_world_objects(category).unwrap();
+    let other_rows=db.list_world_objects(other).unwrap();
+    for sql in [
+        format!("CREATE TRIGGER side_create AFTER INSERT ON world_objects BEGIN UPDATE world_objects SET description='Переписано' WHERE id={outside}; END;"),
+        "CREATE TRIGGER side_create AFTER INSERT ON world_objects BEGIN UPDATE world_objects SET name=name WHERE id=NEW.id; END;".to_string(),
+        format!("CREATE TRIGGER side_create BEFORE INSERT ON world_objects BEGIN UPDATE world_objects SET description='Переписано' WHERE id={outside}; SELECT RAISE(IGNORE); END;"),
+    ] {
+        db.connection().execute_batch(&sql).unwrap();
+        let outcome=db.create_world_object(category,"Новый");
+        assert!(outcome.is_err(),"unexpected write accepted: {sql}: {outcome:?}");
+        assert_eq!(db.list_world_objects(category).unwrap(),rows);
+        assert_eq!(db.list_world_objects(other).unwrap(),other_rows);
+        db.connection().execute_batch("DROP TRIGGER side_create").unwrap();
+    }
+    let id=db.create_world_object(category,"Новый").unwrap();
+    assert_eq!(db.get_world_object(id).unwrap().unwrap().sort_order,1);
+    assert_eq!(db.list_world_objects(other).unwrap(),other_rows);
+}
+
+#[test]
 fn world_duplicate_verified_is_exact_atomic_and_rejects_stale_source() {
     let (dir, db) = setup();
     let category = db.list_categories().unwrap()[0].id;
@@ -1588,4 +1705,63 @@ fn confirmed_world_delete_handles_external_map_links_retired_and_malformed_recor
     other.set_project_setting(&key,&json!({"markers":[]})).unwrap();
     db.delete_world_confirmed(&scope).unwrap();assert!(db.get_world_object(id).unwrap().is_none());
     assert_eq!(db.get_project_setting("map_workspace").unwrap(),Some(legacy));
+}
+
+#[test]
+fn standalone_board_card_create_verified_is_atomic_and_scope_bound() {
+    let (_d,db)=setup();
+    let space=db.create_space_file_verified(None).unwrap();
+    let board=db.get_default_board().unwrap().unwrap().id;
+    let a=db.create_board_card(board,"Сцена QA","scene",0.,0.).unwrap();
+    let b=db.create_board_card(board,"Финал QA","ending",460.,0.).unwrap();
+    db.create_board_connection(board,a,b,&ConnectionSpec::default()).unwrap();
+    let other_space=db.create_space_file_verified(None).unwrap();
+    let other_board=db.get_page(other_space).unwrap().unwrap().content.strip_prefix("ww:space:").unwrap().parse::<i64>().unwrap();
+    db.create_board_card(other_board,"Сохранить","note",0.,0.).unwrap();
+    let original=db.list_board_cards(board).unwrap();
+    let edges=db.list_board_connections(board).unwrap();
+    let others=db.list_board_cards(other_board).unwrap();
+    let create=|| db.create_board_card_verified(space,board,"Проверка","condition",(14.,32.),(256.,210.),"#C4D2B8");
+    for trigger in [
+        "CREATE TRIGGER reject_create BEFORE INSERT ON board_cards BEGIN SELECT RAISE(ABORT,'no'); END;".to_owned(),
+        "CREATE TRIGGER reject_create BEFORE INSERT ON board_cards BEGIN SELECT RAISE(IGNORE); END;".to_owned(),
+        "CREATE TRIGGER reject_create AFTER INSERT ON board_cards BEGIN UPDATE board_cards SET title='rewrite' WHERE id=NEW.id; END;".to_owned(),
+        format!("CREATE TRIGGER reject_create AFTER INSERT ON board_cards BEGIN UPDATE board_cards SET color='red' WHERE id={a}; END;"),
+        "CREATE TRIGGER reject_create AFTER INSERT ON board_cards BEGIN DELETE FROM board_cards WHERE id=NEW.id; END;".to_owned(),
+    ] {
+        db.connection().execute_batch(&trigger).unwrap();
+        assert!(create().is_err(),"{trigger}");
+        assert_eq!(db.list_board_cards(board).unwrap(),original);
+        assert_eq!(db.list_board_connections(board).unwrap(),edges);
+        assert_eq!(db.list_board_cards(other_board).unwrap(),others);
+        db.connection().execute_batch("DROP TRIGGER reject_create;").unwrap();
+    }
+    assert!(db.create_board_card_verified(other_space,board,"Не туда","note",(0.,0.),(360.,230.),"#E8EDF3").is_err());
+    assert!(db.create_board_card_verified(space,other_board,"Не туда","note",(0.,0.),(360.,230.),"#E8EDF3").is_err());
+    assert!(db.create_board_card_verified(space,board,"Плохая геометрия","note",(f64::NAN,0.),(360.,230.),"#E8EDF3").is_err());
+    assert_eq!(db.list_board_cards(board).unwrap(),original);
+    assert_eq!(db.list_board_cards(other_board).unwrap(),others);
+    let id=create().unwrap();
+    let rows=db.list_board_cards(board).unwrap();
+    assert_eq!(&rows[..original.len()],&original);
+    assert_eq!(rows.len(),original.len()+1);
+    assert_eq!(rows.last().unwrap(),&BoardCard{id,board_id:board,card_type:"condition".into(),title:"Проверка".into(),content:"".into(),
+        x:14.,y:32.,width:256.,height:210.,color:"#C4D2B8".into(),linked_object_type:"".into(),linked_object_id:None,extra_json:"{}".into()});
+    assert_eq!(db.list_board_connections(board).unwrap(),edges);
+    assert_eq!(db.list_board_cards(other_board).unwrap(),others);
+}
+
+#[test]
+fn legacy_board_card_create_rejects_ignored_insert_without_reusing_previous_id(){
+    let (_d,db)=setup();
+    let board=db.get_default_board().unwrap().unwrap().id;
+    let prior=db.create_board_card(board,"До","scene",0.,0.).unwrap();
+    let original=db.list_board_cards(board).unwrap();
+    db.connection().execute_batch("CREATE TRIGGER ignore_board_insert BEFORE INSERT ON board_cards BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    assert!(db.create_board_card(board,"После","ending",0.,0.).is_err());
+    assert_eq!(db.list_board_cards(board).unwrap(),original);
+    db.connection().execute_batch("DROP TRIGGER ignore_board_insert;").unwrap();
+    let next=db.create_board_card(board,"После","ending",0.,0.).unwrap();
+    assert_ne!(prior,next);
+    assert_eq!(db.list_board_cards(board).unwrap().len(),2);
 }

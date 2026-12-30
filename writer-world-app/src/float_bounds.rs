@@ -247,16 +247,70 @@ mod tests {
             let labels=layout_app(&app,&mut tree,size);let create=by_label(&labels,"Создать");hit(&mut app,&mut tree,size,create.center(),|m|matches!(m,Message::InlineName(r,inline_forms::Action::Accept)if *r==req));
             assert!(app.object_window);assert_eq!(app.object_name,"QA Новый объект");assert_eq!(db.get_world_object(object).unwrap().unwrap().name,"QA персонаж");
             send(&mut app,Message::ObjectWindowClose);
+            send(&mut app,Message::Tool(Tool::SetDark));
             send(&mut app,Message::TreeAction(TreeAction::NewSpace));send(&mut app,Message::Tool(Tool::AddNode));let card=app.graph_cards[0].id;
+            let original=app.graph_cards[0].clone();let original_camera=(app.board_zoom,app.graph_offset);
             let _=layout_app(&app,&mut tree,size);let board_before=app.board_viewport.get();assert!(board_before.is_some());
-            // Actual button, not an update shortcut, opens the rename form.
+            // The user removed the selected-card footer. Open the exact
+            // contextual Rename on a real right press on the painted card,
+            // not an update shortcut or removed bottom-bar button.
+            let labels=layout_app(&app,&mut tree,size);
+            assert!(!labels.iter().any(|(s,_)|s=="Переименовать"));
+            fn collect(l:iced::advanced::Layout<'_>,size:Size,out:&mut Vec<Rectangle>){
+                let b=l.bounds();if b.size()==size&&!out.contains(&b){out.push(b);}
+                for child in l.children(){collect(child,size,out);}
+            }
+            let at={
+                let el=app.main_view();tree.diff(el.as_widget());let r=software();
+                let n=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));let mut found=vec![];
+                collect(iced::advanced::Layout::new(&n),board_before.unwrap(),&mut found);
+                assert_eq!(found.len(),1,"actual board canvas {found:?}");let b=found[0];
+                let c=app.graph_cards.iter().find(|c|c.id==card).unwrap();let s=card_size(c);
+                let model=Point::new(c.x as f32+20.,c.y as f32+s.height*0.69);
+                assert!(node_contains(c,model));
+                let p=graph_model_to_screen(model,app.board_zoom,app.graph_offset);
+                let at=Point::new(b.x+p.x,b.y+p.y);assert!(b.contains(at));at
+            };
+            let (status,out)=event(&app,&mut tree,size,at,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)));
+            assert_eq!(status,event::Status::Captured);
+            let m=out.into_iter().find(|m|matches!(m,Message::BoardContextAt{menu:CtxMenu::BoardCard(id),..} if *id==card)).expect("actual card context");
+            send(&mut app,m);
+            assert_eq!(app.ctx,Some(CtxMenu::BoardCard(card)));
             let labels=layout_app(&app,&mut tree,size);let rename=by_label(&labels,"Переименовать");
-            hit(&mut app,&mut tree,size,rename.center(),|m|matches!(m,Message::BoardQuickRename(id)if *id==card));
+            frame(&app,&mut tree,size,1.,"audit15-board-context-rename");
+            hit(&mut app,&mut tree,size,rename.center(),|m|matches!(m,Message::BoardContextEdit{id,rename:true,..}if *id==card));
             assert!(app.board_rename_open());let labels=layout_app(&app,&mut tree,size);assert_eq!(app.board_viewport.get(),board_before);
             assert!(labels.iter().any(|(s,_)|s=="Переименовать карточку"));drag(&mut app,&mut tree,size,FloatKind::BoardRename,Point::new(1499.,799.));
             frame(&app,&mut tree,size,1.,"rename-board");let labels=layout_app(&app,&mut tree,size);let cancel=by_label(&labels,"Отмена");
             hit(&mut app,&mut tree,size,cancel.center(),|m|matches!(m,Message::BoardRename(_,inline_forms::Action::Cancel)));assert!(!app.board_rename_open());
             let _=layout_app(&app,&mut tree,size);assert_eq!(app.board_viewport.get(),board_before);
+            assert_eq!(app.graph_cards[0],original);assert_eq!((app.board_zoom,app.graph_offset),original_camera);
+            assert_eq!(db.list_board_cards(original.board_id).unwrap(),vec![original.clone()]);
+            // Repeat via actual right-click and contextual menu. Obtain the
+            // live request from the painted Done button, type the new title
+            // into this request, then click Done and verify exact persisted ID.
+            let (_,out)=event(&app,&mut tree,size,at,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)));
+            send(&mut app,out.into_iter().find(|m|matches!(m,Message::BoardContextAt{menu:CtxMenu::BoardCard(id),..} if *id==card)).unwrap());
+            let labels=layout_app(&app,&mut tree,size);let rename=by_label(&labels,"Переименовать");
+            hit(&mut app,&mut tree,size,rename.center(),|m|matches!(m,Message::BoardContextEdit{id,rename:true,..}if *id==card));
+            let labels=layout_app(&app,&mut tree,size);let done=by_label(&labels,"Готово");
+            let mut messages=vec![];
+            for ev in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{
+                messages.extend(event(&app,&mut tree,size,done.center(),Event::Mouse(ev)).1);
+            }
+            let request=messages.into_iter().find_map(|m|if let Message::BoardRename(r,inline_forms::Action::Accept)=m{Some(r)}else{None}).expect("actual live Done button");
+            send(&mut app,Message::BoardRename(request,inline_forms::Action::Input("Сцена обновлена".into())));
+            let labels=layout_app(&app,&mut tree,size);let done=by_label(&labels,"Готово");
+            frame(&app,&mut tree,size,1.,"audit15-board-title-before-save");
+            hit(&mut app,&mut tree,size,done.center(),|m|matches!(m,Message::BoardRename(r,inline_forms::Action::Accept)if *r==request));
+            assert!(!app.board_rename_open());let mut expected=original;expected.title="Сцена обновлена".into();
+            assert_eq!(app.graph_cards,vec![expected.clone()]);assert_eq!(db.list_board_cards(expected.board_id).unwrap(),vec![expected]);
+            assert_eq!(db.get_page(a).unwrap().unwrap().title,"Глава А");
+            assert_eq!(db.get_page(b).unwrap().unwrap().title,"Глава новая");
+            assert_eq!(db.get_world_object(object).unwrap().unwrap().name,"QA персонаж");
+            let _=layout_app(&app,&mut tree,size);assert_eq!(app.board_viewport.get(),board_before);
+            assert_eq!((app.board_zoom,app.graph_offset),original_camera);
+            frame(&app,&mut tree,size,1.,"audit15-board-title-after-save");
             let integrity:String=db.connection().query_row("PRAGMA integrity_check",[],|r|r.get(0)).unwrap();assert_eq!(integrity,"ok");
         });
     }

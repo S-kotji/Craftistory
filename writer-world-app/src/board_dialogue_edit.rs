@@ -55,7 +55,7 @@ impl Draft {
     pub fn new(request:u64,raw:&str)->Self {
         match BoardFields::read(raw) {
             Ok(fields)=>{
-                let editors=fields.dialogue_lines.iter().map(|line|text_editor::Content::with_text(&line.text)).collect();
+                let editors=fields.dialogue_lines.iter().map(|line|authored_text_editor_content(&line.text)).collect();
                 Self{request,revision:0,initial:Some(fields.clone()),fields:Some(fields),error:None,notice:None,editors}
             }
             Err(error)=>Self{request,revision:0,initial:None,fields:None,error:Some(error.to_string()),notice:None,editors:Vec::new()},
@@ -78,16 +78,38 @@ impl Draft {
         let Some(fields)=&self.fields else{return vec![]};
         fields.dialogue_left.iter().map(|p|(p,"слева"))
             .chain(fields.dialogue_right.iter().map(|p|(p,"справа")))
-            .map(|(p,side)|Speaker{id:p.id,label:format!("{} · {} #{}",board_cards::clipped_label(&p.object.name,190.,FONT_SMALL,false),side,p.id)})
+            .map(|(p,side)|Speaker{id:p.id,label:format!("{} · {} #{}",board_cards::clipped_label(&p.object.name,122.,FONT_SMALL,false),side,p.id)})
             .collect()
     }
 }
+/// Cosmic Text's line iterator treats a terminal line ending as the
+/// delimiter of the previous row and does not add the last empty row.
+/// Give prose editors a delimiter for that last row as well, so moving to
+/// the end, inserting text, or deleting a line retains authored whitespace.
+pub(super) fn authored_text_editor_content(text:&str)->text_editor::Content {
+    match text.chars().last() {
+        Some(ending @ ('\n'|'\r'))=>{
+            let mut rows=String::with_capacity(text.len()+1);
+            rows.push_str(text);
+            rows.push(ending);
+            text_editor::Content::with_text(&rows)
+        }
+        _=>text_editor::Content::with_text(text),
+    }
+}
 /// Unlike Content::text(), no synthetic final newline is added. A real line
-/// break and a legitimate trailing space in an imported page remain data.
+/// break and a legitimate trailing space in authored prose remain data.
 pub(super) fn plain_text(content:&text_editor::Content)->String{
     let mut result=String::new();
     for (i,line) in content.lines().enumerate(){if i>0{result.push('\n');}result.push_str(&line);}
     result
+}
+/// Only the card kinds whose content is authored prose use exact text.
+pub(super) fn preserves_card_prose(kind:&str)->bool {
+    matches!(kind,"page"|"dialogue"|"scene"|"note")
+}
+pub(super) fn card_content_text(kind:&str,content:&text_editor::Content)->String {
+    if preserves_card_prose(kind){plain_text(content)}else{content.text()}
 }
 fn action_message(scope:Scope,action:Action)->Message { Message::BoardDialogueEdit{scope,action} }
 
@@ -215,9 +237,11 @@ impl App {
         }
         for (index,line) in fields.dialogue_lines.iter().enumerate(){
             let selected=speakers.iter().find(|p|p.id==line.speaker_id).cloned();
-            let up=button(text("↑").size(FONT_UI)).style(ui_btn_style(false))
+            // Use ordinary localized labels, not arrow-font glyphs that
+            // can render as missing-character boxes on bundled fonts.
+            let up=button(text("Вверх").size(FONT_SMALL)).height(Length::Fixed(TOOL_BTN)).padding([4.,6.]).style(ui_btn_style(false))
                 .on_press_maybe((index>0).then(||action_message(scope,Action::MoveUp(index))));
-            let down=button(text("↓").size(FONT_UI)).style(ui_btn_style(false))
+            let down=button(text("Вниз").size(FONT_SMALL)).height(Length::Fixed(TOOL_BTN)).padding([4.,6.]).style(ui_btn_style(false))
                 .on_press_maybe((index+1<fields.dialogue_lines.len()).then(||action_message(scope,Action::MoveDown(index))));
             panel=panel.push(row![
                 text(format!("{}.",index+1)).size(FONT_SMALL),
@@ -342,6 +366,19 @@ mod tests{
             assert!(after.dialogue_right.is_empty());
             assert_eq!(after.dialogue_lines,vec![DialogueLine{speaker_id:11,text:"Вопрос".into()},DialogueLine{speaker_id:11,text:"Ответ".into()}]);
         });
+    }
+
+    #[test]
+    fn page_editor_represents_exact_lf_rows_and_trailing_spaces(){
+        for value in ["","текст","строка  ","строка  \n","строка\n\n","\n","\n\n","\nстрока\n","a\n\nb  \n"] {
+            let content=authored_text_editor_content(value);
+            assert_eq!(plain_text(&content),value,"Page rows must preserve the authored final line");
+        }
+        // The text widget uses LF internally for CRLF; it must still
+        // represent every row rather than silently losing a final one.
+        for (text,expected) in [("a\r\n","a\n"),("a\r\n\r\n","a\n\n"),("a\r","a\n"),("a\n\r","a\n")] {
+            assert_eq!(plain_text(&authored_text_editor_content(text)),expected);
+        }
     }
 
     #[test]

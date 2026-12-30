@@ -20,8 +20,8 @@ const EDITOR:&[Entry]=&[
     e(include_bytes!("../assets/icons/guide-pdf-export.svg"),"Вёрстка и PDF","Экспорт справа вверху. Ссылки на объекты мира по умолчанию не печатаются как активные; включите «Печатать ссылки на объекты мира как текст» и обновите предпросмотр. Исходные ссылки сохранятся."),
     e(ICON_IMAGE,"Изображение","Добавить изображение в документ."),
     e(ICON_TABLE,"Таблица","Вставить таблицу выбранного размера."),
-    e(include_bytes!("../assets/icons/map-pencil.svg"),"Рисование","Первый щелчок — рисование, повторный — инструменты и круг цвета. Завершить внизу или Esc."),
-    e(ICON_ERASER,"Ластик (в меню рисования)","Выбрать ластик в меню рисования, провести по участку пометки и отпустить кнопку. Повторный щелчок по инструменту вернёт карандаш."),
+    e(include_bytes!("../assets/icons/map-pencil.svg"),"Рисование","Первый щелчок — рисование. Над «Закончить рисование» выберите карандаш, маркер, фломастер, кисть или ластик. Повторный щелчок по активной кнопке рисования (кроме ластика) — цвет и толщина. Выход — кнопка завершения или Esc."),
+    e(ICON_ERASER,"Ластик","Выбрать ластик над «Закончить рисование», провести по участку пометки и отпустить кнопку. Щёлкнуть значок карандаша рядом, чтобы рисовать снова. Ctrl+Z — отмена; Ctrl+Y — повтор."),
     e(include_bytes!("../assets/icons/map-inspector.svg"),"Руководство","Открыть или закрыть это руководство."),
 ];
 const BOARD:&[Entry]=&[
@@ -36,8 +36,8 @@ const BOARD:&[Entry]=&[
 const MAP:&[Entry]=&[
     e(ICON_MARKER_NEW,"Добавить место","Щёлкнуть на карте, указать название."),
     e(ICON_LINK_CARDS,"Соединить места","Выбрать первую и вторую метки."),
-    e(include_bytes!("../assets/icons/map-pencil.svg"),"Карандаш","Первый щелчок — рисование, повторный — цвет или ластик."),
-    e(ICON_ERASER,"Ластик в меню карандаша","Выбрать ластик, провести по участку штриха и отпустить кнопку. Щелчок по инструменту вернёт карандаш."),
+    e(include_bytes!("../assets/icons/map-pencil.svg"),"Карандаш","Первый щелчок — рисование. Карандаш и ластик — над «Закончить рисование». Повторный щелчок по карандашу на панели — палитра цвета. Выход — кнопка завершения или Esc."),
+    e(ICON_ERASER,"Ластик","Выбрать ластик над «Закончить рисование», провести по участку штриха и отпустить кнопку. Щёлкнуть значок карандаша рядом, чтобы рисовать снова. Ctrl+Z — отмена; Ctrl+Y — повтор."),
     e(include_bytes!("../assets/icons/map-clear-drawings.svg"),"Очистить рисунок","Удалить только штрихи. Ctrl+Z отменяет, Ctrl+Y повторяет."),
     e(ICON_SEARCH,"Найти место","Найти метку по имени (Ctrl+F)."),
     e(ICON_LABELS_ON,"Подписи","Показать или скрыть названия меток."),
@@ -156,7 +156,8 @@ mod tests{
         let mut tree=Tree::new(element.as_widget());let node=element.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));
         let layout=iced::advanced::Layout::new(&node);
         let dock=if app.tool_guide_open {Some(dock_bounds(layout).expect("guide must occupy its own 205px right-hand column"))}else{None};
-        element.as_widget().draw(&tree,&mut r,&app.theme(),&renderer::Style::default(),iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+        let theme=app.theme();let palette=theme.extended_palette();
+        element.as_widget().draw(&tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
         if let Some((body,panel))=dock {
             assert!(panel.x>=0.&&panel.y>=0.&&panel.x+panel.width<=size.width&&panel.y+panel.height<=size.height);
             assert!(body.width>300.&&body.height>200.);
@@ -180,11 +181,289 @@ mod tests{
             let Renderer::Secondary(mut skia)=r else{panic!()};let(w,h)=(size.width as u32,size.height as u32);
             let mut p=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();
             let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),1.);
-            skia.draw::<&str>(&mut p.as_mut(),&mut mask,&physical,&[viewport],Color::WHITE,&[]);
+            skia.draw::<&str>(&mut p.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
             p.save_png(PathBuf::from(dir).join(format!("{label}-{w}.png"))).unwrap();
         }
         dock
     }
+    // Native Iced supplies the foreground from the active Theme on every draw.
+    // Prove it at the actual View menu and docked-guide entry points rather
+    // than forcing a black test foreground that the real daemon never uses.
+    #[test]
+    fn actual_view_theme_switch_keeps_all_settled_guides_readable() {
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let luminance=|c:Color| {
+            let lin=|v:f32|if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)};
+            0.2126*lin(c.r)+0.7152*lin(c.g)+0.0722*lin(c.b)
+        };
+        let contrast=|a:Color,b:Color| {
+            let (a,b)=(luminance(a),luminance(b));(a.max(b)+0.05)/(a.min(b)+0.05)
+        };
+        let td=tempfile::tempdir().unwrap();
+        settings::with_test_file(td.path().join("settings.json"),||{
+            let path=td.path().join("guide-contrast.nw");
+            let db=ProjectDatabase::open(&path).unwrap();
+            let page=db.create_page("Глава",PageKind::Page,None).unwrap();
+            db.update_page(page,&PagePatch{content:Some("<p>История мира.</p>".into()),..PagePatch::default()}).unwrap();
+            let board=db.get_default_board().unwrap().unwrap().id;
+            db.create_board_card(board,"Сцена","scene",40.,40.).unwrap();
+            let space=db.create_space_file_verified(None).unwrap();
+            let mut map=MapData::default();
+            map.add_marker("Архив","location",100.,100.);
+            let(mapfile,_)=db.create_map_file_verified(None,Some(map.to_value())).unwrap();drop(db);
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();
+            let _=app.update(Message::MainWindowOpened(win));app.open_path(path.clone());
+            app.show_pages=true;app.show_world=true;
+            let size=Size::new(1500.,800.);let viewport=Rectangle::with_size(size);
+            let _=app.update(Message::WindowResized(win,size.width,size.height));
+            let original=app.editor.document().to_html();
+            let original_saved=ProjectDatabase::open(&path).unwrap().get_page(page).unwrap().unwrap().content;
+            let settle=|a:&mut App|{let _=a.update(Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));};
+            let select_theme=|a:&mut App,tree:&mut Tree,dark:bool|{
+                let(_,m)=toolbar_dropdown::tests::locate(a,tree,size,false,|b|b.y<MENU_BAR_H,
+                    |m|matches!(m,Message::ToggleMenu(Menu::View)));
+                let _=a.update(m);assert_eq!(a.menu_open,Some(Menu::View));settle(a);
+                let(_,m)=toolbar_dropdown::tests::locate(a,tree,size,false,|b|b.height>15.&&b.y>=MENU_BAR_H,
+                    |m|if dark{matches!(m,Message::MenuItem(Tool::SetDark))}else{matches!(m,Message::MenuItem(Tool::SetLight))});
+                let _=a.update(m);
+                assert!(a.menu_open.is_none());assert_eq!(a.settings.dark,dark);assert_eq!(is_dark(),dark);
+                assert_eq!(settings::Settings::load().dark,dark);settle(a);
+            };
+            let toggle=|a:&mut App,tree:&mut Tree,mode:TabKind|{
+                let(_,m)=toolbar_dropdown::tests::locate(a,tree,size,false,|b|
+                    (b.width-TOOL_BTN).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1&&b.y<150.,
+                    |m|if mode==TabKind::Map{matches!(m,Message::MapFoldInspector)}else{matches!(m,Message::ToolGuideToggle)});
+                let _=a.update(m);settle(a);
+            };
+            let capture=|a:&App,tree:&mut Tree,mode:TabKind,shown:bool,legacy:bool,tag:&str|{
+                let theme=a.theme_for_window(win).unwrap();let palette=theme.extended_palette();
+                let expected=[("Руководство",0),("Как пользоваться",1),(match mode{
+                    TabKind::Editor=>"Отмена",TabKind::Board=>"Пройти историю",TabKind::Map=>"Добавить место",
+                },2)];
+                let style=if legacy {renderer::Style::default()}else{renderer::Style{text_color:palette.background.base.text}};
+                let element=a.main_view();tree.diff(element.as_widget());let mut r=software();
+                let node=element.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+                element.as_widget().draw(tree,&mut r,&theme,&style,iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+                let Renderer::Secondary(mut skia)=r else{panic!()};
+                let mut labels=vec![];
+                for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+                    let(content,color)=match t {
+                        RenderedText::Paragraph{paragraph,color,..}=>(paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),*color),
+                        RenderedText::Cached{content,color,..}=>(Some(content.clone()),*color),
+                        _=>continue,
+                    };
+                    let Some(content)=content else{continue;};
+                    let Some(b)=t.visible_bounds().map(|b|b*item.transformation()) else{continue;};
+                    if b.y>=150.&&b.y<450.&&b.x>850.&&b.x<1140.&&b.width.is_finite()&&b.height.is_finite(){
+                        if let Some((_,idx))=expected.iter().find(|(label,_)|*label==content){labels.push((*idx,b,color));}
+                    }
+                }}}
+                let(w,h)=(size.width as u32,size.height as u32);
+                let mut pix=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();
+                let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),1.);
+                skia.draw::<&str>(&mut pix.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
+                if let Some(dir)=std::env::var_os("WW_GUIDE_FRAME_DIR"){
+                    pix.save_png(PathBuf::from(dir).join(format!("{tag}.png"))).unwrap();
+                }
+                if !shown{assert!(labels.is_empty(),"closed guide still paints labels {labels:?}");return;}
+                assert_eq!(labels.len(),3,"actual guide labels {mode:?} {tag}: {labels:?}");
+                // TinySkia surface bytes are BGRA in this workflow; recover
+                // logical RGB before comparing painted pixels to pal_panel().
+                let panel=pal_panel();
+                for (idx,b,color) in labels{
+                    let text_ratio=contrast(color,panel);
+                    let mut pixel_ratio=0f32;let mut pixel_count=0usize;
+                    for y in b.y.max(0.).floor() as u32..(b.y+b.height).min(size.height).ceil() as u32{
+                        for x in b.x.max(0.).floor() as u32..(b.x+b.width).min(size.width).ceil() as u32{
+                            let Some(p)=pix.pixel(x,y)else{continue;};
+                            let c=Color::from_rgb8(p.blue(),p.green(),p.red());
+                            let ratio=contrast(c,panel);pixel_ratio=pixel_ratio.max(ratio);
+                            if ratio>=4.5{pixel_count+=1;}
+                        }
+                    }
+                    eprintln!("{tag}: label={} fg={color:?} bg={panel:?} semantic contrast={text_ratio:.2} raster max contrast={pixel_ratio:.2} pixels>=4.5={pixel_count}",expected[idx].0);
+                    if legacy{
+                        assert_eq!(color,Color::BLACK);assert!(text_ratio<2.0&&pixel_ratio<2.0,"legacy wrong foreground should reproduce actual screenshot defect");
+                    }else{
+                        assert_eq!(color,palette.background.base.text);
+                        assert!(text_ratio>=4.5&&pixel_ratio>=4.5&&pixel_count>=5,"poor guide contrast {mode:?} {tag} {idx}");
+                    }
+                }
+            };
+            for (file,mode) in [(page,TabKind::Editor),(space,TabKind::Board),(mapfile,TabKind::Map)]{
+                let _=app.update(Message::SelectTab(file));assert_eq!(app.active_tab(),mode);
+                let mut tree=Tree::empty();
+                if app.guide_visible(){toggle(&mut app,&mut tree,mode);}
+                select_theme(&mut app,&mut tree,false);
+                assert!(!app.guide_visible());
+                toggle(&mut app,&mut tree,mode);assert!(app.guide_visible());
+                capture(&app,&mut tree,mode,true,false,&format!("{mode:?}-light-open"));
+                select_theme(&mut app,&mut tree,true);
+                assert!(app.guide_visible());
+                capture(&app,&mut tree,mode,true,false,&format!("{mode:?}-dark-switch-open"));
+                if mode==TabKind::Map{
+                    capture(&app,&mut tree,mode,true,true,"Map-dark-legacy-black-harness");
+                }
+                toggle(&mut app,&mut tree,mode);assert!(!app.guide_visible());
+                capture(&app,&mut tree,mode,false,false,&format!("{mode:?}-dark-closed"));
+                toggle(&mut app,&mut tree,mode);assert!(app.guide_visible());
+                capture(&app,&mut tree,mode,true,false,&format!("{mode:?}-dark-reopened"));
+                select_theme(&mut app,&mut tree,false);
+                capture(&app,&mut tree,mode,true,false,&format!("{mode:?}-light-switch-open"));
+                toggle(&mut app,&mut tree,mode);assert!(!app.guide_visible());
+                assert_eq!(app.editor.document().to_html(),original);
+            }
+            let db=ProjectDatabase::open(path).unwrap();
+            assert_eq!(db.get_page(page).unwrap().unwrap().content,original_saved);
+        });
+    }
+
+    #[test]
+    fn actual_drawing_guide_matches_visible_tool_strip_and_scrolls() {
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        use ink_annotations::{Action,Pen};
+        use iced::{Vector,advanced::Renderer as _};
+        let td=tempfile::tempdir().unwrap();
+        settings::with_test_file(td.path().join("settings.json"),||{
+            let path=td.path().join("drawing-guide.nw");
+            let db=ProjectDatabase::open(&path).unwrap();
+            let page=db.create_page("Глава",PageKind::Page,None).unwrap();
+            db.update_page(page,&PagePatch{content:Some("<p>Рукопись.</p>".into()),..PagePatch::default()}).unwrap();
+            let(mapfile,_)=db.create_map_file_verified(None,Some(MapData::default().to_value())).unwrap();drop(db);
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();
+            let _=app.update(Message::MainWindowOpened(win));app.open_path(path.clone());app.show_pages=true;app.show_world=true;
+            let size=Size::new(1500.,800.);let viewport=Rectangle::with_size(size);
+            let _=app.update(Message::WindowResized(win,size.width,size.height));
+            let original=app.editor.document().to_html();
+            let settle=|a:&mut App|{let _=a.update(Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));};
+            let start=|a:&mut App,tree:&mut Tree,mode:TabKind|{
+                let(_,m)=toolbar_dropdown::tests::locate(a,tree,size,false,
+                    |b|(b.width-48.).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,
+                    |m|if mode==TabKind::Editor{matches!(m,Message::Ink(Action::PanelToggle))}else{matches!(m,Message::MapBrushPalette)});
+                let _=a.update(m);settle(a);
+            };
+            let capture=|a:&App,tree:&mut Tree,tag:&str|{
+                let mut element=a.main_view();tree.diff(element.as_widget());let mut r=software();
+                let node=element.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+                let theme=a.theme();let palette=theme.extended_palette();
+                let style=renderer::Style{text_color:palette.background.base.text};
+                element.as_widget().draw(tree,&mut r,&theme,&style,iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+                if let Some(mut o)=element.as_widget_mut().overlay(tree,iced::advanced::Layout::new(&node),&r,Vector::ZERO){
+                    let n=o.layout(&r,size);let l=iced::advanced::Layout::new(&n);r.with_layer(l.bounds(),|r|o.draw(r,&theme,&style,l,mouse::Cursor::Unavailable));
+                }
+                let Renderer::Secondary(mut skia)=r else{panic!()};let mut texts=vec![];
+                for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+                    let content=match t{
+                        RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),
+                        RenderedText::Cached{content,..}=>Some(content.clone()),_=>None,
+                    };
+                    if let(Some(content),Some(b))=(content,t.visible_bounds().map(|b|b*item.transformation())){
+                        if b.x>925.&&b.x<1134.&&b.y>=148.&&b.y+b.height<=761.&&b.width.is_finite()&&b.height.is_finite(){
+                            texts.push(content);
+                        }
+                    }
+                }}}
+                if let Some(dir)=std::env::var_os("WW_GUIDE_FRAME_DIR"){
+                    let(w,h)=(size.width as u32,size.height as u32);
+                    let mut pix=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();
+                    let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),1.);
+                    skia.draw::<&str>(&mut pix.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
+                    pix.save_png(PathBuf::from(dir).join(format!("{tag}.png"))).unwrap();
+                }
+                eprintln!("{tag}: {:?}",texts);
+                texts
+            };
+            let scroll=|a:&App,tree:&mut Tree,amount:f32|{
+                let mut element=a.main_view();tree.diff(element.as_widget());let r=software();
+                let node=element.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+                let mut msgs=Vec::new();let mut cb=iced::advanced::clipboard::Null;
+                let mut shell=iced::advanced::Shell::new(&mut msgs);
+                let event=Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Pixels{x:0.,y:amount}});
+                let _=element.as_widget_mut().on_event(tree,event,iced::advanced::Layout::new(&node),
+                    mouse::Cursor::Available(Point::new(1020.,500.)),&r,&mut cb,&mut shell,&viewport);
+                drop(shell);assert!(msgs.is_empty(),"guide scrolling must not redirect to canvas: {msgs:?}");
+            };
+            let mut observed=vec![];
+            for (file,mode) in [(page,TabKind::Editor),(mapfile,TabKind::Map)]{
+                let _=app.update(Message::SelectTab(file));assert_eq!(app.active_tab(),mode);
+                for dark in [false,true]{
+                    let _=app.update(Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));settle(&mut app);
+                    let mut tree=Tree::empty();
+                    if !app.guide_visible(){
+                        let(_,m)=toolbar_dropdown::tests::locate(&app,&mut tree,size,false,
+                            |b|(b.width-TOOL_BTN).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1&&b.y<150.,
+                            |m|if mode==TabKind::Map{matches!(m,Message::MapFoldInspector)}else{matches!(m,Message::ToolGuideToggle)});
+                        let _=app.update(m);settle(&mut app);
+                    }
+                    assert!(app.guide_visible());
+                    let tag=format!("{mode:?}-dark{dark}");
+                    // Real guide scroll, not a synthetic long-height guide.
+                    if mode==TabKind::Editor {scroll(&app,&mut tree,-10000.);}
+                    let mut labels=capture(&app,&mut tree,&format!("{tag}-guide"));
+                    // On the map, the bottom of the inspector is independently reachable.
+                    if mode==TabKind::Map{
+                        scroll(&app,&mut tree,-10000.);
+                        labels.extend(capture(&app,&mut tree,&format!("{tag}-guide-bottom")));
+                        scroll(&app,&mut tree,10000.);
+                    }
+                    assert!(labels.iter().any(|s|s=="Руководство"),"end of guide reachable: {tag}");
+                    if mode==TabKind::Map{assert!(labels.iter().any(|s|s.contains("Фон карты:")));}
+                    start(&mut app,&mut tree,mode);
+                    assert!(if mode==TabKind::Editor{app.ink.mode()}else{app.map_drawing_mode});
+                    let status=app.status.clone();
+                    let (finish,_)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,
+                        |b|(b.width-DRAW_FINISH_W).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,
+                        |m|if mode==TabKind::Editor{matches!(m,Message::Ink(Action::FinishDrawing))}else{matches!(m,Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::Tool(Tool::MapSelect)))});
+                    let pen_rect=|b:Rectangle|(b.width-TOOL_BTN).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1;
+                    if mode==TabKind::Editor {
+                        for pen in [Pen::Marker,Pen::Pen,Pen::Brush,Pen::Eraser,Pen::Pencil]{
+                            let(b,m)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,pen_rect,
+                               |m|matches!(m,Message::Ink(Action::AdjacentTool{pen:p,..}) if *p==pen));
+                            assert!(b.y+b.height<=finish.y+0.1);
+                            let _=app.update(m);assert_eq!(app.ink.erasing(),pen==Pen::Eraser);
+                            let name=match pen{Pen::Pencil=>"Карандаш",Pen::Marker=>"Маркер",Pen::Pen=>"Фломастер",Pen::Brush=>"Кисть",Pen::Eraser=>"Ластик"};
+                            assert!(app.status.starts_with(name), "status must follow selected direct tool: {}",app.status);
+                        }
+                    }else{
+                        for eraser in [true,false]{
+                            let(b,m)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,pen_rect,
+                               |m|matches!(m,Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::MapAdjacentTool(e) if *e==eraser)));
+                            assert!(b.y+b.height<=finish.y+0.1);
+                            let _=app.update(m);assert_eq!(app.map_studio.erasing,eraser);
+                            assert!(app.status.starts_with(if eraser{"Ластик"}else{"Карандаш"}), "map status: {}",app.status);
+                        }
+                    }
+                    capture(&app,&mut tree,&format!("{tag}-strip"));
+                    start(&mut app,&mut tree,mode);
+                    assert!(if mode==TabKind::Editor{app.ink.panel_visible()}else{app.map_studio.brush_palette_open});
+                    toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,&format!("{tag}-palette"));
+                    let messages=toolbar_dropdown::tests::click(&app,&mut tree,size,Point::new(800.,650.));
+                    assert!(messages.iter().any(|m|if mode==TabKind::Editor{matches!(m,Message::Ink(Action::PanelClose))}else{matches!(m,Message::ColorWindow(false))}),"actual outside click closes settings {messages:?}");
+                    for m in messages{let _=app.update(m);}settle(&mut app);
+                    assert!(!(if mode==TabKind::Editor{app.ink.panel_visible()}else{app.map_studio.brush_palette_open}));
+                    let(_,m)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,
+                        |b|(b.width-DRAW_FINISH_W).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,
+                        |m|if mode==TabKind::Editor{matches!(m,Message::Ink(Action::FinishDrawing))}else{matches!(m,Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::Tool(Tool::MapSelect)))});
+                    let _=app.update(m);assert!(!(if mode==TabKind::Editor{app.ink.mode()}else{app.map_drawing_mode}));
+                    assert_eq!(app.editor.document().to_html(),original);
+                    observed.push((tag,labels,status));
+                }
+            }
+            // Only after capturing and exercising all four modes/themes, compare
+            // the instructions against the controls that really appeared.
+            for(tag,labels,status)in observed{
+                let guide=labels.join(" ");
+                assert!(guide.contains("над «Закончить рисование»")||guide.contains("Над «Закончить рисование»"),"actual guide {tag} still advertises an obsolete menu or finish location: {guide}");
+                assert!(!guide.contains("Завершить внизу")&&!guide.contains("Ластик в меню карандаша")&&!guide.contains("Ластик (в меню рисования)"),"{tag}: {guide}");
+                assert!(guide.contains("Ctrl+Z")&&guide.contains("Ctrl+Y"),"actual history instructions {tag}");
+                if tag.starts_with("Editor"){
+                    assert!(guide.contains("фломастер")&&guide.contains("маркер")&&guide.contains("кисть"),"{tag}: {guide}");
+                    assert!(status.contains("Закончить рисование"),"actual editor status: {status}");
+                }else{assert!(status.contains("Карандаш")&&!status.contains("Кисть"),"map status: {status}");}
+            }
+        });
+    }
+
     #[test]
     fn guide_name_and_tooltip_follow_visibility_in_all_modes(){
         assert_eq!(guide_tooltip(false),"Показать руководство");
@@ -220,7 +499,7 @@ mod tests{
                     let mut r=software();
                     let mut tree=Tree::new(element.as_widget());
                     let node=element.as_widget().layout(&mut tree,&r,&layout::Limits::new(Size::ZERO,size));
-                    element.as_widget().draw(&tree,&mut r,&theme,&renderer::Style::default(),iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+                    element.as_widget().draw(&tree,&mut r,&theme,&renderer::Style{text_color:theme.extended_palette().background.base.text},iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
                     let Renderer::Secondary(mut skia)=r else{panic!()};
                     let mut icons=skia.layers().iter().flat_map(|layer|layer.images.iter())
                         .filter_map(|image|match image{
@@ -447,7 +726,8 @@ fn actual_guide_docks_and_toolbar_group_centers_at_native_minimum() {
                     // Inspect the painted heading from the live main view,
                     // and compare with the actual toolbar guide button.
                     let mut paint_renderer=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
-                    main.as_widget().draw(&tree,&mut paint_renderer,&app.theme(),&iced::advanced::renderer::Style::default(),
+                    let theme=app.theme();
+                    main.as_widget().draw(&tree,&mut paint_renderer,&theme,&iced::advanced::renderer::Style{text_color:theme.extended_palette().background.base.text},
                         iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&Rectangle::with_size(size));
                     let Renderer::Secondary(mut skia)=paint_renderer else{panic!()};
                     use iced_tiny_skia::graphics::text::Text as RenderedText;

@@ -80,15 +80,17 @@ pub(super) struct BoardCableMenu {
 }
 
 pub(super) fn cable_spawn_position(cards: &[BoardCard], menu: BoardCableMenu, kind: &str) -> Option<(f64,f64)> {
-    let (w,h) = new_story_dimensions(kind)?;
-    let (dx,dy) = match menu.target_anchor {
-        "left" => (0.,h/2.),
-        "right" => (w,h/2.),
-        "top" => (w/2.,0.),
-        "bottom" => (w/2.,h),
-        _ => return None,
-    };
-    let (x,y)=(menu.drop.x as f64-dx,menu.drop.y as f64-dy);
+    let (width,height) = new_story_dimensions(kind)?;
+    if !BOARD_SIDES.contains(&menu.target_anchor) { return None; }
+    // Place the *painted port*, not the midpoint of the stored rectangle,
+    // under the drop. E.g. the ending reserves space above its body for the
+    // flag, and the hub routes through a diamond rather than its lower panel.
+    // Reuse the same geometry used for painting, snapping and saved edges.
+    let prototype = BoardCard {card_type:kind.into(),width,height,..Default::default()};
+    let anchor = graph_anchor_point(&prototype,menu.target_anchor);
+    let extent = card_size(&prototype);
+    let (w,h)=(extent.width as f64,extent.height as f64);
+    let (x,y)=(menu.drop.x as f64-anchor.x as f64,menu.drop.y as f64-anchor.y as f64);
     if !x.is_finite() || !y.is_finite() { return None; }
     let covered = cards.iter().any(|c| {
         let size=card_size(c);
@@ -451,6 +453,117 @@ mod tests {
     fn changes(a:&App)->i64 { a.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get(0)).unwrap() }
     fn run(a:&mut App,m:Message) {let _=a.update(m);}
     #[test]
+    fn actual_named_choice_cable_spawn_final_preserves_mouse_drop_at_two_zooms() {
+        use iced::advanced::{layout,renderer,widget::Tree,Layout,Shell};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let size=Size::new(1100.,650.);let viewport=Rectangle::with_size(size);
+        let mut errors=Vec::new();
+        for (z,offset,tag) in [(1.,(0.,0.),"100"),(0.65,(37.,19.),"65")] {
+            let (_dir,mut a,b)=app();
+            let src=a.project.as_ref().unwrap().db.create_board_card(b,"Выбор QA","choice",75.,110.).unwrap();
+            let raw=r#"{"choice_options":["Остаться"],"future":19}"#;
+            a.project.as_ref().unwrap().db.update_board_card(src,&BoardCardPatch{width:Some(256.),height:Some(178.),extra_json:Some(raw.into()),..Default::default()}).unwrap();
+            a.load_graph();a.board_zoom=z;a.graph_offset=offset;
+            run(&mut a,Message::Tool(Tool::SetDark));
+            let original=a.graph_cards.clone();
+            let source=&original[0];let lookup=HashMap::from([(src,source)]);
+            let socket=board_cards::choice_wire_origin(source,&[],&lookup,Some("Остаться"),None).unwrap();
+            let start=graph_model_to_screen(socket,z,offset);
+            let requested=Point::new(700.,340.);
+            let end=graph_model_to_screen(requested,z,offset);
+            let mut tree=Tree::empty();
+            let mouse_event=|a:&mut App,tree:&mut Tree,at:Point,event:mouse::Event| {
+                let messages={
+                    let mut view=a.board_body();tree.diff(view.as_widget());
+                    let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                    let node=view.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+                    let mut messages=vec![];let mut clipboard=iced::advanced::clipboard::Null;let mut shell=Shell::new(&mut messages);
+                    view.as_widget_mut().on_event(tree,Event::Mouse(event),Layout::new(&node),mouse::Cursor::Available(at),&r,&mut clipboard,&mut shell,&viewport);
+                    drop(shell);messages
+                };
+                for m in &messages {eprintln!("actual {tag} at {at:?}: {m:?}");}
+                for m in messages.clone(){run(a,m);}
+                messages
+            };
+            let pressed=mouse_event(&mut a,&mut tree,start,mouse::Event::ButtonPressed(mouse::Button::Left));
+            assert!(pressed.iter().any(|m|matches!(m,Message::BoardChoicePortPress{id,label} if *id==src&&label=="Остаться")),"actual choice row socket");
+            mouse_event(&mut a,&mut tree,end,mouse::Event::CursorMoved{position:end});
+            let released=mouse_event(&mut a,&mut tree,end,mouse::Event::ButtonReleased(mouse::Button::Left));
+            assert!(released.iter().any(|m|matches!(m,Message::GraphDrop{..})));
+            let menu=a.board_cable_menu.expect("empty drop opens actual cable popup");
+            assert_eq!(menu.target_anchor,"left");
+            assert!((menu.drop.x-requested.x).abs()<0.001 && (menu.drop.y-requested.y).abs()<0.001);
+            assert_eq!(a.graph_cards,original);assert!(a.graph_edges.is_empty());
+            run(&mut a,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+            let painted=|a:&App,tree:&mut Tree,stage:&str|{
+                let view=a.board_body();tree.diff(view.as_widget());
+                let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                let node=view.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+                let theme=a.theme();let palette=theme.extended_palette();
+                view.as_widget().draw(tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},Layout::new(&node),mouse::Cursor::Available(end),&viewport);
+                let Renderer::Secondary(mut skia)=r else{panic!()};let mut hits=Vec::new();
+                for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+                    let name=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|line|line.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+                    if name.as_deref()==Some("Финал"){if let Some(bounds)=t.visible_bounds(){let center=(bounds*item.transformation()).center();if viewport.contains(center){hits.push(center);}}}
+                }}}
+                if let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR"){
+                    let(w,h)=(size.width as u32,size.height as u32);let mut pix=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();
+                    let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),1.);
+                    skia.draw::<&str>(&mut pix.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
+                    pix.save_png(PathBuf::from(dir).join(format!("board-cable-{tag}-{stage}.png"))).unwrap();
+                }
+                hits
+            };
+            let hits=painted(&a,&mut tree,"preview");assert_eq!(hits.len(),1,"actual popup final label");
+            mouse_event(&mut a,&mut tree,hits[0],mouse::Event::ButtonPressed(mouse::Button::Left));
+            let result=mouse_event(&mut a,&mut tree,hits[0],mouse::Event::ButtonReleased(mouse::Button::Left));
+            assert!(result.iter().any(|m|matches!(m,Message::GraphCableSpawn("ending"))));
+            run(&mut a,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+            assert!(a.board_cable_menu.is_none());assert_eq!((a.board_zoom,a.graph_offset),(z,offset));
+            assert_eq!(a.graph_cards.len(),2);assert_eq!(a.graph_cards[0],original[0]);
+            assert_eq!(a.graph_edges.len(),1);let edge=&a.graph_edges[0];
+            assert_eq!((edge.source_card_id,edge.label.as_str(),edge.source_anchor.as_str(),edge.target_anchor.as_str()),(src,"Остаться","choice-right","left"));
+            let card=a.graph_cards.iter().find(|c|c.id==edge.target_card_id).unwrap();
+            assert_eq!((card.card_type.as_str(),card.width,card.height),("ending",220.,140.));
+            // The same anchor calculation drives the endpoint, hit-test and
+            // port painting; compare in model and actual viewport coordinates.
+            let p=graph_anchor_point(card,&edge.target_anchor);
+            let screen=graph_model_to_screen(p,z,offset);
+            let drop_screen=graph_model_to_screen(menu.drop,z,offset);
+            let err=(screen.x-drop_screen.x).hypot(screen.y-drop_screen.y);
+            eprintln!("{tag}: target-port {p:?}, mouse drop {:?}, screen drift={err}px",menu.drop);
+            assert_eq!(board_target_at(&a.graph_cards,p,z,src),Some((card.id,"left")));
+            let db=&a.project.as_ref().unwrap().db;
+            assert_eq!(db.list_board_cards(b).unwrap(),a.graph_cards);
+            assert_eq!(db.list_board_connections(b).unwrap(),a.graph_edges);
+            painted(&a,&mut tree,"created");
+            if err>0.001 {errors.push((tag,err,p,menu.drop));}
+            run(&mut a,Message::Tool(Tool::SetLight));
+        }
+        assert!(errors.is_empty(),"the committed target socket must stay at the released mouse point: {errors:?}");
+    }
+
+    #[test]
+    fn cable_spawn_geometry_uses_each_rendered_port_and_full_card_extent() {
+        let drop=Point::new(950.,720.);
+        let mut failures=Vec::new();
+        for kind in ["scene","choice","ending","hub","condition","dialogue","instruction","jump","character","location","page","item","organization","craft"] {
+            let (width,height)=new_story_dimensions(kind).unwrap();
+            for target_anchor in BOARD_SIDES {
+                let menu=BoardCableMenu{from:1,board_id:1,source_anchor:"right",target_anchor,drop};
+                let (x,y)=cable_spawn_position(&[],menu,kind).unwrap();
+                let card=BoardCard { card_type:kind.into(),width,height,x,y,..Default::default() };
+                let actual=graph_anchor_point(&card,target_anchor);
+                if (actual.x-drop.x).hypot(actual.y-drop.y)>0.001 {failures.push((kind,target_anchor,actual));}
+                // Placing an existing card over the candidate must not enable an overlapping spawn.
+                let blocker=BoardCard {id:99,card_type:"note".into(),width:240.,height:150.,x:x+2.,y:y+2.,..Default::default()};
+                assert!(cable_spawn_position(&[blocker],menu,kind).is_none());
+            }
+        }
+        assert!(failures.is_empty(),"new card ports drift from the drop: {failures:?}");
+    }
+
+    #[test]
     fn condition_and_action_forms_expose_variables_and_preserve_the_draft() {
         use iced::advanced::{layout,renderer,widget::Tree,Layout};
         use iced_tiny_skia::graphics::text::Text as RenderedText;
@@ -571,11 +684,10 @@ mod tests {
         };
         assert!(a.board_context_actions().is_none());
         assert_eq!(geometry(&a,&mut tree),(1,size.height));
-        // Actual painted graph card selection must reveal its shortcuts only.
+        // Selecting a card never shrinks the board or changes its origin.
         click(&mut a,&mut tree,Point::new(74.,72.));
-        assert_eq!(a.selected,Some(source));assert!(a.board_context_actions().is_some());
-        let (children,selected_height)=geometry(&a,&mut tree);
-        assert_eq!(children,3);assert!(selected_height<size.height);
+        assert_eq!(a.selected,Some(source));assert!(a.board_context_actions().is_none());
+        assert_eq!(geometry(&a,&mut tree),(1,size.height));
         // A click on empty canvas clears selection and removes both panel and separator.
         click(&mut a,&mut tree,Point::new(970.,410.));
         assert!(a.board_context_actions().is_none());
@@ -878,10 +990,69 @@ mod tests {
         let src=db.create_board_card(b,"А","scene",0.,0.).unwrap();
         let dst=db.create_board_card(b,"Б","ending",500.,0.).unwrap();
         a.load_graph(); a.board_zoom=2.; a.graph_offset=(-80.,31.);
-        run(&mut a,Message::GraphPortPress{id:src,anchor:"bottom"});
-        run(&mut a,Message::GraphMove{x:680.,y:-4.});
-        run(&mut a,Message::GraphDrop{x:680.,y:-4.});
+        // The A3 Final has a flag above its body: its actual top port is
+        // y+26, not the top of the stored bounding rectangle. At 2x the
+        // snap radius remains 13 screen pixels, independent of model space.
+        use iced::advanced::{layout,renderer,widget::Tree,Layout,Shell};
+        let size=Size::new(1500.,800.);let viewport=Rectangle::with_size(size);
+        run(&mut a,Message::Tool(Tool::SetDark));
+        let original=a.graph_cards.clone();
+        let start=graph_model_to_screen(graph_anchor_point(&original[0],"bottom"),a.board_zoom,a.graph_offset);
+        let port=graph_anchor_point(&original[1],"top");
+        assert_eq!(port,Point::new(680.,26.));
+        let screen=graph_model_to_screen(port,a.board_zoom,a.graph_offset);
+        let mut tree=Tree::empty();
+        let mouse_event=|a:&mut App,tree:&mut Tree,at:Point,event:mouse::Event|{
+            let messages={
+                let mut view=a.board_body();tree.diff(view.as_widget());
+                let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                let node=view.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+                let mut messages=vec![];let mut clipboard=iced::advanced::clipboard::Null;let mut shell=Shell::new(&mut messages);
+                view.as_widget_mut().on_event(tree,Event::Mouse(event),Layout::new(&node),mouse::Cursor::Available(at),&r,&mut clipboard,&mut shell,&viewport);
+                drop(shell);messages
+            };
+            for m in messages.clone(){run(a,m);}
+            messages
+        };
+        let frame=|a:&App,tree:&mut Tree,at:Point,tag:&str|{
+            let view=a.board_body();tree.diff(view.as_widget());
+            let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+            let node=view.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+            let theme=a.theme();let palette=theme.extended_palette();
+            view.as_widget().draw(tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},Layout::new(&node),mouse::Cursor::Available(at),&viewport);
+            if let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR"){
+                let Renderer::Secondary(mut skia)=r else{panic!()};let(w,h)=(size.width as u32,size.height as u32);
+                let mut pix=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();
+                let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),1.);
+                skia.draw::<&str>(&mut pix.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
+                pix.save_png(PathBuf::from(dir).join(format!("audit13-scale200-{tag}.png"))).unwrap();
+            }
+        };
+        for (distance,snap,tag) in [(14.,false,"outside"),(12.,true,"inside")] {
+            let at=Point::new(screen.x,screen.y-distance);
+            let model=graph_screen_to_model(at,a.board_zoom,a.graph_offset);
+            assert!(!node_contains(&original[1],model));
+            assert_eq!(board_target_at(&original,model,a.board_zoom,src),snap.then_some((dst,"top")));
+            let pressed=mouse_event(&mut a,&mut tree,start,mouse::Event::ButtonPressed(mouse::Button::Left));
+            assert!(pressed.iter().any(|m|matches!(m,Message::GraphPortPress{id,anchor:"bottom"} if *id==src)),"actual bottom socket: {pressed:?}");
+            mouse_event(&mut a,&mut tree,at,mouse::Event::CursorMoved{position:at});
+            frame(&a,&mut tree,at,tag);
+            let released=mouse_event(&mut a,&mut tree,at,mouse::Event::ButtonReleased(mouse::Button::Left));
+            assert!(released.iter().any(|m|matches!(m,Message::GraphDrop{..})),"actual release: {released:?}");
+            assert_eq!(a.graph_edges.len(),usize::from(snap));
+            assert_eq!(a.graph_cards,original);
+            assert_eq!((a.board_zoom,a.graph_offset),(2.,(-80.,31.)));
+            if !snap {
+                // This point is in the flag's reserved gap, where no new
+                // full card can fit without overlap. Cancel is expected.
+                assert!(a.board_cable_menu.is_none());
+                assert!(a.port_from.is_none());
+                assert!(a.status.contains("Связь отменена"));
+            }
+            eprintln!("200% distance={distance}px: snapped={snap}, pointer={at:?}, painted={screen:?}");
+        }
         assert_eq!(a.graph_edges.len(),1);
+        assert_eq!(a.project.as_ref().unwrap().db.list_board_connections(b).unwrap(),a.graph_edges);
         let e=&a.graph_edges[0]; assert_eq!((e.source_card_id,e.target_card_id,e.source_anchor.as_str(),e.target_anchor.as_str()),(src,dst,"bottom","top"));
         a.connect_board_cards(src,dst,None,None);
         assert!(a.status.contains("уже есть")); assert_eq!(a.graph_edges.len(),1);

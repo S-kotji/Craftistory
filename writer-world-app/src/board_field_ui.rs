@@ -29,9 +29,21 @@ pub(super) struct Picker {
     image_pending: Option<u64>,
     image_confirm: Option<PathBuf>,
     notice:Option<String>,
+    retry_disabled:bool,
     query: String,
     options: Vec<Choice>,
     confirm: Option<Choice>,
+}
+fn choices_for_field(db:&ProjectDatabase,expected:&BoardCard,target:BoardFieldTarget)->Result<Vec<Choice>,String>{
+    let cats=db.list_categories().map_err(|e|format!("Не удалось открыть «Мир»: {e}"))?;
+    let mut options=Vec::new();
+    for category in cats {
+        let kind=world_category_card_type(&category.name);
+        if !target.accepts(&expected.card_type,kind){continue;}
+        let objects=db.list_world_objects(category.id).map_err(|e|format!("Не удалось прочитать категорию: {e}"))?;
+        for object in objects {options.push(Choice{object,category:category.name.clone(),kind});}
+    }
+    Ok(options)
 }
 impl Picker {
     pub fn current(&self, app: &App) -> bool {
@@ -59,24 +71,15 @@ impl App {
         let occupied=fields.target_is_occupied(target);
         let image_allowed=target.accepts_image(&expected.card_type);
         let image_occupied=fields.target_has_image(target);
-        let cats=match project.db.list_categories(){
-            Ok(c)=>c,Err(e)=>{self.status=format!("Не удалось открыть «Мир»: {e}");return;}
+        let options=match choices_for_field(&project.db,&expected,target){
+            Ok(options)=>options,Err(error)=>{self.status=error;return;}
         };
-        let mut options=Vec::new();
-        for category in cats {
-            let kind=world_category_card_type(&category.name);
-            if !target.accepts(&expected.card_type,kind){continue;}
-            let objects=match project.db.list_world_objects(category.id){
-                Ok(o)=>o,Err(e)=>{self.status=format!("Не удалось прочитать категорию: {e}");return;}
-            };
-            for object in objects {options.push(Choice{object,category:category.name.clone(),kind});}
-        }
         self.board_ux.field_picker_request=self.board_ux.field_picker_request.wrapping_add(1).max(1);
         self.world_drag=None;
         self.ctx=None;
         self.board_ux.field_picker=Some(Picker {
             request:self.board_ux.field_picker_request, epoch:self.image_project_epoch,space,expected,
-            target,occupied,image_allowed,image_occupied,image_pending:None,image_confirm:None,notice:None,
+            target,occupied,image_allowed,image_occupied,image_pending:None,image_confirm:None,notice:None,retry_disabled:false,
             query:String::new(),options,confirm:candidate,
         });
     }
@@ -85,6 +88,11 @@ impl App {
         if picker.request!=request {self.board_ux.field_picker=Some(picker);return;}
         if !picker.current(self) {
             self.status="Карточка изменилась. Откройте поле ещё раз.".into();return;
+        }
+        // A stale target must never be rebound to a different saved card. Keep
+        // the actionable error visible, but allow only explicit close.
+        if picker.retry_disabled && !matches!(&action,Action::Close){
+            self.board_ux.field_picker=Some(picker);return;
         }
         // A native dialog may return after picker close, a second request or
         // navigation. Only its exact request can supply the selected file.
@@ -115,6 +123,7 @@ impl App {
             Action::Choose(id)=>{
                 picker.image_confirm=None;
                 let choice=picker.options.iter().find(|o|o.object.id==id).cloned();
+                if choice.is_some(){picker.notice=None;}
                 if picker.occupied {picker.confirm=choice;None} else {choice}
             }
             Action::Confirm=>picker.confirm.clone().filter(|_|picker.occupied),
@@ -151,22 +160,66 @@ impl App {
                 }
             }
         }else if let Some(choice)=choice {
-            self.copy_board_field(picker.space,&picker.expected,picker.target,choice,picker.occupied);
+            if let Err(reason)=self.copy_board_field(picker.space,&picker.expected,picker.target,choice,picker.occupied){
+                self.recover_board_field_picker(picker,reason);
+            }
             self.float_drag=None;
         }else{self.board_ux.field_picker=Some(picker);}
     }
-    pub(super) fn copy_board_field(&mut self,space:i64,expected:&BoardCard,target:BoardFieldTarget,choice:Choice,replace:bool){
-        let Some(project)=&self.project else{return};
+    fn recover_board_field_picker(&mut self,mut picker:Picker,reason:String){
+        // Failure means no transaction committed. Never let a queued confirm
+        // or a native callback for the old options act on the refreshed list.
+        self.board_ux.field_picker_request=self.board_ux.field_picker_request.wrapping_add(1).max(1);
+        picker.request=self.board_ux.field_picker_request;
+        picker.confirm=None;picker.image_confirm=None;picker.image_pending=None;
+        let reason=if reason=="Объект изменился. Повторите перетаскивание." {"Объект изменился.".to_owned()}else{reason};
+        // The destination is still the exact originally displayed saved
+        // card, or retry is disabled. A new copy always verifies in storage
+        // again; refreshing source choices does not relax that check.
+        let refreshed=self.project.as_ref().and_then(|project|{
+            let page=project.db.get_page(picker.space).ok()??;
+            if page.node_type!="page"||page.content!=format!("{SPACE_MARK}{}",picker.expected.board_id){return None;}
+            let cards=project.db.list_board_cards(picker.expected.board_id).ok()?;
+            if !cards.iter().any(|c|c==&picker.expected){return None;}
+            Some(choices_for_field(&project.db,&picker.expected,picker.target))
+        });
+        let advice=match refreshed{
+            Some(Ok(options))=>{
+                picker.options=options;picker.query.clear();
+                "Список обновлён. Выберите объект ещё раз.".to_owned()
+            }
+            Some(Err(error))=>{
+                picker.retry_disabled=true;picker.options.clear();
+                format!("{error}. Закройте окно и откройте поле снова.")
+            }
+            None=>{
+                picker.retry_disabled=true;picker.options.clear();
+                "Карточка недоступна или изменилась. Закройте окно и откройте доску заново.".to_owned()
+            }
+        };
+        picker.notice=Some(format!("Поле не изменено: {reason} {advice}"));
+        self.status=picker.notice.clone().unwrap();
+        self.board_ux.field_picker=Some(picker);
+    }
+    pub(super) fn copy_board_field(&mut self,space:i64,expected:&BoardCard,target:BoardFieldTarget,choice:Choice,replace:bool)->Result<(),String>{
+        let Some(project)=&self.project else{return Err("Проект закрыт.".into())};
         match project.db.copy_world_to_board_field_verified(space,expected,&choice.object,&choice.category,choice.kind,target,replace){
             Ok(card)=>{
                 self.load_graph();self.selected=Some(card.id);self.board_multi.clear();self.selected_edge=None;
-                self.status=format!("Данные скопированы: {}",choice.object.name);
+                self.status=format!("Данные скопированы: {}",choice.object.name);Ok(())
             }
-            Err(error)=>self.status=format!("Не удалось заполнить поле: {error}"),
+            Err(error)=>{let reason=error.to_string();self.status=format!("Не удалось заполнить поле: {reason}");Err(reason)}
         }
     }
     pub(super) fn board_field_picker_panel<'a>(&'a self,picker:&'a Picker)->Element<'a,Message>{
         let r=picker.request;
+        if picker.retry_disabled {
+            return column![
+                text(picker.target.label()).size(FONT_UI),
+                text(picker.notice.as_deref().unwrap_or("Поле не изменено. Откройте доску заново.")).size(FONT_SMALL).width(Length::Fill),
+                row![horizontal_space(),text_btn("Отмена",Message::BoardFieldPicker{request:r,action:Action::Close})]
+            ].spacing(8).into();
+        }
         let query=picker.query.trim().to_lowercase();
         let mut options=column![].spacing(5);
         let mut found=0;

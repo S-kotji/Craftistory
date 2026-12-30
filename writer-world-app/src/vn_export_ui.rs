@@ -53,18 +53,72 @@ impl Snapshot{
         // The same pure core compiler as compile_saved_board, using exactly
         // this read-transaction snapshot so the bytes are bound to the preview.
         renpy::compile(scope.board,scope.start,&self.cards,&self.edges,&self.vars,EntryMode::Standalone)
-            .map_err(|d|diagnostic_text(&d))
+            .map_err(|d|self.diagnostic_text(scope.board,&d))
+    }
+    // Resolve only against the immutable read-transaction snapshot that
+    // produced this diagnostic. Never use the separately cached canvas or
+    // guess a title when a record is absent, belongs to another board or its
+    // ID is itself duplicated in corrupt data.
+    fn diagnostic_text(&self,board:i64,d:&Diagnostic)->String{
+        let same_board=d.board_id==board;
+        let board_name=same_board.then(||{
+            if safe_excerpt(&self.space_title,48).is_empty(){self.board_title.as_str()}else{self.space_title.as_str()}
+        });
+        let mut ids=vec![named_id("доска",d.board_id,board_name)];
+        if let Some(id)=d.card_id{
+            let title=unique_name(self.cards.iter().filter(|c|same_board&&c.board_id==board&&c.id==id).map(|c|c.title.as_str()));
+            ids.push(named_id("карточка",id,title));
+        }
+        if let Some(id)=d.edge_id{
+            let label=unique_name(self.edges.iter().filter(|e|same_board&&e.board_id==board&&e.id==id).map(|e|e.label.as_str()));
+            ids.push(named_id("связь",id,label));
+        }
+        if let Some(id)=d.variable_id{
+            let name=unique_name(self.vars.iter().filter(|v|same_board&&v.board_id==board&&v.id==id).map(|v|v.name.as_str()));
+            ids.push(named_id("переменная",id,name));
+        }
+        format!("{} · {}",ids.join(", "),safe_diagnostic_message(&d.message))
     }
 }
-fn diagnostic_text(d:&Diagnostic)->String{
-    let mut ids=vec![format!("#{}",d.board_id)];
-    if let Some(id)=d.card_id{ids.push(format!("карточка #{id}"));}
-    if let Some(id)=d.edge_id{ids.push(format!("связь #{id}"));}
-    if let Some(id)=d.variable_id{ids.push(format!("переменная #{id}"));}
-    format!("{} · {}",ids.join(", "),d.message)
+fn unique_name<'a>(mut names:impl Iterator<Item=&'a str>)->Option<&'a str>{
+    let first=names.next()?;
+    names.next().is_none().then_some(first)
+}
+fn named_id(kind:&str,id:i64,name:Option<&str>)->String{
+    let name=name.map(|s|safe_excerpt(s,48)).unwrap_or_default();
+    if name.is_empty(){format!("{kind} #{id}")}else{format!("{kind} «{name}» #{id}")}
+}
+/// UI-only excerpt: line/control/formatting characters must not disguise IDs,
+/// split the notice or create an enormous scroll surface. Ordinary Unicode
+/// text is preserved; the ellipsis and full ID make long names unambiguous.
+fn safe_display_char(ch:char)->char{
+    if ch.is_control()||ch.is_whitespace()||
+        matches!(ch,'\u{061c}'|'\u{200b}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{feff}'){
+        ' '
+    }else{ch}
+}
+fn safe_excerpt(value:&str,limit:usize)->String{
+    debug_assert!(limit>0);
+    let mut chars=value.chars().map(safe_display_char).skip_while(|ch|*ch==' ');
+    let mut out:String=chars.by_ref().take(limit).collect();
+    if chars.any(|ch|ch!=' '){
+        out.pop();out.push('…');
+    }
+    out.trim_end().to_owned()
+}
+fn safe_diagnostic_message(value:&str)->String{
+    let mut chars=value.chars().map(safe_display_char).skip_while(|ch|*ch==' ');
+    let head:String=chars.by_ref().take(260).collect();
+    if !chars.any(|ch|ch!=' '){return head.trim_end().to_owned();}
+    // A long authored field/variable name can be embedded in the middle of
+    // a diagnostic. Preserve the final instruction instead of clipping it.
+    let prefix:String=head.chars().take(150).collect();
+    let tail:Vec<_>=value.chars().rev().map(safe_display_char).skip_while(|ch|*ch==' ').take(109).collect();
+    let suffix:String=tail.into_iter().rev().collect();
+    format!("{}…{}",prefix.trim_end(),suffix.trim_start())
 }
 struct Dialog{
-    request:u64,scope:Scope,snapshot:Snapshot,script:RenpyScript,picking:bool,
+    request:u64,scope:Scope,snapshot:Snapshot,script:RenpyScript,warning_texts:Vec<String>,picking:bool,
 }
 #[derive(Default)]
 pub(super) struct State{
@@ -74,6 +128,7 @@ impl State{
     pub(super) fn open(&self)->bool{self.dialog.is_some()}
     pub(super) fn reset(&mut self){self.dialog=None;}
     pub(super) fn request(&self)->Option<u64>{self.dialog.as_ref().map(|d|d.request)}
+    pub(super) fn revision(&self)->u64{self.next_request}
 }
 impl App{
     fn vn_export_blocked(&self)->bool{
@@ -100,15 +155,21 @@ impl App{
                 if self.menu_open!=Some(Menu::Export){return Task::none();}
                 self.menu_open=None;
                 if self.vn_export.open(){return Task::none();}
+                // Every real attempt gets a revision, even if validation fails
+                // before creating a preview. An old dismiss event must never
+                // hide a new, identical diagnostic from a later attempt.
+                self.vn_export.next_request=self.vn_export.next_request.wrapping_add(1);
                 let Some(scope)=painted else{
-                    self.status="Ren’Py: откройте доску и выберите одну сюжетную карточку, с которой начнётся новелла.".into();
+                    self.status="Экспорт Ren’Py не выполнен: откройте доску и выберите одну сюжетную карточку, с которой начнётся новелла.".into();
                     return Task::none();
                 };
-                if self.vn_export_blocked(){self.status="Ren’Py: сначала завершите открытое редактирование или действие.".into();return Task::none();}
-                let snapshot=match Snapshot::read(self,&scope){Ok(snapshot)=>snapshot,Err(e)=>{self.status=format!("Ren’Py: {e}");return Task::none();}};
+                if self.vn_export_blocked(){self.status="Экспорт Ren’Py не выполнен: сначала завершите открытое редактирование или действие.".into();return Task::none();}
+                let snapshot=match Snapshot::read(self,&scope){Ok(snapshot)=>snapshot,Err(e)=>{self.status=format!("Экспорт Ren’Py не выполнен: {e}");return Task::none();}};
                 let script=match snapshot.compile(&scope){Ok(script)=>script,Err(e)=>{self.status=format!("Экспорт Ren’Py не выполнен: {e}");return Task::none();}};
-                self.vn_export.next_request=self.vn_export.next_request.wrapping_add(1);
-                self.vn_export.dialog=Some(Dialog{request:self.vn_export.next_request,scope,snapshot,script,picking:false});
+                // Format the capped warning list once, on open. Rendering the
+                // preview must not scan a large saved board on every frame.
+                let warning_texts=script.warnings.iter().take(100).map(|d|snapshot.diagnostic_text(scope.board,d)).collect();
+                self.vn_export.dialog=Some(Dialog{request:self.vn_export.next_request,scope,snapshot,script,warning_texts,picking:false});
                 // Retire stale contextual/drag UI while a modal owns input.
                 self.ctx=None;self.tab_overflow=None;self.font_grid_open=false;self.float_drag=None;self.invalidate_detached_input();
                 self.clear_docked_tree_drag();
@@ -154,8 +215,8 @@ impl App{
         let mut warnings=Column::new().spacing(5);
         // Keep the modal responsive even for very large boards. A capped
         // preview must explicitly say when the complete warning list is longer.
-        for warning in d.script.warnings.iter().take(100){
-            warnings=warnings.push(text(diagnostic_text(warning)).size(FONT_SMALL).width(Length::Fill));
+        for warning in &d.warning_texts{
+            warnings=warnings.push(text(warning).size(FONT_SMALL).width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
         }
         if d.script.warnings.len()>100{warnings=warnings.push(text(format!("Ещё предупреждений: {}. Исходные данные остаются в проекте.",d.script.warnings.len()-100)).size(FONT_SMALL));}
         let body=iced::widget::column![
@@ -206,7 +267,7 @@ mod tests{
 
     fn send(app:&mut App,m:Message){let _=app.update(m);}
     fn dispatch_menu(app:&mut App,tree:&mut Tree,size:Size)->Message{
-        let (_,m)=locate(app,tree,size,false,|r:Rectangle|r.y<34.&&r.x>1700.&&r.height>12.,|m|matches!(m,Message::ToggleMenu(Menu::Export)));
+        let (_,m)=locate(app,tree,size,false,|r:Rectangle|r.y<34.&&r.x>size.width-220.&&r.height>12.,|m|matches!(m,Message::ToggleMenu(Menu::Export)));
         send(app,m);
         let (_,m)=locate(app,tree,size,true,|r|r.height>10.&&r.width>20.,|m|matches!(m,Message::VnExport(Action::Open(_))));
         m
@@ -253,7 +314,7 @@ mod tests{
         drop(db);
         crate::settings::with_test_file(temp.path().join("settings.json"),||{
             let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));app.open_path(db_path.clone());
-            let size=Size::new(1920.,1080.);send(&mut app,Message::WindowResized(win,size.width,size.height));
+            let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));
             let mut tree=Tree::empty();
             // The same real menu is discoverable in manuscript mode but
             // cannot silently create/open a board or choose a starting card.
@@ -338,6 +399,267 @@ mod tests{
             let late=temp.path().join("late.rpy");send(&mut app,Message::VnExport(Action::Picked(request,Some(late.clone()))));
             assert!(!late.exists());
         });
+    }
+
+    #[test]
+    fn actual_minimum_renpy_export_failure_shows_full_actionable_notice(){
+        use crate::toolbar_dropdown::tests::{frame,geometry};
+        let t=tempfile::tempdir().unwrap();let path=t.path().join("broken.nw");
+        let db=ProjectDatabase::open(&path).unwrap();
+        let chapter=db.create_page("Рукопись",PageKind::Page,None).unwrap();
+        db.update_page(chapter,&PagePatch{content:Some("<p>Рукопись остаётся без изменений.</p>".into()),..Default::default()}).unwrap();
+        let space=db.create_space_file_verified(None).unwrap();
+        let b:i64=db.get_page(space).unwrap().unwrap().content.strip_prefix(SPACE_MARK).unwrap().parse().unwrap();
+        db.update_page(space,&PagePatch{title:Some("Глава побега".into()),..Default::default()}).unwrap();
+        let first=db.create_board_card(b,"Начало","scene",40.,50.).unwrap();
+        let card=9007199254741102_i64;
+        db.connection().execute("UPDATE board_cards SET id=?1 WHERE id=?2",[card,first]).unwrap();
+        let end=db.create_board_card(b,"Финал","ending",550.,50.).unwrap();
+        db.update_board_card(end,&BoardCardPatch{content:Some("Конец".into()),..Default::default()}).unwrap();
+        let before=db.list_board_cards(b).unwrap();let manuscript=db.get_page(chapter).unwrap().unwrap();
+        crate::settings::with_test_file(t.path().join("settings.json"),||{
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));app.open_path(path.clone());
+            app.show_pages=true;app.show_world=true;
+            let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));
+            send(&mut app,Message::Tool(Tool::SetDark));
+            app.open_file_after_save(space);assert_eq!(app.active_space,Some(space));
+            let mut tree=Tree::empty();frame(&app,&mut tree,size,1.,"vn-before-selection");
+            let view=app.board_viewport.get().unwrap();
+            let canvas=geometry(&app,&mut tree,size).0.into_iter().find(|r|(r.width-view.width).abs()<0.1&&(r.height-view.height).abs()<0.1).unwrap();
+            let pos=graph_model_to_screen(Point::new(60.,80.),app.board_zoom,app.graph_offset);
+            let at=Point::new(canvas.x+pos.x,canvas.y+pos.y);
+            use iced::advanced::{layout,Layout,Shell};
+            let actual_pointer=|app:&mut App,tree:&mut Tree,e:mouse::Event|{
+                let mut el=app.main_view();tree.diff(el.as_widget());let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                let node=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let mut msgs=vec![];let mut shell=Shell::new(&mut msgs);let mut cb=iced::advanced::clipboard::Null;
+                el.as_widget_mut().on_event(tree,Event::Mouse(e),Layout::new(&node),mouse::Cursor::Available(at),&r,&mut cb,&mut shell,&Rectangle::with_size(size));drop(shell);drop(el);msgs
+            };
+            let messages=actual_pointer(&mut app,&mut tree,mouse::Event::ButtonPressed(mouse::Button::Left));
+            assert!(messages.iter().any(|m|matches!(m,Message::GraphPress{id,..} if *id==card)),"actual canvas click {at:?} messages {messages:?}");
+            for m in messages{send(&mut app,m);}
+            for m in actual_pointer(&mut app,&mut tree,mouse::Event::ButtonReleased(mouse::Button::Left)){send(&mut app,m);}
+            assert!(app.drag.is_none());assert_eq!(Scope::capture(&app).map(|s|s.start),Some(card));
+            let m=dispatch_menu(&mut app,&mut tree,size);send(&mut app,m);
+            send(&mut app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+            frame(&app,&mut Tree::empty(),size,1.,"vn-dead-end-failure");
+            assert!(!app.vn_export.open());assert!(app.status.contains("Нет продолжения"),"{}",app.status);assert!(app.status.contains(&card.to_string()));
+            assert!(app.status.contains("Глава побега")&&app.status.contains("Начало"),"diagnostic must identify the named board and exact card: {}",app.status);
+            assert_eq!(db.list_board_cards(b).unwrap(),before);assert!(db.list_board_connections(b).unwrap().is_empty());
+            assert_eq!(db.get_page(chapter).unwrap().unwrap(),manuscript);
+            // Long actionable error must be shown as its own wrapping notice,
+            // not as a clipped one-line footer next to counters and zoom.
+            let (r,dismiss)=locate(&app,&mut Tree::empty(),size,false,
+                |r|r.y>size.height-160.&&r.y+r.height<size.height-TOOL_BTN,
+                |m|matches!(m,Message::DismissExportNotice{..}));
+            assert!(r.x>=0.&&r.x+r.width<=size.width);
+            let notice=app.status.clone();assert!(notice.contains("соедините карточку или используйте Финал"));
+            assert_eq!(app.export_error_notice(),Some(notice.as_str()));
+            // Inspect the actual shaped paragraph. All diagnostic text fits
+            // into its visible wrapping bounds; the actionable clause is not
+            // hidden behind the footer clipping region.
+            {
+                use iced::advanced::renderer;
+                use iced_tiny_skia::graphics::text::Text as RenderedText;
+                let mut tree=Tree::empty();let el=app.main_view();tree.diff(el.as_widget());let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                let node=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));let theme=app.theme();let palette=theme.extended_palette();
+                el.as_widget().draw(&tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},Layout::new(&node),mouse::Cursor::Unavailable,&Rectangle::with_size(size));
+                let Renderer::Secondary(mut skia)=r else{panic!()};let mut actual=None;
+                for layer in skia.layers(){for item in &layer.text{for text in item.as_slice(){
+                    if let RenderedText::Paragraph{paragraph,..}=text{if let Some(p)=paragraph.upgrade(){
+                        let content=p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n");
+                        if content==notice {let bounds=text.visible_bounds().unwrap()*item.transformation();let runs=p.buffer().layout_runs().collect::<Vec<_>>();actual=Some((bounds,runs.len(),runs.iter().map(|r|r.glyphs.len()).sum::<usize>()));}
+                    }}
+                }}}
+                let (bounds,runs,glyphs)=actual.expect("full rendered error paragraph");
+                eprintln!("Ren'Py notice bounds={bounds:?}, lines={runs}, glyphs={glyphs}, chars={}",notice.chars().count());
+                assert!(runs>=2&&glyphs>=notice.chars().count()-runs&&bounds.x>=0.&&bounds.x+bounds.width<=size.width&&bounds.y>=size.height-160.&&bounds.y+bounds.height<size.height-TOOL_BTN);
+            }
+            send(&mut app,dismiss.clone());assert!(app.export_error_notice().is_none()&&app.status.is_empty());
+            let m=dispatch_menu(&mut app,&mut tree,size);send(&mut app,m);assert_eq!(app.status,notice);
+            send(&mut app,dismiss.clone());assert_eq!(app.status,notice,"old queued dismissal cannot hide identical new error");
+            let (_,now)=locate(&app,&mut Tree::empty(),size,false,
+                |r|r.y>size.height-160.&&r.y+r.height<size.height-TOOL_BTN,
+                |m|matches!(m,Message::DismissExportNotice{..}));send(&mut app,now);
+            assert!(app.export_error_notice().is_none());
+
+            // Repair the fixture as a committed board edit and reopen cache.
+            // Actual UI export then writes precisely that saved snapshot.
+            let choice=db.create_board_card(b,"Выбор","choice",440.,300.).unwrap();
+            let other=db.create_board_card(b,"Другой финал","ending",550.,550.).unwrap();
+            db.update_board_card(card,&BoardCardPatch{content:Some("Текст [имя] {тег} 100%".into()),..Default::default()}).unwrap();
+            db.update_board_card(choice,&BoardCardPatch{extra_json:Some(serde_json::json!({"choice_prompt":"Куда?","choice_options":["Первый путь","Второй путь"]}).to_string()),..Default::default()}).unwrap();
+            db.update_board_card(other,&BoardCardPatch{content:Some("Иной конец".into()),..Default::default()}).unwrap();
+            db.create_board_connection(b,card,choice,&ConnectionSpec{connection_type:"next".into(),..Default::default()}).unwrap();
+            for (dst,name) in [(end,"Первый путь"),(other,"Второй путь")]{db.create_board_connection(b,choice,dst,&ConnectionSpec{connection_type:"choice".into(),label:name.into(),..Default::default()}).unwrap();}
+            let repaired=(db.list_board_cards(b).unwrap(),db.list_board_connections(b).unwrap(),db.list_story_variables(b).unwrap());
+            app.load_graph();select_start(&mut app,card);
+            let m=dispatch_menu(&mut app,&mut tree,size);send(&mut app,m);
+            let request=app.vn_export.request().expect("preview of repaired story");
+            assert_eq!(app.vn_export.dialog.as_ref().unwrap().script.exported_cards.len(),4);
+            frame(&app,&mut Tree::empty(),size,1.,"vn-repaired-preview");
+            // Existing output must not be overwritten even if the native OS
+            // file picker approved that path. Only its callback is injected.
+            let m=rendered_click(&app,&mut tree,size,"Сохранить .rpy…",|m|matches!(m,Message::VnExport(Action::Continue(r)) if *r==request));send(&mut app,m);
+            let existing=t.path().join("existing.rpy");std::fs::write(&existing,b"keep-existing").unwrap();
+            send(&mut app,Message::VnExport(Action::Picked(request,Some(existing.clone()))));
+            assert_eq!(std::fs::read(&existing).unwrap(),b"keep-existing");assert!(app.export_error_notice().unwrap().contains("Файл уже существует"));
+            frame(&app,&mut Tree::empty(),size,1.,"vn-no-overwrite");
+            let m=dispatch_menu(&mut app,&mut tree,size);send(&mut app,m);let request=app.vn_export.request().unwrap();
+            let m=rendered_click(&app,&mut tree,size,"Сохранить .rpy…",|m|matches!(m,Message::VnExport(Action::Continue(r)) if *r==request));send(&mut app,m);
+            let output=t.path().join("repaired.rpy");send(&mut app,Message::VnExport(Action::Picked(request,Some(output.clone()))));
+            let script=std::fs::read_to_string(&output).unwrap();assert_eq!(script,renpy::compile_saved_board(&db,b,card,EntryMode::Standalone).unwrap().text);
+            assert!(app.status.contains("карточек 4")&&app.export_error_notice().is_none());send(&mut app,dismiss);assert!(app.status.contains("карточек 4"));
+            assert_eq!((db.list_board_cards(b).unwrap(),db.list_board_connections(b).unwrap(),db.list_story_variables(b).unwrap()),repaired);
+            assert_eq!(db.get_page(chapter).unwrap().unwrap(),manuscript);
+            if let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR"){std::fs::write(PathBuf::from(dir).join("vn-exported.rpy"),script).unwrap();}
+            frame(&app,&mut Tree::empty(),size,1.,"vn-export-success");
+        });
+    }
+
+    #[test]
+    fn actual_preview_warnings_identify_duplicate_named_cards_by_id(){
+        use crate::toolbar_dropdown::tests::frame;
+        use iced::advanced::{layout,renderer,Layout};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let t=tempfile::tempdir().unwrap();let path=t.path().join("warnings.nw");
+        let db=ProjectDatabase::open(&path).unwrap();
+        let chapter=db.create_page("Рукопись",PageKind::Page,None).unwrap();
+        db.update_page(chapter,&PagePatch{content:Some("<p>Не изменять.</p>".into()),..Default::default()}).unwrap();
+        let space=db.create_space_file_verified(None).unwrap();
+        db.update_page(space,&PagePatch{title:Some("Хроника".into()),..Default::default()}).unwrap();
+        let b:i64=db.get_page(space).unwrap().unwrap().content.strip_prefix(SPACE_MARK).unwrap().parse().unwrap();
+        let start=db.create_board_card(b,"Финал","ending",40.,50.).unwrap();
+        let a=db.create_board_card(b,"Старый маршрут","scene",560.,50.).unwrap();
+        let z=db.create_board_card(b,"Старый маршрут","scene",560.,350.).unwrap();
+        let title=format!("Длинный путь\n\u{202e}{}", "Старинный проход ".repeat(20));
+        let long=db.create_board_card(b,&title,"scene",1600.,500.).unwrap();
+        let before=(db.list_board_cards(b).unwrap(),db.list_board_connections(b).unwrap(),db.list_story_variables(b).unwrap(),db.get_page(chapter).unwrap().unwrap());
+        let expected=renpy::compile_saved_board(&db,b,start,EntryMode::Standalone).unwrap();
+        assert_eq!(expected.warnings.len(),3);
+        crate::settings::with_test_file(t.path().join("settings.json"),||{
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));app.open_path(path.clone());
+            app.show_pages=true;app.show_world=true;
+            let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));send(&mut app,Message::Tool(Tool::SetDark));
+            app.open_file_after_save(space);select_start(&mut app,start);
+            let mut tree=Tree::empty();let m=dispatch_menu(&mut app,&mut tree,size);send(&mut app,m);
+            let request=app.vn_export.request().expect("warning-only preview");
+            assert_eq!(app.vn_export.dialog.as_ref().unwrap().script,expected);
+            frame(&app,&mut Tree::empty(),size,1.,"vn-named-warning-preview");
+            // Read the actual wrapped paragraphs painted in the modal, not a
+            // helper string or card title visible behind the modal.
+            let el=app.main_view();tree.diff(el.as_widget());
+            let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+            let node=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));let theme=app.theme();let palette=theme.extended_palette();
+            el.as_widget().draw(&tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},Layout::new(&node),mouse::Cursor::Unavailable,&Rectangle::with_size(size));
+            let Renderer::Secondary(mut skia)=r else{panic!()};let mut warnings=Vec::new();
+            for layer in skia.layers(){for item in &layer.text{for text in item.as_slice(){
+                if let RenderedText::Paragraph{paragraph,..}=text{if let Some(p)=paragraph.upgrade(){
+                    let content=p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n");
+                    if content.contains("Карточка не входит в достижимый сюжет"){
+                        let bounds=text.visible_bounds().unwrap()*item.transformation();
+                        let runs=p.buffer().layout_runs().collect::<Vec<_>>();
+                        warnings.push((content,bounds,runs.len(),runs.iter().map(|run|run.glyphs.len()).sum::<usize>()));
+                    }
+                }}
+            }}}
+            assert_eq!(warnings.len(),3,"{warnings:?}");
+            for id in [a,z,long]{
+                let (label,bounds,runs,glyphs)=warnings.iter().find(|(t,..)|t.contains(&format!("#{}",id))).unwrap_or_else(||panic!("warning for #{id} missing: {warnings:?}"));
+                assert!(label.contains("Хроника"),"warning must identify the named board: {label}");
+                if id==long{assert!(label.contains("Длинный путь")&&label.contains("…")&&!label.contains('\u{202e}')&&!label.contains('\n'),"{label}");}
+                else{assert!(label.contains("Старый маршрут"),"warning must identify the exact card: {label}");}
+                assert!(bounds.x>=470.&&bounds.x+bounds.width<=1030.&&bounds.y>=100.&&bounds.y+bounds.height<=700.);
+                assert!(*glyphs>=label.chars().count()-*runs,"warning must be shaped fully: {label}, {glyphs} glyphs");
+            }
+            drop(el);
+            let m=rendered_click(&app,&mut tree,size,"Сохранить .rpy…",|m|matches!(m,Message::VnExport(Action::Continue(r)) if *r==request));send(&mut app,m);
+            let output=t.path().join("story.rpy");send(&mut app,Message::VnExport(Action::Picked(request,Some(output.clone()))));
+            assert_eq!(std::fs::read_to_string(output).unwrap(),expected.text);
+            assert_eq!((db.list_board_cards(b).unwrap(),db.list_board_connections(b).unwrap(),db.list_story_variables(b).unwrap(),db.get_page(chapter).unwrap().unwrap()),before);
+        });
+    }
+
+    #[test]
+    fn actual_edge_and_variable_errors_use_saved_names_not_stale_canvas(){
+        use crate::toolbar_dropdown::tests::frame;
+        let t=tempfile::tempdir().unwrap();let path=t.path().join("named-errors.nw");
+        let db=ProjectDatabase::open(&path).unwrap();
+        let chapter=db.create_page("Рукопись",PageKind::Page,None).unwrap();
+        let space=db.create_space_file_verified(None).unwrap();
+        db.update_page(space,&PagePatch{title:Some("Лабиринт".into()),..Default::default()}).unwrap();
+        let b:i64=db.get_page(space).unwrap().unwrap().content.strip_prefix(SPACE_MARK).unwrap().parse().unwrap();
+        let start=db.create_board_card(b,"Старое название","scene",40.,50.).unwrap();
+        let end=db.create_board_card(b,"Финал","ending",560.,50.).unwrap();
+        let edge=db.create_board_connection(b,start,end,&ConnectionSpec{connection_type:"bad-kind".into(),label:"Старая ветка".into(),..Default::default()}).unwrap();
+        let var=db.create_story_variable(b,"Лишний счётчик","number","0","").unwrap();
+        crate::settings::with_test_file(t.path().join("settings.json"),||{
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));app.open_path(path.clone());
+            app.show_pages=true;app.show_world=true;
+            let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));send(&mut app,Message::Tool(Tool::SetDark));
+            app.open_file_after_save(space);select_start(&mut app,start);
+            // Simulate an external committed rename after the board is drawn.
+            db.update_board_card(start,&BoardCardPatch{title:Some("Точное имя".into()),..Default::default()}).unwrap();
+            db.update_board_connection(edge,&crate::ConnectionPatch{label:Some("Неверная ветка".into()),..Default::default()}).unwrap();
+            assert!(app.graph_cards.iter().any(|c|c.id==start&&c.title=="Старое название"));
+            let mut tree=Tree::empty();
+            let core=renpy::compile_saved_board(&db,b,start,EntryMode::Standalone).unwrap_err();
+            assert_eq!(core.variable_id,Some(var));
+            let saved=(db.list_board_cards(b).unwrap(),db.list_board_connections(b).unwrap(),db.list_story_variables(b).unwrap(),db.get_page(chapter).unwrap().unwrap());
+            let m=dispatch_menu(&mut app,&mut tree,size);send(&mut app,m);
+            frame(&app,&mut Tree::empty(),size,1.,"vn-named-variable-error");
+            assert!(app.export_error_notice().unwrap().contains(&format!("переменная «Лишний счётчик» #{var}")));
+            assert!(!app.vn_export.open());
+            assert_eq!((db.list_board_cards(b).unwrap(),db.list_board_connections(b).unwrap(),db.list_story_variables(b).unwrap(),db.get_page(chapter).unwrap().unwrap()),saved);
+            db.delete_story_variable(var).unwrap();
+            let core=renpy::compile_saved_board(&db,b,start,EntryMode::Standalone).unwrap_err();
+            assert_eq!(core.edge_id,Some(edge));assert_eq!(core.card_id,Some(start));
+            let saved=(db.list_board_cards(b).unwrap(),db.list_board_connections(b).unwrap(),db.list_story_variables(b).unwrap(),db.get_page(chapter).unwrap().unwrap());
+            let m=dispatch_menu(&mut app,&mut tree,size);send(&mut app,m);
+            frame(&app,&mut Tree::empty(),size,1.,"vn-named-edge-error");
+            let status=app.export_error_notice().unwrap();
+            assert!(status.contains("доска «Лабиринт»")&&status.contains(&format!("карточка «Точное имя» #{start}"))&&status.contains(&format!("связь «Неверная ветка» #{edge}")));
+            assert!(!status.contains("Старое название")&&!status.contains("Старая ветка"));
+            assert!(!app.vn_export.open());
+            assert_eq!((db.list_board_cards(b).unwrap(),db.list_board_connections(b).unwrap(),db.list_story_variables(b).unwrap(),db.get_page(chapter).unwrap().unwrap()),saved);
+        });
+    }
+
+    #[test]
+    fn diagnostic_snapshot_names_keep_full_ids_and_fall_back_for_corrupt_records(){
+        let board=91;
+        let c1=BoardCard{id:9007199254741102,board_id:board,title:"Архив".into(),..Default::default()};
+        let c2=BoardCard{id:9007199254741103,board_id:board,title:"Архив".into(),..Default::default()};
+        let c3=BoardCard{id:4,board_id:board,title:"Не та запись".into(),..Default::default()};
+        let c4=BoardCard{id:4,board_id:board,title:"Другая запись".into(),..Default::default()};
+        let foreign=BoardCard{id:5,board_id:92,title:"Чужая карточка".into(),..Default::default()};
+        let edge=BoardConnection{id:8,board_id:board,label:"Путь ↗".into(),..Default::default()};
+        let var=StoryVariable{id:9,board_id:board,name:"Уровень".into(),..Default::default()};
+        let snapshot=Snapshot{board_title:"Служебное имя".into(),space_title:"Глава 2".into(),start_title:"Архив".into(),cards:vec![c1,c2,c3,c4,foreign],edges:vec![edge],vars:vec![var]};
+        let d=Diagnostic{code:"fixture",board_id:board,card_id:Some(9007199254741102),edge_id:Some(8),variable_id:Some(9),message:"Исправьте маршрут.".into()};
+        let message=snapshot.diagnostic_text(board,&d);
+        assert_eq!(message,"доска «Глава 2» #91, карточка «Архив» #9007199254741102, связь «Путь ↗» #8, переменная «Уровень» #9 · Исправьте маршрут.");
+        let duplicate_title=Diagnostic{card_id:Some(9007199254741103),..d.clone()};
+        assert!(snapshot.diagnostic_text(board,&duplicate_title).contains("карточка «Архив» #9007199254741103"));
+        for id in [4,5,404]{
+            let missing=Diagnostic{card_id:Some(id),edge_id:Some(808),variable_id:Some(909),..d.clone()};
+            let text=snapshot.diagnostic_text(board,&missing);
+            assert!(text.contains(&format!("карточка #{id}"))&&text.contains("связь #808")&&text.contains("переменная #909"),"{text}");
+            assert!(!text.contains("Чужая")&&!text.contains("Не та запись")&&!text.contains("Другая запись"));
+        }
+        let foreign=Diagnostic{board_id:92,card_id:Some(5),..d.clone()};
+        assert_eq!(snapshot.diagnostic_text(board,&foreign),"доска #92, карточка #5, связь #8, переменная #9 · Исправьте маршрут.");
+        assert_eq!(safe_excerpt("  Имя\n\t\u{202e}А\0Б\u{2069} ",48),"Имя   А Б");
+        assert_eq!(safe_excerpt("🚂🚂🚂🚂🚂",4),"🚂🚂🚂…");
+        assert_eq!(named_id("карточка",42,Some("\n\u{202e}")),"карточка #42");
+        assert!(named_id("карточка",42,Some(&"😀".repeat(5000))).chars().count()<=65);
+        let mut huge=snapshot.clone();huge.space_title="🚂".repeat(5000);
+        huge.cards[0].title="𐍈".repeat(5000);huge.edges[0].label="Я".repeat(5000);huge.vars[0].name="N".repeat(5000);
+        let long=Diagnostic{message:"К".repeat(10000),..d};
+        let text=huge.diagnostic_text(board,&long);
+        assert!(text.chars().count()+("Экспорт Ren’Py не выполнен: ".chars().count())<=640);
+        assert!(text.contains("#9007199254741102")&&text.contains("#8")&&text.contains("#9")&&text.contains('…'));
+        let embedded=format!("Поле {} остаётся в проекте и не воспроизводится как текст новеллы.","ОЧЕНЬДЛИННОЕ".repeat(900));
+        let shown=safe_diagnostic_message(&embedded);assert!(shown.starts_with("Поле ")&&shown.ends_with("остаётся в проекте и не воспроизводится как текст новеллы.")&&shown.chars().count()<=260);
     }
 
     #[test]

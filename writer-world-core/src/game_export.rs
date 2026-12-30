@@ -15,6 +15,20 @@ fn asset(raw: &str, assets: &mut Assets) -> Option<String> {
     Some(id)
 }
 fn invalid(reason: impl Into<String>) -> Error { Error::Validation(reason.into()) }
+// Only user-visible names and stable IDs belong in diagnostics. In
+// particular never include arbitrary malformed JSON values or asset paths.
+fn diagnostic_label(value:&str,limit:usize)->String{
+    let value=value.trim();
+    if value.is_empty(){return "Без названия".into();}
+    let mut label:String=value.chars().take(limit).map(|c|if c.is_control(){' '}else{c}).collect();
+    if value.chars().nth(limit).is_some(){label.push('…');}
+    label
+}
+fn diagnostic_title(value:&str)->String{diagnostic_label(value,24)}
+fn diagnostic_id(value:&str)->String{
+    if value.is_empty(){"без ID".into()}else{diagnostic_label(value,64)}
+}
+fn json_title(value:&Value)->String{diagnostic_title(value["title"].as_str().unwrap_or(""))}
 fn id(row: &Row<'_>, index: usize) -> rusqlite::Result<String> { Ok(row.get::<_, i64>(index)?.to_string()) }
 fn ref_id(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<String>> {
     Ok(row.get::<_, Option<i64>>(index)?.map(|v| v.to_string()))
@@ -98,14 +112,27 @@ fn portable_extra(raw: &str, assets: &mut Assets) -> Result<String> {
 
 fn map_record(db: &Connection, map_id: &str, page_id: Option<&str>, title: &str, key: &str, assets: &mut Assets) -> Result<Value> {
     let raw: Option<String> = db.query_row("SELECT value FROM project_meta WHERE key=?1",[key],|r|r.get(0)).optional()?;
-    let raw: Option<Value> = raw.map(|s|serde_json::from_str(&s)).transpose()?;
-    if !workspace_readable(raw.as_ref()) { return Err(invalid("Карта содержит неподдерживаемые данные")); }
+    let map_title=diagnostic_title(title);
+    let raw: Option<Value> = raw.map(|s|serde_json::from_str(&s)
+        .map_err(|_|invalid(format!("Карта #{map_id} «{map_title}»: некорректный JSON. Проверьте карту.")))).transpose()?;
+    // The existing readability guard also rejects malformed marker world
+    // IDs. Surface that specific location without accepting any older or
+    // other invalid workspace shape that was previously rejected.
+    if !workspace_readable(raw.as_ref()) {
+        if let Some(marker)=raw.as_ref().and_then(|v|v.get("markers")).and_then(Value::as_array)
+            .into_iter().flatten().find(|m|m.get("world_object_id").is_some_and(|v|!v.is_null()&&marker_world_object_id(v).is_none())){
+            let marker_id=diagnostic_id(marker["id"].as_str().unwrap_or(""));
+            let marker_title=json_title(marker);
+            return Err(invalid(format!("Карта #{map_id}, метка «{marker_id}»: некорректный ID объекта мира (world_object_id). «{map_title}» / «{marker_title}». Проверьте связь.")));
+        }
+        return Err(invalid(format!("Карта #{map_id} «{map_title}»: неподдерживаемые данные. Проверьте карту.")));
+    }
     let mut seen = HashSet::new();
     for marker in raw.as_ref().and_then(|v|v.get("markers")).and_then(Value::as_array).into_iter().flatten() {
-        let i=marker.get("id").and_then(Value::as_str).filter(|s|!s.is_empty()).ok_or_else(||invalid("Метка карты без ID"))?;
-        if !seen.insert(i) { return Err(invalid("Дублирующийся ID метки карты")); }
+        let i=marker.get("id").and_then(Value::as_str).filter(|s|!s.is_empty()).ok_or_else(||invalid(format!("Карта #{map_id} «{map_title}»: метка без ID. Проверьте карту.")))?;
+        if !seen.insert(i) { return Err(invalid(format!("Карта #{map_id} «{map_title}»: дублирующийся ID метки «{}». Проверьте карту.",diagnostic_id(i)))); }
         if marker.get("world_object_id").is_some_and(|v|!v.is_null()&&marker_world_object_id(v).is_none()){
-            return Err(invalid("Некорректная ссылка метки на объект мира"));
+            return Err(invalid(format!("Карта #{map_id}, метка «{}»: некорректный ID объекта мира (world_object_id). «{map_title}» / «{}». Проверьте связь.",diagnostic_id(i),json_title(marker))));
         }
     }
     let data = MapData::from_value(raw.clone());
@@ -119,15 +146,25 @@ fn map_record(db: &Connection, map_id: &str, page_id: Option<&str>, title: &str,
     let mut route_ids=HashSet::new();
     let mut routes=Vec::new();
     for c in &data.connections {
-        let i=c.get("id").and_then(Value::as_str).filter(|s|!s.is_empty()).ok_or_else(||invalid("Маршрут карты без ID"))?;
-        if !route_ids.insert(i) { return Err(invalid("Дублирующийся ID маршрута карты")); }
+        let i=c.get("id").and_then(Value::as_str).filter(|s|!s.is_empty())
+            .ok_or_else(||invalid(format!("Карта #{map_id} «{map_title}»: маршрут «{}» без ID. Проверьте карту.",json_title(c))))?;
+        if !route_ids.insert(i) { return Err(invalid(format!("Карта #{map_id} «{map_title}»: дублирующийся ID маршрута «{}». Проверьте карту.",diagnostic_id(i)))); }
         let source=c.get("source_id").and_then(Value::as_str).unwrap_or("");
         let target=c.get("target_id").and_then(Value::as_str).unwrap_or("");
-        if !seen.contains(source)||!seen.contains(target) {return Err(invalid("Маршрут ссылается на отсутствующую метку"));}
+        match (seen.contains(source),seen.contains(target)){
+            (true,true)=>{},
+            (a,b)=>{
+                let missing=match(a,b){(false,true)=>"источник",(true,false)=>"цель",_=>"оба конца"};
+                let route_id=diagnostic_id(i);let route_title=json_title(c);
+                return Err(invalid(format!("Карта #{map_id}, маршрут «{route_id}»: отсутствует метка ({missing}); #{} → #{}. «{map_title}» / «{route_title}». Проверьте связь.",diagnostic_id(source),diagnostic_id(target))));
+            }
+        }
         let world = match c.get("world_object_id") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(marker_world_object_id(v).ok_or_else(||
-                invalid(format!("Карта #{map_id}, маршрут «{i}»: некорректная ссылка на объект мира (world_object_id)")))?.to_string()),
+            Some(v) => Some(marker_world_object_id(v).ok_or_else(||{
+                let route_id=diagnostic_id(i);let route_title=json_title(c);
+                invalid(format!("Карта #{map_id}, маршрут «{route_id}»: некорректный ID объекта мира (world_object_id). «{map_title}» / «{route_title}». Проверьте связь."))
+            })?.to_string()),
         };
         routes.push(json!({"id":i,"title":c.get("title").and_then(Value::as_str).unwrap_or(""),"source_id":source,"target_id":target,"color":c.get("color").and_then(Value::as_str).unwrap_or(""),"world_object_id":world}));
     }
@@ -193,11 +230,13 @@ pub fn snapshot(project: &ProjectDatabase) -> Result<Value> {
         Ok(json!({"id":object_id,"category_id":category_id,"name":name,"short_description":s(r,3)?,"description":s(r,4)?,"image_asset_id":asset(&s(r,5)?,&mut assets),"extra_json":portable_extra(&extra,&mut assets)?,"sort_order":n(r,7)?}))
     })?;
     let boards=query(db,"SELECT id,title FROM boards ORDER BY id",[],|r|{
-        let b=n(r,0)?;
+        let b=n(r,0)?;let board_title=s(r,1)?;let display_board=diagnostic_title(&board_title);
         let cards=query(db,"SELECT id,card_type,title,content,x,y,width,height,color,linked_object_type,linked_object_id,extra_json FROM board_cards WHERE board_id=?1 ORDER BY id",[b],|c|{
             let raw=s(c,11)?;
             let portable=portable_extra(&raw,&mut assets)?;
-            let mut item=json!({"id":id(c,0)?,"card_type":s(c,1)?,"title":s(c,2)?,"content":s(c,3)?,"x":f(c,4)?,"y":f(c,5)?,"width":f(c,6)?,"height":f(c,7)?,"color":s(c,8)?,"linked_object_type":s(c,9)?,"linked_object_id":ref_id(c,10)?,"extra_json":portable});
+            let card_id=id(c,0)?;let card_title=s(c,2)?;
+            let linked=ref_id(c,10).map_err(|_|invalid(format!("Доска #{b}, карточка #{card_id}: некорректный ID объекта мира (linked_object_id). «{display_board}» / «{}». Проверьте связь.",diagnostic_title(&card_title))))?;
+            let mut item=json!({"id":card_id,"card_type":s(c,1)?,"title":card_title,"content":s(c,3)?,"x":f(c,4)?,"y":f(c,5)?,"width":f(c,6)?,"height":f(c,7)?,"color":s(c,8)?,"linked_object_type":s(c,9)?,"linked_object_id":linked,"extra_json":portable});
             let value:Value=serde_json::from_str(&portable)?;
             if let Some(fields)=value.get(crate::board_fields::KEY){
                 // Validate new authoritative structured data. Leave old raw
@@ -210,12 +249,20 @@ pub fn snapshot(project: &ProjectDatabase) -> Result<Value> {
         let connections=query(db,"SELECT id,source_card_id,target_card_id,connection_type,label,source_anchor,target_anchor FROM board_connections WHERE board_id=?1 ORDER BY id",[b],|c|
             Ok(json!({"id":id(c,0)?,"source_card_id":id(c,1)?,"target_card_id":id(c,2)?,"connection_type":s(c,3)?,"label":s(c,4)?,"source_anchor":s(c,5)?,"target_anchor":s(c,6)?})))?;
         let card_ids:HashSet<_>=cards.iter().filter_map(|v|v["id"].as_str()).collect();
-        if connections.iter().any(|e| !card_ids.contains(e["source_card_id"].as_str().unwrap_or(""))||!card_ids.contains(e["target_card_id"].as_str().unwrap_or(""))) {
-            return Err(invalid("Связь доски ссылается на отсутствующую карточку"));
+        for e in &connections {
+            let source=e["source_card_id"].as_str().unwrap_or("");
+            let target=e["target_card_id"].as_str().unwrap_or("");
+            let missing=match (card_ids.contains(source),card_ids.contains(target)){
+                (true,true)=>continue,(false,true)=>"источник",(true,false)=>"цель",_=>"оба конца",
+            };
+            let edge_id=e["id"].as_str().unwrap_or("");
+            let label=diagnostic_title(e["label"].as_str().unwrap_or(""));
+            let existing=cards.iter().find(|c|c["id"].as_str().is_some_and(|i|i==source||i==target)).map(json_title).unwrap_or_default();
+            return Err(invalid(format!("Доска #{b}, связь #{edge_id}: отсутствует карточка ({missing}); #{source} → #{target}. «{display_board}» / «{label}» / «{existing}». Проверьте связь.")));
         }
         let variables=query(db,"SELECT id,name,value_type,initial_value,description FROM story_variables WHERE board_id=?1 ORDER BY id",[b],|v|
             Ok(json!({"id":id(v,0)?,"name":s(v,1)?,"value_type":s(v,2)?,"initial_value":s(v,3)?,"description":s(v,4)?})))?;
-        Ok(json!({"id":b.to_string(),"title":s(r,1)?,"cards":cards,"connections":connections,"variables":variables}))
+        Ok(json!({"id":b.to_string(),"title":board_title,"cards":cards,"connections":connections,"variables":variables}))
     })?;
     let board_ids:HashSet<_>=boards.iter().filter_map(|v|v["id"].as_str()).collect();
     if pages.iter().any(|p|p["board_id"].as_str().is_some_and(|i|!board_ids.contains(i))) {return Err(invalid("Страница ссылается на отсутствующую доску"));}
@@ -269,20 +316,29 @@ pub fn snapshot(project: &ProjectDatabase) -> Result<Value> {
     if world_objects.iter().any(|o|!category_ids.contains(o["category_id"].as_str().unwrap_or(""))) {
         return Err(invalid("Объект ссылается на отсутствующую категорию"));
     }
-    if boards.iter().flat_map(|b|b["cards"].as_array().into_iter().flatten()).any(|c|c["linked_object_id"].as_str().is_some_and(|i|!world_ids.contains(i))) {
-        return Err(invalid("Карточка или маршрут ссылается на отсутствующий объект мира"));
+    for board in &boards {
+        for card in board["cards"].as_array().into_iter().flatten(){
+            if let Some(target)=card["linked_object_id"].as_str().filter(|i|!world_ids.contains(i)){
+                let board_id=board["id"].as_str().unwrap_or("");let card_id=card["id"].as_str().unwrap_or("");
+                return Err(invalid(format!("Доска #{board_id}, карточка #{card_id}: отсутствует объект мира #{target}. «{}» / «{}». Проверьте связь.",json_title(board),json_title(card))));
+            }
+        }
     }
     for map in &maps {
         for route in map["routes"].as_array().into_iter().flatten() {
             if let Some(target)=route["world_object_id"].as_str().filter(|i|!world_ids.contains(i)) {
-                let map_id=map["id"].as_str().unwrap_or(""); let route_id=route["id"].as_str().unwrap_or("");
-                return Err(invalid(format!("Карта #{map_id}, маршрут «{route_id}»: ссылка на отсутствующий объект мира #{target}")));
+                let map_id=map["id"].as_str().unwrap_or(""); let route_id=diagnostic_id(route["id"].as_str().unwrap_or(""));
+                return Err(invalid(format!("Карта #{map_id}, маршрут «{route_id}»: отсутствует объект мира #{target}. «{}» / «{}». Проверьте связь.",json_title(map),json_title(route))));
             }
         }
     }
-    if maps.iter().flat_map(|m|m["markers"].as_array().into_iter().flatten())
-        .any(|m|m["world_object_id"].as_str().is_some_and(|i|!world_ids.contains(i))) {
-        return Err(invalid("Метка ссылается на отсутствующий объект мира"));
+    for map in &maps {
+        for marker in map["markers"].as_array().into_iter().flatten(){
+            if let Some(target)=marker["world_object_id"].as_str().filter(|i|!world_ids.contains(i)){
+                let map_id=map["id"].as_str().unwrap_or("");let marker_id=diagnostic_id(marker["id"].as_str().unwrap_or(""));
+                return Err(invalid(format!("Карта #{map_id}, метка «{marker_id}»: отсутствует объект мира #{target}. «{}» / «{}». Проверьте связь.",json_title(map),json_title(marker))));
+            }
+        }
     }
     tx.commit()?;
     Ok(json!({"format":"worldwriter-game","schema_version":1,"pages":pages,"categories":categories,"world_objects":world_objects,"boards":boards,"maps":maps,"assets":assets.into_iter().map(|id|json!({"id":id,"kind":"image"})).collect::<Vec<_>>()}))

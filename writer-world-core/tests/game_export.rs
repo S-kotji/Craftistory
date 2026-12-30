@@ -99,7 +99,8 @@ fn linked_marker_roundtrip_and_export_rejects_missing_world_source(){
     assert_eq!(db.get_project_setting(&format!("map_workspace{suffix}")).unwrap().unwrap(),raw);
     db.delete_world_object(object_id).unwrap();
     let err=snapshot(&db).unwrap_err().to_string();
-    assert!(err.contains("Метка ссылается на отсутствующий объект мира"),"{err}");
+    assert!(err.contains("отсутствует объект мира"),"{err}");
+    assert!(err.contains(&format!("Карта #{page}"))&&err.contains(&marker)&&err.contains(&format!("#{object_id}"))&&err.contains("Source"),"{err}");
     assert_eq!(db.get_project_setting(&format!("map_workspace{suffix}")).unwrap().unwrap(),raw);
 }
 

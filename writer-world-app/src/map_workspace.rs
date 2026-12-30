@@ -413,7 +413,7 @@ fn marker_name_bounds(anchor: Point, canvas: Size) -> Rectangle {
 pub(super) fn leaves_name_edit(message: &Message) -> bool {
     matches!(message,
         Message::MapAddMarkerAt { .. } | Message::MapContextAt { .. } | Message::MapBeginRename(_) |
-        Message::MapPress { .. } | Message::MapClusterPress { .. } | Message::MarkerPick(_) |
+        Message::MapPress { .. } | Message::MapClusterPress { .. } | Message::MarkerPick { .. } |
         Message::MapContextSelect(_) | Message::MapContextSelectConnection(_) |
         Message::MapContextStartLink(_) | Message::MapContextSelectAndImage(_) |
         Message::MapContextSelectAndClearImage(_) | Message::MapContextSetKind { .. } |
@@ -591,7 +591,7 @@ impl App {
         }
         if self.map_studio.placing { return "Новое место: щёлкните там, где оно должно появиться.".into(); }
         if self.map_studio.erasing {return "Ластик: стирает участок при отпускании кнопки. Ctrl+Z — отмена; Ctrl+Y — повтор.".into();}
-        if self.map_drawing_mode { return "Кисть: рисуйте левой кнопкой. Штрих не соединяет места.".into(); }
+        if self.map_drawing_mode { return "Карандаш: рисуйте левой кнопкой. Штрих не соединяет места.".into(); }
         if self.map_link_mode {
             return match self.map_link_from.as_deref().and_then(|id| self.map.marker(id)) {
                 Some(m) => format!("Маршрут · 2 из 2: от «{}» к какой метке?", m.title),
@@ -762,7 +762,7 @@ impl App {
         let active = self.map_studio.placing || self.map_drawing_mode || self.map_link_mode;
         let icon = |bytes, label, action, selected| outlined_icon_button(bytes, label, action, selected, TOOL_BTN, TOOL_BTN);
         // Selection is the default mode. This single drawing control enters
-        // the pencil, then opens its color/eraser menu. In eraser mode clicking
+        // the pencil, then opens its color/eraser palette. In eraser mode clicking
         // it once returns to the pencil; Escape/Cancel returns to selection.
         let swatch = parse_color(&self.map_studio.brush_color());
         let active_drawing=self.map_drawing_mode;
@@ -780,7 +780,7 @@ impl App {
             .width(Length::Fixed(48.)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
             .style(ui_btn_style(active_drawing)).on_press(Message::MapBrushPalette),
             if erasing {"Ластик активен — нажмите, чтобы вернуться к карандашу".to_string()}
-            else {format!("{}: {}",if pencil_active { "Цвет и ластик" } else { "Рисовать карандашом" },self.map_studio.brush_color())},tooltip::Position::Bottom).into(),
+            else {format!("{}: {}",if pencil_active { "Палитра цвета и ластик" } else { "Рисовать карандашом" },self.map_studio.brush_color())},tooltip::Position::Bottom).into(),
             ||self.map_pencil_menu(),240.,Message::ColorWindow(false));
         let brush_color=if active_drawing&&!self.map_studio.brush_palette_open{
             let quick=|bytes,hint,eraser|tip(button(container(toolbar_icon(bytes,self.map_studio.erasing==eraser)).center(Length::Fill))
@@ -793,8 +793,8 @@ impl App {
                 quick(ICON_ERASER,"Ластик",true)
             ].spacing(TOOL_GAP);
             // Same existing select/cancel operation, tied to this exact map.
-            let finish=button(row![toolbar_icon(ICON_SELECT,true),text("Закончить рисование").size(FONT_UI)].spacing(4).align_y(iced::Alignment::Center))
-                .width(Length::Fixed(164.)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
+            let finish=button(row![toolbar_icon(ICON_SELECT,true),text("Закончить рисование").size(FONT_UI).wrapping(iced::widget::text::Wrapping::None)].spacing(4).align_y(iced::Alignment::Center))
+                .width(Length::Fixed(DRAW_FINISH_W)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
                 .style(ui_btn_style(true))
                 .on_press_maybe((self.pending_map_stroke.is_none()).then(||self.map_scoped_action(None,Message::Tool(Tool::MapSelect))));
             let strip=container(column![quick,finish].spacing(TOOL_GAP)
@@ -1552,7 +1552,7 @@ mod tests {
         let _=app.update(Message::MapMarkerSearchInput("Порт".into()));
         assert!(app.browser_open);assert_eq!(app.map_link_from.as_deref(),Some(a.as_str()));
         assert_eq!(raw(&app),before_search);assert_eq!(writes(&app),search_writes);
-        let _=app.update(Message::MarkerPick(e.clone()));
+        let _=app.update(Message::MarkerPick { id:e.clone(),scope:app.marker_browser_scope() });
         let route=app.map_connection_selected.clone().unwrap();
         assert_eq!(app.map.connection(&route).unwrap()["target_id"],e);
         assert_eq!(app.map.connections.len(),3);
@@ -1568,7 +1568,7 @@ mod tests {
         let _=app.update(Message::MapClusterPress{ids:vec![b,c.clone()]});
         assert!(!app.map_link_mode);assert!(app.map_link_from.is_none());
         assert_eq!(raw(&app),external_raw);
-        let _=app.update(Message::MarkerPick(c));assert_eq!(raw(&app),external_raw);
+        let _=app.update(Message::MarkerPick { id:c,scope:app.marker_browser_scope() });assert_eq!(raw(&app),external_raw);
     }
 
     #[test]
@@ -1684,7 +1684,7 @@ mod tests {
         let _=app.update(Message::MapMarkerSearchInput("Склад".into()));
         let _browser=app.marker_browser_panel();
         drop(_browser);
-        let _=app.update(Message::MarkerPick(a.clone()));
+        let _=app.update(Message::MarkerPick { id:a.clone(),scope:app.marker_browser_scope() });
         assert_eq!(app.map_selected.as_deref(),Some(a.as_str()));
         // Context menu uses the same labels; pick the actual returned callback,
         // not an ID inferred from the duplicate display text.
@@ -2236,7 +2236,7 @@ fn exposed_map_pencil_and_eraser_are_real_scoped_strip_controls() {
             let find=|m:&Message,eraser:bool|matches!(m,Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::MapAdjacentTool(value) if *value==eraser));
             let finish_message=|m:&Message|matches!(m,Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::Tool(Tool::MapSelect)));
             let (finish,_)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,
-                |b|(b.width-164.).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,finish_message);
+                |b|(b.width-DRAW_FINISH_W).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,finish_message);
             let (b,erase)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,pen_rect,|m|find(m,true));
             assert!(b.x>=0.&&b.y>=0.&&b.x+b.width<=size.width&&b.y+b.height<=size.height);
             assert!(b.y+b.height<=finish.y+0.1,"eraser must be above finish");
@@ -2247,7 +2247,7 @@ fn exposed_map_pencil_and_eraser_are_real_scoped_strip_controls() {
             assert_eq!(app.map_studio.brush_color(),color);
             // Real Finish action exits; old scoped event cannot start a mode.
             let (_,finish)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,
-                |b|(b.width-164.).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,finish_message);
+                |b|(b.width-DRAW_FINISH_W).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,finish_message);
             let _=app.update(finish);assert!(!app.map_drawing_mode);
             let _=app.update(erase);assert!(!app.map_drawing_mode&&!app.map_studio.erasing);
         }

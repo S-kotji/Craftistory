@@ -76,6 +76,21 @@ fn board_delete_scope(conn: &Connection, space: i64, board_id: i64, ids: &[i64])
     Ok(BoardDeleteScope { space, board, space_title, cards, connections })
 }
 
+/// Exact ordinary page, including its out-of-line manuscript metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageKindSnapshot {
+    pub page: Page,
+    pub ink: Option<String>,
+    pub format: Option<i64>,
+}
+
+fn page_kind_snapshot(conn: &Connection, id: i64) -> Result<Option<PageKindSnapshot>> {
+    let Some(page)=conn.query_row("SELECT * FROM pages WHERE id=?1",[id],page_from_row).optional()? else{return Ok(None);};
+    let ink=conn.query_row("SELECT layer FROM manuscript_ink WHERE page_id=?1",[id],|r|r.get(0)).optional()?;
+    let format=conn.query_row("SELECT format_index FROM page_formats WHERE page_id=?1",[id],|r|r.get(0)).optional()?;
+    Ok(Some(PageKindSnapshot{page,ink,format}))
+}
+
 /// Metadata of an exact subtree offered for a user's deletion confirmation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageDeleteEntry {
@@ -890,6 +905,57 @@ impl ProjectDatabase {
         Ok(())
     }
 
+    pub fn page_kind_snapshot(&self,id:i64)->Result<Option<PageKindSnapshot>> {
+        let tx=self.conn.unchecked_transaction()?;
+        let source=page_kind_snapshot(&tx,id)?;
+        tx.commit()?;
+        Ok(source)
+    }
+
+    /// Convert only the exact approved ordinary row, preserving hidden content,
+    /// formatting, ink and unrelated records. A dirty editor's approved text
+    /// can be committed atomically with the type, rather than saved beforehand.
+    /// Return the exact replacement manuscript if the active one became a folder.
+    pub fn convert_page_kind_verified(&self,expected:&PageKindSnapshot,active_id:i64,
+        new_content:Option<&str>)->Result<Option<Page>> {
+        let tx=self.conn.unchecked_transaction()?;
+        let id=expected.page.id;
+        let err=||Error::validation("Страница или её данные изменились. Повторите смену типа.");
+        if page_kind_snapshot(&tx,id)?.as_ref()!=Some(expected) {return Err(err());}
+        let to_folder=expected.page.node_type=="page";
+        if (!to_folder&&expected.page.node_type!="folder")||expected.page.content.starts_with("ww:")
+            ||new_content.is_some_and(|text| !to_folder||id!=active_id||text.starts_with("ww:")) {
+            return Err(Error::validation("Можно менять тип только обычной страницы или папки"));
+        }
+        let replacement=if to_folder {
+            let other:Option<Page>=tx.query_row(
+                "SELECT * FROM pages WHERE id<>?1 AND node_type='page' AND substr(content,1,3)<>'ww:' ORDER BY COALESCE(parent_id,0),sort_order,title COLLATE NOCASE LIMIT 1",
+                [id],page_from_row).optional()?;
+            if other.is_none(){return Err(Error::validation("В проекте должна остаться хотя бы одна текстовая страница."));}
+            if active_id==id{other}else{None}
+        }else{
+            let children:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM pages WHERE parent_id=?1)",[id],|r|r.get(0))?;
+            if children{return Err(Error::validation("Папка с содержимым не может стать страницей"));}
+            None
+        };
+        let kind=if to_folder{"folder"}else{"page"};
+        let content=new_content.unwrap_or(&expected.page.content);
+        let before=tx.total_changes();
+        let affected=if new_content.is_some(){
+            tx.execute("UPDATE pages SET node_type=?2,content=?3,updated_at=CURRENT_TIMESTAMP WHERE id=?1",params![id,kind,content])?
+        }else{
+            tx.execute("UPDATE pages SET node_type=?2,updated_at=CURRENT_TIMESTAMP WHERE id=?1",params![id,kind])?
+        };
+        let Some(actual)=page_kind_snapshot(&tx,id)? else{return Err(err());};
+        let mut wanted=expected.clone();
+        wanted.page.node_type=kind.into();
+        wanted.page.content=content.into();
+        wanted.page.updated_at=actual.page.updated_at.clone();
+        if affected!=1||tx.total_changes().checked_sub(before)!=Some(1)||actual!=wanted{return Err(err());}
+        tx.commit()?;
+        Ok(replacement)
+    }
+
     /// Persist the manuscript buffer only after the exact text row is verified.
     /// A successful UPDATE count alone does not prove a trigger retained the
     /// submitted bytes. Reject retargeted files and roll back all side effects.
@@ -1432,19 +1498,36 @@ impl ProjectDatabase {
             .optional()?)
     }
 
+    /// Only return an ID after the exact new row and absence of side effects
+    /// are verified. An INSERT ignored by SQLite leaves last_insert_rowid
+    /// pointing at a previous object, so it is not evidence of creation.
     pub fn create_world_object(&self, category_id: i64, name: &str) -> Result<i64> {
-        let next: i64 = self.conn.query_row(
+        let tx = self.conn.unchecked_transaction()?;
+        let next: i64 = tx.query_row(
             "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM world_objects WHERE category_id = ?1",
             params![category_id],
             |r| r.get(0),
         )?;
         let name = name.trim();
         let name = if name.is_empty() { "Без названия" } else { name };
-        self.conn.execute(
+        let before = tx.total_changes();
+        if tx.execute(
             "INSERT INTO world_objects(category_id, name, sort_order) VALUES(?1, ?2, ?3)",
             params![category_id, name, next],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+        )? != 1 {
+            return Err(Error::validation("Создание объекта отклонено"));
+        }
+        let id = tx.last_insert_rowid();
+        let actual = tx.query_row("SELECT * FROM world_objects WHERE id=?1", [id], world_object_from_row)
+            .optional()?.ok_or_else(|| Error::validation("Объект исчез во время создания"))?;
+        if actual.category_id != category_id || actual.name != name || actual.sort_order != next
+            || !actual.short_description.is_empty() || !actual.description.is_empty()
+            || !actual.image_path.is_empty() || actual.extra_json != "{}"
+            || tx.total_changes().checked_sub(before) != Some(1) {
+            return Err(Error::validation("Не удалось проверить точность создаваемого объекта"));
+        }
+        tx.commit()?;
+        Ok(id)
     }
 
     pub fn update_world_object(&self, object_id: i64, patch: &WorldObjectPatch) -> Result<()> {
@@ -1940,12 +2023,38 @@ impl ProjectDatabase {
     }
 
     pub fn create_board_card(&self, board_id: i64, title: &str, card_type: &str, x: f64, y: f64) -> Result<i64> {
-        self.conn.execute(
+        if self.conn.execute(
             "INSERT INTO board_cards(board_id, card_type, title, x, y, width, height) \
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![board_id, card_type, title, x, y, 360.0_f64, 230.0_f64],
-        )?;
+        )? != 1 {
+            return Err(Error::validation("Карточка не создана."));
+        }
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Create a standalone card directly in its final design. A rejected or
+    /// rewritten row must not resize an old card or leave a partial insertion.
+    pub fn create_board_card_verified(&self,space_id:i64,board_id:i64,title:&str,card_type:&str,
+        position:(f64,f64),dimensions:(f64,f64),color:&str)->Result<i64>{
+        let (x,y)=position;let (width,height)=dimensions;
+        if ![x,y,width,height].iter().all(|v|v.is_finite())||width<=0.||height<=0. {
+            return Err(Error::validation("Некорректный размер или положение карточки."));
+        }
+        let tx=self.conn.unchecked_transaction()?;
+        Self::verify_board_scope(&tx,space_id,board_id)?;
+        let before=tx.total_changes();
+        let count=tx.execute("INSERT INTO board_cards(board_id,card_type,title,x,y,width,height,color) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![board_id,card_type,title,x,y,width,height,color])?;
+        if count!=1||tx.total_changes().checked_sub(before)!=Some(1) {
+            return Err(Error::validation("Не удалось проверить создание карточки."));
+        }
+        let id=tx.last_insert_rowid();
+        let expected=BoardCard{id,board_id,card_type:card_type.to_owned(),title:title.to_owned(),content:String::new(),
+            x,y,width,height,color:color.to_owned(),linked_object_type:String::new(),linked_object_id:None,extra_json:"{}".into()};
+        Self::verify_board_card_exact(&tx,&expected)?;
+        tx.commit()?;
+        Ok(id)
     }
 
     /// Field copies are independent from World records, while blank-space
@@ -2462,6 +2571,18 @@ impl ProjectDatabase {
         cards: &[BoardCard], edges: &[BoardConnection],
         positions: &std::collections::HashMap<i64, (f64, f64)>) -> Result<usize>
     {
+        self.layout_board_cards_verified_scope(space,board,cards,edges,positions,false)
+    }
+
+    /// The explicit whole-board command can arrange atlas and story cards.
+    /// The same verified transaction protects every row and all connections.
+    pub fn layout_all_board_cards_verified(&self,space:&Page,board:&Board,cards:&[BoardCard],edges:&[BoardConnection],
+        positions:&std::collections::HashMap<i64,(f64,f64)>)->Result<usize>{
+        self.layout_board_cards_verified_scope(space,board,cards,edges,positions,true)
+    }
+
+    fn layout_board_cards_verified_scope(&self,space:&Page,board:&Board,cards:&[BoardCard],edges:&[BoardConnection],
+        positions:&std::collections::HashMap<i64,(f64,f64)>,all:bool)->Result<usize>{
         let tx = self.conn.unchecked_transaction()?;
         let actual_space = || tx.query_row("SELECT * FROM pages WHERE id=?1", [space.id], page_from_row).optional();
         let actual_board = || tx.query_row("SELECT * FROM boards WHERE id=?1", [board.id], board_from_row).optional();
@@ -2473,14 +2594,14 @@ impl ProjectDatabase {
         }
         let mut expected = cards.to_vec();
         let mut writes = 0usize;
-        let story_count = expected.iter().filter(|card| crate::story_graph::is_story_node_type(&card.card_type)).count();
+        let story_count = expected.iter().filter(|card| all||crate::story_graph::is_story_node_type(&card.card_type)).count();
         if positions.len() != story_count {
-            return Err(Error::validation("Состав сюжетных карточек изменился"));
+            return Err(Error::validation("Состав карточек изменился"));
         }
         let before = tx.total_changes();
         for card in &mut expected {
-            if !crate::story_graph::is_story_node_type(&card.card_type) { continue; }
-            let &(x,y) = positions.get(&card.id).ok_or_else(|| Error::validation("Сюжетная карточка не найдена"))?;
+            if !all&&!crate::story_graph::is_story_node_type(&card.card_type) { continue; }
+            let &(x,y) = positions.get(&card.id).ok_or_else(|| Error::validation("Карточка не найдена"))?;
             if !x.is_finite() || !y.is_finite() { return Err(Error::validation("Некорректные координаты карточек")); }
             if (card.x, card.y) == (x,y) { continue; }
             if tx.execute("UPDATE board_cards SET x=?3,y=?4 WHERE id=?1 AND board_id=?2",

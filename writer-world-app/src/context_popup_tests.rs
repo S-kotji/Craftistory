@@ -463,3 +463,134 @@ fn atlas_world_link_and_source_rename_preserve_legacy_story_reference() {
     assert_eq!(refreshed.iter().find(|c| c.id == choice).unwrap(), &story);
     assert_eq!(db.list_board_connections(board).unwrap(), edges);
 }
+
+#[test]
+fn actual_location_hub_selection_keeps_canvas_and_context_edits_exact(){
+    use iced::advanced::{layout,renderer,widget::Tree,Layout,Shell};
+    use iced_tiny_skia::graphics::text::Text as RenderedText;
+    let (_dir,mut app,board,_cards,_edge)=fixture();
+    let db=&app.project.as_ref().unwrap().db;
+    let location=db.create_board_card(board,"Локация QA","location",420.,400.).unwrap();
+    let hub=db.create_board_card(board,"Хаб QA","hub",840.,400.).unwrap();
+    let original=db.list_board_cards(board).unwrap();
+    let edges=db.list_board_connections(board).unwrap();
+    app.load_graph();app.show_pages=false;app.show_world=false;
+    app.board_zoom=1.;app.graph_offset=(0.,0.);app.selected=None;app.selected_edge=None;app.board_multi.clear();
+    let size=Size::new(1920.,900.);let viewport=Rectangle::with_size(size);
+    let win=app.main_window_id.unwrap();send(&mut app,Message::WindowResized(win,size.width,size.height));
+    let mut tree=Tree::new(app.main_view().as_widget());
+    let render=|app:&App,tree:&mut Tree|->Vec<(String,Rectangle)>{
+        let el=app.main_view();tree.diff(el.as_widget());
+        let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+        let node=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+        let theme=app.theme();let palette=theme.extended_palette();
+        el.as_widget().draw(tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+        let Renderer::Secondary(mut skia)=r else{panic!()};let mut labels=Vec::new();
+        for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+            let name=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|line|line.text()).collect::<Vec<_>>().join("
+")),
+                RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+            if let(Some(name),Some(bounds))=(name,t.visible_bounds()){labels.push((name,bounds*item.transformation()));}
+        }}}
+        labels
+    };
+    let locate=|app:&App,tree:&mut Tree,label:&str|->Point{
+        render(app,tree).iter().rev().find(|(t,b)|t==label&&viewport.contains(b.center()))
+            .unwrap_or_else(||panic!("actual painted label {label:?} missing")).1.center()
+    };
+    let dispatch=|app:&mut App,tree:&mut Tree,at:Point,event:mouse::Event|{
+        let (status,messages)={
+            let mut el=app.main_view();tree.diff(el.as_widget());
+            let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+            let node=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+            let mut messages=vec![];let mut clipboard=iced::advanced::clipboard::Null;let mut shell=Shell::new(&mut messages);
+            let status=el.as_widget_mut().on_event(tree,Event::Mouse(event),Layout::new(&node),mouse::Cursor::Available(at),&r,&mut clipboard,&mut shell,&viewport);
+            drop(shell);(status,messages)
+        };
+        for m in messages.iter().cloned(){send(app,m);}
+        (status,messages)
+    };
+    let click=|app:&mut App,tree:&mut Tree,at:Point,button:mouse::Button|{
+        send(app,Message::PointerMoved{window_id:win,x:at.x,y:at.y});
+        let (_,mut out)=dispatch(app,tree,at,mouse::Event::ButtonPressed(button));
+        if button==mouse::Button::Left{send(app,Message::PointerDownIn(win));}
+        let (_,released)=dispatch(app,tree,at,mouse::Event::ButtonReleased(button));out.extend(released);
+        if button==mouse::Button::Left{send(app,Message::SplitEnd(win));}
+        out
+    };
+    let assert_no_foot=|app:&App,tree:&mut Tree,expected:Size|{
+        let labels=render(app,tree);
+        assert_eq!(app.board_viewport.get(),Some(expected),"selection resized the canvas");
+        assert!(app.board_context_actions().is_none());
+        for unwanted in ["Переименовать","Текст и свойства","Следующая сцена","Добавить выбор","Добавить финал"]{
+            assert!(!labels.iter().any(|(name,_)|name==unwanted),"idle footer still paints {unwanted:?}");
+        }
+    };
+    let _=render(&app,&mut tree);
+    let before=app.board_viewport.get().expect("actual graph viewport");
+    let card_at=|app:&App,tree:&mut Tree,id:i64|->Point{
+        fn collect(layout:Layout<'_>,size:Size,out:&mut Vec<Rectangle>){
+            let b=layout.bounds();if b.size()==size&&!out.contains(&b){out.push(b);}
+            for child in layout.children(){collect(child,size,out);}
+        }
+        let el=app.main_view();tree.diff(el.as_widget());
+        let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+        let node=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let mut found=vec![];
+        collect(Layout::new(&node),app.board_viewport.get().unwrap(),&mut found);
+        assert_eq!(found.len(),1,"actual canvas layout bounds {found:?}");let b=found[0];
+        let card=app.graph_cards.iter().find(|c|c.id==id).unwrap();let s=card_size(card);
+        let model=if card.card_type=="hub"{Point::new(card.x as f32+s.width/2.,card.y as f32+(s.height*0.43).clamp(45.,80.).min(s.width-16.)/2.)}
+            else{Point::new(card.x as f32+20.,card.y as f32+s.height*0.69)};
+        assert!(node_contains(card,model));assert_eq!(board_cards::hit_world_field(card,model),None);
+        assert_eq!(app.graph_cards.iter().rev().find(|c|node_contains(c,model)).map(|c|c.id),Some(id));
+        let p=graph_model_to_screen(model,app.board_zoom,app.graph_offset);let at=Point::new(b.x+p.x,b.y+p.y);assert!(b.contains(at));at
+    };
+    for id in [location,hub]{
+        let at=card_at(&app,&mut tree,id);
+        let out=click(&mut app,&mut tree,at,mouse::Button::Left);
+        assert_eq!(app.selected,Some(id),"actual card selection: {out:?}");
+        assert_no_foot(&app,&mut tree,before);
+    }
+    // Real right press on the location and real contextual action button.
+    let at=card_at(&app,&mut tree,location);
+    let (status,out)=dispatch(&mut app,&mut tree,at,mouse::Event::ButtonPressed(mouse::Button::Right));
+    assert_eq!(status,event::Status::Captured);
+    assert!(out.iter().any(|m|matches!(m,Message::BoardContextAt{menu:CtxMenu::BoardCard(id),..}if *id==location)));
+    assert_eq!(app.ctx,Some(CtxMenu::BoardCard(location)));
+    let at=locate(&app,&mut tree,"Переименовать");
+    let messages=click(&mut app,&mut tree,at,mouse::Button::Left);
+    let stale_rename=messages.into_iter().find(|m|matches!(m,Message::BoardContextEdit{id,rename:true,..}if *id==location))
+        .expect("actual painted context rename");
+    assert!(app.board_rename_open());assert!(app.ctx.is_none());
+    send(&mut app,Message::BoardQuickTitle("Локация обновлена".into()));
+    send(&mut app,Message::BoardQuickTitleDone);
+    assert!(!app.board_rename_open());
+    let saved=app.project.as_ref().unwrap().db.list_board_cards(board).unwrap();
+    let mut expected=original;expected.iter_mut().find(|c|c.id==location).unwrap().title="Локация обновлена".into();
+    assert_eq!(saved,expected,"Rename must change the contextual location only");
+    // Open a different menu, then deliver that old painted callback.
+    let at=card_at(&app,&mut tree,hub);
+    let (status,out)=dispatch(&mut app,&mut tree,at,mouse::Event::ButtonPressed(mouse::Button::Right));
+    assert_eq!(status,event::Status::Captured);
+    assert!(out.iter().any(|m|matches!(m,Message::BoardContextAt{menu:CtxMenu::BoardCard(id),..}if *id==hub)));
+    send(&mut app,stale_rename);
+    assert_eq!(app.ctx,Some(CtxMenu::BoardCard(hub)));assert_eq!(app.selected,Some(hub));
+    assert!(!app.board_rename_open());
+    // Forged stale project or board tokens must fail even with this exact
+    // currently selected ID and still-open matching context menu.
+    let epoch=app.image_project_epoch;
+    for (project_epoch,board_id) in [(epoch.wrapping_add(1),board),(epoch,board.wrapping_add(1))]{
+        send(&mut app,Message::BoardContextEdit{project_epoch,board_id,id:hub,rename:false});
+        assert!(app.card_edit.is_none());assert_eq!(app.ctx,Some(CtxMenu::BoardCard(hub)));
+    }
+    let at=locate(&app,&mut tree,"Текст и свойства");
+    let messages=click(&mut app,&mut tree,at,mouse::Button::Left);
+    assert!(messages.iter().any(|m|matches!(m,Message::BoardContextEdit{id,rename:false,..}if *id==hub)));
+    assert_eq!(app.card_edit.as_ref().map(|edit|edit.id),Some(hub));
+    assert_eq!(app.card_edit.as_ref().unwrap().title,"Хаб QA");assert!(app.ctx.is_none());
+    send(&mut app,Message::CardEditSave);
+    assert!(app.card_edit.is_none());assert_no_foot(&app,&mut tree,before);
+    let db=&app.project.as_ref().unwrap().db;
+    assert_eq!(db.list_board_cards(board).unwrap(),expected);
+    assert_eq!(db.list_board_connections(board).unwrap(),edges);
+}

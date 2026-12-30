@@ -97,6 +97,7 @@ pub struct Settings {
     /// Положение панели инструментов относительно центральной рабочей области.
     pub tools_position: String,
     pub toolbar_alignment: ToolbarAlignment,
+    pub tamagotchi: bool,
     /// Размеры вынесенных панелей по ключам pages/world: [width, height].
     pub detached_sizes: Value,
     /// Координаты вынесенных панелей по ключам pages/world: [x, y].
@@ -208,13 +209,14 @@ impl Settings {
             .filter(|position| matches!(*position, "top" | "bottom"))
             .unwrap_or("top").to_string();
         settings.toolbar_alignment = ToolbarAlignment::parse(value.get("toolbar_alignment").and_then(Value::as_str));
+        settings.tamagotchi=value.get("tamagotchi").and_then(Value::as_bool).unwrap_or(false);
         settings
     }
 
     fn serialized(&self) -> String {
         let project_contexts: serde_json::Map<String, Value> = self.project_contexts.iter()
             .map(|(key,context)| (key.clone(),context.value())).collect();
-        let value = json!({ "project_contexts": project_contexts, "dark": self.dark, "accent": self.accent, "light_accent": self.light_accent, "recent": self.recent, "last_category": self.last_category, "pages_visible": self.pages_visible, "world_visible": self.world_visible, "world_gallery": self.world_gallery, "pages_width": self.pages_width, "world_width": self.world_width, "panel_layout": self.panel_layout, "tools_position": self.tools_position, "toolbar_alignment": self.toolbar_alignment.key(), "detached_sizes": self.detached_sizes, "detached_positions": self.detached_positions, "detached_panels": self.detached_panels, "detached_group_open": self.detached_group_open, "detached_group_active": self.detached_group_active });
+        let value = json!({ "project_contexts": project_contexts, "dark": self.dark, "accent": self.accent, "light_accent": self.light_accent, "recent": self.recent, "last_category": self.last_category, "pages_visible": self.pages_visible, "world_visible": self.world_visible, "world_gallery": self.world_gallery, "pages_width": self.pages_width, "world_width": self.world_width, "panel_layout": self.panel_layout, "tools_position": self.tools_position, "toolbar_alignment": self.toolbar_alignment.key(), "tamagotchi": self.tamagotchi, "detached_sizes": self.detached_sizes, "detached_positions": self.detached_positions, "detached_panels": self.detached_panels, "detached_group_open": self.detached_group_open, "detached_group_active": self.detached_group_active });
         value.to_string()
     }
 

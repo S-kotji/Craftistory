@@ -754,68 +754,6 @@ impl App {
                 else if self.link_from.is_some() { "Укажите карточку, к которой ведёт переход." }
                 else { "Укажите, откуда начинается переход." };
             content = content.push(row![story_hint(hint),story_btn("Отменить связь",Message::GraphCableCancel,false)].spacing(8).wrap());
-        } else if let Some(card) = self.selected.and_then(|id| self.graph_cards.iter().find(|c| c.id == id)) {
-            let label = story_node_type(&card.card_type).map_or("Карточка", |typ| typ.title);
-            let outgoing: Vec<_> = self.story_outgoing(card.id).collect();
-            let parent = self.unique_choice_parent(card.id);
-            let mut heading = row![
-                text(format!("{} · {}", label, clip_chars(&card.title,32))).size(15).color(pal_text()),
-                story_btn("Переименовать",Message::BoardQuickRename(card.id),false),
-                story_btn("Текст и свойства",Message::OpenCardEdit,false),
-            ].spacing(8).align_y(iced::alignment::Vertical::Center);
-            if let Some(parent) = parent {
-                heading = heading.push(story_btn("К выбору",Message::BoardQuickSelect(parent),false));
-            }
-            content = content.push(heading.wrap());
-            let next = |kind| Message::BoardQuickAdd { from: Some(card.id), kind };
-            if is_answer_card(card) {
-                if !outgoing.is_empty() {
-                    let mut answers = Row::new().spacing(5).push(story_hint("Ответы:").width(Length::Shrink));
-                    for e in outgoing.iter().take(6) {
-                        let target = self.graph_cards.iter().find(|c| c.id == e.target_card_id);
-                        let label = clip_chars(answer_text(e,target),22);
-                        let msg = if self.is_choice_edge(e) { Message::BoardQuickEditAnswer(e.id) } else { Message::BoardEdgeLabelOpen(e.id) };
-                        answers = answers.push(tip(story_btn(label,msg,false),"Изменить подпись перехода",tooltip::Position::Top));
-                    }
-                    if outgoing.len() > 6 { answers = answers.push(story_hint("Остальные подписи можно открыть на стрелках")); }
-                    content = content.push(answers.align_y(iced::alignment::Vertical::Center).wrap());
-                }
-                let mut actions = Row::new().spacing(6);
-                if board_options::can_grow(card,&self.graph_cards,&self.graph_edges).is_ok() {
-                    actions=actions.push(story_btn("+ Вариант",Message::BoardAddOption(card.id),false));
-                }else{actions=actions.push(story_hint("10 / 10 вариантов"));}
-                let append_enabled=can_append_answer(card,&self.graph_cards,&self.graph_edges,&outgoing);
-                actions=actions.push(answer_append_button("+ Ответ со сценой", next("scene"), true,append_enabled))
-                    .push(answer_append_button("+ Ответ с финалом", next("ending"), false,append_enabled));
-                // Starting a cable selects its source. Keep selection-specific
-                // tools here, below the canvas, so the top bar cannot move its
-                // origin (and every socket) halfway through a drag.
-                if self.board_author.more {
-                    actions = actions.push(story_btn("Создать сцены для указанных ответов",
-                        Message::Tool(Tool::ChoiceBranches), false));
-                }
-                content = content.push(actions.wrap());
-            } else if can_append(card, outgoing.len()) {
-                content = content.push(row![
-                    story_btn("Следующая сцена", next("scene"), true),
-                    story_btn("Добавить выбор", next("choice"), false),
-                    story_btn("Добавить финал", next("ending"), false),
-                ].spacing(6).wrap());
-            } else if card.card_type == "ending" {
-                content = content.push(story_hint(if parent.is_some() {
-                    "Этот ответ заканчивает историю. Чтобы добавить ещё ответ, вернитесь к выбору."
-                } else {
-                    "Здесь история заканчивается."
-                }));
-            } else if !outgoing.is_empty() {
-                let mut next = Row::new().spacing(5).push(story_hint("Дальше:"));
-                for e in outgoing.iter().take(3) {
-                    if let Some(to) = self.graph_cards.iter().find(|c|c.id == e.target_card_id) {
-                        next = next.push(story_btn(clip_chars(&to.title,24),Message::BoardQuickSelect(to.id),false));
-                    }
-                }
-                content = content.push(next.align_y(iced::alignment::Vertical::Center).wrap());
-            }
         } else if let Some(edge) = self.selected_edge.and_then(|id|self.graph_edges.iter().find(|e| e.id == id)) {
             let label = answer_text(edge,self.graph_cards.iter().find(|c|c.id==edge.target_card_id));
             let edit = if self.is_choice_edge(edge) { Message::BoardQuickEditAnswer(edge.id) } else { Message::BoardEdgeLabelOpen(edge.id) };
@@ -1106,9 +1044,54 @@ mod tests {
         let db=&a.project.as_ref().unwrap().db;
         let src=db.create_board_card(b,"Куда ведёт след?","jump",0.,0.).unwrap();
         db.update_board_card(src,&BoardCardPatch{extra_json:Some(r#"{"jump_note":"Источник","own":{"v":3}}"#.into()),..Default::default()}).unwrap();
-        let ends:Vec<_>=(1..=10).map(|i|db.create_board_card(b,&format!("Финал {i}"),"ending",650.,i as f64*270.).unwrap()).collect();
-        a.load_graph(); a.board_zoom=1.;a.graph_offset=(0.,0.);
-        let mut h=0.;
+        // Legacy stored dimensions deliberately retained. Arrange the ten
+        // targets in view so the entire sequence uses real canvas gestures.
+        let ends:Vec<_>=(1..=10).map(|i|db.create_board_card(b,&format!("Финал {i}"),"ending",
+            480.+((i-1)%2) as f64*400.,15.+((i-1)/2) as f64*255.).unwrap()).collect();
+        a.load_graph(); a.board_zoom=0.65;a.graph_offset=(30.,20.);
+        send(&mut a,Message::Tool(Tool::SetDark));
+        let mut h=a.graph_cards[0].height;
+        let width=a.graph_cards[0].width;
+        let size=Size::new(1280.,900.);let viewport=Rectangle::with_size(size);
+        use iced::advanced::{layout,renderer,widget::Tree,Layout,Shell};
+        let mut tree=Tree::empty();
+        let mouse_event=|a:&mut App,tree:&mut Tree,at:Point,event:mouse::Event|{
+            let messages={
+                let mut view=a.board_body();tree.diff(view.as_widget());
+                let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                let node=view.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+                let mut messages=vec![];let mut clipboard=iced::advanced::clipboard::Null;let mut shell=Shell::new(&mut messages);
+                view.as_widget_mut().on_event(tree,Event::Mouse(event),Layout::new(&node),mouse::Cursor::Available(at),&r,&mut clipboard,&mut shell,&viewport);
+                drop(shell);messages
+            };
+            for m in messages.clone(){send(a,m);}
+            messages
+        };
+        let frame=|a:&App,tree:&mut Tree,tag:Option<&str>|{
+            use iced_tiny_skia::graphics::text::Text as RenderedText;
+            let view=a.board_body();tree.diff(view.as_widget());
+            let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+            let node=view.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+            let theme=a.theme();let palette=theme.extended_palette();
+            view.as_widget().draw(tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+            let Renderer::Secondary(mut skia)=r else{panic!()};
+            let mut labels=HashMap::<String,Vec<Point>>::new();
+            for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+                let name=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|line|line.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+                if let (Some(name),Some(bounds))=(name,t.visible_bounds()){
+                    let center=(bounds*item.transformation()).center();
+                    if viewport.contains(center){labels.entry(name).or_default().push(center);}
+                }
+            }}}
+            if let (Some(dir),Some(tag))=(std::env::var_os("WW_DROPDOWN_FRAME_DIR"),tag){
+                let(w,h)=(size.width as u32,size.height as u32);
+                let mut pix=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();
+                let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),1.);
+                skia.draw::<&str>(&mut pix.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
+                pix.save_png(PathBuf::from(dir).join(format!("audit13-ten-paths-{tag}.png"))).unwrap();
+            }
+            labels
+        };
         let mut ids=Vec::new();
         for (i,dst) in ends.iter().enumerate() {
             send(&mut a,Message::CtxOpen(CtxMenu::BoardCard(src)));
@@ -1117,15 +1100,40 @@ mod tests {
             let name=format!("Путь {}",i+1);
             send(&mut a,Message::BoardQuickAnswer(name.clone())); send(&mut a,Message::BoardQuickSave);
             assert!(!a.quick_edit_open(),"{}",a.status);
-            assert!(a.graph_cards[0].height>h);h=a.graph_cards[0].height;
-            send(&mut a,Message::BoardChoicePortPress{id:src,label:name.clone()});
-            let c=a.graph_cards.iter().find(|c|c.id==*dst).unwrap();
-            let at=graph_model_to_screen(Point::new(c.x as f32+40.,c.y as f32+45.),a.board_zoom,a.graph_offset);
-            send(&mut a,Message::GraphDrop{x:at.x,y:at.y});
+            let card=&a.graph_cards[0];
+            // Existing spare height must be preserved; only grow when the
+            // displayed rows require more space. Every row must stay visible.
+            assert_eq!(card.height,h.max(board_cards::answer_panel_height(i+1)));
+            assert_eq!(card.width,width.max(256.));
+            h=card.height;
+            let (at,start)={
+                let by_id=a.graph_cards.iter().map(|c|(c.id,c)).collect::<HashMap<_,_>>();
+                let outs=a.graph_edges.iter().filter(|e|e.source_card_id==src).collect::<Vec<_>>();
+                let mut origins=vec![];
+                for (j,id) in ids.iter().enumerate(){
+                    let p=board_cards::choice_wire_origin(card,&outs,&by_id,None,Some(*id)).expect("all linked rows visible");
+                    assert_eq!(board_cards::control_at(card,p,a.board_zoom,&outs,&by_id),Some(board_cards::CardControl::Follow(*id)));
+                    origins.push((j,p));
+                }
+                let socket=board_cards::choice_wire_origin(card,&outs,&by_id,Some(&name),None).expect("new unlinked row visible");
+                assert_eq!(board_cards::control_at(card,socket,a.board_zoom,&outs,&by_id),Some(board_cards::CardControl::ChoiceCable(name.clone())));
+                assert!(socket.y>=card.y as f32 && socket.y+11.<=card.y as f32+card.height as f32);
+                assert!(origins.iter().all(|(j,p)| p.x==socket.x && (socket.y-p.y-25.*(i-*j) as f32).abs()<0.001));
+                let c=by_id[dst];
+                (graph_model_to_screen(graph_anchor_point(c,"left"),a.board_zoom,a.graph_offset),
+                    graph_model_to_screen(socket,a.board_zoom,a.graph_offset))
+            };
+            assert!(viewport.contains(start)&&viewport.contains(at));
+            let pressed=mouse_event(&mut a,&mut tree,start,mouse::Event::ButtonPressed(mouse::Button::Left));
+            assert!(pressed.iter().any(|m|matches!(m,Message::BoardChoicePortPress{id,label} if *id==src && label==&name)),"actual row socket: {pressed:?}");
+            mouse_event(&mut a,&mut tree,at,mouse::Event::CursorMoved{position:at});
+            let released=mouse_event(&mut a,&mut tree,at,mouse::Event::ButtonReleased(mouse::Button::Left));
+            assert!(released.iter().any(|m|matches!(m,Message::GraphDrop{..})));
             let e=a.graph_edges.iter().find(|e|e.label==name).unwrap();
             assert_eq!(e.source_anchor,board_cards::CHOICE_ROW_ANCHOR);
             assert_eq!(e.target_card_id,*dst);ids.push(e.id);
         }
+        frame(&a,&mut tree,Some("all-linked"));
         let old=a.graph_cards[0].clone();
         send(&mut a,Message::BoardAddOption(src));
         assert!(a.status.contains("десять"));assert_eq!(a.graph_cards[0],old);
@@ -1134,15 +1142,47 @@ mod tests {
         assert_eq!(cards[0].card_type,"jump");assert_eq!(card_field_values(&cards[0].extra_json)["own"],json!({"v":3}));
         let by_id=cards.iter().map(|c|(c.id,c)).collect::<HashMap<_,_>>();
         let outs=edges.iter().filter(|e|e.source_card_id==src).collect::<Vec<_>>();
-        assert!(board_cards::choice_wire_origin(&cards[0],&outs,&by_id,None,Some(ids[9])).is_some());
-        a.project.as_mut().unwrap().db=reopened;a.load_graph();a.selected=Some(src);
-        send(&mut a,Message::BoardPlayOpen);send(&mut a,Message::BoardPlayStart(src));
-        for (i,id) in ids.into_iter().enumerate() {
-            let frame=|a:&App| match a.board_preview.as_ref().unwrap(){BoardPreview::Reading{session,..}=>session.frame(),_=>panic!()};
-            assert_eq!(frame(&a).choices.len(),10);assert_eq!(frame(&a).choices[i].label,format!("Путь {}",i+1));
-            send(&mut a,Message::BoardPlayChoice(id));assert_eq!(frame(&a).card_id,ends[i]);assert_eq!(frame(&a).status,PlayStatus::Ending);
-            send(&mut a,Message::BoardPlayBack);
+        assert_eq!(cards,a.graph_cards);assert_eq!(edges,a.graph_edges);
+        for id in &ids {
+            assert!(board_cards::choice_wire_origin(&cards[0],&outs,&by_id,None,Some(*id)).is_some());
         }
+        a.project.as_mut().unwrap().db=reopened;a.load_graph();a.selected=Some(src);
+        // Inspect all ten full-size labels and confirm their painted sockets
+        // still respond to a real mouse click after reopening.
+        a.board_zoom=1.;a.graph_offset=(30.,20.);
+        frame(&a,&mut tree,Some("reopened-100"));
+        for (i,id) in ids.iter().enumerate(){
+            let c=&a.graph_cards[0];
+            let out=a.graph_edges.iter().filter(|e|e.source_card_id==src).collect::<Vec<_>>();
+            let lookup=a.graph_cards.iter().map(|c|(c.id,c)).collect::<HashMap<_,_>>();
+            let p=board_cards::choice_wire_origin(c,&out,&lookup,None,Some(*id)).unwrap();
+            let at=graph_model_to_screen(p,a.board_zoom,a.graph_offset);
+            mouse_event(&mut a,&mut tree,at,mouse::Event::ButtonPressed(mouse::Button::Left));
+            let released=mouse_event(&mut a,&mut tree,at,mouse::Event::ButtonReleased(mouse::Button::Left));
+            assert!(released.iter().any(|m|matches!(m,Message::BoardCardAction{id:card,action:BoardInlineAction::FollowChoiceEdge(edge)} if *card==src&&edge==id)));
+            assert_eq!(a.selected,Some(ends[i]));
+            a.graph_offset=(30.,20.);a.selected=Some(src);
+        }
+        send(&mut a,Message::BoardPlayOpen);send(&mut a,Message::BoardPlayStart(src));
+        let labels=frame(&a,&mut tree,Some("reader"));
+        for i in 1..=10 {assert_eq!(labels[&format!("Путь {i}")].len(),1);}
+        let current=|a:&App| match a.board_preview.as_ref().unwrap(){BoardPreview::Reading{session,..}=>session.frame(),_=>panic!()};
+        for (i,id) in ids.into_iter().enumerate() {
+            let name=format!("Путь {}",i+1);
+            assert_eq!(current(&a).choices.len(),10);assert_eq!(current(&a).choices[i].label,name);
+            let labels=frame(&a,&mut tree,None);let at=labels[&name][0];
+            mouse_event(&mut a,&mut tree,at,mouse::Event::ButtonPressed(mouse::Button::Left));
+            let released=mouse_event(&mut a,&mut tree,at,mouse::Event::ButtonReleased(mouse::Button::Left));
+            assert!(released.iter().any(|m|matches!(m,Message::BoardPlayChoice(edge) if *edge==id)));
+            assert_eq!(current(&a).card_id,ends[i]);assert_eq!(current(&a).status,PlayStatus::Ending);
+            let labels=frame(&a,&mut tree,None);let at=labels["Назад"][0];
+            mouse_event(&mut a,&mut tree,at,mouse::Event::ButtonPressed(mouse::Button::Left));
+            let released=mouse_event(&mut a,&mut tree,at,mouse::Event::ButtonReleased(mouse::Button::Left));
+            assert!(released.iter().any(|m|matches!(m,Message::BoardPlayBack)));
+        }
+        let db=&a.project.as_ref().unwrap().db;
+        assert_eq!(db.list_board_cards(b).unwrap(),cards);
+        assert_eq!(db.list_board_connections(b).unwrap(),edges);
     }
 
     #[test]

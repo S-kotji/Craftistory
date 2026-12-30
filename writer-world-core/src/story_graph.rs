@@ -462,6 +462,153 @@ pub fn calculate_flow_layout_with_sizes(
     positions
 }
 
+/// Layout the whole explicit board, including atlas cards and their edges.
+/// The old story-only API remains for callers that require stationary atlas
+/// data. All coordinates here are new only on an explicit layout command.
+pub fn calculate_mixed_board_layout_with_sizes(
+    cards:&[BoardCard], connections:&[BoardConnection], options:FlowLayoutOptions,
+    size:impl Fn(&BoardCard)->(f64,f64),
+)->HashMap<i64,(f64,f64)>{
+    if cards.is_empty(){return HashMap::new();}
+    let mut ids:Vec<_>=cards.iter().map(|c|c.id).collect();
+    ids.sort_unstable();ids.dedup();
+    if ids.len()!=cards.len(){return HashMap::new();}
+    let lookup:HashMap<_,_>=cards.iter().map(|c|(c.id,c)).collect();
+    let sizes:HashMap<_,_>=cards.iter().map(|c|(c.id,size(c))).collect();
+    if sizes.values().any(|&(w,h)|!w.is_finite()||!h.is_finite()||w<=0.||h<=0.)
+        || ![options.start_x,options.start_y,options.column_gap,options.row_gap].iter().all(|v|v.is_finite()) {return HashMap::new();}
+    let mut outgoing:HashMap<i64,BTreeSet<i64>>=ids.iter().map(|id|(*id,BTreeSet::new())).collect();
+    let mut incoming=outgoing.clone();
+    let mut neighbors=outgoing.clone();
+    // Only edges whose exact endpoints belong to this board. Parallel labels
+    // are not extra layout dependencies, and self loops do not add a layer.
+    let mut valid:Vec<_>=connections.iter().filter(|e|e.source_card_id!=e.target_card_id
+        && lookup.get(&e.source_card_id).is_some_and(|c|c.board_id==e.board_id)
+        && lookup.get(&e.target_card_id).is_some_and(|c|c.board_id==e.board_id)).collect();
+    valid.sort_by_key(|e|(e.source_card_id,e.target_card_id,e.id));
+    for e in &valid {
+        let (a,b)=(e.source_card_id,e.target_card_id);
+        outgoing.get_mut(&a).unwrap().insert(b);
+        incoming.get_mut(&b).unwrap().insert(a);
+        neighbors.get_mut(&a).unwrap().insert(b);
+        neighbors.get_mut(&b).unwrap().insert(a);
+    }
+    // Vote for the direction in which saved physical ports naturally face:
+    // right/left, bottom/top, left/right, top/bottom. Unknown legacy source/
+    // target names use the historical right/left connection defaults.
+    fn anchor_dir(raw:&str,source:bool)->usize {
+        let direction=match raw.trim().to_ascii_lowercase().as_str(){
+            "top"|"верх"=>3, "bottom"|"низ"=>1, "left"|"слева"=>2,
+            "right"|"choice-right"|"справа"=>0, _=>if source{0}else{2},
+        };
+        if source{direction}else{(direction+2)%4}
+    }
+    let mut vote_by_node:HashMap<i64,[usize;4]>=ids.iter().map(|id|(*id,[0;4])).collect();
+    let mut pairs=HashSet::new();
+    for edge in &valid{
+        if pairs.insert((edge.source_card_id,edge.target_card_id)){
+            let votes=vote_by_node.get_mut(&edge.source_card_id).unwrap();
+            votes[anchor_dir(&edge.source_anchor,true)]+=1;
+            votes[anchor_dir(&edge.target_anchor,false)]+=1;
+        }
+    }
+    struct Component { positions:Vec<(i64,f64,f64)>, width:f64,height:f64 }
+    let mut components=Vec::new();
+    let mut remaining:BTreeSet<_>=ids.iter().copied().collect();
+    while let Some(&seed)=remaining.iter().next(){
+        remaining.remove(&seed);
+        let mut queue=VecDeque::from([seed]);let mut members=vec![];
+        while let Some(id)=queue.pop_front(){
+            members.push(id);
+            for &next in &neighbors[&id] {if remaining.remove(&next){queue.push_back(next);}}
+        }
+        members.sort_unstable();
+        let mut votes=[0usize;4];
+        for id in &members{for i in 0..4{votes[i]+=vote_by_node[id][i];}}
+        let mut direction=0;
+        for i in 1..4{if votes[i]>votes[direction]{direction=i;}}
+        let vertical=direction%2==1;
+        let reverse=direction>=2;
+        let mut degrees:HashMap<_,_>=members.iter().map(|id|(*id,incoming[id].len())).collect();
+        let mut unfinished:BTreeSet<_>=members.iter().copied().collect();
+        let mut ready:BTreeSet<_>=members.iter().copied().filter(|id|degrees[id]==0).collect();
+        let mut ranks:HashMap<i64,usize>=members.iter().map(|id|(*id,0)).collect();
+        // Preserve the established incoming path when breaking a cycle for
+        // layout: choose the furthest reached member, then prefer fewer
+        // remaining dependencies and a stable ID tie-break. An arbitrary
+        // minimum ID can put a cycle's exit before its actual entry.
+        // No actual edge is removed or reversed.
+        while !unfinished.is_empty(){
+            let id=ready.pop_first().unwrap_or_else(||*unfinished.iter().min_by_key(|&&id|
+                (std::cmp::Reverse(ranks[&id]),degrees[&id],id)).unwrap());
+            if !unfinished.remove(&id){continue;}
+            let next_rank=ranks[&id]+1;
+            for &next in &outgoing[&id]{
+                if !unfinished.contains(&next){continue;}
+                let rank=ranks.get_mut(&next).unwrap();*rank=(*rank).max(next_rank);
+                let degree=degrees.get_mut(&next).unwrap();*degree=degree.saturating_sub(1);
+                if *degree==0{ready.insert(next);}
+            }
+        }
+        let mut layer_map:BTreeMap<usize,Vec<i64>>=BTreeMap::new();
+        for id in members{layer_map.entry(ranks[&id]).or_default().push(id);}
+        let mut layers:Vec<Vec<i64>>=layer_map.into_values().collect();
+        // A stable barycentric pass in each direction keeps siblings in the
+        // same lane as their incoming/outgoing neighbors where possible.
+        // Ties retain ID order, so a second auto-arrange is a no-op.
+        for backward in [false,true]{
+            let mut order:HashMap<i64,f64>=HashMap::new();
+            for step in 0..layers.len(){
+                let at=if backward{layers.len()-1-step}else{step};
+                let score=|id:&i64|{
+                    let adjacent=if backward{&outgoing[id]}else{&incoming[id]};
+                    let (sum,n)=adjacent.iter().filter_map(|a|order.get(a)).fold((0.,0usize),|(s,n),v|(s+v,n+1));
+                    if n==0{0.5}else{sum/n as f64}
+                };
+                layers[at].sort_by(|a,b|score(a).total_cmp(&score(b)).then(a.cmp(b)));
+                let n=layers[at].len();
+                for (i,&id) in layers[at].iter().enumerate(){order.insert(id,(i as f64+0.5)/n as f64);}
+            }
+        }
+        let dims=|id:&i64|{let(w,h)=sizes[id];if vertical{(h,w)}else{(w,h)}};
+        let major_gap=(if vertical{options.row_gap}else{options.column_gap}).max(0.);
+        let minor_gap=(if vertical{options.column_gap}else{options.row_gap}).max(0.);
+        let minor_pitch=|id:&i64|minor_gap.max(dims(id).1+44.);
+        let minor_extent=|layer:&Vec<i64>|layer.iter().take(layer.len().saturating_sub(1)).map(|id|minor_pitch(id)).sum::<f64>()+dims(layer.last().unwrap()).1;
+        let max_minor=layers.iter().map(|layer|minor_extent(layer)).fold(0.,f64::max);
+        let mut start=0.;let mut local=Vec::new();let mut end=0.;
+        for layer in &layers{
+            let widest=layer.iter().map(|id|dims(id).0).fold(0.,f64::max);
+            let mut side=(max_minor-minor_extent(layer))*0.5;
+            for &id in layer{
+                let (major,minor)=dims(&id);
+                local.push((id,start+(widest-major)*0.5,side));
+                side+=minor_gap.max(minor+44.);
+            }
+            end=start+widest;
+            start+=major_gap.max(widest+72.);
+        }
+        let positions=local.into_iter().map(|(id,major,minor)|{
+            let major=if reverse{end-major-dims(&id).0}else{major};
+            if vertical{(id,minor,major)}else{(id,major,minor)}
+        }).collect();
+        components.push(Component{positions,width:if vertical{max_minor}else{end},height:if vertical{end}else{max_minor}});
+    }
+    // Keep independent components separate, but do not stretch all of them
+    // into one giant column or make stories cross the empty atlas area.
+    let row_limit=components.iter().map(|c|c.width).fold(1250.,f64::max);
+    let mut x=0.;let mut y=0.;let mut row_height=0.;let mut result=HashMap::new();
+    for component in components{
+        if x>0.&&x+component.width>row_limit{x=0.;y+=row_height+84.;row_height=0.;}
+        for (id,px,py) in component.positions{
+            result.insert(id,(options.start_x+x+px,options.start_y+y+py));
+        }
+        x+=component.width+84.;row_height=f64::max(row_height,component.height);
+    }
+    if result.values().any(|&(x,y)|!x.is_finite()||!y.is_finite()){return HashMap::new();}
+    result
+}
+
 // ---- Проверка схемы ---------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -583,8 +583,7 @@ mod tests {
             let mut controls=Vec::new();
             if let Some(full)=padded.children().nth(1) {
                 let label=padded.children().next().unwrap().bounds();
-                let free_center=(padded.bounds().x+full.bounds().x)*0.5;
-                assert!((label.center_x()-free_center).abs()<0.1,"{kind:?} title is not centered: {label:?} vs {:?}",full.bounds());
+                assert!((label.x-padded.bounds().x).abs()<0.1,"{kind:?} identity is not left-aligned: {label:?}");
                 assert!(label.x+label.width<=full.bounds().x+0.1,"title overlaps controls");
                 if *kind==PaneKind::Pages {
                     controls.extend(full.children().map(|c|c.bounds()));

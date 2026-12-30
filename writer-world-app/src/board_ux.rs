@@ -36,12 +36,14 @@ pub(super) struct BoardUx {
     pub field_picker: Option<board_field_ui::Picker>,
     pub field_picker_request: u64,
     pub card_edit_request:u64,
+    pub document_drop_request:u64,
+    pub document_drop_error_scope:Option<world_drag::FileScope>,
 }
 impl Default for BoardUx {
     fn default() -> Self {
         Self { editor_guide_hidden:false, board_guide_hidden:false,
             card_pos:(320.,110.), edge_pos:(375.,135.), dialogue_pos:(360.,125.),
-            vars_pos:(390.,150.), vars_request:0, vars_origin:None, report_pos:(340.,115.),field_picker:None,field_picker_request:0,card_edit_request:0 }
+            vars_pos:(390.,150.), vars_request:0, vars_origin:None, report_pos:(340.,115.),field_picker:None,field_picker_request:0,card_edit_request:0,document_drop_request:0,document_drop_error_scope:None }
     }
 }
 impl BoardUx {

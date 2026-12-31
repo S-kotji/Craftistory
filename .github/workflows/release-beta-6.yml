@@ -1,0 +1,88 @@
+name: Publish verified WorldWriter 0.82 Beta 6
+on:
+  push:
+    branches:
+      - release/v0.82-beta.6
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Fetch and verify the exact successful build
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "S-kotji/World-Writer"
+          test "$GITHUB_REF" = "refs/heads/release/v0.82-beta.6"
+          REPO="$GITHUB_REPOSITORY"
+          RUN=53002570619
+          BUILD_COMMIT=739e3e4a20020d756fc1027def7f1d0a409caec9
+          ARTIFACT=18345332976
+          NAME=WorldWriter-v0.82-beta.6-Windows-x64-candidate
+          gh api "repos/$REPO/actions/runs/$RUN" > run.json
+          jq -e --arg sha "$BUILD_COMMIT" '.status=="completed" and .conclusion=="success" and .head_sha==$sha and .head_branch=="beta/v0.82-beta.6-rc.2"' run.json >/dev/null
+          gh api "repos/$REPO/actions/artifacts/$ARTIFACT" > artifact.json
+          jq -e --arg sha "$BUILD_COMMIT" --arg name "$NAME" '.id==18345332976 and .name==$name and .expired==false and .digest=="sha256:385935227e352b0ca740d596367f024e69cdfd76d9ebbbf93bc29a6e36186113" and .workflow_run.id==53002570619 and .workflow_run.head_sha==$sha' artifact.json >/dev/null
+          mkdir assets
+          gh run download "$RUN" --repo "$REPO" --name "$NAME" --dir assets
+          test "$(find assets -maxdepth 1 -type f | wc -l)" -eq 4
+          jq -e --arg sha "$BUILD_COMMIT" '.commit==$sha and .version=="v0.82-beta.6" and .locked==true and .source_files==313 and .source_manifest_sha256=="43b303c618608d341e946c41c745b91088a4f91bceabea2c248eff3b2f36ad4b" and .native_mcp_assertions==106 and .native_gui_manual==false and .exe.architecture=="AMD64" and .exe.subsystem=="Windows GUI (2)" and .exe.sha256=="782aeb89e8fdc2b9002fb76114259a2035ea3e586dd638c146a65f8794accf84" and .portable.sha256=="6e0145d9b49304d228287cf0b442a5ef2f58e5ab2cfefdaa172c7fca95c9f650"' assets/BUILD-CHECK.json >/dev/null
+          grep -F 'PASS: 106 assertions across 13 tools' assets/MCP-NATIVE-SMOKE.log
+          cd assets
+          printf '%s  %s\n' '782aeb89e8fdc2b9002fb76114259a2035ea3e586dd638c146a65f8794accf84' 'WriterWorld.exe' '6e0145d9b49304d228287cf0b442a5ef2f58e5ab2cfefdaa172c7fca95c9f650' 'WorldWriter-Windows-x64-v0.82-beta.6.zip' > SHA256SUMS
+          sha256sum --strict -c SHA256SUMS
+          test "$(sha256sum SHA256SUMS | cut -d' ' -f1)" = "fae8c9f34eadbd84aeca31a8da04f2a1a0adbd2c7a89d12af2b373f53c4d0d8e"
+          test "$(stat -c %s WriterWorld.exe)" -eq 30705152
+          test "$(stat -c %s WorldWriter-Windows-x64-v0.82-beta.6.zip)" -eq 12156909
+          echo "Exact approved build assets verified."
+      - name: Publish only this prerelease from its verified build commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO="$GITHUB_REPOSITORY"
+          TAG=v0.82-beta.6
+          BUILD_COMMIT=739e3e4a20020d756fc1027def7f1d0a409caec9
+          test "$REPO" = "S-kotji/World-Writer"
+          test "$GITHUB_REF" = "refs/heads/release/v0.82-beta.6"
+          # Do not overwrite or reuse any existing tag or release.
+          test "$(gh api "repos/$REPO/git/ref/heads/main" --jq '.object.sha')" = "f8d34e10ba4008480341de174a68306be1cac0c1"
+          test "$(gh api "repos/$REPO/releases/latest" --jq '.tag_name')" = "v0.81"
+          existing="$(gh api --paginate "repos/$REPO/releases?per_page=100" --jq '.[]|select(.tag_name=="v0.82-beta.6")|.id')"
+          test -z "$existing"
+          refs="$(gh api "repos/$REPO/git/matching-refs/tags/$TAG" --jq '.[]|select(.ref=="refs/tags/v0.82-beta.6")|.ref')"
+          test -z "$refs"
+          cat > notes.md <<'NOTES'
+          **WorldWriter 0.82 Beta 6 — предварительная версия для тестирования.** Сделайте резервную копию проекта и ресурсов. Стабильная 0.81 остаётся доступной.
+          
+          - Центрирование 16 типов всплывающих окон при первом открытии. Ручное перемещение сохранено; окно не смещается под курсором при появлении ошибки автосохранения.
+          - Исправлены Ctrl+A/C/X/V в русской раскладке в полях карточек, переменных истории, гиперссылок и карты. История рисования остаётся отдельной.
+          - Устранены наложения при добавлении объектов и текстовых документов на доску; ручное расположение карточек сохранено. Исправлены смещения изображений, повторные подписи без фото и читаемость предупреждений.
+          - Улучшены сохранение и восстановление черновиков, защита от устаревших действий после переключения страницы, доски или карты, обновление связанных объектов, отображение длинных названий, редактирование диалогов и калькулятора крафта.
+          - TXT, Markdown, HTML, PDF, JSON и Ren’Py: исправления выбора точного раздела, сообщений об ошибках и проверки записи. Полный список в CHANGELOG-RU.md.
+          
+          **Проверка:** 607/607 обязательных тестов приложения Linux по объединению 600 успешных тестов полного прогона, 3 изолированных повторных проверок и 4 исправленных тестовых сценариев при байтово идентичном рабочем коде. Один необязательный визуальный тест пропущен. Ядро 307/307; пять встроенных сценариев PDF прошли, отдельный автономный PDF-набор не запускался из-за недостающей зависимости в офлайн-кэше. Windows x64 собран на стандартном GitHub-hosted runner; PE AMD64 (Windows GUI), фактический MCP-тест 106/106. Ручная проверка нативного Windows GUI не проводилась. ZIP проверен на CRC и совпадение EXE, содержит документацию и уведомления о лицензиях. Системный Microsoft Visual C++ Runtime x64 может требоваться.
+          
+          EXE: 30 705 152 байта. ZIP: 12 156 909 байт. Контрольные суммы в SHA256SUMS.
+          Проверенный commit: `739e3e4a20020d756fc1027def7f1d0a409caec9`. Сборка: https://github.com/S-kotji/World-Writer/actions/runs/53002570619
+          NOTES
+          # Create the exact tag atomically. An existing tag causes an error.
+          gh api --method POST "repos/$REPO/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$BUILD_COMMIT" > tag.json
+          jq -e --arg sha "$BUILD_COMMIT" '.ref=="refs/tags/v0.82-beta.6" and .object.type=="commit" and .object.sha==$sha' tag.json >/dev/null
+          gh release create "$TAG" --repo "$REPO" --verify-tag --target "$BUILD_COMMIT" --draft --prerelease --latest=false --title "WorldWriter 0.82 Beta 6" --notes-file notes.md assets/WriterWorld.exe assets/WorldWriter-Windows-x64-v0.82-beta.6.zip assets/SHA256SUMS
+          release_id="$(gh api --paginate "repos/$REPO/releases?per_page=100" --jq '.[]|select(.tag_name=="v0.82-beta.6" and .draft and .prerelease)|.id')"
+          test -n "$release_id"
+          gh api "repos/$REPO/releases/$release_id/assets" > draft-assets.json
+          jq -e 'length==3 and ([.[]|{name,size,digest}]|sort_by(.name)) == ([{"name":"WriterWorld.exe","size":30705152,"digest":"sha256:782aeb89e8fdc2b9002fb76114259a2035ea3e586dd638c146a65f8794accf84"},{"name":"WorldWriter-Windows-x64-v0.82-beta.6.zip","size":12156909,"digest":"sha256:6e0145d9b49304d228287cf0b442a5ef2f58e5ab2cfefdaa172c7fca95c9f650"},{"name":"SHA256SUMS","size":189,"digest":"sha256:fae8c9f34eadbd84aeca31a8da04f2a1a0adbd2c7a89d12af2b373f53c4d0d8e"}]|sort_by(.name))' draft-assets.json >/dev/null
+          gh release edit "$TAG" --repo "$REPO" --draft=false --prerelease --latest=false
+          gh api "repos/$REPO/releases/tags/$TAG" > published.json
+          jq -e '.tag_name=="v0.82-beta.6" and .draft==false and .prerelease==true and (.assets|length)==3' published.json >/dev/null
+          gh api "repos/$REPO/git/ref/tags/$TAG" --jq '.object.sha' | grep -Fx "$BUILD_COMMIT"
+          test "$(gh api "repos/$REPO/git/ref/heads/main" --jq '.object.sha')" = "f8d34e10ba4008480341de174a68306be1cac0c1"
+          test "$(gh api "repos/$REPO/releases/latest" --jq '.tag_name')" = "v0.81"
+          jq '{tag_name,draft,prerelease,html_url,assets:[.assets[]|{name,size,digest,browser_download_url}]}' published.json
+          echo "Verified prerelease published, stable latest preserved."

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
+use crate::i18n::Locale;
 
 pub const LIGHT_DEFAULT_ACCENT: u32 = 0xC6C6C6;
 pub const DARK_DEFAULT_ACCENT: u32 = 0x4D5134;
@@ -53,6 +54,7 @@ fn context_key(path: &Path) -> Option<String> {
 struct SaveState {
     last_saved: Option<(PathBuf, String)>,
     pending_error: Option<String>,
+    pending_detail: Option<String>,
     notice: Option<String>,
     retry_at: Option<Instant>,
     #[cfg(test)]
@@ -73,6 +75,11 @@ impl ToolbarAlignment {
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
     persistence: RefCell<SaveState>,
+    /// A valid legacy settings object is already configured; a fresh installation is not.
+    pub setup_completed: bool,
+    pub language: Locale,
+    /// Only a user-selected default for the native save dialog; no existing projects move.
+    pub default_project_dir: Option<PathBuf>,
     /// Тёмная тема (по умолчанию светлая, как в Python-версии до переключения).
     pub dark: bool,
     /// Акцент тёмной темы; сохраняет старый ключ JSON и его значение.
@@ -89,6 +96,8 @@ pub struct Settings {
     pub world_visible: bool,
     /// Вид «Мира»: сетка («список») или строки-карточки.
     pub world_gallery: bool,
+    /// User-selected visibility, independent of temporary map inspectors.
+    pub map_guide_folded: bool,
     /// Предпочтительные ширины боковых панелей в логических пикселях.
     pub pages_width: f32,
     pub world_width: f32,
@@ -151,6 +160,10 @@ impl Settings {
         if let Some(key) = context_key(path) { self.project_contexts.remove(&key); }
     }
 
+    pub fn project_directory(&self) -> Option<&Path> {
+        self.default_project_dir.as_deref().filter(|path| path.is_dir())
+    }
+
     pub fn active_accent(&self) -> u32 {
         if self.dark { self.accent } else { self.light_accent.unwrap_or(LIGHT_DEFAULT_ACCENT) }
     }
@@ -175,6 +188,10 @@ impl Settings {
 
     fn from_value(value: &Value) -> Settings {
         let mut settings = Settings { accent: DARK_DEFAULT_ACCENT, pages_visible: true, world_visible: true, world_gallery: true, pages_width: 220.0, world_width: 480.0, tools_position: "top".to_string(), detached_sizes: json!({}), detached_positions: json!({}), detached_group_active: "pages".to_string(), ..Settings::default() };
+        settings.setup_completed = value.get("setup_completed").and_then(Value::as_bool).unwrap_or(value.is_object());
+        settings.language = Locale::from_code(value.get("language").and_then(Value::as_str));
+        settings.default_project_dir = value.get("default_project_dir").and_then(Value::as_str)
+            .filter(|path| !path.is_empty() && Path::new(path).is_absolute()).map(PathBuf::from);
         settings.dark = value.get("dark").and_then(Value::as_bool).unwrap_or(false);
         settings.accent = value.get("accent").and_then(Value::as_u64).filter(|v| *v <= 0xFFFFFF).map(|v| v as u32).unwrap_or(DARK_DEFAULT_ACCENT);
         settings.light_accent = value.get("light_accent").and_then(Value::as_u64).filter(|v| *v <= 0xFFFFFF).map(|v| v as u32);
@@ -190,6 +207,7 @@ impl Settings {
         settings.last_category = value.get("last_category").and_then(Value::as_str).unwrap_or("").to_string();
         settings.pages_visible = value.get("pages_visible").and_then(Value::as_bool).unwrap_or(true);
         settings.world_gallery = value.get("world_gallery").and_then(Value::as_bool).unwrap_or(true);
+        settings.map_guide_folded = value.get("map_guide_folded").and_then(Value::as_bool).unwrap_or(false);
         settings.world_visible = value.get("world_visible").and_then(Value::as_bool).unwrap_or(true);
         settings.pages_width = value.get("pages_width").and_then(Value::as_f64).map(|v| v as f32).filter(|v| v.is_finite()).unwrap_or(220.0).clamp(180.0, 300.0);
         settings.world_width = value.get("world_width").and_then(Value::as_f64).map(|v| v as f32).filter(|v| v.is_finite()).unwrap_or(480.0).clamp(360.0, 480.0);
@@ -216,7 +234,7 @@ impl Settings {
     fn serialized(&self) -> String {
         let project_contexts: serde_json::Map<String, Value> = self.project_contexts.iter()
             .map(|(key,context)| (key.clone(),context.value())).collect();
-        let value = json!({ "project_contexts": project_contexts, "dark": self.dark, "accent": self.accent, "light_accent": self.light_accent, "recent": self.recent, "last_category": self.last_category, "pages_visible": self.pages_visible, "world_visible": self.world_visible, "world_gallery": self.world_gallery, "pages_width": self.pages_width, "world_width": self.world_width, "panel_layout": self.panel_layout, "tools_position": self.tools_position, "toolbar_alignment": self.toolbar_alignment.key(), "tamagotchi": self.tamagotchi, "detached_sizes": self.detached_sizes, "detached_positions": self.detached_positions, "detached_panels": self.detached_panels, "detached_group_open": self.detached_group_open, "detached_group_active": self.detached_group_active });
+        let value = json!({ "setup_completed": self.setup_completed, "language": self.language.code(), "default_project_dir": self.default_project_dir.as_deref().and_then(Path::to_str), "project_contexts": project_contexts, "dark": self.dark, "accent": self.accent, "light_accent": self.light_accent, "recent": self.recent, "last_category": self.last_category, "pages_visible": self.pages_visible, "world_visible": self.world_visible, "world_gallery": self.world_gallery, "map_guide_folded": self.map_guide_folded, "pages_width": self.pages_width, "world_width": self.world_width, "panel_layout": self.panel_layout, "tools_position": self.tools_position, "toolbar_alignment": self.toolbar_alignment.key(), "tamagotchi": self.tamagotchi, "detached_sizes": self.detached_sizes, "detached_positions": self.detached_positions, "detached_panels": self.detached_panels, "detached_group_open": self.detached_group_open, "detached_group_active": self.detached_group_active });
         value.to_string()
     }
 
@@ -266,6 +284,7 @@ impl Settings {
                     state.notice = Some(message.clone());
                 }
                 state.pending_error = Some(message);
+                state.pending_detail = Some(error.to_string());
                 state.retry_at = Some(Instant::now() + Duration::from_secs(2));
             }
         }
@@ -276,6 +295,7 @@ impl Settings {
         if state.pending_error.take().is_some() {
             state.notice = Some("Настройки сохранены".into());
         }
+        state.pending_detail = None;
         state.retry_at = None;
         state.last_saved = Some((path, contents));
     }
@@ -301,6 +321,8 @@ impl Settings {
     pub fn pending_error(&self) -> Option<String> {
         self.persistence.borrow().pending_error.clone()
     }
+
+    pub(crate) fn pending_error_detail(&self)->Option<String>{self.persistence.borrow().pending_detail.clone()}
 
     #[cfg(test)]
     pub(crate) fn test_write_counts(&self) -> (usize, usize) {

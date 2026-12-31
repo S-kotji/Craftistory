@@ -12,7 +12,7 @@ const PX_PER_MM: f32 = 96.0 / 25.4;
 const PT_PER_MM: f32 = 72.0 / 25.4;
 fn px(mm:f32)->f32 {mm*PX_PER_MM}
 fn pt(px:f32)->f32 {px*0.75}
-fn invalid(reason:impl Into<String>)->Error {Error::Validation(reason.into())}
+fn invalid(reason:impl Into<crate::error::ValidationMessage>)->Error {Error::Validation(reason.into())}
 
 /// The ordinary editor is tolerant of malformed image attributes. Print must
 /// not let that parser turn an explicit invalid dimension into an implicit
@@ -27,7 +27,7 @@ fn validate_image_geometry(html:&str)->Result<()> {
                 for (key,value) in attrs {
                     if key=="width"||key=="height" {
                         if !crate::document::parse_length(&value).is_some_and(|v|v.is_finite()&&v>=1.0) {
-                            error=Some(invalid(format!("Недопустимый размер изображения ({key}={value}); минимум 1 пиксель")));break;
+                            error=Some(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreImageSizeMinPixel, format!("Недопустимый размер изображения ({key}={value}); минимум 1 пиксель"), vec![("key", crate::error::DiagnosticArg::Literal(key.to_string())), ("value", crate::error::DiagnosticArg::Literal(value.to_string()))])));break;
                         }
                     }
                 }
@@ -72,16 +72,16 @@ impl PublicationSnapshot {
         for row in rows {
             let id=row.id;
             children.entry(row.parent_id).or_default().push(id);
-            if pages.insert(id,row).is_some(){return Err(invalid("Повторяющийся ID страницы"));}
+            if pages.insert(id,row).is_some(){return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreDuplicatePageId, "Повторяющийся ID страницы", vec![])));}
         }
         for row in pages.values() {
             if let Some(parent)=row.parent_id {
                 if !pages.get(&parent).is_some_and(|p|p.node_type=="folder") {
-                    return Err(invalid("Страница находится вне корректной папки"));
+                    return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CorePageOutsideValidFolder, "Страница находится вне корректной папки", vec![])));
                 }
             }
             if row.node_type!="folder" && row.node_type!="page" {
-                return Err(invalid("Неподдерживаемый тип страницы"));
+                return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreUnsupportedPageType, "Неподдерживаемый тип страницы", vec![])));
             }
         }
         for list in children.values_mut(){
@@ -94,11 +94,11 @@ impl PublicationSnapshot {
         let chosen=match scope {
             PublicationScope::All=>None,
             PublicationScope::Chapter(id)=>{
-                if !pages.get(&id).is_some_and(is_text){return Err(invalid("Выберите текстовую главу"));}
+                if !pages.get(&id).is_some_and(is_text){return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreChooseTextChapter, "Выберите текстовую главу", vec![])));}
                 Some(id)
             }
             PublicationScope::Folder(id)=>{
-                if !pages.get(&id).is_some_and(|p|p.node_type=="folder"){return Err(invalid("Выберите папку"));}
+                if !pages.get(&id).is_some_and(|p|p.node_type=="folder"){return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreChooseFolder, "Выберите папку", vec![])));}
                 Some(id)
             }
         };
@@ -114,7 +114,7 @@ impl PublicationSnapshot {
             match event {
                 Visit::Leave=>{ancestors.pop();},
                 Visit::Enter(id,selected)=>{
-                    if !visited.insert(id){return Err(invalid("Цикл в дереве страниц"));}
+                    if !visited.insert(id){return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CorePageTreeCycle, "Цикл в дереве страниц", vec![])));}
                     let row=&pages[&id];
                     let selected=selected||chosen==Some(id);
                     if row.node_type=="folder" {
@@ -126,14 +126,14 @@ impl PublicationSnapshot {
                         digest.update((row.title.len() as u64).to_le_bytes());digest.update(row.title.as_bytes());
                         digest.update((row.content.len() as u64).to_le_bytes());digest.update(row.content.as_bytes());
                         for folder in &ancestors {digest.update((folder.len() as u64).to_le_bytes());digest.update(folder.as_bytes());}
-                        validate_image_geometry(&row.content).map_err(|error|invalid(format!("Глава «{}»: {error}",row.title)))?;
+                        validate_image_geometry(&row.content).map_err(|error|invalid({ let __diagnostic_p0 = &(row.title); crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreChapterDiagnostic, format!("Глава «{}»: {error}", __diagnostic_p0), vec![("p0", crate::error::DiagnosticArg::Literal(__diagnostic_p0.to_string())), ("error", error.as_arg())]) }))?;
                         let document=Document::from_html(&row.content);
                         // The ordinary editor doesn't lay out nested tables in
                         // cells; refuse an unsupported print rather than lose text.
                         for b in &document.blocks {
                             if let Block::Table(t)=b{
                                 if t.rows.iter().flatten().flat_map(|c|&c.blocks).any(|b|matches!(b,Block::Table(_))){
-                                    return Err(invalid(format!("Вложенная таблица в главе «{}» пока не поддерживается",row.title)));
+                                    return Err(invalid({ let __diagnostic_p0 = &(row.title); crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreNestedTableUnsupported, format!("Вложенная таблица в главе «{}» пока не поддерживается", __diagnostic_p0), vec![("p0", crate::error::DiagnosticArg::Literal(__diagnostic_p0.to_string()))]) }));
                                 }
                             }
                         }
@@ -142,8 +142,8 @@ impl PublicationSnapshot {
                 }
             }
         }
-        if visited.len()!=pages.len(){return Err(invalid("Цикл или недоступная ветвь в дереве страниц"));}
-        if chapters.is_empty(){return Err(invalid("В выбранной области нет текстовых глав"));}
+        if visited.len()!=pages.len(){return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CorePageTreeCycleOrUnreachable, "Цикл или недоступная ветвь в дереве страниц", vec![])));}
+        if chapters.is_empty(){return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportNoTextChapters, "В выбранной области нет текстовых глав", vec![])));}
         Ok(Self{chapters,identity:digest.finalize().into()})
     }
 }
@@ -178,12 +178,12 @@ impl PrintConfig {
     pub fn book_a5()->Self {Self{format:PaperFormat::A5,margins:MarginsMm{top:18.,bottom:20.,left:18.,right:15.},mirror:true,gutter_mm:4.,page_numbers:true,first_page_number:1}}
     pub fn validate(self)->Result<()> {
         let m=self.margins;
-        if [m.top,m.bottom,m.left,m.right,self.gutter_mm].iter().any(|v|!v.is_finite()||*v<0.){return Err(invalid("Поля должны быть конечными неотрицательными числами"));}
+        if [m.top,m.bottom,m.left,m.right,self.gutter_mm].iter().any(|v|!v.is_finite()||*v<0.){return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreMarginsFiniteNonnegative, "Поля должны быть конечными неотрицательными числами", vec![])));}
         let (w,h)=self.format.size_mm();
         if w-m.left-m.right-self.gutter_mm<20. || h-m.top-m.bottom<20. {
-            return Err(invalid("Поля оставляют слишком мало места для текста (менее 20 мм)"));
+            return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreMarginsInsufficientTextArea, "Поля оставляют слишком мало места для текста (менее 20 мм)", vec![])));
         }
-        if self.page_numbers && (m.bottom<8. || self.first_page_number==0) {return Err(invalid("Для нумерации нужны нижнее поле от 8 мм и положительный номер"));}
+        if self.page_numbers && (m.bottom<8. || self.first_page_number==0) {return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CorePageNumberMarginRequired, "Для нумерации нужны нижнее поле от 8 мм и положительный номер", vec![])));}
         Ok(())
     }
     pub fn geometry(self,sheet_index:usize)->Result<SheetGeometry> {
@@ -252,7 +252,7 @@ impl PrintLayout {
         let mut sheets=Vec::new();let mut contents=Vec::new();
         for (chapter_index,chapter) in snapshot.chapters().iter().enumerate(){
             let first=sheets.len();
-            let start=config.first_page_number.checked_add(u32::try_from(first).map_err(|_|invalid("Слишком много листов"))?).ok_or_else(||invalid("Номер страницы слишком большой"))?;
+            let start=config.first_page_number.checked_add(u32::try_from(first).map_err(|_|invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreTooManySheets, "Слишком много листов", vec![])))?).ok_or_else(||invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CorePageNumberTooLarge, "Номер страницы слишком большой", vec![])))?;
             contents.push(ChapterEntry{chapter_id:chapter.id,title:chapter.title.clone(),folder_titles:chapter.folder_titles.clone(),first_sheet:first,first_page_number:start});
             let measure=ChapterMeasure{base:m,doc:&chapter.document};
             let layout=DocumentLayout::compute_publication(&chapter.document,layout_config,&measure);
@@ -262,10 +262,10 @@ impl PrintLayout {
                         PlacedItem::Lines{lines,..}=>lines.iter().all(|l|valid_rect(l.x,l.y,l.width,l.height,geometry.content_width_px,geometry.content_height_px)),
                         PlacedItem::Table{x,y,width,height,..}=>valid_rect(*x,*y,*width,*height,geometry.content_width_px,geometry.content_height_px),
                     };
-                    if !okay {return Err(invalid(format!("Содержимое главы «{}» не помещается на лист: увеличьте формат или уменьшите поля/объект",chapter.title)));}
+                    if !okay {return Err(invalid({ let __diagnostic_p0 = &(chapter.title); crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreChapterContentDoesNotFit, format!("Содержимое главы «{}» не помещается на лист: увеличьте формат или уменьшите поля/объект", __diagnostic_p0), vec![("p0", crate::error::DiagnosticArg::Literal(__diagnostic_p0.to_string()))]) }));}
                 }
                 let index=sheets.len();
-                let number=config.first_page_number.checked_add(u32::try_from(index).map_err(|_|invalid("Слишком много листов"))?).ok_or_else(||invalid("Номер страницы слишком большой"))?;
+                let number=config.first_page_number.checked_add(u32::try_from(index).map_err(|_|invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreTooManySheets, "Слишком много листов", vec![])))?).ok_or_else(||invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CorePageNumberTooLarge, "Номер страницы слишком большой", vec![])))?;
                 sheets.push(PrintSheet{chapter_index,chapter_sheet_index,number:config.page_numbers.then_some(number),geometry:config.geometry(index)?,page});
             }
         }
@@ -288,8 +288,8 @@ impl PrintLayout {
 
     /// Choose a service-font explicitly, never alter the author manuscript.
     pub fn draw_page_with_footer_font(&self,snapshot:&PublicationSnapshot,page_index:usize,m:&dyn TextMeasurer,footer_family:&str)->Result<DrawPage>{
-        if self.snapshot_identity!=snapshot.identity{return Err(invalid("Раскладка относится к другому снимку рукописи"));}
-        let sheet=self.sheets.get(page_index).ok_or_else(||invalid("Лист не найден"))?;
+        if self.snapshot_identity!=snapshot.identity{return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreLayoutWrongManuscriptSnapshot, "Раскладка относится к другому снимку рукописи", vec![])));}
+        let sheet=self.sheets.get(page_index).ok_or_else(||invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreSheetNotFound, "Лист не найден", vec![])))?;
         let chapter=&snapshot.chapters()[sheet.chapter_index];
         let measure=ChapterMeasure{base:m,doc:&chapter.document};
         let g=sheet.geometry;
@@ -298,14 +298,14 @@ impl PrintLayout {
         for item in &sheet.page.items {
             match item {
                 PlacedItem::Lines{block,lines}=>{
-                    let Some(Block::Paragraph(p))=chapter.document.blocks.get(*block)else{return Err(invalid("Рукопись изменилась"))};
+                    let Some(Block::Paragraph(p))=chapter.document.blocks.get(*block)else{return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreManuscriptChanged, "Рукопись изменилась", vec![])))};
                     draw_lines(&mut commands,p,lines,g,&measure)?;
                 },
                 PlacedItem::Table{block,rows,..}=>{
-                    let Some(Block::Table(t))=chapter.document.blocks.get(*block)else{return Err(invalid("Рукопись изменилась"))};
+                    let Some(Block::Table(t))=chapter.document.blocks.get(*block)else{return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreManuscriptChanged, "Рукопись изменилась", vec![])))};
                     for row in rows{
                         for cell in &row.cells{
-                            let source=t.rows.get(row.source_row).and_then(|r|r.get(cell.source_cell)).ok_or_else(||invalid("Ячейка таблицы не найдена"))?;
+                            let source=t.rows.get(row.source_row).and_then(|r|r.get(cell.source_cell)).ok_or_else(||invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreTableCellNotFound, "Ячейка таблицы не найдена", vec![])))?;
                             let x=g.content_x_px+cell.x;let y=g.content_y_px+cell.y;let w=cell.width;let h=cell.height;
                             if source.header{commands.push(rect(x,y,w,h,"#F0F3F7"));}
                             let stroke=1.0_f32.min(w).min(h);
@@ -315,7 +315,7 @@ impl PrintLayout {
                             for placed in &cell.blocks{
                                 match source.blocks.get(placed.block){
                                     Some(Block::Paragraph(p))=>draw_lines(&mut commands,p,&placed.lines,g,&measure)?,
-                                    _=>return Err(invalid("Неподдерживаемый блок таблицы")),
+                                    _=>return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreUnsupportedTableBlock, "Неподдерживаемый блок таблицы", vec![]))),
                                 }
                             }
                         }
@@ -326,7 +326,7 @@ impl PrintLayout {
         if let Some(number)=sheet.number{
             let text=number.to_string();let style=CharStyle{font_family:Some(footer_family.to_owned()),font_size_pt:Some(9.),color:Some("#000000".into()),..Default::default()};
             let w=m.text_width(&text,&style);let h=m.line_height(&style);
-            if !valid_rect(g.footer_center_x_px-w/2.,g.footer_center_y_px-h/2.,w,h,g.width_px,g.height_px){return Err(invalid("Номер страницы не помещается"));}
+            if !valid_rect(g.footer_center_x_px-w/2.,g.footer_center_y_px-h/2.,w,h,g.width_px,g.height_px){return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CorePageNumberDoesNotFit, "Номер страницы не помещается", vec![])));}
             commands.push(DrawCommand::Text{text,x_pt:pt(g.footer_center_x_px-w/2.),y_pt:pt(g.footer_center_y_px-h/2.),width_pt:pt(w),height_pt:pt(h),style});
         }
         Ok(DrawPage{width_pt:g.width_mm*PT_PER_MM,height_pt:g.height_mm*PT_PER_MM,commands})
@@ -355,18 +355,18 @@ fn draw_lines(out:&mut Vec<DrawCommand>,p:&Paragraph,lines:&[crate::layout::Line
         for segment in &segments{
             if let LineSegment::Text{style,..}=segment{
                 let style=m.style(style);let a=m.baseline_offset(&style);let h=m.line_height(&style);
-                if !a.is_finite()||!h.is_finite()||a<0.0||a>h{return Err(invalid("Некорректная базовая линия текста"));}
+                if !a.is_finite()||!h.is_finite()||a<0.0||a>h{return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreInvalidTextBaseline, "Некорректная базовая линия текста", vec![])));}
                 baseline=baseline.max(a);
             }
         }
         if let (Some(marker),Some(style))=(&line.marker,&marker_style){
             let w=m.text_width(marker,style);let h=m.line_height(style);let a=m.baseline_offset(style);
-            if ![w,h,a].iter().all(|v|v.is_finite())||w<=0.0||h<=0.0||a<0.0||a>h {return Err(invalid("Не удалось измерить маркер списка"));}
+            if ![w,h,a].iter().all(|v|v.is_finite())||w<=0.0||h<=0.0||a<0.0||a>h {return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreListMarkerMeasureFailed, "Не удалось измерить маркер списка", vec![])));}
             baseline=baseline.max(a);
             // Right-align the marker in the reserved hanging column; the gap
             // and its measured width match the print geometry plan exactly.
             let mx=x-w-publication_marker_gap(m,style);
-            if mx<g.content_x_px-0.1 {return Err(invalid("Маркер списка не помещается на лист"));}
+            if mx<g.content_x_px-0.1 {return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreListMarkerDoesNotFit, "Маркер списка не помещается на лист", vec![])));}
             out.push(DrawCommand::Text{text:marker.clone(),x_pt:pt(mx),y_pt:pt(y+baseline-a),width_pt:pt(w),height_pt:pt(h),style:style.clone()});
         }
         for segment in segments{
@@ -374,16 +374,16 @@ fn draw_lines(out:&mut Vec<DrawCommand>,p:&Paragraph,lines:&[crate::layout::Line
                 LineSegment::Text{text,style}=>{
                     let style=m.style(&style);
                     let w=m.base.text_width(&text,&style);let h=m.base.line_height(&style);let a=m.base.baseline_offset(&style);
-                    if !w.is_finite()||!h.is_finite()||!a.is_finite()||w<0.||h<0.||a<0.||a>h{return Err(invalid("Некорректные размеры текста"));}
+                    if !w.is_finite()||!h.is_finite()||!a.is_finite()||w<0.||h<0.||a<0.||a>h{return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreInvalidTextDimensions, "Некорректные размеры текста", vec![])));}
                     let top=y+baseline-a;
-                    if top+h > y+line.height+0.5{return Err(invalid("Текст не помещается на общую базовую линию"));}
+                    if top+h > y+line.height+0.5{return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreTextDoesNotFitBaseline, "Текст не помещается на общую базовую линию", vec![])));}
                     out.push(DrawCommand::Text{text,x_pt:pt(x),y_pt:pt(top),width_pt:pt(w),height_pt:pt(h),style}); x+=w;
                 }
                 LineSegment::Image{src,width,height}=>{
                     // Defensive typed-model validation as well as raw HTML preflight.
-                    if [width,height].into_iter().flatten().any(|v|!v.is_finite()||v<1.0){return Err(invalid("Недопустимый размер изображения"));}
+                    if [width,height].into_iter().flatten().any(|v|!v.is_finite()||v<1.0){return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreInvalidImageSize, "Недопустимый размер изображения", vec![])));}
                     let (w,h)=image_dims(width,height,line.avail);
-                    if !valid_rect(x-g.content_x_px,y-g.content_y_px,w,h,g.content_width_px,g.content_height_px){return Err(invalid("Изображение не помещается в область печати"));}
+                    if !valid_rect(x-g.content_x_px,y-g.content_y_px,w,h,g.content_width_px,g.content_height_px){return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreImageOutsidePrintArea, "Изображение не помещается в область печати", vec![])));}
                     out.push(DrawCommand::Image{src,x_pt:pt(x),y_pt:pt(y),width_pt:pt(w),height_pt:pt(h)});x+=w;
                 }
             }

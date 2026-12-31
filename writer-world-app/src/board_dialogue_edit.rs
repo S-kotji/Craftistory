@@ -2,6 +2,7 @@
 //! A structure generation invalidates queued row callbacks after a move,
 //! insertion or removal; participant selection always uses stable IDs.
 use super::*;
+use crate::i18n_catalog::{t,f,UiKey,localized_text};
 use iced::widget::column;
 use writer_world_core::board_fields::{BoardFields, BoardFieldTarget, DialogueLine, MAX_LINES, MAX_PARTICIPANTS};
 
@@ -76,8 +77,8 @@ impl Draft {
     }
     fn speakers(&self)->Vec<Speaker>{
         let Some(fields)=&self.fields else{return vec![]};
-        fields.dialogue_left.iter().map(|p|(p,"слева"))
-            .chain(fields.dialogue_right.iter().map(|p|(p,"справа")))
+        fields.dialogue_left.iter().map(|p|(p,t(UiKey::BoardLeft2)))
+            .chain(fields.dialogue_right.iter().map(|p|(p,t(UiKey::BoardRight2))))
             .map(|(p,side)|Speaker{id:p.id,label:format!("{} · {} #{}",board_cards::clipped_label(&p.object.name,122.,FONT_SMALL,false),side,p.id)})
             .collect()
     }
@@ -144,11 +145,11 @@ fn participant_labels(participants:&[writer_world_core::board_fields::Participan
     }
 }
 fn participant_remove_hint(label:&str,participant:&writer_world_core::board_fields::Participant,scene:bool)->Element<'static,Message>{
-    let action=if scene{"Удалить участника сцены"}else{"Удалить участника"};
+    let action=if scene{t(UiKey::BoardRemoveSceneParticipant)}else{t(UiKey::BoardRemoveParticipant)};
     let hint=if label.ends_with(&format!(" #{}",participant.id))||label==format!("#{}",participant.id){
         format!("{action} #{}\n{}",participant.id,participant.object.name)
     }else{action.to_owned()};
-    container(text(hint).size(FONT_SMALL).wrapping(iced::widget::text::Wrapping::WordOrGlyph)).max_width(340.).into()
+    container(localized_text(hint).size(FONT_SMALL).wrapping(iced::widget::text::Wrapping::WordOrGlyph)).max_width(340.).into()
 }
 fn action_message(scope:Scope,action:Action)->Message { Message::BoardDialogueEdit{scope,action} }
 
@@ -190,8 +191,8 @@ impl App {
         match action {
             Action::RemoveParticipant(id)=>{
                 if lines.iter().any(|line|line.speaker_id==id) {
-                    let reason="Нельзя удалить участника, пока у него есть реплики. Удалите их или назначьте другого говорящего.";
-                    typed.notice=Some(reason.into());self.status=reason.into();return;
+                    let reason=t(UiKey::BoardYouCannotRemoveAParticipantWhoStillHasDialogue);
+                    typed.notice=Some(reason.into());self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardYouCannotRemoveAParticipantWhoStillHasDialogue);return;
                 }
                 let old=fields.dialogue_left.len()+fields.dialogue_right.len();
                 fields.dialogue_left.retain(|p|p.id!=id);
@@ -200,7 +201,7 @@ impl App {
             }
             Action::AddLine=>{
                 let Some(speaker)=fields.dialogue_left.first().or_else(||fields.dialogue_right.first()) else{return};
-                if lines.len()>=MAX_LINES{self.status="Достигнут предел реплик".into();return;}
+                if lines.len()>=MAX_LINES{self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardDialogueLineLimitReached);return;}
                 lines.push(DialogueLine{speaker_id:speaker.id,text:String::new()});
                 typed.editors.push(text_editor::Content::new());typed.bump();
             }
@@ -221,25 +222,25 @@ impl App {
     }
     pub(super) fn board_scene_panel<'a>(&'a self,edit:&'a CardEdit)->Element<'a,Message>{
         let scope=edit.typed.scope(edit);
-        let mut panel=column![hline(),panel_heading("Участники сцены")].spacing(6);
+        let mut panel=column![hline(),panel_heading(t(UiKey::BoardSceneParticipants))].spacing(6);
         if let Some(error)=&edit.typed.error{
-            return panel.push(text(error.clone()).size(FONT_SMALL).color(pal_muted())).into();
+            return panel.push(localized_text(error.clone()).size(FONT_SMALL).color(pal_muted())).into();
         }
         let Some(fields)=&edit.typed.fields else{return panel.into()};
         panel=panel.push(row![
-            text(format!("Всего: {}",fields.scene_participants.len())).size(FONT_SMALL).color(pal_muted()),
+            localized_text(f(UiKey::BoardTotal,&[("p0",&(fields.scene_participants.len()).to_string())])).size(FONT_SMALL).color(pal_muted()),
             horizontal_space(),
-            button(text("+ Участник").size(FONT_UI)).padding([4.,9.]).style(ui_btn_style(false))
+            button(localized_text(t(UiKey::BoardAddParticipant)).size(FONT_UI)).padding([4.,9.]).style(ui_btn_style(false))
                 .on_press_maybe((fields.scene_participants.len()<MAX_PARTICIPANTS)
                     .then(||action_message(scope,Action::AddParticipant(BoardFieldTarget::SceneParticipant)))),
         ].spacing(6).align_y(iced::Alignment::Center));
         if fields.scene_participants.len()>8{
-            panel=panel.push(text("На доске видны первые восемь портретов. Здесь доступен полный список.").size(FONT_SMALL).color(pal_muted()));
+            panel=panel.push(localized_text(t(UiKey::BoardTheFirstEightPortraitsAreVisibleOnTheBoard)).size(FONT_SMALL).color(pal_muted()));
         }
         for (participant,name) in fields.scene_participants.iter().zip(participant_labels(&fields.scene_participants,315.,FONT_UI)){
             let remove=text_btn("×",action_message(scope,Action::RemoveSceneParticipant(participant.id)));
             let hint=participant_remove_hint(&name,participant,true);
-            panel=panel.push(row![text(name).size(FONT_UI).width(Length::Fill),
+            panel=panel.push(row![localized_text(name).size(FONT_UI).width(Length::Fill),
                 tooltip(remove,hint,tooltip::Position::Top)]
                 .spacing(4).align_y(iced::Alignment::Center));
         }
@@ -247,52 +248,54 @@ impl App {
     }
     pub(super) fn board_dialogue_panel<'a>(&'a self,edit:&'a CardEdit)->Element<'a,Message>{
         let scope=edit.typed.scope(edit);
-        let mut panel=column![hline(),panel_heading("Реплики")].spacing(6);
+        let mut panel=column![hline(),panel_heading(t(UiKey::BoardDialogueLines))].spacing(6);
         if let Some(error)=&edit.typed.error{
-            return panel.push(text(error.clone()).size(FONT_SMALL).color(pal_muted())).into();
+            return panel.push(localized_text(error.clone()).size(FONT_SMALL).color(pal_muted())).into();
         }
         let speakers=edit.typed.speakers();
+        let speaker_text=speakers.iter().map(|speaker|speaker.label.as_str()).collect::<Vec<_>>().join(" ");
+        let(speaker_font,speaker_shaping)=board_cards::label_style(&speaker_text,false,false);
         panel=panel.push(row![
-            text_btn("+ Участник слева",action_message(scope,Action::AddParticipant(BoardFieldTarget::DialogueLeft))),
-            text_btn("+ Участник справа",action_message(scope,Action::AddParticipant(BoardFieldTarget::DialogueRight))),
+            text_btn(t(UiKey::BoardAddParticipantOnLeft),action_message(scope,Action::AddParticipant(BoardFieldTarget::DialogueLeft))),
+            text_btn(t(UiKey::BoardAddParticipantOnRight),action_message(scope,Action::AddParticipant(BoardFieldTarget::DialogueRight))),
         ].spacing(6));
         let Some(fields)=&edit.typed.fields else{return panel.into()};
         if !speakers.is_empty(){
             let participant_list=|label:&str,participants:&[writer_world_core::board_fields::Participant]|{
-                let mut group=column![text(label.to_owned()).size(FONT_SMALL).color(pal_muted())].spacing(3);
+                let mut group=column![localized_text(label.to_owned()).size(FONT_SMALL).color(pal_muted())].spacing(3);
                 for (p,name) in participants.iter().zip(participant_labels(participants,145.,FONT_SMALL)) {
                     let remove=text_btn("×",action_message(scope,Action::RemoveParticipant(p.id)));
                     let hint=participant_remove_hint(&name,p,false);
-                    group=group.push(row![text(name).size(FONT_SMALL).width(Length::Fill),
+                    group=group.push(row![localized_text(name).size(FONT_SMALL).width(Length::Fill),
                         tooltip(remove,hint,tooltip::Position::Top)].spacing(4).align_y(iced::Alignment::Center));
                 }
                 group.width(Length::Fill)
             };
-            panel=panel.push(row![participant_list("Слева",&fields.dialogue_left),participant_list("Справа",&fields.dialogue_right)].spacing(8));
+            panel=panel.push(row![participant_list(t(UiKey::BoardLeft),&fields.dialogue_left),participant_list(t(UiKey::BoardRight),&fields.dialogue_right)].spacing(8));
         }
-        if let Some(notice)=&edit.typed.notice {panel=panel.push(text(notice.clone()).size(FONT_SMALL));}
+        if let Some(notice)=&edit.typed.notice {panel=panel.push(localized_text(notice.clone()).size(FONT_SMALL));}
         if speakers.is_empty(){
-            return panel.push(text("Добавьте участника из «Мира», чтобы записать реплику.").size(FONT_SMALL).color(pal_muted())).into();
+            return panel.push(localized_text(t(UiKey::BoardAddAParticipantFromWorldToWriteALine)).size(FONT_SMALL).color(pal_muted())).into();
         }
         for (index,line) in fields.dialogue_lines.iter().enumerate(){
             let selected=speakers.iter().find(|p|p.id==line.speaker_id).cloned();
             // Use ordinary localized labels, not arrow-font glyphs that
             // can render as missing-character boxes on bundled fonts.
-            let up=button(text("Вверх").size(FONT_SMALL)).height(Length::Fixed(TOOL_BTN)).padding([4.,6.]).style(ui_btn_style(false))
+            let up=button(localized_text(t(UiKey::BoardMoveUp)).size(FONT_SMALL)).height(Length::Fixed(TOOL_BTN)).padding([4.,6.]).style(ui_btn_style(false))
                 .on_press_maybe((index>0).then(||action_message(scope,Action::MoveUp(index))));
-            let down=button(text("Вниз").size(FONT_SMALL)).height(Length::Fixed(TOOL_BTN)).padding([4.,6.]).style(ui_btn_style(false))
+            let down=button(localized_text(t(UiKey::BoardMoveDown)).size(FONT_SMALL)).height(Length::Fixed(TOOL_BTN)).padding([4.,6.]).style(ui_btn_style(false))
                 .on_press_maybe((index+1<fields.dialogue_lines.len()).then(||action_message(scope,Action::MoveDown(index))));
             panel=panel.push(row![
-                text(format!("{}.",index+1)).size(FONT_SMALL),
+                localized_text(format!("{}.",index+1)).size(FONT_SMALL),
                 pick_list(speakers.clone(),selected,move |p|action_message(scope,Action::Speaker(index,p.id)))
-                    .text_size(FONT_SMALL).padding([4.,7.]).style(combo_style).menu_style(combo_menu_style).width(Length::Fill),
+                    .font(speaker_font).text_shaping(speaker_shaping).text_size(FONT_SMALL).padding([4.,7.]).style(combo_style).menu_style(combo_menu_style).width(Length::Fill),
                 up,down,
-                text_btn("Удалить",action_message(scope,Action::Delete(index))),
+                text_btn(t(UiKey::BoardDelete),action_message(scope,Action::Delete(index))),
             ].spacing(4).align_y(iced::Alignment::Center))
-            .push(world_form::board_keyboard_field(text_editor(&edit.typed.editors[index]).height(Length::Fixed(62.))
+            .push(world_form::board_keyboard_field(text_editor(&edit.typed.editors[index]).font(board_cards::label_style("",false,false).0).height(Length::Fixed(62.))
                 .on_action(move |action|action_message(scope,Action::Text(index,action))).into()));
         }
-        panel.push(button(text("+ Реплика").size(FONT_UI)).padding([5.,10.]).style(ui_btn_style(false))
+        panel.push(button(localized_text(t(UiKey::BoardAddLine)).size(FONT_UI)).padding([5.,10.]).style(ui_btn_style(false))
             .on_press_maybe((fields.dialogue_lines.len()<MAX_LINES).then(||action_message(scope,Action::AddLine)))).into()
     }
 }

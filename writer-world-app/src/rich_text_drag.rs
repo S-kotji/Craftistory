@@ -219,7 +219,7 @@ mod tests {
     fn viewport_for<'a>(app: &'a App, width: f32, height: f32) -> ViewportPageCanvas<'a> {
         ViewportPageCanvas {
             revision: app.editor.document_revision(),
-            program: PageCanvas { doc: app.editor.document(), layout: &app.layout, caret: None,
+            program: PageCanvas { locale: crate::i18n::Locale::Ru, doc: app.editor.document(), layout: &app.layout, caret: None,
                 selection: app.editor.selection_range(), image_handles: &app.image_handles,
                 dragging: false, ctrl: false, hover: None, ink: None },
             width: Length::Fixed(width), height: Length::Fixed(height),

@@ -199,22 +199,25 @@ fn empty_materials()->Vec<BoardCard>{
 }
 fn program<'a>(cards:&'a[BoardCard],edges:&'a[BoardConnection],viewport:&'a std::cell::Cell<Option<Size>>,
     thumbs:&'a Thumbnails,images:&'a Images,multi:&'a HashSet<i64>)->GraphCanvas<'a>{
-    GraphCanvas{cards,edges,selected:None,zoom:ZOOM,viewport,offset:OFFSET,
-        pan_active:false,native_surface:None,image_handles:thumbs,snapshot_images:images,dragged_world_kind:None,port_from:None,port_pointer:None,
+    GraphCanvas{locale:crate::i18n_catalog::current_locale(),cards,edges,selected:None,zoom:ZOOM,viewport,offset:OFFSET,
+        pan_active:false,native_surface:None,image_handles:thumbs,snapshot_images:images,adaptive_displays:&board_adaptive_canvas::EMPTY_DISPLAYS,dragged_world_kind:None,port_from:None,port_pointer:None,
         port_anchor:None,choice_label:None,pending_target_anchor:None,drag_active:false,link_mode:false,
         selected_edge:None,multi,band:None}
 }
 fn render(graph:GraphCanvas<'_>,theme:&Theme,dpi:f32,cursor:mouse::Cursor)->tiny_skia::Pixmap{
+    render_at(graph,theme,dpi,cursor,LOGICAL)
+}
+fn render_at(graph:GraphCanvas<'_>,theme:&Theme,dpi:f32,cursor:mouse::Cursor,logical:Size)->tiny_skia::Pixmap{
     // Same clipped_canvas wrapper as production board_workspace, and same
     // renderer's widget draw and physical DPI path as software_canvas_dpi_tests.
     let element:Element<'_,Message>=crate::clipped_canvas::ordered_clipped_canvas_with_viewport(graph,GraphCanvas::draw_clipped);
-    let bounds=Rectangle::with_size(LOGICAL);
+    let bounds=Rectangle::with_size(logical);
     let mut renderer=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
     let mut tree=Tree::new(element.as_widget());
-    let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(LOGICAL,LOGICAL));
+    let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(logical,logical));
     element.as_widget().draw(&tree,&mut renderer,theme,&renderer::Style::default(),iced::advanced::Layout::new(&node),cursor,&bounds);
     let Renderer::Secondary(mut skia)=renderer else{panic!("TinySkia wasn't selected")};
-    let size=Size::new((LOGICAL.width*dpi).round() as u32,(LOGICAL.height*dpi).round() as u32);
+    let size=Size::new((logical.width*dpi).round() as u32,(logical.height*dpi).round() as u32);
     let mut pixels=tiny_skia::Pixmap::new(size.width,size.height).unwrap();
     let mut mask=tiny_skia::Mask::new(size.width,size.height).unwrap();
     let viewport=iced::advanced::graphics::Viewport::with_physical_size(size,dpi as f64);
@@ -283,7 +286,7 @@ fn assert_atlas_palette(frame:&tiny_skia::Pixmap,label:&str,cards:&[BoardCard],d
     match label {
         "story"=>{
             sample(0,4.,200.,[251,250,246],"B1 paper");
-            sample(0,176.,2.5,accent_rgb(pal_accent()),"B1 scene accent");
+            sample(0,176.,2.5,[251,250,246],"clean B1 scene header (no detached accent stripe)");
             // The branch labels are deliberately separate green/red beds.
             sample(3,25.,190.,[220,234,225],"B1 yes branch");
             sample(3,231.,190.,[241,223,217],"B1 no branch");
@@ -302,7 +305,7 @@ fn assert_atlas_palette(frame:&tiny_skia::Pixmap,label:&str,cards:&[BoardCard],d
         }
         "materials"=>{
             sample(5,20.,100.,accent_rgb(pal_accent()),"B1 document spine");
-            sample(6,card_size(&cards[6]).width-12.,card_size(&cards[6]).height-14.,[249,240,218],"B1 note paper");
+            sample(6,card_size(&cards[6]).width-12.,card_size(&cards[6]).height-14.,[251,250,246],"neutral note paper");
             if std::env::var_os("WW_BOARD_REFERENCE_ART").is_some(){
                 for x in [9.,card_size(&cards[1]).width-9.]{
                     let p=pixel_model(frame,&cards[1],x,30.,dpi);
@@ -312,7 +315,7 @@ fn assert_atlas_palette(frame:&tiny_skia::Pixmap,label:&str,cards:&[BoardCard],d
         }
         "empty"=>{
             sample(9,20.,100.,accent_rgb(pal_accent()),"B1 empty document spine");
-            sample(10,card_size(&cards[10]).width-12.,card_size(&cards[10]).height-14.,[249,240,218],"B1 empty note paper");
+            sample(10,card_size(&cards[10]).width-12.,card_size(&cards[10]).height-14.,[251,250,246],"neutral empty note paper");
         }
         _=>{}
     }
@@ -324,12 +327,12 @@ fn assert_icon_pixels(frame:&tiny_skia::Pixmap,label:&str,cards:&[BoardCard],dar
             // not from the production's private slot_layout/stripe helpers.
             for (i,x,y) in [
                 (0,27.,82.4),(1,325.,82.4),(2,95.3,93.45),(2,205.2,67.725),
-                (3,128.,106.),(4,64.4,80.),(4,255.6,80.),(5,110.,137.05),
+                (3,128.,106.),(4,64.4,80.),(4,255.6,80.),(5,110.,138.55),
                 (7,135.,38.84),(8,60.7,80.),
             ] {assert_cross(frame,&cards[i],x,y,4.,dpi);}
             assert_ink_near(frame,&cards[4],160.,76.48,dpi,"transition shaft");
-            assert_light_near(frame,&cards[9],32.,33.,dpi,"document upper rule");
-            assert_light_near(frame,&cards[9],32.,39.,dpi,"document lower rule");
+            assert_light_near(frame,&cards[9],32.,29.05,dpi,"document upper rule");
+            assert_light_near(frame,&cards[9],32.,36.18,dpi,"document lower rule");
         }
         "story"=>{
             assert_cross(frame,&cards[0],334.5,15.,1.8,dpi);
@@ -340,8 +343,8 @@ fn assert_icon_pixels(frame:&tiny_skia::Pixmap,label:&str,cards:&[BoardCard],dar
         }
         "materials"=>{
             assert_ink_near(frame,&cards[4],174.,96.,dpi,"recipe arrow shaft");
-            assert_light_near(frame,&cards[5],32.,33.,dpi,"document upper rule");
-            assert_light_near(frame,&cards[5],32.,39.,dpi,"document lower rule");
+            assert_light_near(frame,&cards[5],32.,29.05,dpi,"document upper rule");
+            assert_light_near(frame,&cards[5],32.,36.18,dpi,"document lower rule");
         }
         "empty-materials"=>{
             assert_ink_near(frame,&cards[2],174.,96.,dpi,"empty recipe arrow shaft");
@@ -745,4 +748,287 @@ fn actual_linked_image_last_writer_changes_preview_without_losing_local_snapshot
     }
     assert!(rgb_matches(pixel_model(&frame,&cards[2],14.,card_size(&cards[2]).height-13.,1.),[251,250,246],7),"empty source must show add strip");
     for c in &cards{assert_eq!(BoardFields::read(&c.extra_json).unwrap().portrait.as_ref(),Some(&snap));}
+}
+
+/// Baseline-compatible actual raster check. Run this same test-only source on
+/// old RC2 to observe the old detached accent, yellow note and multiple ports;
+/// run production candidate after applying the fixes.
+#[test]
+fn actual_visual_stress_contrasting_cards_and_single_hover_port(){
+    let prev=is_dark();
+    struct Restore(bool);impl Drop for Restore{fn drop(&mut self){set_dark_mode(self.0);}}
+    let _r=Restore(prev);let (_app,_)=App::new();
+    let (mut story,_)=story();let (mut materials,thumbs)=materials();
+    // Two full actual groups fit both the 1500x800 stress viewport and normal
+    // board zoom. They are real stored-sized cards, not scaled mockup assets.
+    for cards in [&mut story,&mut materials]{
+        for (i,c) in cards.iter_mut().enumerate(){c.x=45.+(i%4) as f64*360.;c.y=60.+(i/4) as f64*290.;}
+    }
+    let edges=Vec::new();let images=fixture_images();let no_thumbs=Thumbnails::new();
+    let multi=HashSet::new();let viewport=std::cell::Cell::new(None);
+    let logical=Size::new(1500.,800.);let mut violations=Vec::new();
+    let original_cards=(story.clone(),materials.clone());
+    let mut swap=None;
+    for (dark,theme,theme_name) in [(true,Theme::Dark,"dark"),(false,Theme::Light,"light")]{
+        set_dark_mode(dark);
+        for z in [1.,0.65]{
+            let screen=|c:&BoardCard,x:f32,y:f32|graph_model_to_screen(Point::new(c.x as f32+x,c.y as f32+y),z,OFFSET);
+            let px=|f:&tiny_skia::Pixmap,q:Point|pix(f,q.x.round() as u32,q.y.round() as u32);
+            let take=|cards:&[BoardCard],thumbnails:&Thumbnails,cursor|{let mut p=program(cards,&edges,&viewport,thumbnails,&images,&multi);p.zoom=z;render_at(p,&theme,1.,cursor,logical)};
+            let base=take(&story,&no_thumbs,mouse::Cursor::Unavailable);
+            let object=take(&materials,&thumbs,mouse::Cursor::Unavailable);
+            if dark{swap=Some(detect_png_swizzle(&base));}
+            // Story headers are neutral at the detached accent's exact former
+            // centerline, rather than tiny purple strips ending at white corners.
+            for c in story.iter().filter(|c|matches!(c.card_type.as_str(),"scene"|"dialogue"|"choice"|"condition"|"jump"|"instruction")){
+                let point=screen(c,card_size(c).width*0.5,2.6);
+                if !rgb_matches(px(&base,point),[251,250,246],20){violations.push(format!("detached header {} {theme_name} z{z}: {:?}",c.card_type,px(&base,point)));}
+            }
+            // Neutral note surface, then top margin and larger bookmark body.
+            let note=materials.iter().find(|c|c.card_type=="note").unwrap();
+            let area=screen(note,card_size(note).width-14.,card_size(note).height-14.);
+            if !rgb_matches(px(&object,area),[251,250,246],8){violations.push(format!("note surface {theme_name} z{z}: {:?}",px(&object,area)));}
+            if !rgb_matches(px(&object,screen(note,17.,4.)),[251,250,246],22){violations.push(format!("bookmark extends into top edge {theme_name} z{z}"));}
+            if !rgb_matches(px(&object,screen(note,20.,33.)),accent_rgb(pal_accent()),25){violations.push(format!("bookmark body too short {theme_name} z{z}"));}
+            // One ordinary port is exposed near the pointer, not all four,
+            // and condition ports are not permanently drawn at detailed zoom.
+            let c=&story[0];let size=card_size(c);
+            let right=screen(c,size.width,size.height*0.5);
+            let hover=take(&story,&no_thumbs,mouse::Cursor::Available(Point::new(right.x+2.,right.y)));
+            let check_changed=|point:Point|(-3..=3).any(|dy|(-3..=3).any(|dx|{
+                let q=Point::new(point.x+dx as f32,point.y+dy as f32);px(&base,q)!=px(&hover,q)
+            }));
+            if !check_changed(right){violations.push(format!("nearest port not shown {theme_name} z{z}"));}
+            for (x,y) in [(0.,size.height*0.5),(size.width*0.5,0.),(size.width*0.5,size.height)]{
+                if check_changed(screen(c,x,y)){violations.push(format!("non-nearest port visible {theme_name} z{z} at {x},{y}"));}
+            }
+            if let Some(dir)=std::env::var_os("WW_STABLE_VISUAL_FRAMES"){
+                let dir=PathBuf::from(dir);std::fs::create_dir_all(&dir).unwrap();
+                for (name,frame) in [("story",&base),("materials",&object),("port",&hover)]{
+                    save_capture(frame,dir.join(format!("{name}-{theme_name}-{}.png",(z*100.)as u32)),swap.unwrap(),dark);
+                }
+            }
+        }
+    }
+    assert_eq!((story,materials),original_cards,"paint/hover mutated authored model");
+    assert!(violations.is_empty(),"actual stress renders: {violations:#?}");
+}
+
+#[test]
+fn actual_lower_hub_route_arrow_tip_and_hit_use_same_visible_curve(){
+    let prev=is_dark();struct Restore(bool);impl Drop for Restore{fn drop(&mut self){set_dark_mode(self.0);}}
+    let _r=Restore(prev);let (_app,_)=App::new();
+    let mut hub=card(1,"hub","Хаб QA","",0,0,BoardFields::default(),json!({}));hub.x=290.;hub.y=80.;
+    let mut scene=card(2,"scene","Сцена QA","",0,0,BoardFields::default(),json!({}));scene.x=270.;scene.y=450.;
+    let cards=vec![hub,scene];let no_thumbs=Thumbnails::new();let images=Images::new();let multi=HashSet::new();
+    let viewport=std::cell::Cell::new(None);let logical=Size::new(1500.,800.);let mut swap=None;
+    for (dark,theme,tag) in [(true,Theme::Dark,"dark"),(false,Theme::Light,"light")]{
+        set_dark_mode(dark);
+        for z in [1.,0.65]{
+            for reverse in [false,true]{
+                let (a,b,sa,ta)=if reverse{(&cards[0],&cards[1],"bottom","top")}else{(&cards[1],&cards[0],"top","bottom")};
+                let edges=[edge(1,a.id,b.id,sa,ta,"","next")];
+                let route=board_route(a,Some(b),graph_anchor_point(a,sa),graph_anchor_point(b,ta),sa,ta,40.);
+                let corridor=if reverse{route.start.unwrap()}else{route.end.unwrap()};
+                let diamond_tip=graph_anchor_point(&cards[0],"bottom");
+                assert_eq!(if reverse{corridor.from}else{corridor.to},diamond_tip);
+                // Entire terminal approach lies between diamond bottom and
+                // rectangular panel, winding outside the panel rather than
+                // under its image slot; sampled points are actually clickable.
+                let mut graph=program(&cards,&edges,&viewport,&no_thumbs,&images,&multi);graph.zoom=z;
+                let frame=render_at(graph,&theme,1.,mouse::Cursor::Unavailable,logical);
+                if dark{swap=Some(detect_png_swizzle(&frame));}
+                let wire=if dark{[145,160,183]}else{[129,129,129]};
+                for t in [0.10,0.24,0.40,0.60,0.78,0.90]{
+                    let p=bezier_point(corridor.from,corridor.c1,corridor.c2,corridor.to,t);
+                    assert!(p.y>=diamond_tip.y-0.01&&p.y<diamond_tip.y+board_cards::HUB_PANEL_GAP);
+                    assert_eq!(graph.edge_at(p,z),Some(1),"visible lower route hit z{z} {reverse} t{t}");
+                    let q=graph_model_to_screen(p,z,OFFSET);
+                    let x=q.x.round()as i32;let y=q.y.round()as i32;
+                    assert!((-2..=2).any(|dy|(-2..=2).any(|dx|rgb_matches(pix(&frame,(x+dx)as u32,(y+dy)as u32),wire,48))),
+                        "missing painted lower connection at {q:?} z{z} {reverse} {tag}");
+                }
+                if !reverse{
+                    let last=route.last();
+                    assert_eq!(last.to,diamond_tip);
+                    assert!((last.c2.x-last.to.x).abs()<0.001&&last.c2.y>last.to.y,
+                        "terminal arrow direction must be true upward tangent");
+                }
+                if let Some(dir)=std::env::var_os("WW_STABLE_VISUAL_FRAMES"){
+                    let dir=PathBuf::from(dir);std::fs::create_dir_all(&dir).unwrap();
+                    save_capture(&frame,dir.join(format!("hub-{}-{tag}-{}.png",if reverse{"out"}else{"in"},(z*100.)as u32)),swap.unwrap(),dark);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn actual_item_emblem_fields_and_title_controls_dispatch_mouse(){
+    let cards=vec![
+        card(11,"item","Предмет","",0,0,BoardFields::default(),json!({})),
+        card(12,"organization","Организация","",1,0,BoardFields::default(),json!({})),
+        card(13,"ending","Финал","",2,0,BoardFields::default(),json!({})),
+        card(14,"note","Заметка","",3,0,BoardFields::default(),json!({})),
+    ];
+    let edges=Vec::new();let no_thumbs=Thumbnails::new();let images=Images::new();let multi=HashSet::new();let viewport=std::cell::Cell::new(None);
+    let graph=program(&cards,&edges,&viewport,&no_thumbs,&images,&multi);
+    assert_click(&graph,&cards[0],32.,32.,BoardFieldTarget::ItemImage);
+    assert_click(&graph,&cards[1],32.,32.,BoardFieldTarget::OrganizationEmblem);
+    let surface=GraphSurface{file:world_drag::FileScope{epoch:3,space:2,board:1},revision:4};
+    let graph=GraphCanvas{native_surface:Some(surface),..graph};
+    for (c,x,y) in [(&cards[2],30.,41.),(&cards[3],60.,20.)]{
+        let at=graph_model_to_screen(Point::new(c.x as f32+x,c.y as f32+y),ZOOM,OFFSET);
+        let cursor=mouse::Cursor::Available(at);let mut state=GraphCanvasState::default();let bounds=Rectangle::with_size(LOGICAL);
+        let (status,m)=canvas::Program::update(&graph,&mut state,canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),bounds,cursor);
+        assert_eq!(status,event::Status::Captured);assert!(m.is_none());
+        let (status,m)=canvas::Program::update(&graph,&mut state,canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),bounds,cursor);
+        assert_eq!(status,event::Status::Captured);assert!(matches!(m,Some(Message::BoardVisualRename{surface:s,id})if s==surface&&id==c.id));
+    }
+}
+
+#[test]
+fn actual_board_five_locale_types_cjk_glyphs_and_stable_hits(){
+    use crate::i18n::Locale;
+    use crate::i18n_catalog::{current_locale,with_locale};
+    use iced::advanced::graphics::text::Paragraph as MeasuredParagraph;
+    use iced::advanced::text::{Paragraph as _,Text as MeasuredText,LineHeight,Wrapping};
+    let prior=is_dark();struct Restore(bool);impl Drop for Restore{fn drop(&mut self){set_dark_mode(self.0);}}
+    let _r=Restore(prior);let (_app,_)=App::new();
+    let (mut story,_)=story();let (mut materials,thumbs)=materials();
+    // Full 16 real card types in two groups, both fit the minimum viewport.
+    // These intentionally mixed authored names must never become UI labels.
+    story[0].title="原稿 {p0} — Сцена Niñez".into();
+    materials[0].title="人物・人物, Елена".into();
+    for cards in [&mut story,&mut materials]{
+        for (i,c) in cards.iter_mut().enumerate(){c.x=45.+(i%4) as f64*360.;c.y=60.+(i/4) as f64*290.;}
+    }
+    let before=(story.clone(),materials.clone());
+    let edges=Vec::new();let images=fixture_images();let no_thumbs=Thumbnails::new();let multi=HashSet::new();
+    let viewport=std::cell::Cell::new(None);let logical=Size::new(1500.,800.);let mut frames=Vec::new();
+    let baseline_locale=current_locale();
+    for locale in Locale::ALL{
+        for (dark,theme,theme_tag) in [(true,Theme::Dark,"dark"),(false,Theme::Light,"light")]{
+            set_dark_mode(dark);
+            let mut swizzle=None;
+            for z in [1.,0.65]{
+                for (group,cards,thumbnails) in [("story",&story,&no_thumbs),("materials",&materials,&thumbs)]{
+                    let mut graph=program(cards,&edges,&viewport,thumbnails,&images,&multi);
+                    graph.locale=locale;graph.zoom=z;
+                    // Rendering runs after the view's locale guard has
+                    // dropped. Canvas must use its captured language.
+                    let frame=render_at(graph,&theme,1.,mouse::Cursor::Unavailable,logical);
+                    assert_eq!(current_locale(),baseline_locale,"canvas leaked locale");
+                    if dark{swizzle=Some(detect_png_swizzle(&frame));}
+                    with_locale(locale,||{
+                        for card in cards{
+                            let title=board_cards::external_title(card,z).expect("type label");
+                            let expected=board_cards::display_card_type(&card.card_type);
+                            assert_eq!(title.content,expected,"ordinary zoom should display full type {locale:?} {}",card.card_type);
+                            assert!(!title.content.contains("{p0}")&&!title.content.contains("Niñez")&&!title.content.contains("Елена"));
+                            let point=Point::new(title.rect.x+OFFSET.0,title.rect.y+OFFSET.1);
+                            assert!(point.x>=0.&&point.y>=0.&&point.x+title.rect.width<=logical.width);
+                            // Actual ink in the measured title rectangle, not
+                            // simply a second string lookup. Same type box is
+                            // also actionable through GraphCanvas hit-testing.
+                            let count=(point.y.floor() as u32..(point.y+title.rect.height).ceil()as u32).flat_map(|y|
+                                (point.x.floor()as u32..(point.x+title.rect.width).ceil()as u32).map(move|x|(x,y)))
+                                .filter(|&(x,y)|rgb_matches(pix(&frame,x,y),accent_rgb(board_cards::contrasting_accent(board_cards::board_background(),4.5)),38)).count();
+                            assert!(count>=2,"missing real type ink {locale:?}/{} z{z}",card.card_type);
+                            let model=Point::new(title.rect.center_x()/z,title.rect.center_y()/z);
+                            assert_eq!(graph.card_at_with_title(model,z).map(|c|c.id),Some(card.id),"localized title hit routed wrong card");
+                            // Check actual shaped glyph IDs at the exact
+                            // renderer style, avoiding a Latin-only font
+                            // measurement or a tofu-box count as valid ink.
+                            if matches!(locale,Locale::ZhHans|Locale::Ja){
+                                let(font,shaping)=board_cards::label_style(expected,true,false);
+                                let paragraph=MeasuredParagraph::with_text(MeasuredText{
+                                    content:expected,bounds:Size::INFINITY,size:iced::Pixels((12.*z).clamp(11.,13.)),
+                                    line_height:LineHeight::Relative(1.2),font,
+                                    horizontal_alignment:iced::alignment::Horizontal::Left,vertical_alignment:iced::alignment::Vertical::Top,
+                                    shaping,wrapping:Wrapping::None,
+                                });
+                                let glyphs=paragraph.buffer().layout_runs().flat_map(|run|run.glyphs.iter()).collect::<Vec<_>>();
+                                assert!(!glyphs.is_empty()&&glyphs.iter().all(|g|g.glyph_id!=0),"missing CJK type glyph {locale:?}: {expected}");
+                            }
+                        }
+                    });
+                    if group=="story"&&dark&&z==1.{frames.push((locale,frame.data().to_vec()));}
+                    if let Some(dir)=std::env::var_os("WW_BOARD_LOCALE_FRAMES"){
+                        let dir=PathBuf::from(dir);std::fs::create_dir_all(&dir).unwrap();
+                        let swap=if let Some(value)=swizzle{value}else{
+                            set_dark_mode(true);let probe=render_at(graph,&Theme::Dark,1.,mouse::Cursor::Unavailable,logical);
+                            let value=detect_png_swizzle(&probe);set_dark_mode(false);value
+                        };
+                        save_capture(&frame,dir.join(format!("{group}-{}-{theme_tag}-{}.png",locale.code(),(z*100.)as u32)),swap,dark);
+                    }
+                }
+            }
+        }
+    }
+    let ru=&frames[0].1;
+    assert!(frames[1..].iter().all(|(_,p)|p!=ru),"non-RU board did not change");
+    assert_eq!((story,materials),before,"locale must never change stored card data");
+    assert_eq!(current_locale(),baseline_locale);
+}
+
+/// Check actual canvas text submitted to the software renderer, not merely
+/// a translation lookup or the presence of some ink. In particular these
+/// fixed controls must never submit a clipped or ellipsized translation.
+/// Test both default and legacy minimum card widths at normal and lowest
+/// detail zoom, retaining the existing button and port geometry.
+#[test]
+fn actual_board_fixed_control_captions_fit_all_locales(){
+    use crate::i18n::Locale;
+    use crate::i18n_catalog::{UiKey,tr};
+    use iced_tiny_skia::graphics::text::Text as RenderedText;
+    let (_app,_)=App::new();
+    let mut cards=Vec::new();
+    for row in 0..2 {
+        for (i,kind) in ["condition","ending","choice","jump"].into_iter().enumerate(){
+            let extra=if kind=="choice"{json!({"choice_options":["Road"]})}else{json!({})};
+            let mut c=card((row*4+i+1) as i64,kind,"","",i,row,BoardFields::default(),extra);
+            if row==1{c.width=NODE_W as f64;}
+            c.x=28.+i as f64*360.;
+            c.y=50.+row as f64*300.;
+            cards.push(c);
+        }
+    }
+    let before=cards.clone();
+    let edges=Vec::new();let thumbs=Thumbnails::new();let images=Images::new();let multi=HashSet::new();
+    let viewport=std::cell::Cell::new(None);
+    let logical=Size::new(1500.,800.);let bounds=Rectangle::with_size(logical);
+    for locale in Locale::ALL{
+        for z in [1.,0.65,0.58]{
+            let graph=GraphCanvas{locale,zoom:z,..program(&cards,&edges,&viewport,&thumbs,&images,&multi)};
+            let element:Element<'_,Message>=crate::clipped_canvas::ordered_clipped_canvas_with_viewport(graph,GraphCanvas::draw_clipped);
+            let mut renderer=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+            let mut tree=Tree::new(element.as_widget());
+            let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(logical,logical));
+            element.as_widget().draw(&tree,&mut renderer,&Theme::Dark,&renderer::Style::default(),iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&bounds);
+            let Renderer::Secondary(mut skia)=renderer else{panic!("TinySkia wasn't selected")};
+            let mut labels=Vec::new();
+            for layer in skia.layers(){
+                for item in &layer.text{
+                    for text in item.as_slice(){
+                        let name=match text{
+                            RenderedText::Cached{content,..}=>Some(content.clone()),
+                            RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),
+                            _=>None,
+                        };
+                        if let Some(name)=name{labels.push(name);}
+                    }
+                }
+            }
+            for key in [UiKey::BoardYes2,UiKey::BoardNo2,UiKey::BoardPreviewEnding,UiKey::BoardGoal,UiKey::BoardAddChoice]{
+                let expected=tr(locale,key);
+                let count=labels.iter().filter(|label|label.as_str()==expected).count();
+                assert!(count>=2,"{locale:?} zoom {z}: caption {key:?} {expected:?} clipped or absent from one card; count={count}; actual={labels:?}");
+            }
+            // Verify that the exact authored rows/IDs still exist independently
+            // of the painted locale and available width. Existing hit tests
+            // cover both the local button and row socket at these zooms.
+            assert_eq!(cards,before);
+        }
+    }
 }

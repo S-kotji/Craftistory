@@ -1,5 +1,7 @@
 //! Card artwork is only a view of existing titles, fields and graph transitions.
 use super::*;
+use crate::i18n_catalog::{t,f,UiKey,current_locale};
+use crate::i18n::Locale;
 use iced::advanced::graphics::text::Paragraph;
 use iced::advanced::text::{LineHeight, Paragraph as _, Shaping, Text, Wrapping};
 use writer_world_core::story_graph::normalize_choice_options;
@@ -41,7 +43,7 @@ pub(super) fn new_story_dimensions(kind: &str) -> Option<(f64, f64)> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Answer { title: String, edge_id: Option<i64> }
+struct Answer { title: String, edge_id: Option<i64>, derived:bool }
 
 impl Answer { fn linked(&self) -> bool { self.edge_id.is_some() } }
 
@@ -68,15 +70,31 @@ fn card_answers(
         .into_iter().map(|title| {
             let matching = labels.iter_mut().find(|(label,_,taken)| !*taken && label.to_lowercase() == title.to_lowercase());
             let edge_id = matching.map(|(_,id,taken)| { *taken=true; *id });
-            Answer { title, edge_id }
+            Answer { title, edge_id, derived:false }
         }).collect();
-    answers.extend(labels.into_iter().filter(|(_,_,taken)| !taken).map(|(title,id,_)| Answer { title, edge_id: Some(id) }));
+    answers.extend(labels.into_iter().filter(|(_,_,taken)| !taken).map(|(title,id,_)| Answer { title, edge_id: Some(id),derived:true }));
     let appended=normalize_choice_options(fields.get(writer_world_core::story_graph::ANSWER_TAIL_KEY).unwrap_or(&Value::Null));
     if !appended.is_empty() {
         let rank:HashMap<_,_>=appended.into_iter().enumerate().map(|(i,s)|(s.to_lowercase(),i+1)).collect();
         answers.sort_by_key(|row|rank.get(&row.title.to_lowercase()).copied().unwrap_or(0));
     }
     answers
+}
+
+fn displayed_answer<'a>(row:&'a Answer,outgoing:&[&BoardConnection],cards:&HashMap<i64,&BoardCard>)->std::borrow::Cow<'a,str>{
+    // Canonical data/equality stay untouched. Only an automatically derived
+    // display label is translated, and a user-authored title is never altered.
+    if current_locale()==Locale::Ru||!row.derived{return std::borrow::Cow::Borrowed(&row.title);}
+    let Some(edge)=row.edge_id.and_then(|id|outgoing.iter().find(|e|e.id==id)) else{return std::borrow::Cow::Borrowed(&row.title);};
+    if !edge.label.trim().is_empty(){return std::borrow::Cow::Borrowed(&row.title);}
+    let Some(target)=cards.get(&edge.target_card_id) else{return std::borrow::Cow::Borrowed(&row.title);};
+    let name=if target.title.trim().is_empty(){display_card_type(&target.card_type)}else{target.title.trim()};
+    let value=match edge.connection_type.as_str(){
+        "true"=>f(UiKey::BoardYesTargetTitle,&[("target_title",name)]),
+        "false"=>f(UiKey::BoardNoTargetTitle,&[("target_title",name)]),
+        _=>name.to_owned(),
+    };
+    std::borrow::Cow::Owned(value)
 }
 
 pub(super) fn answer_entries(card:&BoardCard,cards:&[BoardCard],edges:&[BoardConnection])->Vec<(String,Option<i64>)>{
@@ -101,6 +119,7 @@ pub(super) enum CardControl {
     EditBound(i64),
     SceneText,
     NoteText,
+    RenameTitle,
     EndingTest,
     Follow(i64),
     ChoiceCable(String),
@@ -130,6 +149,24 @@ fn atlas_visual_h(h:f32)->f32 {(h*0.43).clamp(38.,114.)}
 fn atlas_dialogue_h(w:f32,h:f32)->f32 {atlas_visual_h(h).min(82.).min(((w-48.)/8.).max(20.)*1.6+16.)}
 fn scene_body_y(h:f32)->f32 {atlas_head_h(h)+atlas_visual_h(h)+8.}
 const TERMINAL_FLAG_GAP:f32=26.;
+/// Clear corridor for lower-diamond connections; the context stays within
+/// the original model extent and cannot obscure an arriving cable.
+pub(super) const HUB_PANEL_GAP:f32=16.;
+// The bookmark is fully inset so its upper edge remains visible even when the
+// card is not selected. The author-side title is a separate real control.
+fn note_bookmark_rect(card:&BoardCard)->Rectangle {
+    Rectangle::new(local_at(card,10.,8.),Size::new(23.,38.))
+}
+fn note_title_rect(card:&BoardCard)->Rectangle {
+    Rectangle::new(local_at(card,41.,8.),Size::new(card_size(card).width-53.,29.))
+}
+fn final_title_rect(card:&BoardCard)->Rectangle {
+    Rectangle::new(local_at(card,10.,TERMINAL_FLAG_GAP+7.),Size::new(card_size(card).width-22.,24.))
+}
+fn organization_emblem_rect(card:&BoardCard)->Rectangle {
+    let d=(card_size(card).height*0.37).clamp(42.,68.);
+    Rectangle::new(local_at(card,10.,10.),Size::new(d,d))
+}
 fn choice_add_rect(card:&BoardCard,list:&ChoiceRows)->Option<Rectangle>{
     let s=card_size(card);
     let y=row_top(list.rows.len());
@@ -184,7 +221,9 @@ pub(super) fn control_at(card:&BoardCard,m:Point,z:f32,outgoing:&[&BoardConnecti
         "jump" if !is_answer_card(card)&&z>=0.58&&jump_action_rect(card).contains(m)
             &&card_answers(card,&card_field_values(&card.extra_json),outgoing,cards).len()<MAX_AUTHORED_ANSWERS=>Some(CardControl::AddOption),
         "scene" if z>=0.58 && action_rect(card).contains(m) => Some(CardControl::SceneText),
-        "note" if z>=0.58 && Rectangle::new(local_at(card,9.,1.),Size::new(14.,31.)).contains(m) => Some(CardControl::NoteText),
+        "note" if z>=0.58 && note_bookmark_rect(card).contains(m) => Some(CardControl::NoteText),
+        "note" if z>=0.58 && note_title_rect(card).contains(m) => Some(CardControl::RenameTitle),
+        "ending" if z>=0.58 && final_title_rect(card).contains(m) => Some(CardControl::RenameTitle),
         "ending" if z>=0.58 && action_rect(card).contains(m) => Some(CardControl::EndingTest),
         _ if is_answer_card(card) => {
             let w=card_size(card).width;
@@ -210,23 +249,39 @@ pub(super) fn control_at(card:&BoardCard,m:Point,z:f32,outgoing:&[&BoardConnecti
     }
 }
 
-fn board_font(bold: bool) -> iced::Font { board_font_styled(bold,false) }
-fn board_font_styled(bold:bool,serif:bool)->iced::Font {
-    iced::Font { weight: if bold { iced::font::Weight::Bold } else { iced::font::Weight::Normal },
-        family:if serif{iced::font::Family::Serif}else{iced::Font::DEFAULT.family}, ..iced::Font::DEFAULT }
+pub(super) fn contains_cjk(value:&str)->bool {
+    value.chars().any(|c|matches!(c,'\u{3040}'..='\u{30ff}'|'\u{3400}'..='\u{9fff}'|'\u{f900}'..='\u{faff}'|'\u{20000}'..='\u{2ffff}'))
+}
+/// The exact style used by both Paragraph measurement and Canvas paint.
+/// UI CJK families match localized_text_in; non-CJK RU/Latin retains the
+/// existing Basic default/serif path and spacing.
+pub(super) fn label_style(value:&str,bold:bool,serif:bool)->(iced::Font,Shaping){
+    let locale=current_locale();
+    let mut font=iced::Font {weight:if bold{iced::font::Weight::Bold}else{iced::font::Weight::Normal},
+        family:if serif{iced::font::Family::Serif}else{iced::Font::DEFAULT.family},..iced::Font::DEFAULT};
+    let advanced=contains_cjk(value)||matches!(locale,Locale::ZhHans|Locale::Ja);
+    if advanced{
+        #[cfg(target_os="windows")]
+        let family=match locale{Locale::ZhHans=>Some("Microsoft YaHei UI"),Locale::Ja=>Some("Yu Gothic UI"),_=>None};
+        #[cfg(not(target_os="windows"))]
+        let family=match locale{Locale::ZhHans=>Some("Noto Sans CJK SC"),Locale::Ja=>Some("Noto Sans CJK JP"),_=>None};
+        if let Some(name)=family{font.family=iced::font::Family::Name(name);}
+    }
+    (font,if advanced{Shaping::Advanced}else{Shaping::Basic})
 }
 
 pub(super) fn label_width(value: &str, size: f32, bold: bool) -> f32 { styled_label_width(value,size,bold,false) }
 fn styled_label_width(value: &str, size: f32, bold: bool, serif:bool) -> f32 {
     // Measured with the exact on-screen font. Cache repeats, e.g. every pan frame.
-    type Widths = std::cell::RefCell<HashMap<(String,u32,bool,bool),f32>>;
+    type Widths = std::cell::RefCell<HashMap<(String,u32,bool,bool,Locale),f32>>;
     thread_local! { static WIDTHS: Widths = Widths::default(); }
-    let key = (value.to_owned(),size.to_bits(),bold,serif);
+    let key=(value.to_owned(),size.to_bits(),bold,serif,current_locale());
+    let (font,shaping)=label_style(value,bold,serif);
     if let Some(width) = WIDTHS.with(|cache| cache.borrow().get(&key).copied()) { return width; }
     let width = Paragraph::with_text(Text {
         content: value, bounds: Size::INFINITY, size: iced::Pixels(size), line_height: LineHeight::Relative(1.2),
-        font: board_font_styled(bold,serif), horizontal_alignment: iced::alignment::Horizontal::Left,
-        vertical_alignment: iced::alignment::Vertical::Top, shaping: Shaping::Basic, wrapping: Wrapping::None,
+        font, horizontal_alignment: iced::alignment::Horizontal::Left,
+        vertical_alignment: iced::alignment::Vertical::Top, shaping, wrapping: Wrapping::None,
     }).min_width();
     WIDTHS.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -253,6 +308,27 @@ fn styled_clipped_label(value: &str, available: f32, size: f32, bold: bool, seri
 fn pixel_lines(value:&str,available:f32,size:f32,bold:bool,max_lines:usize)->Vec<String>{styled_pixel_lines(value,available,size,bold,max_lines,false)}
 fn styled_pixel_lines(value: &str, available: f32, size: f32, bold: bool, max_lines: usize, serif:bool) -> Vec<String> {
     let source: String = value.chars().take(360).collect();
+    // Chinese/Japanese naturally lack inter-word spaces. Break at Unicode
+    // scalar boundaries in the board's bounded preview, preserving authored
+    // text untouched in the model. The same measured width decides every row.
+    if contains_cjk(&source){
+        let mut lines=Vec::new();let compact=source.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut rest=compact.as_str();
+        while !rest.is_empty()&&lines.len()<max_lines{
+            if lines.len()+1==max_lines{lines.push(styled_clipped_label(rest,available,size,bold,serif));break;}
+            let mut end=0;
+            for (i,c) in rest.char_indices(){
+                let next=i+c.len_utf8();
+                if styled_label_width(&rest[..next],size,bold,serif)>available&&end>0{break;}
+                end=next;
+                if styled_label_width(&rest[..end],size,bold,serif)>available{break;}
+            }
+            if end==0{break;}
+            lines.push(styled_clipped_label(rest[..end].trim_end(),available,size,bold,serif));
+            rest=rest[end..].trim_start();
+        }
+        return lines;
+    }
     let words: Vec<_> = source.split_whitespace().collect();
     let mut lines=Vec::new();
     let mut rest=words.as_slice();
@@ -318,7 +394,7 @@ impl CardPaint {
             quiet: hex(0xF3F5EF),
             row: hex(0xEFF2ED),
             hover: hex(0xDCECE4),
-            line: hex(0xD4DED8),
+            line: hex(0x929B98),
             ink: hex(0x1D2B2F),
             muted: hex(0x64747D),
         }
@@ -346,9 +422,10 @@ impl CardPaint {
         let source: String = value.chars().take(360).collect();
         let value = styled_clipped_label(&source.split_whitespace().collect::<Vec<_>>().join(" "),width*self.zoom,px,bold,serif);
         if value.is_empty() { return; }
+        let (font,shaping)=label_style(&value,bold,serif);
         frame.fill_text(canvas::Text {
-            content: value, position: self.point(x,y), color, size: iced::Pixels(px),
-            font: board_font_styled(bold,serif), shaping: Shaping::Basic, ..canvas::Text::default()
+            content:value,position:self.point(x,y),color,size:iced::Pixels(px),
+            font,shaping,..canvas::Text::default()
         });
     }
 
@@ -455,9 +532,36 @@ fn default_card_title(card:&BoardCard)->&str {
         "page"=>"Страница","note"=>"Заметка","action"=>"Действие","transition"=>"Переход","speech"=>"Реплика",_=>"Карточка",
     }, |t|t.title)
 }
+/// Stable canonical type names still drive stored default-title detection.
+/// This display-only mapping never rewrites the actual BoardCard.
+pub(super) fn display_card_type(kind:&str)->&'static str {
+    t(match kind{
+        "scene"=>UiKey::BoardScene,"dialogue"=>UiKey::BoardDialogueType,
+        "choice"=>UiKey::BoardChoice,"condition"=>UiKey::BoardCondition,
+        "instruction"|"action"=>UiKey::BoardAction,"jump"|"transition"=>UiKey::BoardTransition,
+        "hub"=>UiKey::BoardHubType,"ending"=>UiKey::BoardEnding,
+        "line"|"speech"=>UiKey::BoardDialogueLine,"character"=>UiKey::BoardCharacter,
+        "location"=>UiKey::BoardLocation,"event"=>UiKey::BoardEvent,
+        "item"=>UiKey::BoardItem,"organization"=>UiKey::BoardOrganization,
+        "craft"=>UiKey::BoardCrafting,"page"=>UiKey::BoardPage,"note"=>UiKey::BoardNote,
+        _=>UiKey::BoardCard,
+    })
+}
+pub(super) fn display_field_target(target:BoardFieldTarget)->&'static str { t(field_target_key(target)) }
+pub(super) fn field_target_key(target:BoardFieldTarget)->UiKey {
+    use BoardFieldTarget::*;
+    match target{
+        DialogueLeft=>UiKey::BoardParticipantLeft,DialogueRight=>UiKey::BoardParticipantRight,
+        SceneImage=>UiKey::BoardSceneImage,SceneParticipant=>UiKey::BoardSceneParticipant,
+        ConditionContext=>UiKey::BoardConditionObject,TransitionFrom=>UiKey::BoardFrom,
+        TransitionTo=>UiKey::BoardTo,HubContext=>UiKey::BoardHubContext,
+        Portrait=>UiKey::BoardCharacter,LocationImage=>UiKey::BoardLocation,
+        ItemImage=>UiKey::BoardItemImage,OrganizationEmblem=>UiKey::BoardOrganizationEmblem,
+    }
+}
 pub(super) struct ExternalTitle {pub rect:Rectangle,pub(super) content:String,px:f32}
 pub(super) fn external_title_hover(frame:&mut Frame,card:&BoardCard,pointer:Point,visible:Rectangle){
-    let text=clipped_label(default_card_title(card),(visible.width-20.).max(0.),13.,true);
+    let text=clipped_label(display_card_type(&card.card_type),(visible.width-20.).max(0.),13.,true);
     if text.is_empty(){return;}
     let width=label_width(&text,13.,true)+12.;
     let height=24.;
@@ -467,11 +571,12 @@ pub(super) fn external_title_hover(frame:&mut Frame,card:&BoardCard,pointer:Poin
     let path=rounded_rect(point,Size::new(width,height),4.);
     frame.fill(&path,bg);
     frame.stroke(&path,canvas::Stroke::default().with_color(ink).with_width(1.));
+    let(font,shaping)=label_style(&text,true,false);
     frame.fill_text(canvas::Text{content:text,position:Point::new(point.x+6.,point.y+4.),color:ink,
-        size:iced::Pixels(13.),font:board_font(true),shaping:Shaping::Basic,..canvas::Text::default()});
+        size:iced::Pixels(13.),font,shaping,..canvas::Text::default()});
 }
 pub(super) fn needs_title_hover(card:&BoardCard,title:&ExternalTitle)->bool{
-    title.content!=default_card_title(card)
+    title.content!=display_card_type(&card.card_type)
 }
 
 pub(super) fn external_title(card:&BoardCard,z:f32)->Option<ExternalTitle>{
@@ -479,7 +584,7 @@ pub(super) fn external_title(card:&BoardCard,z:f32)->Option<ExternalTitle>{
     // A compact type kicker at ordinary zoom, never a large headline.
     // Keep the 11px overview floor; cap close-zoom lettering at 13px.
     let px=(12.*z).clamp(TITLE_FONT_MIN,13.);
-    let content=clipped_label(default_card_title(card),card_size(card).width*z,px,true);
+    let content=clipped_label(display_card_type(&card.card_type),card_size(card).width*z,px,true);
     if content.is_empty(){return None;}
     let width=label_width(&content,px,true).min(card_size(card).width*z);
     let height=px*1.2;
@@ -495,7 +600,7 @@ pub(super) fn external_title(card:&BoardCard,z:f32)->Option<ExternalTitle>{
         "hub"=>{
             let d=hub_diamond(card);
             let shape=Rectangle::new(Point::new(d.x*z,d.y*z),Size::new(d.width*z,d.height*z)).expand(1.);
-            Some(((d.y+d.height+4.)*z,shape))
+            Some(((d.y+d.height+HUB_PANEL_GAP)*z,shape))
         }
         "ending"=>{
             let flag=Rectangle::new(Point::new(left+(card_size(card).width-22.)*z,top+z),
@@ -528,9 +633,10 @@ pub(super) fn external_title(card:&BoardCard,z:f32)->Option<ExternalTitle>{
     Some(ExternalTitle{rect,content,px})
 }
 pub(super) fn draw_external_title(frame:&mut Frame,title:ExternalTitle){
+    let(font,shaping)=label_style(&title.content,true,false);
     frame.fill_text(canvas::Text{content:title.content,position:title.rect.position(),
         color:contrasting_accent(board_background(),4.5),size:iced::Pixels(title.px),
-        font:board_font(true),shaping:Shaping::Basic,..canvas::Text::default()});
+        font,shaping,..canvas::Text::default()});
 }
 // Conservative culling/batching includes the above-card label band even
 // without measuring off-screen strings.
@@ -575,7 +681,7 @@ pub(super) fn draw_card_with_images(
     frame:&mut Frame, card:&BoardCard, z:f32, outline:Color, outline_width:f32,
     outgoing:&[&BoardConnection], cards:&HashMap<i64,&BoardCard>,
     thumbnail:Option<&(ImageHandle,(u32,u32))>, hover:Option<Point>, active_answer:Option<&str>,
-    images:&HashMap<String,(ImageHandle,(u32,u32))>,dragged_world_kind:Option<&str>,
+    images:&HashMap<String,(ImageHandle,(u32,u32))>,dragged_world_kind:Option<&str>,visible_choice_socket:Option<Point>,
 ) -> Color {
     let p=CardPaint::new(card,z);
     if let Some(surface)=draw_special_card(frame,&p,card,outline,outline_width,thumbnail,hover,images,outgoing,cards,dragged_world_kind){return surface;}
@@ -633,14 +739,13 @@ pub(super) fn draw_card_with_images(
                 }
                 if detailed {
                     p.rect(frame,x,h-40.,w-2.*x,1./z.max(0.58),p.row);
-                    local_action(frame,"Текст сцены");
+                    local_action(frame,t(UiKey::BoardSceneText));
                 }
             }
         }
         CardKind::Choice => {
             // The chosen Atlas template keeps a single warm-paper surface;
             // row sockets still use the same authoritative model positions.
-            p.round(frame,1.,1.,w-2.,3.,1.5,pal_accent());
             p.stripe(frame,&[(14.,13.),(22.,13.),(27.,9.)],type_ink);
             p.stripe(frame,&[(22.,13.),(27.,17.)],type_ink);
             if detailed {
@@ -670,14 +775,15 @@ pub(super) fn draw_card_with_images(
                             p.stripe(frame,&[(17.,top+15.),(18.,top+11.),(25.,top+5.),(28.,top+8.),(21.,top+14.),(17.,top+15.)],p.ink);
                         } else { p.text(frame,&format!("{}",i+1),15.,y,16.,10.,8.,p.muted,true); }
                     }
-                    p.text(frame,&row.title,if detailed{38.}else{16.},y,w-if row.linked(){if detailed{63.}else{41.}}else if detailed{110.}else{33.},12.,9.,p.ink,false);
+                    let display=displayed_answer(row,outgoing,cards);
+                p.text(frame,&display,if detailed{38.}else{16.},y,w-if row.linked(){if detailed{63.}else{41.}}else if detailed{110.}else{33.},12.,9.,p.ink,false);
                     if row.linked() && !row_has_physical_socket(row,outgoing) {
                         p.stripe(frame,&[(w-22.,top+7.),(w-18.,top+11.),(w-22.,top+15.)],p.muted);
                     }
                 } else {
                     p.rect(frame,16.,top+10.,(w-36.)*0.68,1.4/z.max(0.25),p.line);
                 }
-                if z>=0.44 && (active_answer.is_some() || hover.is_some_and(|m|board_workspace::near_card(card,m,z))) && row_has_physical_socket(row,outgoing) {
+                if z>=0.44 && visible_choice_socket.is_some_and(|at|at==socket) && row_has_physical_socket(row,outgoing) {
                     let center=p.point(w,top+ROW_H*0.5);
                     let radius=if hot||armed {6.2} else {4.0};
                     let stroke=if hot||armed {board_accent()} else {p.muted};
@@ -689,9 +795,12 @@ pub(super) fn draw_card_with_images(
                 }
                 if !row.linked() && detailed {
                     let tone=if hot{board_accent()}else{p.muted};
-                    p.rect(frame,w-61.,top+10.5,6.,1./z,tone);
-                    p.rect(frame,w-58.5,top+8.,1./z,6.,tone);
-                    p.text(frame,"Цель",w-50.,top+4.,39.,10.,8.,tone,true);
+                    // Allocate the full existing 55-model-unit goal
+                    // action. The plus, its gap and caption remain wholly
+                    // inside the same x >= w-66 hit target.
+                    p.rect(frame,w-64.,top+10.5,6.,1./z,tone);
+                    p.rect(frame,w-61.5,top+8.,1./z,6.,tone);
+                    p.text(frame,t(UiKey::BoardGoal),w-54.,top+4.,43.,10.,8.,tone,true);
                 }
             }
             if let Some(zone)=choice_add_rect(card,&list) {
@@ -703,13 +812,13 @@ pub(super) fn draw_card_with_images(
                         let cx=x+zone.width*0.5;let cy=y+zone.height*0.40;
                         p.stripe(frame,&[(cx-5.,cy),(cx+5.,cy)],type_ink);
                         p.stripe(frame,&[(cx,cy-5.),(cx,cy+5.)],type_ink);
-                        atlas_center_text(&p,frame,"Добавить вариант",x+4.,(cy+11.).min(y+zone.height-15.),zone.width-8.,12.,type_ink,true);
-                    }else{atlas_center_text(&p,frame,"+ Добавить вариант",x,y+4.,zone.width,11.,type_ink,true);}
+                        atlas_center_text(&p,frame,t(UiKey::BoardAddOption2),x+4.,(cy+11.).min(y+zone.height-15.),zone.width-8.,12.,type_ink,true);
+                    }else{atlas_center_text(&p,frame,t(UiKey::BoardAddOption),x,y+4.,zone.width,11.,type_ink,true);}
                 }
             } else if list.hidden>0 && detailed {
                 let y=row_top(list.rows.len()).min(h-20.);
                 p.round(frame,8.,y,(w-16.).min(66.),17.,5.,p.row);
-                p.text(frame,&format!("Ещё {}",list.hidden),16.,y+2.,50.,10.,8.,p.muted,true);
+                p.text(frame,&f(UiKey::BoardMore,&[("p0",&list.hidden.to_string())]),16.,y+2.,50.,10.,8.,p.muted,true);
             }
         }
         CardKind::Ending => {
@@ -724,7 +833,7 @@ pub(super) fn draw_card_with_images(
                 let y=34.;
                 let n=(((h-37.-y)/18.).floor() as usize).min(2);
                 if detailed && !result.is_empty() && n>0 {p.passage(frame,result,x,y,w-x-16.,n);}
-                local_action(frame,"Смотреть финал");
+                local_action(frame,t(UiKey::BoardPreviewEnding));
             }
         }
         CardKind::Note => {
@@ -749,7 +858,7 @@ pub(super) fn draw_card_with_images(
                     let reserved=if note {39.} else {11.};
                     let max=(((h-y-reserved)/18.).floor() as usize).min(4);
                     if max>0 {p.passage(frame,content,x,y,w-x-14.,max);}
-                    if note {local_action(frame,"Править заметку");}
+                    if note {local_action(frame,t(UiKey::BoardEditNote));}
                 }
             }
         }
@@ -783,18 +892,17 @@ pub(super) fn draw_card_with_images(
                         p.passage(frame,preview,x,y+18.,w-x-14.,2);
                     } else {p.passage(frame,preview,x,y,w-x-14.,if card.card_type=="jump"{2}else{3});}
                     if card.card_type=="jump" {
-                        if card_answers(card,&values,outgoing,cards).len()<MAX_AUTHORED_ANSWERS {local_action(frame,"Добавить выбор");}
+                        if card_answers(card,&values,outgoing,cards).len()<MAX_AUTHORED_ANSWERS {local_action(frame,t(UiKey::BoardAddChoice2));}
                         else{
                             let zone=action_rect(card);
-                            p.text(frame,"10 / 10 вариантов",zone.x-card.x as f32+9.,zone.y-card.y as f32+4.,zone.width-12.,12.,9.,p.muted,true);
+                            p.text(frame,t(UiKey::Board1010Options),zone.x-card.x as f32+9.,zone.y-card.y as f32+4.,zone.width-12.,12.,9.,p.muted,true);
                         }
                     }
                 }
             }
         }
     }
-    if k!=CardKind::Choice {p.round(frame,1.,1.,w-2.,3.,1.5,pal_accent());}
-    frame.stroke(&body,canvas::Stroke::default().with_color(if emphasized {outline}else{hex(0xC7D0CF)}).with_width(outline_width));
+    frame.stroke(&body,canvas::Stroke::default().with_color(if emphasized {outline}else{hex(0x98A19F)}).with_width(outline_width));
     surface
 }
 
@@ -855,18 +963,20 @@ fn slot_layout(card:&BoardCard, fields:&BoardFields)->Vec<FieldSlot> {
         }
         "hub"=> {
             let d=hub_diamond(card);
-            let panel_y=d.height+4.;
-            let y=panel_y+35.;
+            let panel_y=d.height+HUB_PANEL_GAP;
+            let y=panel_y+26.;
             add(BoardFieldTarget::HubContext,8.,y,w-16.,(h-y-8.).max(1.),None);
         }
         "character"=>add(BoardFieldTarget::Portrait,8.,8.,(w*0.34).min(120.),h-16.,None),
         "location"=>add(BoardFieldTarget::LocationImage,1.,1.,w-2.,visual_h,None),
+        "item"=>{let d=(h-24.).min(w*0.37);add(BoardFieldTarget::ItemImage,12.,12.,d,d,None);}
+        "organization"=>{let d=organization_emblem_rect(card).width;add(BoardFieldTarget::OrganizationEmblem,10.,10.,d,d,None);}
         _=>{}
     }
     out
 }
 pub(super) fn hit_world_field(card:&BoardCard,m:Point)->Option<BoardFieldTarget>{
-    if !matches!(card.card_type.as_str(),"dialogue"|"scene"|"condition"|"jump"|"hub"|"character"|"location"){return None;}
+    if !matches!(card.card_type.as_str(),"dialogue"|"scene"|"condition"|"jump"|"hub"|"character"|"location"|"item"|"organization"){return None;}
     let fields=BoardFields::read(&card.extra_json).unwrap_or_default();
     slot_layout(card,&fields).into_iter().find(|s|s.rect.contains(m)).map(|s|s.target)
 }
@@ -912,7 +1022,7 @@ pub(super) fn special_contains(card:&BoardCard,m:Point)->Option<bool>{
     let d=hub_diamond(card);let c=d.center();
     if (m.x-c.x).abs()+(m.y-c.y).abs()<=d.width/2. {return Some(true);}
     let s=card_size(card);
-    Some(Rectangle::new(local_at(card,0.,d.height+4.),Size::new(s.width,s.height-d.height-4.)).contains(m))
+    Some(Rectangle::new(local_at(card,0.,d.height+HUB_PANEL_GAP),Size::new(s.width,s.height-d.height-HUB_PANEL_GAP)).contains(m))
 }
 pub(super) fn snapshot_paths(card:&BoardCard)->Vec<String>{
     let f=BoardFields::read(&card.extra_json).unwrap_or_default();
@@ -934,6 +1044,8 @@ fn snap_for<'a>(fields:&'a BoardFields,s:&FieldSlot)->Option<&'a WorldSnapshot>{
         BoardFieldTarget::HubContext=>fields.hub_context.as_ref(),
         BoardFieldTarget::Portrait=>fields.portrait.as_ref(),
         BoardFieldTarget::LocationImage=>fields.location_image.as_ref(),
+        BoardFieldTarget::ItemImage=>fields.item_image.as_ref(),
+        BoardFieldTarget::OrganizationEmblem=>fields.organization_emblem.as_ref(),
         _=>None,
     }
 }
@@ -1134,15 +1246,18 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
     let z=p.zoom;
     let detailed=z>=0.58;
     let atlas=hex(0xFBFAF6);
-    let surface=match key{"note"=>hex(0xF9F0DA),"ending"=>hex(0xFDFEFE),_=>atlas};
+    let surface=atlas;
     let row=hex(0xEFF2ED);let ink=hex(0x1D2B2F);let muted=hex(0x64747D);
-    let accent=contrasting_accent(surface,3.);let accent_text=contrasting_accent(surface,4.5);let divider=hex(0xD4DED8);
-    let base_outline=match key{"ending"=>hex(0x7793A4),"note"=>hex(0xDDCCAB),_=>hex(0xC7D0CF)};
+    let accent=contrasting_accent(surface,3.);let accent_text=contrasting_accent(surface,4.5);let divider=hex(0x929B98);
+    let base_outline=hex(0x98A19F);
     let chosen_outline=if outline==board_line(){base_outline}else{outline};
     let border=canvas::Stroke::default().with_color(chosen_outline).with_width(outline_w);
     let body=|frame:&mut Frame,x:f32,y:f32,width:f32,height:f32,r:f32|{
         let body=if r==0. {canvas::Path::rectangle(p.point(x,y),p.scale(width,height))}else{rounded_rect(p.point(x,y),p.scale(width,height),r*z)};
         frame.fill(&body,surface);frame.stroke(&body,border);
+    };
+    let rim=|frame:&mut Frame,x:f32,y:f32,width:f32,height:f32,r:f32| {
+        if width>0.&&height>0. {frame.stroke(&rounded_rect(p.point(x,y),p.scale(width,height),r*z),canvas::Stroke::default().with_color(divider).with_width(z.max(0.9)));}
     };
     let text=|frame:&mut Frame,v:&str,x,y,width,bold|if detailed{p.text(frame,v,x,y,width,if bold{14.}else{12.},9.,if bold{ink}else{muted},bold);};
     let passage=|frame:&mut Frame,v:&str,x:f32,y:f32,width:f32,bottom:f32|{
@@ -1173,7 +1288,7 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
             let (width,height)=(s.rect.width,s.rect.height);
             let snapshot=snap_for(&fields,&s);
             let hot=hover.is_some_and(|m|s.rect.contains(m)) && dragged_world_kind.is_none_or(|kind|s.target.accepts(&card.card_type,kind));
-            let fallback=matches!(s.target,BoardFieldTarget::Portrait|BoardFieldTarget::LocationImage);
+            let fallback=matches!(s.target,BoardFieldTarget::Portrait|BoardFieldTarget::LocationImage|BoardFieldTarget::ItemImage|BoardFieldTarget::OrganizationEmblem);
             let legacy=if fallback{thumbnail}else{None};
             let portrait=s.target==BoardFieldTarget::Portrait;
             let participant=matches!(s.target,BoardFieldTarget::DialogueLeft|BoardFieldTarget::DialogueRight|BoardFieldTarget::SceneParticipant);
@@ -1182,7 +1297,8 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
             let img=snapshot_image.or(legacy);
             let show_portrait_add=portrait&&!img.is_some_and(|im|im.1.0>0&&im.1.1>0);
             let reserved=if show_portrait_add{20.}else{0.};
-            let label=if linked_atlas&&fallback{None}else{snapshot.map(|v|v.name.as_str()).filter(|name|!name.trim().is_empty())};
+            let label=if (linked_atlas&&fallback)||(matches!(s.target,BoardFieldTarget::ItemImage|BoardFieldTarget::OrganizationEmblem)&&authored_name(card).is_empty()){None}
+                else{snapshot.map(|v|v.name.as_str()).filter(|name|!name.trim().is_empty())};
             let empty_slot=img.is_none()&&label.is_none();
             let slot_fill=if hot{hex(0xDCECE4)}else if empty_slot{hex(0xF3F5EF)}else{hex(0xE7ECE8)};
             let radius=if key=="location"{5.}else{4.};
@@ -1192,20 +1308,30 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
                 if detailed{
                     let cx=x+width/2.;let cy=y+(height-reserved)/2.;
                     let r=(height.min(width)*0.17).clamp(3.,7.);
-                    p.stripe(frame,&[(cx-r,cy),(cx+r,cy)],accent);
-                    p.stripe(frame,&[(cx,cy-r),(cx,cy+r)],accent);
+                    if s.target==BoardFieldTarget::ItemImage {
+                        let d=width.min(height);let at=|xx:f32,yy:f32|(x+d*xx,y+d*yy);
+                        let a=at(0.43,0.19);let b=at(0.68,0.31);let c=at(0.68,0.60);
+                        let d0=at(0.43,0.72);let e=at(0.18,0.60);let f=at(0.18,0.31);let g=at(0.43,0.44);
+                        p.stripe(frame,&[a,b,c,d0,e,f,a],accent);p.stripe(frame,&[f,g,b],accent);p.stripe(frame,&[g,d0],accent);
+                        let (px,py)=(x+width-13.,y+height-13.);
+                        p.stripe(frame,&[(px-5.,py),(px+5.,py)],accent);p.stripe(frame,&[(px,py-5.),(px,py+5.)],accent);
+                    }else{
+                        p.stripe(frame,&[(cx-r,cy),(cx+r,cy)],accent);
+                        p.stripe(frame,&[(cx,cy-r),(cx,cy+r)],accent);
+                    }
                     let caption=match s.target{
-                        BoardFieldTarget::SceneImage=>"Локация",
-                        BoardFieldTarget::SceneParticipant|BoardFieldTarget::DialogueLeft|BoardFieldTarget::DialogueRight=>"Участник",
-                        BoardFieldTarget::ConditionContext=>"Предмет",
-                        BoardFieldTarget::TransitionFrom=>"Откуда",
-                        BoardFieldTarget::TransitionTo=>"Куда",
-                        BoardFieldTarget::HubContext=>"Контекст",
-                        BoardFieldTarget::Portrait=>"Портрет",
-                        BoardFieldTarget::LocationImage=>"Изображение",
+                        BoardFieldTarget::SceneImage=>t(UiKey::BoardLocation),
+                        BoardFieldTarget::SceneParticipant|BoardFieldTarget::DialogueLeft|BoardFieldTarget::DialogueRight=>t(UiKey::BoardParticipant),
+                        BoardFieldTarget::ConditionContext=>t(UiKey::BoardItem),
+                        BoardFieldTarget::TransitionFrom=>t(UiKey::BoardFrom),
+                        BoardFieldTarget::TransitionTo=>t(UiKey::BoardTo),
+                        BoardFieldTarget::HubContext=>t(UiKey::BoardContext),
+                        BoardFieldTarget::Portrait=>t(UiKey::BoardPortrait),
+                        BoardFieldTarget::LocationImage|BoardFieldTarget::ItemImage=>t(UiKey::BoardImage),
+                        BoardFieldTarget::OrganizationEmblem=>t(UiKey::BoardEmblem),
                         _=>"",
                     };
-                    if width>=36.&&height-reserved>=50.&&cy+r+4.+10.<=y+height-reserved-2.&&label_width(caption,p.font_px(9.,8.),false)<=(width-4.)*z{
+                    if s.target!=BoardFieldTarget::ItemImage&&width>=36.&&height-reserved>=50.&&cy+r+4.+10.<=y+height-reserved-2.&&label_width(caption,p.font_px(9.,8.),false)<=(width-4.)*z{
                         atlas_center_text(p,frame,caption,x+2.,cy+r+4.,width-4.,9.,hex(0x64757A),false);
                     }
                 }
@@ -1252,8 +1378,11 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
             if show_portrait_add {
                 p.round(frame,x+1.,y+height-18.,width-2.,17.,3.,surface);
                 frame.stroke(&rounded_rect(p.point(x+1.,y+height-18.),p.scale(width-2.,17.),3.*z),canvas::Stroke::default().with_color(accent).with_width(z.max(0.8)));
-                if detailed {atlas_center_text(p,frame,"+ Изображение",x+2.,y+height-16.,width-4.,10.,accent_text,false);}
+                if detailed {atlas_center_text(p,frame,t(UiKey::BoardAddImage),x+2.,y+height-16.,width-4.,10.,accent_text,false);}
             }
+            // Filled slots need a persistent neutral contour. Empty slots
+            // retain the plus/dashed affordance at detailed zoom.
+            if !empty_slot||!detailed {rim(frame,x,y,width,height,radius);}
             if hot && dragged_world_kind.is_some(){
                 let rim=rounded_rect(p.point(x,y),p.scale(width,height),radius*z);
                 frame.stroke(&rim,canvas::Stroke::default().with_color(board_accent()).with_width(2.0));
@@ -1267,9 +1396,8 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
         let d=hub_diamond(card);let dx=d.x-card.x as f32;let size=d.width;
         let diamond=canvas::Path::new(|b|{b.move_to(p.point(dx+size/2.,0.));b.line_to(p.point(dx+size,size/2.));b.line_to(p.point(dx+size/2.,size));b.line_to(p.point(dx,size/2.));b.close();});
         frame.fill(&diamond,surface);frame.stroke(&diamond,border);
-        let panel_y=size+4.;
+        let panel_y=size+HUB_PANEL_GAP;
         body(frame,0.,panel_y,w,h-panel_y,6.);
-        p.stripe(frame,&[(w/2.,size),(w/2.,panel_y)],accent);
         // Hand-drawn cross/loops approximate the B1 command-like hub mark;
         // it is an ornament inside the same actual diamond, not another port.
         let cy=size*0.5;let cx=w*0.5;let radius=(size*0.10).clamp(3.,7.);
@@ -1281,15 +1409,12 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
     }
     let top=if key=="ending"{TERMINAL_FLAG_GAP}else{0.};
     body(frame,0.,top,w,h-top,match key{"ending"=>0.,"note"=>4.,_=>8.});
-    if matches!(key,"dialogue"|"scene"|"condition"|"jump"|"instruction"|"craft"){
-        p.round(frame,1.,1.,w-2.,3.,1.5,pal_accent());
-    }
     match key{
         "dialogue"=>{
             let y=atlas_head_h(h)+atlas_dialogue_h(w,h)+8.;
             let hidden=fields.dialogue_left.len().saturating_sub(3)+fields.dialogue_right.len().saturating_sub(3);
             head(frame,12.,6.,if hidden>0{w-95.}else{w-24.});
-            if hidden>0&&detailed{p.text(frame,&format!("Ещё {hidden}"),w-76.,7.,66.,10.,8.,muted,true);}
+            if hidden>0&&detailed{p.text(frame,&f(UiKey::BoardHiddenMore,&[("hidden",&hidden.to_string())]),w-76.,7.,66.,10.,8.,muted,true);}
             show_slots(frame);
             if detailed && !fields.dialogue_left.is_empty()&&!fields.dialogue_right.is_empty() {
                 let left=slot_layout(card,&fields).iter().filter(|s|s.target==BoardFieldTarget::DialogueLeft).map(|s|s.rect.x-card.x as f32+s.rect.width).fold(0.,f32::max);
@@ -1299,15 +1424,15 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
             if detailed && y<h-9. {p.rect(frame,12.,y-4.,w-24.,0.9/z,divider);}
             if fields.dialogue_lines.is_empty(){
                 let v=if field("dialogue_text").is_empty(){short}else{field("dialogue_text")};
-                if v.trim().is_empty(){text(frame,"Реплики…",12.,y+3.,w-24.,false);}else{passage(frame,v,12.,y+3.,w-24.,h-6.);}
+                if v.trim().is_empty(){text(frame,t(UiKey::BoardDialogueLines2),12.,y+3.,w-24.,false);}else{passage(frame,v,12.,y+3.,w-24.,h-6.);}
             }else if detailed{
                 let mut row_y=y;
                 for line in &fields.dialogue_lines{
                     if row_y+17.>h-6.{break;}
-                    let speaker=fields.dialogue_left.iter().chain(&fields.dialogue_right).find(|p|p.id==line.speaker_id).map(|p|p.object.name.as_str()).unwrap_or("Герой");
+                    let speaker=fields.dialogue_left.iter().chain(&fields.dialogue_right).find(|p|p.id==line.speaker_id).map(|p|p.object.name.as_str()).unwrap_or(t(UiKey::BoardProtagonist));
                     p.text(frame,speaker,12.,row_y,w*0.25-9.,11.,8.,accent_text,true);
                     p.styled_text(frame,&line.text,w*0.28,row_y,w*0.72-12.,13.,9.,ink,false,true);
-                    p.rect(frame,12.,row_y+17.,w-24.,0.6/z,hex(0xE8EDE7));
+                    p.rect(frame,12.,row_y+17.,w-24.,0.9/z,divider);
                     row_y+=21.;
                 }
             }
@@ -1315,14 +1440,14 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
         "scene"=>{
             let hidden=fields.scene_participants.len().saturating_sub(8);
             head(frame,12.,6.,if fields.scene_participants.len()>=8{w-95.}else{w-24.});
-            if hidden>0&&detailed{p.text(frame,&format!("Ещё {hidden}"),w-91.,7.,61.,10.,8.,muted,true);}
+            if hidden>0&&detailed{p.text(frame,&f(UiKey::BoardHiddenMore,&[("hidden",&hidden.to_string())]),w-91.,7.,61.,10.,8.,muted,true);}
             show_slots(frame);
             let scene=if field("scene_summary").is_empty(){short}else{field("scene_summary")};
             let zone=action_rect(card);let y=zone.y-card.y as f32;
             if detailed {
                 if hover.is_some_and(|at|zone.contains(at)){p.round(frame,8.,y,zone.width,zone.height,4.,hex(0xE6EEE8));}
                 p.rect(frame,8.,y-3.,w-16.,1./z,divider);
-                if scene.trim().is_empty(){text(frame,"Опишите событие…",12.,y+5.,w-24.,false);}
+                if scene.trim().is_empty(){text(frame,t(UiKey::BoardDescribeWhatHappens),12.,y+5.,w-24.,false);}
                 else{passage(frame,scene,12.,y+5.,w-24.,h-7.);}
             }
         }
@@ -1338,18 +1463,37 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
             show_slots(frame);
             let no=hex(0x8F4C42);let yes=hex(0x2E6350);
             p.round(frame,8.,h-30.,w/2.-12.,22.,4.,hex(0xDCEAE1));p.round(frame,w/2.+4.,h-30.,w/2.-12.,22.,4.,hex(0xF1DFD9));
+            rim(frame,8.,h-30.,w/2.-12.,22.,4.);rim(frame,w/2.+4.,h-30.,w/2.-12.,22.,4.);
             // These are output labels, not pretend inline buttons. Lead the
             // eye to the existing, actionable left/right graph ports.
             p.stripe(frame,&[(0.,h-18.),(8.,h-18.)],yes);
             p.stripe(frame,&[(w-8.,h-18.),(w,h-18.)],no);
             if detailed{
-                let cx=w*0.25+2.;let cy=h-19.;
-                p.stripe(frame,&[(cx-17.,cy),(cx-14.,cy+3.),(cx-9.,cy-4.)],yes);
-                atlas_center_text(p,frame,"Да",cx-4.,h-27.,24.,12.,yes,true);
-                let cx=w*0.75-2.;
-                p.stripe(frame,&[(cx-20.,cy-3.),(cx-14.,cy+3.)],no);
-                p.stripe(frame,&[(cx-20.,cy+3.),(cx-14.,cy-3.)],no);
-                atlas_center_text(p,frame,"Нет",cx-6.,h-27.,30.,12.,no,true);
+                // Center the icon and full localized caption as a single
+                // group inside the existing output ribbon. The ribbon and
+                // graph anchors do not move; only the internal text budget
+                // follows the actual button width rather than a fixed 24/30.
+                let button_w=w/2.-12.;
+                for (left,label,tone,accept) in [
+                    (8.,t(UiKey::BoardYes2),yes,true),
+                    (w/2.+4.,t(UiKey::BoardNo2),no,false),
+                ] {
+                    let available=(button_w-26.).max(1.);
+                    let measured=(label_width(label,p.font_px(12.,8.),true)/z).min(available);
+                    let start=left+(button_w-(14.+measured))*0.5;
+                    let cy=h-19.;
+                    if accept{
+                        p.stripe(frame,&[(start,cy),(start+3.,cy+3.),(start+8.,cy-4.)],tone);
+                    }else{
+                        p.stripe(frame,&[(start,cy-3.),(start+6.,cy+3.)],tone);
+                        p.stripe(frame,&[(start,cy+3.),(start+6.,cy-3.)],tone);
+                    }
+                    // Use the entire remaining interior including spare
+                    // right padding, with the same renderer/font measure.
+                    let text_x=start+14.;
+                    let text_w=(left+button_w-6.-text_x).max(1.);
+                    p.text(frame,label,text_x,h-27.,text_w,12.,8.,tone,true);
+                }
             }
         }
         "jump"=>{
@@ -1367,7 +1511,7 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
             if detailed && add{
                 let b=jump_action_rect(card);let x=b.x-card.x as f32;let y=b.y-card.y as f32;
                 p.round(frame,x,y,b.width,b.height,4.,if hover.is_some_and(|m|b.contains(m)){p.hover}else{row});
-                atlas_center_text(p,frame,"+ Выбор",x+2.,y+5.,b.width-4.,11.,accent_text,true);
+                atlas_center_text(p,frame,t(UiKey::BoardAddChoice),x+2.,y+5.,b.width-4.,11.,accent_text,true);
             }
         }
         "ending"=>{
@@ -1380,41 +1524,49 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
             let flag_path=canvas::Path::rectangle(p.point(w-22.,1.),p.scale(20.,13.));
             frame.stroke(&flag_path,canvas::Stroke::default().with_color(contrasting_accent(board_background(),3.)).with_width(z.max(0.8)));
             if detailed{
-                p.rect(frame,11.,top+12.,8.,8.,hex(0xE6EDF2));
-                frame.stroke(&canvas::Path::rectangle(p.point(11.,top+12.),p.scale(8.,8.)),canvas::Stroke::default().with_color(accent).with_width(z.max(0.8)));
-                // Tiny flag glyph and the kind badge retain A3's square cue.
-                p.stripe(frame,&[(24.,top+22.),(24.,top+10.),(32.,top+10.),(30.,top+14.),(24.,top+14.)],accent);
-                authored_heading(p,frame,card,39.,top+8.,w-52.,13.);
-                p.rect(frame,8.,top+34.,w-19.,2.,pal_accent());
+                // The only flag is the actual A3 external flag. A real title
+                // control replaces the duplicate internal badge and rule.
+                let title_zone=final_title_rect(card);
+                let name=authored_name(card);
+                if hover.is_some_and(|at|title_zone.contains(at)){p.round(frame,10.,top+7.,title_zone.width,title_zone.height,3.,p.hover);}
+                p.text(frame,if name.is_empty(){t(UiKey::BoardTitlePlaceholder)}else{name},14.,top+11.,title_zone.width-8.,13.,8.,if name.is_empty(){muted}else{ink},!name.is_empty());
                 let result=if field("ending_result").is_empty(){short}else{field("ending_result")};
-                let y=top+40.;
-                if result.trim().is_empty(){text(frame,"Описание финала",10.,y,w-20.,false);}
+                let y=top+34.;
+                if result.trim().is_empty(){text(frame,t(UiKey::BoardEndingDescription),10.,y,w-20.,false);}
                 else{passage(frame,result,10.,y,w-20.,h-37.);}
                 let b=action_rect(card);let x=b.x-card.x as f32;let y=b.y-card.y as f32;
                 p.rect(frame,x,y,b.width,b.height,if hover.is_some_and(|m|b.contains(m)){hex(0xE6EDF2)}else{hex(0xFFFFFF)});
                 frame.stroke(&canvas::Path::rectangle(p.point(x,y),p.scale(b.width,b.height)),canvas::Stroke::default().with_color(accent).with_width(z.max(0.8)));
                 p.rect(frame,x,y,4.,b.height,accent);
-                p.text(frame,"Смотреть финал",x+11.,y+5.,b.width-18.,12.,9.,accent_text,true);
+                p.text(frame,t(UiKey::BoardPreviewEnding),x+11.,y+5.,b.width-18.,12.,9.,accent_text,true);
             }
         }
         "note"=>{
-            let bookmark=canvas::Path::new(|b|{b.move_to(p.point(10.,1.));b.line_to(p.point(23.,1.));b.line_to(p.point(23.,30.));b.line_to(p.point(16.5,24.));b.line_to(p.point(10.,30.));b.close();});
+            let bookmark=canvas::Path::new(|b|{b.move_to(p.point(10.,8.));b.line_to(p.point(33.,8.));b.line_to(p.point(33.,46.));b.line_to(p.point(21.5,36.));b.line_to(p.point(10.,46.));b.close();});
             frame.fill(&bookmark,pal_accent());
-            if detailed&&hover.is_some_and(|m|Rectangle::new(local_at(card,9.,1.),Size::new(14.,31.)).contains(m)){frame.stroke(&bookmark,canvas::Stroke::default().with_color(accent).with_width(z.max(0.8)));}
-            head(frame,31.,6.,w-43.);
-            passage(frame,if short.trim().is_empty(){"Напишите заметку…"}else{short},12.,34.,w-24.,h-6.);
+            if detailed&&hover.is_some_and(|m|note_bookmark_rect(card).contains(m)){frame.stroke(&bookmark,canvas::Stroke::default().with_color(accent).with_width(z.max(0.8)));}
+            if detailed{
+                let name=authored_name(card);let zone=note_title_rect(card);
+                if hover.is_some_and(|at|zone.contains(at)){p.round(frame,41.,8.,zone.width,zone.height,4.,p.hover);}
+                p.text(frame,if name.is_empty(){t(UiKey::BoardTitlePlaceholder)}else{name},45.,14.,zone.width-8.,13.,8.,if name.is_empty(){muted}else{ink},!name.is_empty());
+            }
+            passage(frame,if short.trim().is_empty(){t(UiKey::BoardWriteANote)}else{short},12.,51.,w-24.,h-6.);
         }
         "page"=>{
             let width=(w*0.16).clamp(33.,65.);
             let spine=canvas::Path::new(|b|{b.move_to(p.point(8.,1.));b.line_to(p.point(width+8.,1.));b.line_to(p.point(width+8.,h-1.));b.line_to(p.point(8.,h-1.));b.quadratic_curve_to(p.point(1.,h-1.),p.point(1.,h-8.));b.line_to(p.point(1.,8.));b.quadratic_curve_to(p.point(1.,1.),p.point(8.,1.));b.close();});
             frame.fill(&spine,pal_accent());
-            let right=width;let fold=8.;let ivory=if contrast_ratio(Color::BLACK,pal_accent())>=contrast_ratio(Color::WHITE,pal_accent()){Color::BLACK}else{Color::WHITE};
-            p.stripe(frame,&[(16.,20.),(right-fold,20.),(right,20.+fold),(right,46.),(16.,46.),(16.,20.)],ivory);
-            p.stripe(frame,&[(right-fold,20.),(right-fold,20.+fold),(right,20.+fold)],ivory);
-            for y in [33.,39.] {p.stripe(frame,&[(20.,y),(right-4.,y)],ivory);}
+            // A symmetric folded-corner document, fully within the left strip.
+            let icon_w=(width*0.62).clamp(17.,31.);
+            let l=(width+9.-icon_w)*0.5;let right=l+icon_w;let fold=(icon_w*0.30).min(8.);
+            let top=12.;let bottom=top+icon_w*1.35;
+            let ivory=if contrast_ratio(Color::BLACK,pal_accent())>=contrast_ratio(Color::WHITE,pal_accent()){Color::BLACK}else{Color::WHITE};
+            p.stripe(frame,&[(l,top),(right-fold,top),(right,top+fold),(right,bottom),(l,bottom),(l,top)],ivory);
+            p.stripe(frame,&[(right-fold,top),(right-fold,top+fold),(right,top+fold)],ivory);
+            for y in [top+icon_w*0.55,top+icon_w*0.78,top+icon_w]{p.stripe(frame,&[(l+4.,y),(right-4.,y)],ivory);}
             head(frame,width+19.,10.,w-width-30.);
             let page=fields.page_text.as_deref().unwrap_or(short);
-            passage(frame,if page.trim().is_empty(){"Текст страницы…"}else{page},width+19.,31.,w-width-30.,h-8.);
+            passage(frame,if page.trim().is_empty(){t(UiKey::BoardPageText)}else{page},width+19.,31.,w-width-30.,h-8.);
         }
         "character"=>{
             show_slots(frame);let x=(w*0.34).min(120.)+20.;
@@ -1423,7 +1575,7 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
             if !appearance.is_empty(){text(frame,appearance,x,31.,w-x-10.,false);}
             let snapshot_desc=if linked_atlas{""}else{fields.portrait.as_ref().map(atlas_snapshot_description).unwrap_or("")};
             let next=if short.is_empty(){if !field("personality").is_empty(){field("personality")}else if !field("relationships").is_empty(){field("relationships")}else{snapshot_desc}}else{short};
-            passage(frame,if next.trim().is_empty(){"Описание персонажа…"}else{next},x,if appearance.is_empty(){31.}else{48.},w-x-10.,h-8.);
+            passage(frame,if next.trim().is_empty(){t(UiKey::BoardCharacterDescription)}else{next},x,if appearance.is_empty(){31.}else{48.},w-x-10.,h-8.);
         }
         "location"=>{
             show_slots(frame);let y=atlas_visual_h(h)+10.;
@@ -1432,7 +1584,7 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
             if !meta.is_empty(){text(frame,&meta,12.,y+24.,w-24.,false);}
             let snapshot_desc=if linked_atlas{""}else{fields.location_image.as_ref().map(atlas_snapshot_description).unwrap_or("")};
             let v=if short.is_empty(){if field("atmosphere").is_empty(){snapshot_desc}else{field("atmosphere")}}else{short};
-            passage(frame,if v.trim().is_empty(){"Описание локации…"}else{v},12.,y+if meta.is_empty(){24.}else{41.},w-24.,h-5.);
+            passage(frame,if v.trim().is_empty(){t(UiKey::BoardLocationDescription)}else{v},12.,y+if meta.is_empty(){24.}else{41.},w-24.,h-5.);
         }
         "instruction"=>{
             head(frame,12.,6.,w-24.);
@@ -1440,24 +1592,21 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
             let expression=if field("instruction_expression").is_empty(){short}else{field("instruction_expression")};
             let max_rows=if detailed{pixel_lines(expression,(w-32.)*z,p.font_px(13.,9.),false,2).len().max(1)}else{1};
             let row_h=(max_rows as f32*17.+18.).min(h-y-12.);
-            p.round(frame,8.,y,w-16.,row_h,5.,hex(0xE5EEE4));
-            if expression.trim().is_empty(){text(frame,"Что происходит?",16.,y+9.,w-32.,false);}
+            p.round(frame,8.,y,w-16.,row_h,5.,hex(0xE5EEE4));rim(frame,8.,y,w-16.,row_h,5.);
+            if expression.trim().is_empty(){text(frame,t(UiKey::BoardWhatHappens),16.,y+9.,w-32.,false);}
             else{passage(frame,expression,16.,y+9.,w-32.,y+row_h-3.);}
             let note=field("instruction_note");
             if !note.trim().is_empty()&&note!=expression{passage(frame,note,12.,y+row_h+8.,w-24.,h-8.);}
         }
         "item"=>{
             let d=(h-24.).min(w*0.37);
-            p.round(frame,12.,12.,d,d,5.,hex(0xE7ECE8));
-            if let Some(im)=thumbnail{image(frame,im,13.,13.,d-2.,d-2.);}else{
-                // No fake plus for a type without a dedicated typed field target.
-                p.stripe(frame,&[(12.+d*0.26,12.+d*0.30),(12.+d*0.74,12.+d*0.30),(12.+d*0.74,12.+d*0.70),(12.+d*0.26,12.+d*0.70),(12.+d*0.26,12.+d*0.30)],accent);
-                p.stripe(frame,&[(12.+d*0.26,12.+d*0.30),(12.+d*0.50,12.+d*0.53),(12.+d*0.74,12.+d*0.30)],accent);
-            }
+            show_slots(frame);
             let x=d+24.;
             let mut y=31.;
             if detailed {
-                authored_heading(p,frame,card,x,10.,w-x-12.,13.);
+                let name=authored_name(card);
+                let fallback=fields.item_image.as_ref().map(|s|s.name.trim()).filter(|v|!v.is_empty()).unwrap_or(t(UiKey::BoardTitlePlaceholder));
+                p.text(frame,if name.is_empty(){fallback}else{name},x,10.,w-x-12.,13.,8.,ink,true);
             }
             let rarity=field("rarity").trim();
             if !rarity.is_empty()&&detailed&&y+15.<h-8. {
@@ -1467,58 +1616,69 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
             }
             let item_type=field("item_type");
             if !item_type.is_empty()&&y+14.<h-8.{text(frame,item_type,x,y,w-x-12.,false);y+=17.;}
-            passage(frame,if field("properties").is_empty(){short}else{field("properties")},x,y,w-x-12.,h-8.);
+            let desc=if !field("properties").is_empty(){field("properties")}else if !short.is_empty(){short}
+                else{fields.item_image.as_ref().map(atlas_snapshot_description).unwrap_or("")};
+            passage(frame,desc,x,y,w-x-12.,h-8.);
         }
         "organization"=>{
-            let d=(h*0.42).clamp(42.,85.);
-            p.round(frame,w/2.-d/2.,10.,d,d,7.,hex(0xE7ECE8));
-            if let Some(im)=thumbnail{image(frame,im,w/2.-d/2.+1.,11.,d-2.,d-2.);}else{
-                p.stripe(frame,&[(w/2.-11.,d*0.46),(w/2.,d*0.67),(w/2.+11.,d*0.46),(w/2.,d*0.23),(w/2.-11.,d*0.46)],accent);
-            }
+            let d=organization_emblem_rect(card).width;
+            show_slots(frame);
+            let x=d+20.;
             if detailed{
-                if !authored_name(card).is_empty(){atlas_center_text(p,frame,authored_name(card),10.,d+14.,w-20.,13.,ink,true);}
-                
-                let meta=[field("organization_type"),field("territory")].into_iter().filter(|v|!v.is_empty()).collect::<Vec<_>>().join(" · ");
-                let mut y=d+34.;
-                if !meta.is_empty(){atlas_center_text(p,frame,&meta,10.,y,w-20.,10.,muted,false);y+=15.;}
-                let v=if short.is_empty(){field("goals")}else{short};
-                let n=((h-7.-y)/16.).floor().max(0.) as usize;
-                for (i,line) in pixel_lines(v,(w-20.)*z,p.font_px(12.,9.),false,n).iter().enumerate(){
-                    atlas_center_text(p,frame,line,10.,y+16.*i as f32,w-20.,12.,ink,false);
-                }
+                let name=authored_name(card);
+                let fallback=fields.organization_emblem.as_ref().map(|s|s.name.trim()).filter(|v|!v.is_empty()).unwrap_or(t(UiKey::BoardTitlePlaceholder));
+                p.text(frame,if name.is_empty(){fallback}else{name},x,10.,w-x-10.,13.,8.,ink,true);
             }
+            let meta=[field("organization_type"),field("territory")].into_iter().filter(|v|!v.is_empty()).collect::<Vec<_>>().join(" · ");
+            if !meta.is_empty(){passage(frame,&meta,x,31.,w-x-10.,10.+d);}
+            let y=10.+d+8.;
+            p.rect(frame,10.,y,w-20.,0.9/z,divider);
+            let v=if !short.is_empty(){short}else if !field("goals").is_empty(){field("goals")}
+                else{fields.organization_emblem.as_ref().map(atlas_snapshot_description).unwrap_or("")};
+            passage(frame,if v.trim().is_empty(){t(UiKey::BoardOrganizationDescriptionPlaceholder)}else{v},10.,y+6.,w-20.,h-7.);
         }
         "craft"=>{
             head(frame,12.,6.,w-24.);
-            let split=w*0.58;let y=atlas_head_h(h)+6.;
-            p.round(frame,split+9.,y,w-split-21.,h-y-12.,5.,hex(0xE8EEE8));
-            p.stripe(frame,&[(split-7.,h*0.60),(split+6.,h*0.60)],accent);
-            p.stripe(frame,&[(split+1.,h*0.60-4.),(split+6.,h*0.60),(split+1.,h*0.60+4.)],accent);
+            let split=w*0.56;let y=atlas_head_h(h)+7.;
+            let left_w=split-23.;let x=split+15.;let rw=w-x-10.;let rh=h-y-10.;
+            p.round(frame,10.,y,left_w,rh,5.,p.quiet);
+            p.round(frame,x,y,rw,rh,5.,row);
+            rim(frame,10.,y,left_w,rh,5.);rim(frame,x,y,rw,rh,5.);
+            let mid=y+rh*0.5;
+            p.stripe(frame,&[(split-9.,mid),(split+10.,mid)],accent);
+            p.stripe(frame,&[(split+4.,mid-5.),(split+10.,mid),(split+4.,mid+5.)],accent);
+            if detailed{
+                atlas_center_text(p,frame,t(UiKey::BoardResources),12.,y+5.,left_w-4.,10.,muted,true);
+                p.rect(frame,11.,y+20.,left_w-2.,0.9/z,divider);
+            }
             let parsed=values.get("ingredients").and_then(|v|writer_world_core::recipe::parse(v).ok());
-            let mut yy=y+3.;
+            let mut yy=y+25.;
             if let Some(ingredients)=parsed.filter(|ingredients|detailed&&!ingredients.is_empty()){
-                for i in ingredients{
-                    if yy+17.>h-8.{break;}
-                    let name=match i.resource{writer_world_core::recipe::Resource::Named(name)=>name,writer_world_core::recipe::Resource::Linked(id)=>format!("Ресурс #{id}")};
-                    p.text(frame,&format!("{}×",i.quantity),12.,yy,31.,11.,8.,accent_text,true);
-                    p.text(frame,&name,47.,yy,split-64.,12.,9.,ink,false);
-                    p.rect(frame,12.,yy+17.,split-28.,0.8/z,divider);
-                    yy+=21.;
+                let capacity=((h-14.-yy)/19.).floor().max(0.) as usize;
+                let visible=if ingredients.len()>capacity&&capacity>1{capacity-1}else{capacity};
+                let remaining=ingredients.len().saturating_sub(visible);
+                for i in ingredients.into_iter().take(visible){
+                    let name=match i.resource{writer_world_core::recipe::Resource::Named(name)=>name,writer_world_core::recipe::Resource::Linked(id)=>f(UiKey::BoardResourceId,&[("id",&id.to_string())])};
+                    p.text(frame,&format!("{}×",i.quantity),14.,yy,31.,11.,8.,accent_text,true);
+                    p.text(frame,&name,48.,yy,left_w-43.,12.,9.,ink,false);
+                    p.rect(frame,12.,yy+16.,left_w-4.,0.8/z,divider);
+                    yy+=19.;
                 }
+                if remaining>0&&yy+12.<=h-12.{p.text(frame,&f(UiKey::BoardMoreRemaining,&[("remaining",&remaining.to_string())]),14.,yy,left_w-8.,10.,8.,muted,false);}
             }else{
                 let raw=field("ingredients");let v=if raw.is_empty(){short}else{raw};
-                passage(frame,if v.trim().is_empty(){"Ресурсы"}else{v},12.,yy,split-28.,h-8.);
+                passage(frame,if v.trim().is_empty(){t(UiKey::BoardNoResources)}else{v},15.,yy,left_w-10.,h-12.);
             }
             let result=if field("result_name").is_empty(){field("result")}else{field("result_name")};
-            let x=split+9.;let rw=w-split-21.;let rh=h-y-12.;
-            if let Some(im)=thumbnail {image(frame,im,x+1.,y+1.,rw-2.,rh-22.);}
+            if let Some(im)=thumbnail {image(frame,im,x+2.,y+2.,rw-4.,rh-24.);}
             else if detailed{
-                let cx=x+rw/2.;let cy=y+rh*0.36;
-                p.stripe(frame,&[(cx-6.,cy),(cx,cy-6.),(cx+6.,cy),(cx,cy+6.),(cx-6.,cy)],accent);
+                let cx=x+rw/2.;let cy=y+(rh-21.)*0.5;let r=8.;
+                p.stripe(frame,&[(cx,cy-r),(cx+r,cy-r*0.4),(cx+r,cy+r*0.5),(cx,cy+r),(cx-r,cy+r*0.5),(cx-r,cy-r*0.4),(cx,cy-r)],accent);
+                p.stripe(frame,&[(cx-r,cy-r*0.4),(cx,cy+1.),(cx+r,cy-r*0.4)],accent);p.stripe(frame,&[(cx,cy+1.),(cx,cy+r)],accent);
             }
             if detailed{
-                p.rect(frame,x+1.,y+rh-20.,rw-2.,19.,hex(0xE7ECE8));
-                atlas_center_text(p,frame,if result.trim().is_empty(){"Результат"}else{result},x+3.,y+rh-17.,rw-6.,11.,ink,true);
+                p.rect(frame,x+1.,y+rh-21.,rw-2.,0.9/z,divider);
+                atlas_center_text(p,frame,if result.trim().is_empty(){t(UiKey::BoardResult)}else{result},x+3.,y+rh-17.,rw-6.,11.,ink,true);
             }
         }
         _=>{}
@@ -1530,7 +1690,7 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
 pub(super) fn draw_card(frame:&mut Frame,card:&BoardCard,z:f32,outline:Color,outline_w:f32,
  outgoing:&[&BoardConnection],cards:&HashMap<i64,&BoardCard>,
  thumbnail:Option<&(ImageHandle,(u32,u32))>,hover:Option<Point>,active_answer:Option<&str>)->Color{
- draw_card_with_images(frame,card,z,outline,outline_w,outgoing,cards,thumbnail,hover,active_answer,&HashMap::new(),None)
+ draw_card_with_images(frame,card,z,outline,outline_w,outgoing,cards,thumbnail,hover,active_answer,&HashMap::new(),None,None)
 }
 pub(super) fn terminal_port(frame: &mut Frame, point: Point, radius: f32, stroke: Color, fill: Color) {
     let bounds=Size::new(radius*2.,radius*2.);
@@ -1566,9 +1726,9 @@ mod tests {
         let fields=card_field_values(r#"{"choice_options":["В архив","ДОМой"],"custom":14}"#);
         let rows=card_answers(&c,&fields,&es.iter().collect::<Vec<_>>(),&cards);
         assert_eq!(rows,[
-            Answer{title:"В архив".into(),edge_id:None},
-            Answer{title:"ДОМой".into(),edge_id:Some(1)},
-            Answer{title:"Позвать помощь".into(),edge_id:Some(2)},
+            Answer{title:"В архив".into(),edge_id:None,derived:false},
+            Answer{title:"ДОМой".into(),edge_id:Some(1),derived:false},
+            Answer{title:"Позвать помощь".into(),edge_id:Some(2),derived:true},
         ]);
     }
 
@@ -1650,7 +1810,7 @@ mod tests {
                 assert!(t.px>=TITLE_FONT_MIN);
                 assert!(t.rect.width<=card_size(&c).width*z);
                 assert_eq!(t.rect.x,c.x as f32*z);
-                let max_top=match typ{"hub"=>(hub_diamond(&c).y+hub_diamond(&c).height+4.)*z,
+                let max_top=match typ{"hub"=>(hub_diamond(&c).y+hub_diamond(&c).height+HUB_PANEL_GAP)*z,
                     "ending"=>(c.y as f32+TERMINAL_FLAG_GAP)*z,_=>c.y as f32*z};
                 assert!(t.rect.y+t.rect.height<=max_top+0.001);
                 assert!(t.rect.y>=c.y as f32*z-title_padding(z)-0.01);
@@ -1669,7 +1829,7 @@ mod tests {
             (c.width,c.height)=new_story_dimensions(typ).unwrap();
             for z in [0.40,1.,1.1]{
                 let t=external_title(&c,z).unwrap();
-                let body_top=if typ=="hub"{hub_diamond(&c).height+4.}else{TERMINAL_FLAG_GAP};
+                let body_top=if typ=="hub"{hub_diamond(&c).height+HUB_PANEL_GAP}else{TERMINAL_FLAG_GAP};
                 assert!(t.rect.y+t.rect.height>0.,"{typ} at {z} should hug actual rectangle, not flag/diamond top");
                 assert!(t.rect.y+t.rect.height<=body_top*z);
                 assert!(board_workspace::board_port_at(std::slice::from_ref(&c),Point::new(t.rect.center_x()/z,t.rect.center_y()/z),z).is_none());
@@ -1697,7 +1857,7 @@ mod tests {
     }
     #[test]
     fn field_layout_geometry_and_real_clicks_at_supported_zooms() {
-        for kind in ["dialogue","scene","condition","jump","hub","character","location"]{
+        for kind in ["dialogue","scene","condition","jump","hub","character","location","item","organization"]{
             let mut c=card(1,kind,"Карточка");
             c.x=71.;c.y=-27.;
             for (w,h) in [(220.,140.),new_story_dimensions(kind).unwrap()]{

@@ -8,6 +8,13 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 mod settings;
+mod i18n;
+mod i18n_catalog;
+mod i18n_notice;
+mod i18n_core_error;
+use i18n_catalog::{UiKey,t,f,localized_text};
+use i18n_notice::Kind as NoticeKind;
+mod setup_ui;
 mod float_bounds;
 mod inline_forms;
 mod toolbar_dropdown;
@@ -36,9 +43,12 @@ mod rich_text_drag;
 mod world_drag;
 mod board_field_ui;
 mod board_dialogue_edit;
+mod board_adaptive_ui;
+mod board_adaptive_canvas;
 mod manuscript_stats;
 mod world_cards;
 mod world_form;
+use crate::i18n_catalog::{UiKey as WKey,t as wt,f as wf,localized_text as wtext};
 mod world_crafting;
 #[cfg(test)]
 mod software_dpi_tests;
@@ -46,6 +56,8 @@ mod software_dpi_tests;
 mod software_canvas_dpi_tests;
 #[cfg(test)]
 mod board_redesign_evidence;
+#[cfg(test)]
+mod release_gallery_demo;
 #[cfg(test)]
 mod hyperlink_atomic_delete_tests;
 use clipped_canvas::{clipped_canvas, clipped_frame};
@@ -115,7 +127,7 @@ fn font_button(current: String, open: bool) -> Element<'static, Message> {
     .padding([4, 8])
     .style(ui_btn_style(open))
     .on_press(Message::ToggleFontGrid);
-    tip(btn, format!("Выбрать шрифт · {full_name}"), tooltip::Position::Bottom).into()
+    tip(btn, f(UiKey::ShellChooseFontNamed,&[("full_name",&full_name)]), tooltip::Position::Bottom).into()
 }
 
 fn toolbar_slots(n: usize) -> f32 {
@@ -132,6 +144,10 @@ const PAGE_FORMATS: [(&str, f32, f32, f32); 7] = [
     ("Legal (216×356 мм)", 816.0, 1344.0, 96.0),
     ("Executive (184×267 мм)", 696.0, 1008.0, 96.0),
 ];
+fn page_format_key(index:usize)->UiKey{
+    match index{0=>UiKey::ShellPaperA4,1=>UiKey::ShellPaperA3,2=>UiKey::ShellPaperA5,3=>UiKey::ShellPaperB5,4=>UiKey::ShellPaperLetter,5=>UiKey::ShellPaperLegal,6=>UiKey::ShellPaperExecutive,_=>UiKey::ShellPaperA4}
+}
+fn page_format_label(index:usize)->&'static str{t(page_format_key(index))}
 const WORLD_MIN_W: f32 = 360.0;
 const WORLD_START_W: f32 = 480.0;
 // Full formatting row including the new pencil: 880 px of controls/gaps,
@@ -245,14 +261,14 @@ fn parse_color(value: &str) -> Color {
 
 /// Validate only the newly selected file before copying or changing history.
 /// Header dimensions alone accept some truncated files; decode the payload too.
-fn manuscript_import_dimensions(path: &std::path::Path) -> Result<(u32,u32), &'static str> {
+fn manuscript_import_dimensions(path: &std::path::Path) -> Result<(u32,u32), UiKey> {
     match image::open(path) {
         Ok(decoded) if decoded.width()>0 && decoded.height()>0 => Ok((decoded.width(),decoded.height())),
         Err(image::ImageError::IoError(error)) if error.kind()!=std::io::ErrorKind::UnexpectedEof =>
-            Err("Не удалось прочитать картинку: файл недоступен для чтения."),
-        Err(image::ImageError::Unsupported(_)) => Err("Не удалось прочитать картинку: неподдерживаемый формат."),
-        Err(image::ImageError::Limits(_)) => Err("Не удалось прочитать картинку: изображение слишком большое."),
-        _ => Err("Не удалось прочитать картинку: файл повреждён или не является изображением."),
+            Err(UiKey::ShellImageUnreadableFile),
+        Err(image::ImageError::Unsupported(_)) => Err(UiKey::ShellImageUnsupportedFormat),
+        Err(image::ImageError::Limits(_)) => Err(UiKey::ShellImageTooLarge),
+        _ => Err(UiKey::ShellImageFileCorrupt),
     }
 }
 
@@ -270,14 +286,12 @@ fn matches_query(title: &str, query: &str) -> bool {
     q.is_empty() || title.to_lowercase().contains(&q)
 }
 
-fn map_marker_kind_label(kind: &str) -> &'static str {
-    match kind {
-        "character" => "Персонаж",
-        "event" => "Событие",
-        "item" => "Предмет",
-        "organization" => "Организация",
-        _ => "Место",
-    }
+fn map_marker_kind_key(kind:&str)->i18n_catalog::UiKey {
+    use i18n_catalog::UiKey::*;
+    match kind {"character"=>MapTypeCharacter,"event"=>MapTypeEvent,"item"=>MapTypeItem,"organization"=>MapTypeOrganization,_=>MapTypePlace}
+}
+fn map_marker_kind_label(kind:&str)->&'static str {
+    i18n_catalog::t(map_marker_kind_key(kind))
 }
 
 fn map_marker_display_color(marker: &writer_world_core::map_model::MapMarker) -> Color {
@@ -294,15 +308,15 @@ fn map_marker_display_color(marker: &writer_world_core::map_model::MapMarker) ->
 /// Короткое имя файла изображения для панели редактирования метки.
 fn map_marker_image_label(marker: &writer_world_core::map_model::MapMarker) -> String {
     if marker.image_path.trim().is_empty() {
-        return "Без изображения".to_string();
+        return i18n_catalog::t(i18n_catalog::UiKey::MapImageAbsent).to_string();
     }
     let path = PathBuf::from(&marker.image_path);
     let name = path
         .file_name()
         .and_then(|value| value.to_str())
         .filter(|value| !value.is_empty())
-        .unwrap_or("Изображение");
-    format!("Изображение: {name}")
+        .unwrap_or(i18n_catalog::t(i18n_catalog::UiKey::GuideImage));
+    i18n_catalog::f(i18n_catalog::UiKey::MapImageName,&[("name",name)])
 }
 
 fn map_marker_kind_is_selected(marker: &writer_world_core::map_model::MapMarker, kind: &str) -> bool {
@@ -314,19 +328,20 @@ fn map_marker_matches_query(marker: &writer_world_core::map_model::MapMarker, qu
     q.is_empty()
         || marker.title.to_lowercase().contains(&q)
         || map_marker_kind_label(&marker.kind).to_lowercase().contains(&q)
+        || i18n_catalog::tr(i18n::Locale::Ru,map_marker_kind_key(&marker.kind)).to_lowercase().contains(&q)
         || marker.kind.to_lowercase().contains(&q)
 }
 
 /// Проверяет и компактно нормализует дополнительные данные объекта Мира.
 /// Храним только JSON-объект: массивы и скаляры не должны затирать структуру полей.
-fn normalize_world_extra_json(raw: &str) -> Result<String, String> {
+fn normalize_world_extra_json(raw: &str) -> Result<String, i18n_notice::Arg> {
     let source = if raw.trim().is_empty() { "{}" } else { raw.trim() };
     let value: Value = serde_json::from_str(source)
-        .map_err(|error| format!("Некорректный JSON: {error}"))?;
+        .map_err(|error| i18n_notice::Arg::catalog(WKey::WorldTreeInvalidJsonDetail,vec![("error",i18n_notice::Arg::literal(error.to_string()))]))?;
     if !value.is_object() {
-        return Err("Дополнительные данные должны быть JSON-объектом вида {\"ключ\": \"значение\"}".to_string());
+        return Err(i18n_notice::Arg::catalog(WKey::WorldTreeWorldExtraObjectExample,vec![]));
     }
-    serde_json::to_string(&value).map_err(|error| format!("Не удалось подготовить JSON: {error}"))
+    serde_json::to_string(&value).map_err(|error| i18n_notice::Arg::catalog(WKey::WorldTreePrepareJsonFailed,vec![("error",i18n_notice::Arg::literal(error.to_string()))]))
 }
 
 /// Keep imported non-object/malformed data visible and preserve exact bytes
@@ -367,38 +382,38 @@ fn world_extra_field_value(raw: &str, key: &str) -> String {
         .unwrap_or_default()
 }
 
-fn update_world_extra_field(raw: &str, key: &str, value: &str) -> Result<String, String> {
+fn update_world_extra_field(raw: &str, key: &str, value: &str) -> Result<String, i18n_notice::Arg> {
     let source = if raw.trim().is_empty() { "{}" } else { raw.trim() };
     let mut object = serde_json::from_str::<Value>(source)
-        .map_err(|error| format!("Некорректный JSON: {error}"))?;
-    let map = object.as_object_mut().ok_or_else(|| "Дополнительные данные должны быть JSON-объектом".to_string())?;
+        .map_err(|error| i18n_notice::Arg::catalog(WKey::WorldTreeInvalidJsonDetail,vec![("error",i18n_notice::Arg::literal(error.to_string()))]))?;
+    let map = object.as_object_mut().ok_or_else(|| i18n_notice::Arg::catalog(WKey::WorldTreeWorldExtraMustObject,vec![]))?;
     if value.trim().is_empty() {
         map.remove(key);
     } else {
         // Не превращаем ранее сохранённые массивы/объекты/числа/флаги в строки
         // только потому, что пользователь редактирует их через типизированное поле.
         let replacement = match map.get(key) {
-            Some(Value::Array(_)) => parse_typed_json_value(value, "массив", |v| v.is_array())?,
-            Some(Value::Object(_)) => parse_typed_json_value(value, "объект", |v| v.is_object())?,
-            Some(Value::Number(_)) => parse_typed_json_value(value, "число", |v| v.is_number())?,
-            Some(Value::Bool(_)) => parse_typed_json_value(value, "логическое значение", |v| v.is_boolean())?,
+            Some(Value::Array(_)) => parse_typed_json_value(value, WKey::WorldTreeJsonArrayTypeName, |v| v.is_array())?,
+            Some(Value::Object(_)) => parse_typed_json_value(value, WKey::WorldTreeJsonObjectTypeName, |v| v.is_object())?,
+            Some(Value::Number(_)) => parse_typed_json_value(value, WKey::WorldTreeJsonNumberTypeName, |v| v.is_number())?,
+            Some(Value::Bool(_)) => parse_typed_json_value(value, WKey::WorldTreeJsonBooleanTypeName, |v| v.is_boolean())?,
             _ => Value::String(value.to_string()),
         };
         map.insert(key.to_string(), replacement);
     }
-    serde_json::to_string(&object).map_err(|error| format!("Не удалось обновить поле: {error}"))
+    serde_json::to_string(&object).map_err(|error| i18n_notice::Arg::catalog(WKey::WorldTreeUpdateFieldFailed,vec![("error",i18n_notice::Arg::literal(error.to_string()))]))
 }
 
 /// Разбирает ввод для поля, у которого в проекте уже есть нетекстовый JSON-тип.
 fn parse_typed_json_value(
     raw: &str,
-    expected: &str,
+    expected: UiKey,
     matches_type: impl FnOnce(&Value) -> bool,
-) -> Result<Value, String> {
+) -> Result<Value, i18n_notice::Arg> {
     let value: Value = serde_json::from_str(raw.trim())
-        .map_err(|_| format!("Для этого поля требуется корректный JSON ({expected})"))?;
+        .map_err(|_| i18n_notice::Arg::catalog(WKey::ShellFieldRequiresJson,vec![("expected",i18n_notice::Arg::catalog(expected,vec![]))]))?;
     if !matches_type(&value) {
-        return Err(format!("Тип значения не совпадает: ожидается {expected}"));
+        return Err(i18n_notice::Arg::catalog(WKey::ShellValueTypeMismatch,vec![("expected",i18n_notice::Arg::catalog(expected,vec![]))]));
     }
     Ok(value)
 }
@@ -494,7 +509,7 @@ fn ui_btn_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Styl
 
 /// Текстовая кнопка единого вида: высота 30, шрифт 13, отступ по бокам 10.
 fn text_btn(label: impl ToString, message: Message) -> button::Button<'static, Message> {
-    button(text(label.to_string()).size(FONT_UI))
+    button(localized_text(label.to_string()).size(FONT_UI))
         .height(Length::Fixed(TOOL_BTN))
         .padding([4, 10])
         .style(ui_btn_style(false))
@@ -670,7 +685,7 @@ fn top_menu_style(active: bool, primary: bool) -> impl Fn(&Theme, button::Status
 
 /// System commands are labelled without dropdown chevrons.
 fn top_menu_button(label: &'static str, menu: Menu, active: bool) -> button::Button<'static, Message> {
-    button(container(text(label).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None)).center(Length::Fill))
+    button(container(localized_text(label).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None)).center(Length::Fill))
         .width(Length::Fixed(App::menu_button_w(label)))
         .height(Length::Fixed(MENU_BUTTON_H))
         .padding([0.0, MENU_BUTTON_PAD_X])
@@ -703,17 +718,21 @@ fn split_handle(which: Split) -> Element<'static, Message> {
 
 /// Заголовок панели (крупный, светлый).
 fn panel_title(label: &'static str) -> iced::widget::Text<'static> {
-    text(label).size(15).color(pal_text())
+    localized_text(label).size(15).color(pal_text())
 }
 /// A short left-aligned panel identity, with the original right-side actions.
-fn panel_identity(label:&'static str)->Element<'static,Message>{
-    let icon=if label=="Мир"{include_bytes!("../assets/icons/world-globe.svg").as_slice()}else{ICON_PAGE};
+fn panel_identity(kind:PaneKind)->Element<'static,Message>{
+    let (icon,label)=match kind{
+        PaneKind::World=>(include_bytes!("../assets/icons/world-globe.svg").as_slice(),t(UiKey::ShellWorld)),
+        PaneKind::Pages=>(ICON_PAGE,t(UiKey::ShellPages)),
+        PaneKind::Editor=>(ICON_PAGE,t(UiKey::ShellEditor)),
+    };
     row![toolbar_icon(icon,false),panel_title(label)].spacing(6).align_y(iced::Alignment::Center).into()
 }
 
 /// Подзаголовок внутри панели (мельче, приглушённый).
 fn panel_heading(label: &'static str) -> iced::widget::Text<'static> {
-    text(label).size(FONT_SMALL).color(pal_muted())
+    localized_text(label).size(FONT_SMALL).color(pal_muted())
 }
 
 /// A World form control needs a real renderer scissor. The software renderer
@@ -791,62 +810,62 @@ fn world_field_row<'a>(label: &'static str, field: Element<'a, Message>) -> Elem
 /// Короткая подсказка для кнопки-значка (показывается при наведении).
 fn tool_hint(tool: Tool) -> &'static str {
     match tool {
-        Tool::Undo => "Отменить (Ctrl+Z)",
-        Tool::Redo => "Повторить (Ctrl+Y)",
-        Tool::Bold => "Жирный (Ctrl+B)",
-        Tool::Italic => "Курсив (Ctrl+I)",
-        Tool::Underline => "Подчёркивание (Ctrl+U)",
-        Tool::Bullet => "Маркированный список",
-        Tool::Numbered => "Нумерованный список",
-        Tool::AlignLeft => "По левому краю",
-        Tool::AlignCenter => "По центру",
-        Tool::AlignRight => "По правому краю",
-        Tool::Quote => "Оформить как цитату",
-        Tool::Table => "Вставить таблицу",
-        Tool::Image => "Вставить изображение",
-        Tool::New => "Новый проект",
-        Tool::Open => "Открыть проект",
-        Tool::Save => "Сохранить",
-        Tool::Graph => "Доска (граф сюжета)",
-        Tool::AddNode => "Новая карточка на доске",
-        Tool::BoardSelect => "Выбор и перемещение карточек",
-        Tool::Link => "Создать связь между карточками",
-        Tool::DeleteNode => "Удалить выбранную карточку",
-        Tool::ChoiceBranches => "Создать или проверить ветвление выбора",
-        Tool::MapView => "Карта мира",
-        Tool::AddMarker => "Добавить метку на карту",
-        Tool::DeleteMarker => "Удалить метку",
-        Tool::MapDraw => "Рисовать на карте — включить/выключить карандаш",
-        Tool::MapSelect => "Выбор и перемещение меток",
-        Tool::MapLink => "Связь между метками",
-        Tool::InsertLink => "Вставить ссылку",
-        Tool::BoardZoomIn | Tool::MapZoomIn => "Приблизить",
-        Tool::BoardZoomOut | Tool::MapZoomOut => "Отдалить",
-        Tool::BoardZoomReset | Tool::MapZoomReset => "Масштаб 100%",
-        Tool::FlowValidate => "Проверить ветки и связи: найти тупики и пропущенные переходы",
-        Tool::FlowLayout => "Авторасположить карточки",
-        Tool::Bigger => "Увеличить размер текста",
-        Tool::Smaller => "Уменьшить размер текста",
-        Tool::PageBreak => "Вставить разрыв страницы",
-        Tool::NewPage => "Создать новую страницу",
-        Tool::Editor => "Открыть редактор текста",
-        Tool::About => "О программе Writer World",
-        Tool::TableAddRow => "Добавить строку таблицы",
-        Tool::TableAddCol => "Добавить столбец таблицы",
-        Tool::TableDelRow => "Удалить строку таблицы",
-        Tool::TableDelCol => "Удалить столбец таблицы",
-        Tool::ToggleTheme => "Переключить светлую и тёмную тему",
-        Tool::CloseProject => "Закрыть текущий проект",
-        Tool::Quit => "Выйти из Writer World",
-        Tool::SetLight => "Включить светлую тему",
-        Tool::SetDark => "Включить тёмную тему",
-        Tool::TogglePages => "Показать или скрыть панель «Страницы»",
-        Tool::ToggleWorldPanel => "Показать или скрыть панель «Мир»",
-        Tool::Diagnostics => "Открыть диагностику приложения",
-        Tool::Shortcuts => "Показать сочетания клавиш",
-        Tool::LinkInsertNow => "Подтвердить вставку ссылки",
-        Tool::MapUndoDrawing => "Отменить последний штрих карты",
-        Tool::MapClearDrawings => "Очистить все рисунки карты",
+        Tool::Undo => t(UiKey::ShellUndoShortcut),
+        Tool::Redo => t(UiKey::ShellRedoShortcut),
+        Tool::Bold => t(UiKey::ShellBoldShortcut),
+        Tool::Italic => t(UiKey::ShellItalicShortcut),
+        Tool::Underline => t(UiKey::ShellUnderlineShortcut),
+        Tool::Bullet => t(UiKey::ShellBulletedList),
+        Tool::Numbered => t(UiKey::ShellNumberedList),
+        Tool::AlignLeft => t(UiKey::ShellAlignLeft),
+        Tool::AlignCenter => t(UiKey::ShellAlignCenter),
+        Tool::AlignRight => t(UiKey::ShellAlignRight),
+        Tool::Quote => t(UiKey::ShellFormatAsQuote),
+        Tool::Table => t(UiKey::ShellInsertTable),
+        Tool::Image => t(UiKey::ShellInsertImage),
+        Tool::New => t(UiKey::ShellNewProject),
+        Tool::Open => t(UiKey::ShellOpenProject),
+        Tool::Save => t(UiKey::ShellSave),
+        Tool::Graph => t(UiKey::ShellBoardStoryGraph),
+        Tool::AddNode => t(UiKey::ShellNewBoardCard),
+        Tool::BoardSelect => t(UiKey::ShellSelectMoveCards),
+        Tool::Link => t(UiKey::ShellConnectCards),
+        Tool::DeleteNode => t(UiKey::ShellDeleteSelectedCard),
+        Tool::ChoiceBranches => t(UiKey::ShellCreateOrCheckChoiceBranches),
+        Tool::MapView => t(UiKey::ShellWorldMap),
+        Tool::AddMarker => t(UiKey::ShellAddMapMarker),
+        Tool::DeleteMarker => t(UiKey::ShellDeleteMarker),
+        Tool::MapDraw => t(UiKey::ShellMapPencilToggle),
+        Tool::MapSelect => t(UiKey::ShellSelectMoveMarkers),
+        Tool::MapLink => t(UiKey::ShellLinkMapMarkers),
+        Tool::InsertLink => t(UiKey::ShellInsertLink),
+        Tool::BoardZoomIn | Tool::MapZoomIn => t(UiKey::ShellZoomIn),
+        Tool::BoardZoomOut | Tool::MapZoomOut => t(UiKey::ShellZoomOut),
+        Tool::BoardZoomReset | Tool::MapZoomReset => t(UiKey::ShellZoom100),
+        Tool::FlowValidate => t(UiKey::ShellValidateBranchesHint),
+        Tool::FlowLayout => t(UiKey::ShellAutoArrangeCards),
+        Tool::Bigger => t(UiKey::ShellIncreaseTextSize),
+        Tool::Smaller => t(UiKey::ShellDecreaseTextSize),
+        Tool::PageBreak => t(UiKey::ShellInsertPageBreak),
+        Tool::NewPage => t(UiKey::ShellCreateNewPage),
+        Tool::Editor => t(UiKey::ShellOpenTextEditor),
+        Tool::About => t(UiKey::ShellAboutApp),
+        Tool::TableAddRow => t(UiKey::ShellAddTableRow),
+        Tool::TableAddCol => t(UiKey::ShellAddTableColumn),
+        Tool::TableDelRow => t(UiKey::ShellDeleteTableRow),
+        Tool::TableDelCol => t(UiKey::ShellDeleteTableColumn),
+        Tool::ToggleTheme => t(UiKey::ShellToggleLightDarkTheme),
+        Tool::CloseProject => t(UiKey::ShellCloseCurrentProject),
+        Tool::Quit => t(UiKey::ShellQuitApp),
+        Tool::SetLight => t(UiKey::ShellEnableLightTheme),
+        Tool::SetDark => t(UiKey::ShellEnableDarkTheme),
+        Tool::TogglePages => t(UiKey::ShellTogglePagesPanel),
+        Tool::ToggleWorldPanel => t(UiKey::ShellToggleWorldPanel),
+        Tool::Diagnostics => t(UiKey::ShellOpenDiagnostics),
+        Tool::Shortcuts => t(UiKey::ShellShowShortcuts),
+        Tool::LinkInsertNow => t(UiKey::ShellConfirmInsertLink),
+        Tool::MapUndoDrawing => t(UiKey::ShellUndoLastMapStroke),
+        Tool::MapClearDrawings => t(UiKey::ShellClearMapDrawings),
     }
 }
 
@@ -965,7 +984,7 @@ fn zoom_controls_enabled(
     enabled: bool,
 ) -> [Element<'static, Message>; 3] {
     let [out, reset, inward] = actions;
-    let unavailable = "Масштаб недоступен во время прохождения";
+    let unavailable = t(UiKey::ShellZoomUnavailableReader);
     let icon = |bytes, action| {
         if enabled {
             compact_icon_button(bytes, action, false)
@@ -985,9 +1004,9 @@ fn zoom_controls_enabled(
         .style(ui_btn_style(false))
         .on_press_maybe(enabled.then_some(reset));
     [
-        tip(icon(ICON_ZOOM_OUT, out), if enabled {"Отдалить"} else {unavailable}, placement).into(),
+        tip(icon(ICON_ZOOM_OUT, out), if enabled {t(UiKey::ShellZoomOut)} else {unavailable}, placement).into(),
         tip(value, if enabled {reset_hint} else {unavailable}, placement).into(),
-        tip(icon(ICON_ZOOM_IN, inward), if enabled {"Приблизить"} else {unavailable}, placement).into(),
+        tip(icon(ICON_ZOOM_IN, inward), if enabled {t(UiKey::ShellZoomIn)} else {unavailable}, placement).into(),
     ]
 }
 
@@ -1019,7 +1038,7 @@ fn tool_button_message(label:&'static str,tool:Tool,message:Message)->Element<'s
 
 /// Вкладка режима: активная подсвечена акцентом, остальные — нейтральные.
 fn tab_button(name: &'static str, is_active: bool, kind: TabKind) -> Element<'static, Message> {
-    button(text(name).size(FONT_UI))
+    button(localized_text(name).size(FONT_UI))
         .height(Length::Fixed(TOOL_BTN))
         .padding([4, 14])
         .style(ui_btn_style(is_active))
@@ -1161,7 +1180,7 @@ fn paragraph_combo_style(theme: &Theme, status: pick_list::Status, disabled: boo
 fn paragraph_combo<'a>(content: impl Into<Element<'a, Message>>, hint: &'static str, disabled: bool) -> Element<'a, Message> {
     let content = content.into();
     if disabled {
-        tip(Element::new(DisabledParagraphCombo { child: content }), CELL_PARAGRAPH_HINT, tooltip::Position::Bottom).into()
+        tip(Element::new(DisabledParagraphCombo { child: content }), t(UiKey::ShellParagraphFormattingOutsideTable), tooltip::Position::Bottom).into()
     } else {
         tooltip_body(toolbar_dropdown::animate_pick(content), hint, tooltip::Position::Bottom).into()
     }
@@ -1180,7 +1199,7 @@ fn disabled_editor_tool(tool: Tool, hint: &'static str) -> Element<'static, Mess
 /// Подсказка с фоном и обводкой, чтобы не сливалась с тем, что под ней.
 fn tooltip_body<'a>(content: impl Into<Element<'a, Message>>, hint: impl ToString, position: tooltip::Position) -> tooltip::Tooltip<'a, Message> {
     let label = hint.to_string();
-    let boxed = |value: String| container(text(value).size(FONT_SMALL)).padding(7).style(popup_box_style);
+    let boxed = |value: String| container(localized_text(value).size(FONT_SMALL)).padding(7).style(popup_box_style);
     // Второй слой Stack рисуется отдельным слоем рендера: текст из-под подсказки не просвечивает.
     let body = Stack::new().push(boxed(label.clone())).push(boxed(label));
     tooltip(content, body, position).gap(4)
@@ -1313,6 +1332,31 @@ fn list_name(kind: Option<ListKind>) -> String {
         .find(|(_, value)| *value == kind)
         .map_or("Нет", |(name, _)| *name)
         .to_string()
+}
+
+/// Selectors carry canonical identity separately from translated presentation.
+/// A delayed choice cannot become a different formatting operation if language changes.
+#[derive(Debug,Clone)]
+struct LocalizedChoice { canonical:String, label:&'static str }
+impl std::fmt::Display for LocalizedChoice {fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str(self.label)}}
+impl PartialEq for LocalizedChoice{fn eq(&self,other:&Self)->bool{self.canonical==other.canonical}}
+impl Eq for LocalizedChoice{}
+fn localized_choices(canonical:Vec<String>,keys:&[UiKey])->Vec<LocalizedChoice>{
+    debug_assert_eq!(canonical.len(),keys.len());
+    canonical.into_iter().zip(keys.iter().copied()).map(|(canonical,key)|LocalizedChoice{canonical,label:t(key)}).collect()
+}
+fn selected_localized_choice(choices:&[LocalizedChoice],canonical:Option<String>)->Option<LocalizedChoice>{
+    canonical.and_then(|canonical|choices.iter().find(|choice|choice.canonical==canonical).cloned())
+}
+fn localized_pick_font()->iced::Font{
+    #[cfg(target_os="windows")]
+    let family=match i18n_catalog::current_locale(){i18n::Locale::ZhHans=>Some("Microsoft YaHei UI"),i18n::Locale::Ja=>Some("Yu Gothic UI"),_=>None};
+    #[cfg(not(target_os="windows"))]
+    let family=match i18n_catalog::current_locale(){i18n::Locale::ZhHans=>Some("Noto Sans CJK SC"),i18n::Locale::Ja=>Some("Noto Sans CJK JP"),_=>None};
+    family.map_or(iced::Font::DEFAULT,iced::Font::with_name)
+}
+fn localized_pick_shaping()->iced::widget::text::Shaping{
+    if matches!(i18n_catalog::current_locale(),i18n::Locale::ZhHans|i18n::Locale::Ja){iced::widget::text::Shaping::Advanced}else{iced::widget::text::Shaping::Basic}
 }
 
 /// Цвета текста: название и значение `#rrggbb` (или «Авто» — цвет по умолчанию).
@@ -1480,6 +1524,7 @@ enum Tool {
 /// Черновик редактирования карточки доски.
 struct CardEdit {
     typed: board_dialogue_edit::Draft,
+    adaptive: board_adaptive_ui::Draft,
     id: i64,
     epoch: u64,
     space: Option<i64>,
@@ -1579,6 +1624,7 @@ enum EditorContextAction { SelectAll, Copy, Cut, Paste, Delete, Undo, Redo, Page
 
 #[derive(Debug, Clone)]
 enum Message {
+    Setup(setup_ui::Action),
     Publication(publication_ui::Action),
     Ink(ink_annotations::Action),
     ScopedManuscriptHistory{origin:EditorPickContext,ink_scope:ink_annotations::Scope,redo:bool},
@@ -1596,6 +1642,9 @@ enum Message {
     FloatGrab(FloatKind),
     ToggleStartGuide(TabKind),
     MapBrushPalette,
+    MapQuickColor(u32),
+    MapPaletteRing,
+    MapBrushWidth(f32),
     MapInkScoped{scope:map_workspace::MapInkScope,gesture:Option<u64>,action:Box<Message>},
     MapEraserToggle,
     MapAdjacentTool(bool),
@@ -1641,6 +1690,7 @@ enum Message {
     BoardQuickAdd { from: Option<i64>, kind: &'static str },
     BoardQuickSelect(i64),
     BoardQuickRename(i64),
+    BoardVisualRename { surface:GraphSurface,id:i64 },
     BoardContextEdit { project_epoch:u64,board_id:i64,id:i64,rename:bool },
     BoardQuickEditAnswer(i64),
     BoardQuickTitle(String),
@@ -1651,7 +1701,9 @@ enum Message {
     BoardQuickSave,
     BoardQuickCancel,
     BoardPlayOpen,
-    BoardPlayStart(i64),
+    BoardPlayPick{request:u64,id:i64},
+    BoardPlayCancel{request:u64},
+    BoardPlayStart{request:u64,id:i64},
     BoardPlayChoice(i64),
     BoardPlayBack,
     BoardPlayRestart,
@@ -1679,6 +1731,8 @@ enum Message {
     EdgeLabelSave,
     EdgeLabelCancel,
     BoardDialogueEdit{scope:board_dialogue_edit::Scope,action:board_dialogue_edit::Action},
+    AdaptiveCardEdit{scope:board_adaptive_ui::Scope,action:board_adaptive_ui::Action},
+    AdaptiveDropConfirm{request:u64,scope:world_drag::FileScope,accept:bool},
     BoardCardEditScoped{scope:board_dialogue_edit::Scope,action:Box<Message>},
     BoardOpenFieldPicker(i64,writer_world_core::board_fields::BoardFieldTarget),
     BoardFieldPicker{request:u64,action:board_field_ui::Action},
@@ -1706,7 +1760,7 @@ enum Message {
     MapConnectionTitleInput { value: String, scope: MapRouteNameScope },
     MapConnectionSource { marker_id: String, scope: MapEndpointScope },
     MapConnectionTarget { marker_id: String, scope: MapEndpointScope },
-    MapConnectionWorldObject { value: String, scope: MapEndpointScope },
+    MapConnectionWorldObject { value: Option<i64>, scope: MapEndpointScope },
     MapConnectionRename(MapRouteNameScope),
     MapConnectionNameCancel(MapRouteNameScope),
     MapConnectionColorInput { value: String, scope: MapRouteColorScope },
@@ -1979,7 +2033,7 @@ enum FontGridAction { Pick(String), Preview(String), EndPreview, Close }
 // All native actions from the shared palette carry the opening identity.
 // The three visual owners must never route through whichever one is now open.
 #[derive(Debug,Clone)]
-enum PaletteAction { Close, Wheel(f32,f32), Value(f32), Set(Option<String>) }
+enum PaletteAction { Close, Wheel(f32,f32), Value(f32), Set(Option<String>), MapWidth(f32) }
 #[derive(Debug,Clone)]
 enum PaletteOwner { Text(EditorPickContext), Map{epoch:u64,target:Option<MapWorkspaceTarget>}, Accent{epoch:u64,dark:bool} }
 
@@ -2077,6 +2131,16 @@ struct MapMarkerColorScope {
     color_revision: u64,
     data_version: Option<i64>,
 }
+
+#[derive(Debug,Clone)]
+struct MapWorldObjectOption { object_id:Option<i64>,label:String }
+impl std::fmt::Display for MapWorldObjectOption {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {f.write_str(&self.label)}
+}
+impl PartialEq for MapWorldObjectOption {
+    fn eq(&self,other:&Self)->bool {self.object_id==other.object_id}
+}
+impl Eq for MapWorldObjectOption {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MapMarkerOption { id: String, label: String }
@@ -2573,6 +2637,27 @@ fn story_field_specs(card_type: &str) -> &'static [(&'static str, &'static str)]
 /// Ingredient records may already be structured JSON, including stable linked
 /// object IDs. Show their full compact representation rather than an empty
 /// input, and keep their original array/object representation when edited.
+fn display_story_field<'a>(key:&str,fallback:&'a str)->&'a str{
+    use crate::i18n_catalog::{t,UiKey};
+    let label=match key{
+        "scene_summary"=>UiKey::BoardScene,"scene_goal"=>UiKey::BoardGoal,
+        "dialogue_purpose"=>UiKey::BoardDialogueObjective,"short_description"=>UiKey::BoardContext,
+        "speaker"=>UiKey::BoardSpeaker,"dialogue_text"=>UiKey::BoardDialogueLine,
+        "stage_direction"=>UiKey::BoardStageDirection,"menu_text"=>UiKey::BoardChoiceText,
+        "choice_prompt"=>UiKey::BoardQuestion,"choice_options"=>UiKey::BoardOptions,
+        "condition_expression"=>UiKey::BoardCondition,"condition_note"|"instruction_note"|"jump_note"=>UiKey::BoardExplanation,
+        "instruction_expression"=>UiKey::BoardAction,"jump_target"=>UiKey::BoardTargetNode,
+        "hub_description"=>UiKey::BoardDescription,"ending_result"=>UiKey::BoardOutcome,
+        "appearance"=>UiKey::BoardAppearance,"personality"=>UiKey::BoardPersonality,"relationships"=>UiKey::BoardRelationships,
+        "location_type"=>UiKey::BoardTerrainType,"geography"=>UiKey::BoardGeography,"atmosphere"=>UiKey::BoardAtmosphere,
+        "item_type"=>UiKey::BoardItemType,"rarity"=>UiKey::BoardRarity,"properties"=>UiKey::BoardProperties,
+        "organization_type"=>UiKey::BoardOrganizationType,"territory"=>UiKey::BoardTerritory,"goals"=>UiKey::BoardGoals,
+        "ingredients"=>UiKey::BoardResources,"result_name"=>UiKey::BoardResult,"station"=>UiKey::BoardStationLocation,
+        _=>return fallback,
+    };
+    t(label)
+}
+
 fn is_typed_atlas_field(key:&str)->bool{
     matches!(key,"appearance"|"personality"|"relationships"|"location_type"|"geography"|"atmosphere"|
         "item_type"|"rarity"|"properties"|"organization_type"|"territory"|"goals"|"ingredients"|"result_name"|"station")
@@ -2587,9 +2672,9 @@ fn board_field_input_value(key:&str,value:Option<&Value>)->String{
 fn board_field_value_for_save(key:&str,value:&str,previous:Option<&Value>)->Result<Value,String>{
     if is_typed_atlas_field(key) && previous.is_some_and(|v|!v.is_string()&&!v.is_null()){
         let old=previous.unwrap();
-        let parsed:Value=serde_json::from_str(value).map_err(|_|"Некорректный JSON поля. Исходные данные сохранены.".to_string())?;
+        let parsed:Value=serde_json::from_str(value).map_err(|_|crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardInvalidFieldJsonTheOriginalDataWasPreserved).to_string())?;
         if std::mem::discriminant(old)!=std::mem::discriminant(&parsed){
-            return Err("Сохраните исходный тип JSON поля.".into());
+            return Err(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardKeepTheOriginalJsonFieldType).into());
         }
         Ok(parsed)
     }else{
@@ -2694,6 +2779,24 @@ enum Menu {
     Help,
 }
 
+/// Retain canonical findings for identity checks and existing callers, and
+/// keep semantic presentation arguments for re-projection on locale change.
+#[derive(Clone)]
+struct FlowReport {
+    canonical: Vec<(Level,String)>,
+    presentation: Vec<i18n_notice::Arg>,
+}
+impl std::ops::Deref for FlowReport {
+    type Target=[(Level,String)];
+    fn deref(&self)->&Self::Target {&self.canonical}
+}
+impl FlowReport {
+    fn displayed(&self, index:usize, locale:i18n::Locale)->String {
+        if locale==i18n::Locale::Ru {self.canonical[index].1.clone()}
+        else {self.presentation[index].render(locale)}
+    }
+}
+
 /// Вкладки центральной области: редактор страницы, доска сюжета, карта мира.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TabKind {
@@ -2735,6 +2838,8 @@ struct App {
     /// Открытое выпадающее меню (Файл, Вид, Справка).
     menu_open: Option<Menu>,
     settings: Settings,
+    setup_draft: Option<setup_ui::Draft>,
+    setup_next_request: u64,
     /// Видимость боковых панелей (пункты меню «Окна»).
     show_pages: bool,
     /// Открытое контекстное меню.
@@ -2840,12 +2945,15 @@ struct App {
     board_preview: Option<BoardPreview>,
     board_author: BoardAuthor,
     board_viewport: std::cell::Cell<Option<Size>>,
+    // One correction after the first actual board paint, never a live camera lock.
+    board_entry_fit_pending: Option<(f32,(f32,f32))>,
     board_cable_menu: Option<BoardCableMenu>,
     choice_cable_label: Option<String>,
     board_port_anchor: Option<&'static str>,
     graph_cards: Vec<BoardCard>,
     graph_edges: Vec<BoardConnection>,
     graph_image_handles: HashMap<i64, (ImageHandle, (u32, u32))>,
+    graph_adaptive_displays:board_adaptive_canvas::Displays,
     graph_snapshot_images: HashMap<String,(ImageHandle,(u32,u32))>,
     drag: Option<GraphDrag>,
     port_from: Option<i64>,
@@ -2930,7 +3038,7 @@ struct App {
     selected_edge: Option<i64>,
     card_edit: Option<CardEdit>,
     edge_edit: Option<EdgeEdit>,
-    flow_report: Option<Vec<(Level, String)>>,
+    flow_report: Option<FlowReport>,
     board_ux: board_ux::BoardUx,
     modifiers: iced::keyboard::Modifiers,
     board_multi: HashSet<i64>,
@@ -2971,6 +3079,7 @@ struct App {
     object_images: HashMap<i64, ImageHandle>,
     project: Option<OpenProject>,
     status: String,
+    localized_notice: Option<i18n_notice::Notice>,
     /// Last manuscript edit (idle debounce), and start of its pending save
     /// window (maximum wait even while edits keep arriving).
     editor_dirty_since: Option<Instant>,
@@ -3065,7 +3174,7 @@ impl App {
         let panes = pane_grid::State::with_configuration(pane_configuration);
         let (main_window_id, open_main_window) = iced::window::open(main_window_settings());
         let world_gallery = initial_settings.world_gallery;
-        (App { publication: publication_ui::State::default(), ink: ink_annotations::State::default(), board_preview: None, board_cable_menu: None, choice_cable_label: None, board_author: BoardAuthor::default(), board_viewport: std::cell::Cell::new(None), board_port_anchor: None, editor, graph_view: false, graph_cards: Vec::new(), graph_edges: Vec::new(), graph_image_handles: HashMap::new(), graph_snapshot_images: HashMap::new(), drag: None, port_from: None, port_pointer: None, font_grid_open: false, font_grid_origin:None, object_window: false, object_rename: None, next_object_rename: 0, object_window_pos: None, table_window: false, table_float_origin: None, link_float_origin: None, image_menu_origin: None, table_menu_origin: None, editor_menu_origin: None, next_editor_float_request: 0, color_window: false, color_accent: false, palette_origin:None,next_palette_request:0, dialog_task: None, project_creation: None, project_creation_format: 0, creation_draft: None, creation_window_pos: None, next_creation_request: 0, pending_tree_delete: None, pending_world_delete: None, pending_board_delete: None, next_board_delete_request: 0, next_world_delete_request: 0, tree_delete_pos: None, next_tree_delete_request: 0, picked_image: None, image_project_epoch: 0, next_export_request: 0, pending_export: None, vn_export: vn_export_ui::State::default(), manuscript_export: manuscript_export_ui::State::default(), next_image_pick: 0, pending_image_pick: None, pending_paste_pick: None, font_preview: None, format_window: false, format_window_pos: None, hover_page: None, over_pages: false, drag_page: None, docked_page_sequence:0,docked_page_gesture:None, link_window_pos: None, hover_item: None, drag_link: None, world_drag: None, next_world_drag: 0, link_hover: None, color_hsv: (0.0, 0.8, 0.9), table_window_pos: None, table_size: (3, 3), float_drag: None, float_metrics: std::cell::RefCell::new(HashMap::new()), inline_name:None, next_inline_name:0, inline_name_pos:None, board_rename_pos:None, map_removal_pos:None, shortcuts_pos:None, shortcuts_open:false, help_about:false, settings_exit_prompt:None, next_settings_exit_request:0, pet_motion:pet::Motion::default(), tool_guide_open:false, selected_edge: None, card_edit: None, edge_edit: None, flow_report: None, board_ux: board_ux::BoardUx::default(), modifiers: iced::keyboard::Modifiers::default(), board_multi: HashSet::new(), board_band: None, map_multi: HashSet::new(), cursor_pos: (0.0, 0.0), ctx_pos: (0.0, 0.0), selected: None, link_mode: false, link_from: None, layout, layout_revision, layout_format_source:None, layout_instance, layout_is_placeholder: true, paragraph_layout_cache, goal_x: None, image_handles, map_view: false, map: MapData::default(), map_drag: None, map_selected: None, map_connection_selected: None, map_connection_title: String::new(), map_connection_source: String::new(), map_connection_target: String::new(), map_connection_world_object: String::new(), map_connection_color_input: String::new(), map_world_object_names: HashMap::new(), map_marker_color_input: String::new(), map_offset: (0.0, 0.0), map_link_mode: false, map_link_from: None, map_studio: MapStudio::default(), map_drawing_mode: false, map_drawing_points: Vec::new(), pending_map_stroke: None, map_rename_text: String::new(), map_image_handles: HashMap::new(), map_image_sizes: HashMap::new(), pages: Vec::new(), page_rows_version: None, expanded: HashSet::new(), tree_motion: None, tree_workspace:tree_workspace::State::default(), popup_motion:popup_motion::State::default(), tree_selected: None, rename_target: None, rename_text: String::new(), menu_open: None, settings: initial_settings, show_pages, show_world, ctx: None, board_zoom: 1.0, graph_offset: (0.0, 0.0), graph_pan_last: None, map_zoom: 1.0, link_input: String::new(), link_open: false, open_tabs: Vec::new(), tab_overflow: None, active_space: None, active_map_file: None, page_search_open: false, page_search_revision:0, world_search_open: false, world_category_prompt: false, world_category_name: String::new(), world_category_edit_id: None, world_object_prompt: false, world_create_object_origin: None, world_create_object_name: String::new(), world_list_view: world_gallery, world_context_revision:0,world_rows_revision:0,pages_w, world_w, window_w: MAIN_WINDOW_MIN_W, window_h: 900.0, drag_split: None, panel_resize_origin: None, panes, main_window_id: None, main_window_opening: Some(main_window_id), shutdown: ShutdownState::Running, detached_windows: HashMap::new(), detached_input_revision: 0, detached_page_sequence: 0, detached_page_drag: None, detached_kinds: HashSet::new(), saved_panel_layout: None, pending_detach: None, pending_detach_queue: VecDeque::new(), detached_position_dirty_since: None, vars_open: false, dialogue_import_open: false, dialogue_import_title: String::from("Новый диалог"), dialogue_import_purpose: String::new(), dialogue_import_script: text_editor::Content::new(), browser_open: false, map_marker_search: String::new(), map_labels_visible: true, variables: Vec::new(), var_name: String::new(), var_type: String::from("boolean"), var_initial: String::new(), var_description: String::new(), var_edit_id: None, search: String::new(), object_search: String::new(), world_mode: false, categories: Vec::new(), selected_category: None, objects: Vec::new(), selected_object: None, object_name: String::new(), object_short: String::new(), object_desc: String::new(), object_extra_json: text_editor::Content::with_text("{}"), world_form:world_form::State::default(), world_crafting:world_crafting::State::new(), object_typed_values: HashMap::new(), object_images: HashMap::new(), project: None, status, editor_dirty_since: None, editor_dirty_started_at: None, editor_saved_html: None, editor_saved_raw: None, page_recovery_needed: false, page_conflict_needed: false, object_dirty_since: None, object_form_original: None, object_discard: None, card_dirty_since: None }, open_main_window.map(Message::MainWindowOpened))
+        (App { publication: publication_ui::State::default(), ink: ink_annotations::State::default(), board_preview: None, board_cable_menu: None, choice_cable_label: None, board_author: BoardAuthor::default(), board_viewport: std::cell::Cell::new(None), board_entry_fit_pending: None, board_port_anchor: None, editor, graph_view: false, graph_cards: Vec::new(), graph_edges: Vec::new(), graph_image_handles: HashMap::new(), graph_adaptive_displays:HashMap::new(), graph_snapshot_images: HashMap::new(), drag: None, port_from: None, port_pointer: None, font_grid_open: false, font_grid_origin:None, object_window: false, object_rename: None, next_object_rename: 0, object_window_pos: None, table_window: false, table_float_origin: None, link_float_origin: None, image_menu_origin: None, table_menu_origin: None, editor_menu_origin: None, next_editor_float_request: 0, color_window: false, color_accent: false, palette_origin:None,next_palette_request:0, dialog_task: None, project_creation: None, project_creation_format: 0, creation_draft: None, creation_window_pos: None, next_creation_request: 0, pending_tree_delete: None, pending_world_delete: None, pending_board_delete: None, next_board_delete_request: 0, next_world_delete_request: 0, tree_delete_pos: None, next_tree_delete_request: 0, picked_image: None, image_project_epoch: 0, next_export_request: 0, pending_export: None, vn_export: vn_export_ui::State::default(), manuscript_export: manuscript_export_ui::State::default(), next_image_pick: 0, pending_image_pick: None, pending_paste_pick: None, font_preview: None, format_window: false, format_window_pos: None, hover_page: None, over_pages: false, drag_page: None, docked_page_sequence:0,docked_page_gesture:None, link_window_pos: None, hover_item: None, drag_link: None, world_drag: None, next_world_drag: 0, link_hover: None, color_hsv: (0.0, 0.8, 0.9), table_window_pos: None, table_size: (3, 3), float_drag: None, float_metrics: std::cell::RefCell::new(HashMap::new()), inline_name:None, next_inline_name:0, inline_name_pos:None, board_rename_pos:None, map_removal_pos:None, shortcuts_pos:None, shortcuts_open:false, help_about:false, settings_exit_prompt:None, next_settings_exit_request:0, pet_motion:pet::Motion::default(), tool_guide_open:false, selected_edge: None, card_edit: None, edge_edit: None, flow_report: None, board_ux: board_ux::BoardUx::default(), modifiers: iced::keyboard::Modifiers::default(), board_multi: HashSet::new(), board_band: None, map_multi: HashSet::new(), cursor_pos: (0.0, 0.0), ctx_pos: (0.0, 0.0), selected: None, link_mode: false, link_from: None, layout, layout_revision, layout_format_source:None, layout_instance, layout_is_placeholder: true, paragraph_layout_cache, goal_x: None, image_handles, map_view: false, map: MapData::default(), map_drag: None, map_selected: None, map_connection_selected: None, map_connection_title: String::new(), map_connection_source: String::new(), map_connection_target: String::new(), map_connection_world_object: String::new(), map_connection_color_input: String::new(), map_world_object_names: HashMap::new(), map_marker_color_input: String::new(), map_offset: (0.0, 0.0), map_link_mode: false, map_link_from: None, map_studio: MapStudio::default(), map_drawing_mode: false, map_drawing_points: Vec::new(), pending_map_stroke: None, map_rename_text: String::new(), map_image_handles: HashMap::new(), map_image_sizes: HashMap::new(), pages: Vec::new(), page_rows_version: None, expanded: HashSet::new(), tree_motion: None, tree_workspace:tree_workspace::State::default(), popup_motion:popup_motion::State::default(), tree_selected: None, rename_target: None, rename_text: String::new(), menu_open: None, setup_draft:None, setup_next_request:0, settings: initial_settings, show_pages, show_world, ctx: None, board_zoom: 1.0, graph_offset: (0.0, 0.0), graph_pan_last: None, map_zoom: 1.0, link_input: String::new(), link_open: false, open_tabs: Vec::new(), tab_overflow: None, active_space: None, active_map_file: None, page_search_open: false, page_search_revision:0, world_search_open: false, world_category_prompt: false, world_category_name: String::new(), world_category_edit_id: None, world_object_prompt: false, world_create_object_origin: None, world_create_object_name: String::new(), world_list_view: world_gallery, world_context_revision:0,world_rows_revision:0,pages_w, world_w, window_w: MAIN_WINDOW_MIN_W, window_h: 900.0, drag_split: None, panel_resize_origin: None, panes, main_window_id: None, main_window_opening: Some(main_window_id), shutdown: ShutdownState::Running, detached_windows: HashMap::new(), detached_input_revision: 0, detached_page_sequence: 0, detached_page_drag: None, detached_kinds: HashSet::new(), saved_panel_layout: None, pending_detach: None, pending_detach_queue: VecDeque::new(), detached_position_dirty_since: None, vars_open: false, dialogue_import_open: false, dialogue_import_title: String::from("Новый диалог"), dialogue_import_purpose: String::new(), dialogue_import_script: text_editor::Content::new(), browser_open: false, map_marker_search: String::new(), map_labels_visible: true, variables: Vec::new(), var_name: String::new(), var_type: String::from("boolean"), var_initial: String::new(), var_description: String::new(), var_edit_id: None, search: String::new(), object_search: String::new(), world_mode: false, categories: Vec::new(), selected_category: None, objects: Vec::new(), selected_object: None, object_name: String::new(), object_short: String::new(), object_desc: String::new(), object_extra_json: text_editor::Content::with_text("{}"), world_form:world_form::State::default(), world_crafting:world_crafting::State::new(), object_typed_values: HashMap::new(), object_images: HashMap::new(), project: None, status, localized_notice:Some(i18n_notice::Notice::initial(UiKey::ShellOpenOrCreateProject)), editor_dirty_since: None, editor_dirty_started_at: None, editor_saved_html: None, editor_saved_raw: None, page_recovery_needed: false, page_conflict_needed: false, object_dirty_since: None, object_form_original: None, object_discard: None, card_dirty_since: None }, open_main_window.map(Message::MainWindowOpened))
     }
 
     fn panel_resize_signature(&self) -> (f32, f32, Option<Value>, bool) {
@@ -3204,14 +3313,15 @@ impl App {
 
     /// Оценка ширины текста интерфейсного шрифта.
     fn ui_text_w(label: &str, size: f32) -> f32 {
-        label.chars().count() as f32 * size * 0.58
+        if i18n_catalog::current_locale()==i18n::Locale::Ru {label.chars().count() as f32*size*0.58}
+        else{board_cards::label_width(label,size,false).max(label.chars().count() as f32*size*0.58)}
     }
 
     /// Минимальные размеры панелей из их содержимого: каждая надпись, кнопка и строка
     /// инструментов задаёт предел, ниже которого панель не сужается и не сплющивается.
     fn content_mins(&self) -> PaneMins {
         // Страницы: самая длинная строка дерева (отступ, иконка, текст, поля) и заголовок с кнопками.
-        let mut pages = 8.0 * 2.0 + Self::ui_text_w("Страницы", FONT_UI + 1.0) + 2.0 * PANEL_BTN + 3.0 * TOOL_GAP;
+        let mut pages = 8.0 * 2.0 + Self::ui_text_w(t(UiKey::ShellPages), FONT_UI + 1.0) + 2.0 * PANEL_BTN + 3.0 * TOOL_GAP;
         for (depth, row) in self.sidebar_rows() {
             let label_w = Self::ui_text_w(&row.title, FONT_UI) + if self.tree_selected == Some(row.id) { 14.0 } else { 0.0 };
             pages = pages.max(16.0 + 12.0 + 14.0 * depth as f32 + 17.0 + 6.0 + label_w + 12.0);
@@ -3221,7 +3331,7 @@ impl App {
         // Мир: колонка категорий (самое длинное имя) плюс минимальная колонка объектов.
         // Categories are rendered in a fixed 160px column. Long names must
         // not force the entire World panel wider than its 360px compact mode.
-        let world = WORLD_MIN_W.max(Self::ui_text_w("+ Категория", FONT_UI) + 20.0 + 60.0 + 16.0);
+        let world = WORLD_MIN_W.max(Self::ui_text_w(t(UiKey::ShellAddCategory), FONT_UI) + 20.0 + 60.0 + 16.0);
         // Консервативная высота по выбранному режиму. Фактический режим
         // определяется по доступной ширине колонки объектов при раскладке.
         // The fixed portrait and visible label are identical in both modes.
@@ -3321,7 +3431,19 @@ impl App {
         }
     }
 
+    /// Only actual application startup enters the first-run flow. Ordinary
+    /// project fixtures and app state construction retain the existing API.
+    fn new_for_launch() -> (Self, Task<Message>) {
+        let (mut app,task)=Self::new();
+        if !app.settings.setup_completed {
+            app.setup_next_request=1;
+            app.setup_draft=Some(setup_ui::Draft::new(1,true,&app.settings));
+        }
+        (app,task)
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
+        let _locale=i18n_catalog::enter(self.settings.language);
         let task=self.update_dispatch(message);
         // Retire ended/replaced openings even when several messages are
         // processed before the next layout; do not retire suspended drafts.
@@ -3330,13 +3452,34 @@ impl App {
     }
 
     fn update_dispatch(&mut self, message: Message) -> Task<Message> {
+        if self.setup_draft.is_some() {
+            // No queued project or detached-window action may reach the editor
+            // while the full-screen setup draft owns input. Keep actual window
+            // lifecycle and autosave/recovery timers alive.
+            match &message {
+                Message::Setup(..)|Message::MainWindowOpened(..)|Message::DetachedWindowOpened(..)|
+                Message::WindowResized(..)|Message::WindowMoved(..)|Message::AutosaveTick(..)|
+                Message::PopupMotionTick(..)|Message::TreeMotionTick(..)|Message::TreeMotionCancel|
+                Message::WindowCloseRequested(..)|Message::WindowClosed(..)|Message::HeaderInputLost(..)=>{},
+                Message::Key(id,key,_,_) if self.is_main_window(*id) && *key==Key::Named(Named::Escape)=>{
+                    if self.setup_draft.as_ref().is_some_and(|draft|!draft.first_run){ self.setup_draft=None; }
+                    return Task::none();
+                }
+                _=>return Task::none(),
+            }
+            // Closing the application is cancellation, not implicit setup
+            // completion. The existing cooperative shutdown/error gate remains visible.
+            if matches!(&message,Message::WindowCloseRequested(id)|Message::WindowClosed(id) if self.is_main_window(*id)) {
+                self.setup_draft=None;
+            }
+        }
         // Dedicated local mascot events never flow into editor pointer state.
         match &message {
             Message::ToggleTamagotchi=>{
                 if self.shutdown==ShutdownState::Running&&self.shortcuts_open&&self.help_about{
                     self.settings.tamagotchi=!self.settings.tamagotchi;
                     self.pet_motion.hide();self.settings.save();
-                    if let Some(notice)=self.settings.take_notice(){self.status=notice;}
+                    if self.settings.take_notice().is_some(){self.set_settings_notice();}
                 }
                 return Task::none();
             }
@@ -3431,10 +3574,12 @@ impl App {
         if matches!(&message,Message::PointerDown)
             || matches!(&message,Message::PointerDownIn(owner) if self.main_window_id==Some(*owner)||self.detached_windows.contains_key(owner)) {
             self.pending_paste_pick=None;
+            // A real pointer gesture after navigation owns the camera.
+            if self.graph_view { self.board_entry_fit_pending=None; }
         }
         // The editor can remain loaded underneath another surface. Remember
         // only an existing navigation notice, not arbitrary status text.
-        let return_to_editor = if self.active_tab() != TabKind::Editor && self.status.starts_with("Открыто: ") {
+        let return_to_editor = if self.active_tab() != TabKind::Editor && self.notice_is(NoticeKind::Opened,|status|status.starts_with("Открыто: ")) {
             self.project.as_ref().map(|project| (project.page_id, self.editor.document_instance()))
         } else {
             None
@@ -3509,6 +3654,9 @@ impl App {
         if self.board_ux.field_picker.as_ref().is_some_and(|p|!p.current(self)) {
             self.board_ux.field_picker=None;
         }
+        if self.board_ux.adaptive_confirm.as_ref().is_some_and(|p|!p.current(self)){
+            self.board_ux.adaptive_confirm=None;
+        }
         self.refresh_ink();
         if self.world_drag.as_ref().is_some_and(|g| !g.same_view(self)) { self.world_drag = None; }
         self.sync_popup_motion(epoch,old_ctx,old_pos,old_entries,old_menu,old_quick,old_cable,old_tabs,old_surface,old_file,old_guide);
@@ -3520,11 +3668,11 @@ impl App {
                 && self.project.as_ref().is_some_and(|project| project.page_id == id)
                 && self.editor.document_instance() == instance
                 && !self.page_conflict_needed && !self.page_recovery_needed
-                && self.status.starts_with("Открыто: ")
+                && self.notice_is(NoticeKind::Opened,|status|status.starts_with("Открыто: "))
             {
                 if let Some(row) = self.pages.iter().find(|row| row.id == id && row.kind == RowKind::Page) {
                     if self.status.strip_prefix("Открыто: ") != Some(row.title.as_str()) {
-                        self.status = format!("Открыто: {}", row.title);
+                        let title=row.title.clone(); self.set_notice(NoticeKind::Opened,UiKey::ShellOpenedNamed,&[("p0",&title)]);
                     }
                 }
             }
@@ -3596,7 +3744,7 @@ impl App {
         }
         match owner{
             PaletteOwner::Text(origin)=>!self.color_accent&&!self.map_studio.brush_palette_open&&self.menu_open.is_none()&&self.editor_scope_matches(origin),
-            PaletteOwner::Map{epoch,target}=>!self.color_accent&&self.map_studio.brush_palette_open&&self.map_view&&self.map_drawing_mode&&!self.map_studio.erasing&&self.menu_open.is_none()&&*epoch==self.image_project_epoch&&*target==self.current_map_target(),
+            PaletteOwner::Map{epoch,target}=>!self.color_accent&&self.map_studio.brush_palette_open&&self.map_view&&self.map_drawing_mode&&self.menu_open.is_none()&&*epoch==self.image_project_epoch&&*target==self.current_map_target(),
             PaletteOwner::Accent{epoch,dark}=>self.color_accent&&!self.map_studio.brush_palette_open&&self.menu_open==Some(Menu::View)&&*epoch==self.image_project_epoch&&*dark==self.settings.dark,
         }
     }
@@ -3625,11 +3773,11 @@ impl App {
 
     fn finish_table_float(&mut self, request:u64, rows:usize,cols:usize) {
         if !self.table_window || !self.valid_editor_float(self.table_float_origin.as_ref(),request) {
-            self.status="Таблица не добавлена: открытый редактор изменился. Откройте инструмент снова.".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellTableNotAddedEditorChanged);
             return;
         }
         if self.editor.in_cell() {
-            self.status="Для вставки таблицы поставьте курсор вне ячейки".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellTableOutsideCell);
         } else {
             self.editor.insert_table(rows,cols);
         }
@@ -3638,12 +3786,12 @@ impl App {
 
     fn finish_link_float(&mut self, request:u64) {
         if !self.link_open || !self.valid_editor_float(self.link_float_origin.as_ref(),request) {
-            self.status="Ссылка не добавлена: открытый редактор изменился. Откройте инструмент снова.".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellLinkEditorChangedReopen);
             return;
         }
         let url=self.link_input.trim().to_owned();
         if url.is_empty() {
-            self.status="Введите адрес ссылки.".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellEnterLinkAddress);
             return;
         }
         self.editor.insert_link(&url,&url);
@@ -3673,7 +3821,7 @@ impl App {
 
     fn clipboard_read_task(&mut self) -> Task<Message> {
         let Some(id) = self.begin_paste_request() else {
-            self.status = "Вставка отменена: текстовая страница недоступна".into();
+            self.set_notice_label(NoticeKind::Clipboard,UiKey::BoardPasteCanceledTextPageIsUnavailable);
             return Task::none();
         };
         iced::clipboard::read().map(move |text| Message::EditorPasteText(id, text))
@@ -3682,21 +3830,21 @@ impl App {
     fn finish_paste(&mut self, id: u64, content: Option<String>) {
         if self.pending_paste_pick.as_ref().map(|p| p.0) != Some(id) {
             if self.pending_paste_pick.is_none() && id==self.next_image_pick && content.as_ref().is_some_and(|text| !text.is_empty())
-                && (self.status.is_empty()||self.status.starts_with("Открыто: ")||self.clipboard_notice_current()) {
+                && (self.status.is_empty()||self.notice_is(NoticeKind::Opened,|status|status.starts_with("Открыто: "))||self.clipboard_notice_current()) {
                 // A stale completion must not overwrite an intervening
                 // save/conflict/other actionable notice from the new owner.
-                self.status = "Вставка отменена: прежний запрос больше не относится к открытому документу".into();
+                self.set_notice_label(NoticeKind::Clipboard,UiKey::ShellPasteCanceledOldRequest);
             }
             return;
         }
         let Some((_, origin)) = self.pending_paste_pick.take() else { return; };
         let Some(content) = content.filter(|text| !text.is_empty()) else { return; };
         if self.editor_pick_context() != Some(origin) {
-            self.status = "Вставка отменена: документ или положение курсора изменилось".into();
+            self.set_notice_label(NoticeKind::Clipboard,UiKey::ShellPasteCanceledChanged);
             return;
         }
         self.editor.insert_text(&content);
-        self.replace_old_clipboard_notice("Текст вставлен");
+        self.replace_old_clipboard_notice(UiKey::ShellTextPasted);
     }
 
     fn image_pick_context(&self, retry: &Message) -> Option<ImagePickContext> {
@@ -3777,14 +3925,14 @@ impl App {
     fn finish_image_pick(&mut self, id: u64, retry: Message, path: Option<PathBuf>) -> Task<Message> {
         if !matches!(self.pending_image_pick.as_ref(), Some((pending, _)) if *pending == id) {
             if self.pending_image_pick.is_none() && path.is_some() {
-                self.status = "Изображение не добавлено: прежний запрос больше не относится к открытому проекту".into();
+                self.set_notice_label(NoticeKind::General,UiKey::ShellImageAddOldProject);
             }
             return Task::none();
         }
         let Some((_, origin)) = self.pending_image_pick.take() else { return Task::none(); };
         let Some(path) = path else { return Task::none(); };
         if self.image_pick_context(&retry) != Some(origin) {
-            self.status = "Изображение не добавлено: цель выбора изменилась.".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellImageAddTargetChanged);
             return Task::none();
         }
         self.picked_image = Some(path);
@@ -3800,11 +3948,11 @@ impl App {
             return Some(path);
         }
         let Some(request) = self.begin_image_pick(&retry) else {
-            self.status = "Изображение не добавлено: цель выбора недоступна".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellImageAddTargetUnavailable);
             return None;
         };
         let dialog = rfd::AsyncFileDialog::new()
-            .add_filter("Изображения", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
+            .add_filter(t(UiKey::ShellImages), &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
             .pick_file();
         self.dialog_task = Some(Task::perform(dialog, move |file| {
             Message::ImagePicked(request, Box::new(retry.clone()), file.map(|f| f.path().to_path_buf()))
@@ -3892,7 +4040,7 @@ impl App {
         if self.detached_page_search_blocked() { return; }
         let Some(owner)=owner else {
             // The restore/open callback has not registered this window yet.
-            self.status="Панель «Страницы» ещё открывается. Повторите поиск позже.".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellPagesPanelStillOpening);
             return;
         };
         if !self.detached_windows.get(&owner).is_some_and(|w|w.active==PaneKind::Pages) {
@@ -3936,7 +4084,7 @@ impl App {
             ||!at.x.is_finite()||!at.y.is_finite()||!self.sidebar_rows().iter().any(|(_,row)|row.id==id){return;}
         let Some(version)=self.project.as_ref().and_then(|p|PageRowsVersion::read(&p.db)) else{return;};
         if self.page_rows_version.as_ref()!=Some(&version){
-            self.refresh_pages();self.status="Список страниц изменился. Повторите перетаскивание.".into();return;
+            self.refresh_pages();self.set_notice_label(NoticeKind::General,UiKey::ShellPageListChangedDrag);return;
         }
         self.cancel_detached_page_gesture();
         self.docked_page_sequence=self.docked_page_sequence.wrapping_add(1);
@@ -3959,7 +4107,7 @@ impl App {
             ||target.is_some_and(|id|!self.sidebar_rows().iter().any(|(_,row)|row.id==id)){return;}
         let current=self.project.as_ref().and_then(|p|PageRowsVersion::read(&p.db));
         if current.as_ref()!=Some(&gesture.version)||self.page_rows_version.as_ref()!=Some(&gesture.version){
-            self.refresh_pages();self.status="Список страниц изменился. Повторите перетаскивание.".into();return;
+            self.refresh_pages();self.set_notice_label(NoticeKind::General,UiKey::ShellPageListChangedDrag);return;
         }
         self.move_page_from_drop(gesture.id,target,&gesture.version);
     }
@@ -3992,7 +4140,7 @@ impl App {
         let Some(version)=self.project.as_ref().and_then(|project|PageRowsVersion::read(&project.db)) else{return;};
         if self.page_rows_version.as_ref()!=Some(&version) {
             self.refresh_pages();
-            self.status="Список страниц изменился. Повторите перетаскивание.".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellPageListChangedDrag);
             return;
         }
         self.clear_docked_tree_drag();
@@ -4014,7 +4162,7 @@ impl App {
         let current=self.project.as_ref().and_then(|project|PageRowsVersion::read(&project.db));
         if current.as_ref()!=Some(&gesture.version) || self.page_rows_version.as_ref()!=Some(&gesture.version) {
             self.refresh_pages();
-            self.status="Список страниц изменился. Повторите перетаскивание.".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellPageListChangedDrag);
             return;
         }
         self.move_page_from_drop(gesture.id,target,&gesture.version);
@@ -4107,11 +4255,15 @@ impl App {
                 }
                 *action
             }
+            Message::BoardVisualRename{surface,id}=>{
+                if self.graph_surface()!=Some(surface)||!self.graph_cards.iter().any(|c|c.id==id&&matches!(c.card_type.as_str(),"ending"|"note")){return Task::none();}
+                Message::BoardQuickRename(id)
+            }
             Message::BoardCreateScoped{surface,context_revision,key,origin}=>{
                 if self.graph_surface()!=Some(surface)||self.ctx!=Some(CtxMenu::BoardEmpty)
                     ||self.world_context_revision!=context_revision{return Task::none();}
                 if !self.board_drop_binding_current(surface.file){
-                    self.status="Не удалось добавить карточку: Доска изменилась. Откройте её заново.".into();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellAddCardBoardChanged);
                     return Task::none();
                 }
                 board_create_at=origin;
@@ -4125,7 +4277,7 @@ impl App {
                 if self.board_file_drop_scope()!=Some(scope)||self.board_ux.loaded_layout_revision!=revision
                     ||(context&&self.ctx!=Some(CtxMenu::BoardEmpty)){return Task::none();}
                 if !self.board_drop_binding_current(scope){
-                    self.status="Не удалось расставить узлы: Доска изменилась. Откройте её заново.".into();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellArrangeNodesBoardChanged);
                     return Task::none();
                 }
                 Message::Tool(Tool::FlowLayout)
@@ -4148,6 +4300,10 @@ impl App {
                     PaletteAction::Wheel(h,s)=>Message::ColorWheel(h,s),
                     PaletteAction::Value(v)=>Message::ColorValue(v),
                     PaletteAction::Set(color)=>Message::ColorSet(color),
+                    PaletteAction::MapWidth(width)=>{
+                        if !matches!(owner,PaletteOwner::Map{..}){return Task::none();}
+                        Message::MapBrushWidth(width)
+                    }
                 }
             }
             Message::BoardCardEditScoped{scope,action}=>{
@@ -4190,7 +4346,7 @@ impl App {
                 return Task::none();
             }
             if matches!(&message,Message::Tool(Tool::Table|Tool::InsertLink)|Message::MenuItem(Tool::Table|Tool::InsertLink)) {
-                self.status="Закройте карточку Мира, чтобы продолжить редактирование документа.".into();
+                self.set_notice_label(NoticeKind::General,UiKey::ShellCloseWorldCardToEdit);
                 return Task::none();
             }
         }
@@ -4201,12 +4357,12 @@ impl App {
             if self.project_creation.is_some() { return Task::none(); }
             if !self.settings.recent.iter().any(|entry| std::path::Path::new(entry) == path.as_path()) {
                 self.menu_open = None;
-                self.status = format!("Проекта больше нет в списке недавних: {}. Откройте его через «Открыть проект».", path.display());
+                self.set_notice(NoticeKind::General,UiKey::ShellRecentProjectRemoved,&[("p0",&path.display().to_string())]);
                 return Task::none();
             }
             if !path.is_file() {
                 self.menu_open = None;
-                self.status = format!("Файл проекта не найден: {}. Если он перемещён, выберите его через «Открыть проект».", path.display());
+                self.set_notice(NoticeKind::General,UiKey::ShellProjectFileMovedHint,&[("p0",&path.display().to_string())]);
                 return Task::none();
             }
         }
@@ -4220,7 +4376,7 @@ impl App {
                     &&self.ctx==Some(CtxMenu::Page(*id))&&self.tree_selected==Some(*id){
                     self.ctx=None;self.refresh_pages();
                 }
-                self.status = "Проект или элемент изменились. Откройте меню страницы заново.".into();
+                self.set_notice_label(NoticeKind::General,UiKey::ShellProjectOrItemChanged);
                 return Task::none();
             }
         }
@@ -4237,7 +4393,7 @@ impl App {
                 if scope.epoch!=self.image_project_epoch||scope.menu_revision!=self.world_context_revision||scope.rows_revision!=self.world_rows_revision
                     ||self.ctx.as_ref()!=Some(&target)||self.selected_category!=Some(scope.category_id)
                     ||(if category{*id!=scope.category_id}else{self.selected_object!=Some(*id)}){
-                    self.status="Меню или элемент изменились. Откройте меню заново.".into();return Task::none();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellMenuOrItemChanged);return Task::none();
                 }
                 let current=self.project.as_ref().is_some_and(|p|{
                     let Some(cached_category)=self.categories.iter().find(|c|c.id==scope.category_id) else{return false;};
@@ -4248,7 +4404,7 @@ impl App {
                 });
                 if !current{
                     self.ctx=None;self.refresh_world();
-                    self.status="Объект или категория изменились. Откройте меню заново.".into();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellObjectOrCategoryChanged);
                     return Task::none();
                 }
             }
@@ -4263,7 +4419,7 @@ impl App {
                 // clipboard request; neither belongs to this stale action.
                 let newer=self.pending_paste_pick.is_some()||self.ctx==Some(CtxMenu::Editor)
                     &&self.editor_menu_origin.as_ref().is_some_and(|(id,origin)|*id!=*request&&self.editor_scope_matches(origin));
-                if !newer {self.status="Меню редактора изменилось. Откройте его заново.".into();}
+                if !newer {self.set_notice_label(NoticeKind::Clipboard,UiKey::ShellEditorMenuChanged);}
                 return Task::none();
             }
         }
@@ -4273,7 +4429,7 @@ impl App {
         if let Message::CtxAction(CtxAction::Table{request,..},_)=&message {
             if self.ctx!=Some(CtxMenu::Editor)||!self.editor.in_cell()
                 ||!self.valid_editor_float(self.table_menu_origin.as_ref(),*request) {
-                self.status="Таблица не изменена: цель меню изменилась. Откройте меню заново.".into();
+                self.set_notice_label(NoticeKind::General,UiKey::ShellTableNotChangedMenuTarget);
                 return Task::none();
             }
         }
@@ -4296,7 +4452,7 @@ impl App {
                 _=>true,
             };
             if !current {
-                self.status="Меню или элемент изменились. Откройте меню удаления заново.".into();
+                self.set_notice_label(NoticeKind::General,UiKey::ShellDeleteMenuTargetChanged);
                 return Task::none();
             }
         }
@@ -4343,6 +4499,24 @@ impl App {
             }
         }
 
+        if let Some((request,scope))=self.board_ux.adaptive_confirm.as_ref().map(|p|(p.request,p.scope)){
+            if let Message::Key(_,key,_,_)=&message{
+                if *key==Key::Named(Named::Escape){self.adaptive_confirm_action(request,scope,false);}
+                return Task::none();
+            }
+            if matches!(&message,Message::OpenRecent(_) | Message::NewProjectPath(_) | Message::NewProjectPrepared(_)){
+                self.board_ux.adaptive_confirm=None;
+            }else if !matches!(&message,Message::AdaptiveDropConfirm{..}
+                | Message::FloatGrab(FloatKind::BoardCard) | Message::FloatMove(_) | Message::FloatDrop
+                | Message::PointerMoved{..} | Message::ModifiersChanged(..) | Message::HeaderInputLost(_)
+                | Message::WindowResized(..) | Message::WindowMoved(..)
+                | Message::WindowCloseRequested(_) | Message::WindowClosed(_)
+                | Message::MainWindowOpened(_) | Message::DetachedWindowOpened(..)
+                | Message::AutosaveTick(_) | Message::TreeMotionTick(_) | Message::TreeMotionCancel
+                | Message::PopupMotionTick(_) | Message::SplitEnd(..) | Message::SplitCancel | Message::Noop){
+                return Task::none();
+            }
+        }
         if let Some(request)=self.board_ux.field_picker.as_ref().map(|p|p.request) {
             if let Message::Key(_,key,_,_)=&message {
                 if *key==Key::Named(Named::Escape){self.board_field_picker_action(request,board_field_ui::Action::Close);}
@@ -4492,7 +4666,7 @@ impl App {
                     || !self.map_reselect_is_current()
                     || !self.map_action_target_exists(&action)
                 {
-                    self.status = "Карта или выбранный элемент изменились. Откройте карту и выберите действие заново.".into();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellMapOrItemChanged);
                     return Task::none();
                 }
                 *action
@@ -4511,11 +4685,11 @@ impl App {
                 || *scope != self.marker_browser_scope()
                 || !self.map.marker(id).is_some_and(|marker|map_marker_matches_query(marker,&self.map_marker_search))
             {
-                self.status = "Карта или поиск изменились. Выберите место заново.".into();
+                self.set_notice_label(NoticeKind::General,UiKey::ShellMapOrSearchChanged);
                 return Task::none();
             }
             if !self.map_reselect_is_current() {
-                self.status = "Карта изменилась. Откройте её снова и выберите место.".into();
+                self.set_notice_label(NoticeKind::General,UiKey::ShellMapChangedReopen);
                 return Task::none();
             }
         }
@@ -4542,7 +4716,7 @@ impl App {
                 });
                 if !current {
                     self.refresh_pages();
-                    if !self.page_conflict_needed&&!self.page_recovery_needed{self.status="Результат поиска изменился. Выберите страницу заново.".into();}
+                    if !self.page_conflict_needed&&!self.page_recovery_needed{self.set_notice_label(NoticeKind::General,UiKey::ShellSearchResultChanged);}
                     return Task::none();
                 }
                 Message::TreeSelect(id)
@@ -4550,7 +4724,7 @@ impl App {
             other=>other,
         };
         if self.board_preview.is_some() && self.active_tab() == TabKind::Board && board_workspace::is_edit(&message) {
-            self.status = "В режиме прохождения доска доступна только для чтения".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellReaderBoardReadOnly);
             return Task::none();
         }
         if self.graph_view && board_journey::leaves_inline_edit(&message) && !self.persist_board_quick() {
@@ -4579,7 +4753,7 @@ impl App {
         });
         let object_context_before = track_object.then(|| (self.project.as_ref().map(|p| p.db.path().to_path_buf()), self.selected_object));
         let object_values_before = track_object.then(|| (self.object_name.clone(), self.object_short.clone(), self.object_desc.clone()));
-        let track_card = matches!(&message, Message::BoardDialogueEdit{..} | Message::CardEditTitle(_) | Message::CardEditAction(_) | Message::BoardChoiceLines(_) |
+        let track_card = matches!(&message, Message::BoardDialogueEdit{..} | Message::AdaptiveCardEdit{..} | Message::CardEditTitle(_) | Message::CardEditAction(_) | Message::BoardChoiceLines(_) |
             Message::CardFieldInput { .. } | Message::CustomFieldAdd | Message::CustomFieldLabel { .. } |
             Message::CustomFieldValue { .. } | Message::CustomFieldRemove(_));
         let card_before = track_card.then(|| self.card_edit_fingerprint()).flatten();
@@ -4596,6 +4770,7 @@ impl App {
         }
         let mut clip_task: Task<Message> = Task::none();
         match message {
+            Message::Setup(action)=>clip_task=setup_ui::handle(self,action),
             Message::Publication(_)=>unreachable!("publication intercepted above"),
             Message::Ink(action)=>self.ink_action(action),
             Message::ScopedManuscriptHistory{..}=>unreachable!("scoped toolbar history normalized before updates"),
@@ -4685,7 +4860,7 @@ impl App {
                 {
                     if key == Key::Named(Named::Escape) {
                         self.cancel_board_link();
-                        self.status = "Создание связи отменено".into();
+                        self.set_notice_label(NoticeKind::General,UiKey::ShellConnectionCreationCanceled);
                     }
                     return Task::none();
                 }
@@ -4755,19 +4930,19 @@ impl App {
             }
             Message::GraphCableCancel => {
                 self.cancel_board_link();
-                self.status="Создание связи отменено".into();
+                self.set_notice_label(NoticeKind::General,UiKey::ShellConnectionCreationCanceled);
             }
             Message::GraphRelease => {
                 self.board_ux.native_graph_gesture=None;
                 self.choice_cable_label=None;
-                if self.port_from.is_some() { self.status = "Перетаскивание отменено".into(); }
+                if self.port_from.is_some() { self.set_notice_label(NoticeKind::General,UiKey::ShellDragCanceled); }
                 self.port_from = None;
                 self.board_port_anchor = None;
                 self.port_pointer = None;
                 self.board_band = None;
                 self.drag_release();
             }
-            Message::GraphPanStart { x, y } => self.graph_pan_last = Some((x, y)),
+            Message::GraphPanStart { x, y } => { self.board_entry_fit_pending=None; self.graph_pan_last = Some((x, y)); },
             Message::GraphPanMove { x, y } => {
                 if let Some((last_x, last_y)) = self.graph_pan_last {
                     self.graph_offset.0 += x - last_x;
@@ -4777,6 +4952,7 @@ impl App {
             }
             Message::GraphPanEnd => self.graph_pan_last = None,
             Message::GraphZoomAt { x, y, factor } => {
+                self.board_entry_fit_pending=None;
                 let point = Point::new(x, y);
                 let (zoom, offset) = graph_zoom_at(self.board_zoom, self.graph_offset, point, factor);
                 self.board_zoom = zoom;
@@ -4789,6 +4965,7 @@ impl App {
                 if self.persist_board_quick() { self.select_story_card(id, true); }
             }
             Message::BoardQuickRename(id) => clip_task = self.edit_story_title(id),
+            Message::BoardVisualRename{..}=>unreachable!("title click normalized before dispatch"),
             Message::BoardContextEdit{project_epoch,board_id,id,rename}=>{
                 if self.graph_view && self.board_preview.is_none() && self.image_project_epoch==project_epoch
                     && matches!(self.ctx.as_ref(),Some(CtxMenu::BoardCard(current)) if *current==id)
@@ -4810,17 +4987,19 @@ impl App {
             }
             Message::BoardQuickCancel => self.cancel_board_quick(),
             Message::BoardPlayOpen => clip_task = self.open_board_preview(),
-            Message::BoardPlayStart(id) => clip_task = self.start_board_preview(id),
+            Message::BoardPlayPick{request,id}=>self.choose_board_preview(request,id),
+            Message::BoardPlayCancel{request}=>self.cancel_board_preview_choice(request),
+            Message::BoardPlayStart{request,id}=>clip_task=self.confirm_board_preview(request,id),
             Message::BoardPlayChoice(id) => clip_task = self.board_preview_step(id),
             Message::BoardPlayBack => clip_task = self.board_preview_back(),
             Message::BoardPlayRestart => clip_task = self.board_preview_restart(),
-            Message::BoardPlayExit => { self.board_preview = None; self.status = "Редактирование доски".into(); }
+            Message::BoardPlayExit => { self.board_preview = None; self.set_notice_label(NoticeKind::General,UiKey::BoardBoardEditing); }
             Message::BoardChoiceLines(action) => {
                 if let Some(lines) = self.card_edit.as_mut().and_then(|edit| edit.choice_lines.as_mut()) { lines.perform(action); }
             }
             Message::GraphTerminalPort(id) => {
                 self.select_story_card(id,false);
-                self.status = "Вход финала · сюда можно подвести связь".into();
+                self.set_notice_label(NoticeKind::General,UiKey::BoardEndingInputConnectALinkHere);
             }
             Message::BoardNoteEdit(id) => {
                 if self.graph_cards.iter().any(|c|c.id==id && c.card_type=="note") {
@@ -4837,7 +5016,7 @@ impl App {
                 self.board_port_anchor=Some(board_cards::CHOICE_ROW_ANCHOR);
                 self.port_pointer=None;
                 self.choice_cable_label=Some(label.clone());
-                self.status=format!("Ответ «{label}»: подведите связь к следующей карточке");
+                self.set_notice(NoticeKind::General,UiKey::ShellChoiceAnswerConnectHint,&[("label",&label.to_string())]);
                 self.board_ux.native_graph_gesture=native_graph_gesture;
             }
             Message::GraphPortPress { id, anchor } => {
@@ -4850,7 +5029,7 @@ impl App {
                 self.selected = Some(id);
                 self.port_from = Some(id);
                 self.port_pointer = None;
-                self.status = "Перетащите на другую карточку, чтобы связать".to_string();
+                self.set_notice_label(NoticeKind::General,UiKey::BoardDragToAnotherCardToConnect);
             }
             Message::GraphDrop { x, y } => {
                 self.board_ux.native_graph_gesture=None;
@@ -4893,12 +5072,14 @@ impl App {
             }
             Message::EdgePress { id } => {
                 self.select_board_edge(id);
-                self.status = "Связь выбрана: «Удалить связь» или Delete".to_string();
+                self.set_notice_label(NoticeKind::General,UiKey::BoardConnectionSelectedChooseDeleteConnectionOrPressDelete);
             }
             Message::DeleteSelectedEdge => self.delete_selected_edge(),
             Message::BoardDeleteEdge(scope) => self.delete_board_edge_verified(scope),
             Message::OpenCardEdit => self.open_card_edit(),
             Message::BoardDialogueEdit{scope,action}=>self.apply_board_dialogue_edit(scope,action),
+            Message::AdaptiveCardEdit{scope,action}=>clip_task=self.apply_adaptive_edit(scope,action),
+            Message::AdaptiveDropConfirm{request,scope,accept}=>self.adaptive_confirm_action(request,scope,accept),
             Message::CardEditTitle(value) => {
                 if let Some(edit) = self.card_edit.as_mut() {
                     edit.title = value;
@@ -4936,6 +5117,7 @@ impl App {
                 if self.project.is_some() {
                     self.fix_pane_sizes(self.window_w);
                 }
+                self.finish_board_entry_fit();
                 self.run_autosave(now)
             }
             Message::TreeMotionTick(now) => {
@@ -4967,7 +5149,7 @@ impl App {
             Message::DockedPageReject{epoch,request}=>{
                 if self.docked_page_gesture.as_ref().is_some_and(|g|g.epoch==epoch&&g.request==request){
                     self.cancel_docked_page_gesture(request);
-                    self.status="Не перемещено. Выберите страницу, папку или свободное место.".into();
+                    self.set_notice_label(NoticeKind::General,UiKey::BoardNotMovedChooseAPageFolderOrEmptySpace);
                 }
             },
             Message::FlowReportClose => self.flow_report = None,
@@ -5034,7 +5216,7 @@ impl App {
             Message::MapContextUnlinkWorldObject(id) => {
                 self.ctx = None;
                 if self.map_context_select_connection(id) {
-                    self.set_map_connection_world_object("Без привязки");
+                    self.set_map_connection_world_object(None);
                 }
             }
             Message::MapConnectionTitleInput { value, scope } => {
@@ -5044,7 +5226,7 @@ impl App {
             Message::MapConnectionTarget { marker_id, scope } => self.set_map_connection_endpoint(false, &marker_id, &scope),
             Message::MapConnectionWorldObject { value, scope } => {
                 if self.map_endpoint_context_current(&scope) {
-                    self.set_map_connection_world_object(&value);
+                    self.set_map_connection_world_object(value);
                 }
             }
             Message::MapConnectionRename(scope) => {
@@ -5101,6 +5283,10 @@ impl App {
                 self.map_studio.route_color_revision = self.map_studio.route_color_revision.wrapping_add(1);
                 self.map_studio.folded = !self.map_studio.folded;
                 if self.map_studio.folded { self.browser_open = false; }
+                if self.map_view && self.project.is_some() {
+                    self.settings.map_guide_folded = self.map_studio.folded;
+                    self.settings.save();
+                }
             }
             Message::MapToggleDetails => {
                 self.map_studio.marker_color_revision = self.map_studio.marker_color_revision.wrapping_add(1);
@@ -5113,11 +5299,10 @@ impl App {
                     // action. A rejected pending draft or read failure must
                     // keep its own diagnostic. Navigation has its own status.
                     if self.map_reselect_is_current() {
-                        self.status = "Карта обновлена".into();
+                        self.set_notice_label(NoticeKind::General,UiKey::ShellMapUpdated);
                     } else {
-                        let error="Карта изменилась во время обновления. Повторите.";
-                        self.map_studio.save_error=Some(error.into());
-                        self.status=error.into();
+                        self.map_studio.save_error=Some(map_workspace::MapError::label(UiKey::MapReloadRace));
+                        self.set_notice_label(NoticeKind::General,UiKey::MapReloadRace);
                     }
                 }
             },
@@ -5141,6 +5326,7 @@ impl App {
                     self.map_studio.native_ink_gesture=native_map_gesture;
                     if let Some(id)=native_map_gesture{self.map_studio.last_native_ink_gesture=id;}
                     self.map_studio.stroke_color = Some(self.map_studio.brush_color().into_owned());
+                    self.map_studio.stroke_width = self.map_studio.brush_width;
                     self.map_drawing_points.clear(); self.map_drawing_points.push((x,y));
                     if self.map_studio.erasing{self.start_map_eraser_preview();}
                     else{self.map_studio.eraser_preview=None;}
@@ -5240,7 +5426,7 @@ impl App {
             Message::TableWindowClose => self.close_table_float(),
             Message::TableSize(rows, cols) => self.table_size = (rows.clamp(1, 30), cols.clamp(1, 20)),
             Message::TableInsert(..) => {
-                self.status="Таблица не добавлена: откройте инструмент снова.".into();
+                self.set_notice_label(NoticeKind::General,UiKey::ShellTableNotAddedReopenTool);
             }
             Message::TableFloatInsert(request,rows,cols) => self.finish_table_float(request,rows,cols),
             Message::ToggleStartGuide(tab) => self.board_ux.toggle_guide(tab),
@@ -5252,7 +5438,7 @@ impl App {
             Message::FloatDrop => self.float_drag = None,
             Message::HeaderInputLost(window_id) => {
                 if self.detached_page_drag.as_ref().is_some_and(|g|g.scope.owner==window_id) {
-                    if self.cancel_detached_page_gesture() {self.status="Перетаскивание отменено. Для переноса между окнами верните панель в основное окно.".into();}
+                    if self.cancel_detached_page_gesture() {self.set_notice_label(NoticeKind::General,UiKey::ShellDragCanceledDockPanel);}
                 }
                 if self.main_window_id == Some(window_id) {
                     self.world_drag = None;
@@ -5319,12 +5505,12 @@ impl App {
                         // The live custom JSON editor must remain authoritative.
                         // Invalid JSON cannot be overwritten by a typed-field action.
                         if action.is_edit() {
-                            if let Err(error)=normalize_world_extra_json(&self.object_extra_json.text()) {self.status=error;return Task::none();}
+                            if let Err(error)=normalize_world_extra_json(&self.object_extra_json.text()) {self.set_notice_arg(NoticeKind::General,error);return Task::none();}
                         }
                         if let Some(value)=self.world_form.edit_typed(&key,action){
                             match update_world_extra_field(&self.object_extra_json.text(),&key,&value){
                                 Ok(updated)=>{self.object_typed_values.insert(key,value);self.object_extra_json=text_editor::Content::with_text(&updated);self.object_dirty_since=Some(Instant::now());},
-                                Err(error)=>{self.world_form.sync_typed(&self.object_typed_values);self.status=error;}
+                                Err(error)=>{self.world_form.sync_typed(&self.object_typed_values);self.set_notice_arg(NoticeKind::General,error);}
                             }
                         }
                     }
@@ -5332,7 +5518,7 @@ impl App {
             }
             Message::ObjectExtraEdit(action) => {
                 if action.is_edit()&&world_crafting::structured_ingredients_pending(self){
-                    self.status=world_crafting::INGREDIENTS_DRAFT_NOTICE.into();return Task::none();
+                    self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeCraftIngredientsJsonRequired);return Task::none();
                 }
                 let previous=self.object_extra_json.text();
                 self.object_extra_json.perform(action);
@@ -5359,8 +5545,8 @@ impl App {
                             self.object_typed_values.insert(key,value);
                             self.world_form.sync_typed(&self.object_typed_values);
                             self.object_dirty_since=Some(Instant::now());
-                            self.status=world_crafting::INGREDIENTS_DRAFT_NOTICE.into();
-                        }else {self.status=error;}
+                            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeCraftIngredientsJsonRequired);
+                        }else {self.set_notice_arg(NoticeKind::General,error);}
                     },
                 }
             },
@@ -5370,9 +5556,10 @@ impl App {
                 self.next_export_request=self.next_export_request.wrapping_add(1);
                 let request=self.next_export_request;
                 self.pending_export=Some((request,self.image_project_epoch));
-                self.dialog_task=Some(project_creation::pick_save_dialog(self.main_window_id, || {
-                    rfd::AsyncFileDialog::new().set_title("Экспорт проекта в JSON")
-                        .add_filter("Игровые данные JSON",&["json"]).set_file_name("WorldWriter.json")
+                let locale=self.settings.language;
+                self.dialog_task=Some(project_creation::pick_save_dialog_with(self.main_window_id, move|| {
+                    rfd::AsyncFileDialog::new().set_title(i18n_catalog::tr(locale,i18n_catalog::UiKey::ShellExportProjectJson))
+                        .add_filter(i18n_catalog::tr(locale,i18n_catalog::UiKey::ShellGameDataJson),&["json"]).set_file_name("WorldWriter.json")
                 }).map(move |path|Message::ExportGamePicked(request,path)));
             }
             Message::ExportGamePicked(..) => unreachable!("export picker completion intercepted above"),
@@ -5405,14 +5592,14 @@ impl App {
             Message::SearchInput(value) => { self.pending_paste_pick=None; if self.search!=value{self.page_search_revision=self.page_search_revision.wrapping_add(1);} self.search = value; self.tree_motion = None; },
             Message::ScopedParagraph(origin, action) => {
                 if self.editor.in_cell() || origin.cell.is_some() {
-                    self.status = CELL_PARAGRAPH_HINT.into();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellParagraphFormattingOutsideTable);
                 } else if self.editor_pick_context().as_ref() != Some(&origin) {
-                    self.status = "Форматирование отменено: открытый редактор изменился.".into();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellFormattingCanceledEditorChanged);
                 } else { self.apply_paragraph_pick(action); }
             }
             Message::ScopedCharacter(origin,action)=>{
                 if self.editor_pick_context().as_ref()!=Some(&origin)||self.float_kind_open(FloatKind::Object) {
-                    self.status="Форматирование отменено: открытый редактор изменился.".into();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellFormattingCanceledEditorChanged);
                 }else{match action{
                     CharacterPick::Bold=>self.editor.toggle_bold(),
                     CharacterPick::Italic=>self.editor.toggle_italic(),
@@ -5557,7 +5744,7 @@ impl App {
             }
             Message::EditorMenuAt { image,cell,paragraph,revision } => {
                 if self.active_tab()!=TabKind::Editor || self.editor.document_revision()!=revision {
-                    self.status="Меню редактора отменено: документ изменился".into();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellEditorMenuCanceledDocumentChanged);
                 } else {
                     self.image_menu_origin=None;
                     self.table_menu_origin=None;
@@ -5588,7 +5775,7 @@ impl App {
             }
             Message::EditorImageAction{request,replace} => {
                 if !matches!(self.ctx,Some(CtxMenu::Editor)) || !self.valid_editor_float(self.image_menu_origin.as_ref(),request) || self.editor.image_before_cursor().is_none() {
-                    self.status="Изображение не изменено: цель меню изменилась".into();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellImageChangeStaleMenu);
                 } else {
                     self.ctx=None;
                     self.image_menu_origin=None;
@@ -5642,7 +5829,7 @@ impl App {
                     if list && self.pages_visible() && self.world_visible()
                         && self.pane_width(PaneKind::World).is_some_and(|width|
                             world_cards::portrait_tile_width(true,width-(16.+160.+16.+1.)).is_none()) {
-                        self.status="Для двух колонок увеличьте ширину окна".into();
+                        self.set_notice_label(NoticeKind::General,UiKey::ShellTwoColumnsExpandWindow);
                     }
                 }
                 self.persist_panel_layout();
@@ -5657,11 +5844,7 @@ impl App {
                 if matches!(position.as_str(), "top" | "bottom") {
                     self.settings.tools_position = position;
                     self.settings.save();
-                    self.status = if self.settings.tools_position == "bottom" {
-                        "Панель инструментов перемещена вниз".to_string()
-                    } else {
-                        "Панель инструментов перемещена вверх".to_string()
-                    };
+                    self.set_notice_label(NoticeKind::General,if self.settings.tools_position == "bottom" {UiKey::ShellToolbarMovedBottom}else{UiKey::ShellToolbarMovedTop});
                 }
             }
             Message::MainWindowOpened(id) => {
@@ -5688,22 +5871,14 @@ impl App {
                 if self.pending_detach.is_none() {
                     self.pending_detach = self.pending_detach_queue.pop_front();
                 }
-                self.status = if panes.len() > 1 {
-                    "Панели объединены в группу вкладок".to_string()
-                } else {
-                    match active {
-                        PaneKind::Pages => "Панель «Страницы» открыта отдельно".to_string(),
-                        PaneKind::World => "Панель «Мир» открыта отдельно".to_string(),
-                        PaneKind::Editor => "Редактор нельзя вынести отдельно".to_string(),
-                    }
-                };
+                self.set_notice_label(NoticeKind::General,if panes.len()>1{UiKey::ShellPanelsGrouped}else{match active{PaneKind::Pages=>UiKey::ShellPagesPanelDetached,PaneKind::World=>UiKey::ShellWorldPanelDetached,PaneKind::Editor=>UiKey::ShellEditorCannotDetach}});
             }
             Message::SelectDetachedTab(window_id, kind) => self.activate_detached_tab(window_id,kind),
             Message::WindowCloseRequested(id) => {
                 if self.is_main_window(id) {
                     // This is the cancellable OS request, not the notification that
                     // the window has already gone away.
-                    if !self.request_shutdown() { self.status = format!("Окно не закрыто: {}", self.status); }
+                    if !self.request_shutdown() { let reason=self.current_notice_arg();self.set_notice_args(NoticeKind::General,UiKey::ShellWindowCloseFailed,vec![("p0",reason)]); }
                     return Task::none();
                 }
             }
@@ -5717,7 +5892,7 @@ impl App {
                     self.main_window_id = None;
                     let (new_id, open) = iced::window::open(main_window_settings());
                     self.main_window_opening = Some(new_id);
-                    self.status = format!("Окно закрыто, но изменения не сохранены. Открываем редактор снова. {}", self.status);
+                    let reason=self.current_notice_arg();self.set_notice_args(NoticeKind::General,UiKey::ShellWindowClosedUnsaved,vec![("p0",reason)]);
                     return open.map(Message::MainWindowOpened);
                 }
                 if let Some(window) = self.detached_windows.remove(&id) {
@@ -5735,7 +5910,7 @@ impl App {
                     }
                     self.settings.save();
                     self.rebuild_panes_for_detached();
-                    self.status = "Плавающие панели возвращены в основное окно".to_string();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellDetachedPanelsRestored);
                 }
             }
             Message::PopOutPane(kind) => {
@@ -5775,7 +5950,7 @@ impl App {
                     self.rebuild_panes_for_detached();
                     self.pending_detach = Some(panes);
                 } else {
-                    self.status = "Сначала верните обе панели в основное окно".to_string();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellReturnBothPanelsFirst);
                 }
                 self.menu_open = None;
             }
@@ -5907,7 +6082,7 @@ impl App {
                     self.panes.drop(pane, target);
                     self.fix_pane_sizes(self.window_w);
                     self.persist_panel_layout();
-                    self.status = "Положение панелей сохранено".to_string();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellPanelPositionsSaved);
                 }
             }
             Message::TogglePageSearch => {
@@ -5954,7 +6129,7 @@ impl App {
             Message::DialogueImportToggle => {
                 if !self.dialogue_import_open {
                     if self.project.is_none() {
-                        self.status = "Сначала откройте или создайте проект".to_string();
+                        self.set_notice_label(NoticeKind::General,UiKey::ShellOpenCreateProjectFirst);
                     } else {
                         self.dialogue_import_title = "Новый диалог".to_string();
                         self.dialogue_import_purpose.clear();
@@ -6000,7 +6175,7 @@ impl App {
                     || editor_instance != self.editor.document_instance()
                     || self.active_tab() != TabKind::Editor
                 {
-                    self.status = "Ссылка не добавлена: открытый редактор изменился.".into();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellLinkEditorChanged);
                 } else {
                     // A queued choice is still identified by its original ID, even
                     // if another page has the same title or the target was renamed.
@@ -6020,7 +6195,7 @@ impl App {
                         // possible without moving the editor selection.
                         self.refresh_pages_if_changed();
                         if !self.page_conflict_needed && !self.page_recovery_needed {
-                            self.status = "Ссылка не добавлена: выбранная страница недоступна. Список обновлён.".into();
+                            self.set_notice_label(NoticeKind::General,UiKey::ShellLinkPageUnavailable);
                         }
                     }
                 }
@@ -6039,6 +6214,28 @@ impl App {
                 self.color_window = true;
                 self.color_accent = true;
                 self.bind_palette(PaletteOwner::Accent{epoch:self.image_project_epoch,dark:self.settings.dark});
+            }
+            Message::MapQuickColor(rgb)=>{
+                if self.map_view&&self.map_drawing_mode&&!self.map_studio.brush_palette_open&&self.pending_map_stroke.is_none(){
+                    self.cancel_map_drawing_gesture();
+                    self.map_studio.selected_brush_color=Some(format!("#{:06x}",rgb.min(0xffffff)));
+                    self.map_studio.brush_hsv=None;self.map_studio.bump_ink_scope();
+                }
+            }
+            Message::MapPaletteRing=>{
+                if self.map_view&&self.map_drawing_mode&&!self.map_studio.brush_palette_open&&self.pending_map_stroke.is_none(){
+                    // Unlike the combined pencil/eraser trigger, the ring
+                    // only opens settings; it must not change the active tool.
+                    self.cancel_map_drawing_gesture();self.close_shared_palette();
+                    self.color_window=true;self.map_studio.brush_palette_open=true;
+                    self.map_studio.brush_hsv=Some(board_ux::rgb_to_hsv(parse_color(&self.map_studio.brush_color())));
+                    self.bind_palette(PaletteOwner::Map{epoch:self.image_project_epoch,target:self.current_map_target()});
+                }
+            }
+            Message::MapBrushWidth(width)=>{
+                if width.is_finite()&&self.map_view&&self.map_drawing_mode&&self.map_studio.brush_palette_open&&self.color_window{
+                    self.map_studio.brush_width=Some(width.clamp(1.,32.));
+                }
             }
             Message::MapBrushPalette => {
                 if self.map_view && (!self.map_drawing_mode || self.map_studio.erasing) {
@@ -6119,7 +6316,7 @@ impl App {
                 self.cancel_ink_eraser_on_transform();
                 if let Some(project) = &self.project {
                     if let Err(error) = project.db.set_project_setting("page_format", &json!(index)) {
-                        self.status = error.to_string();
+                        self.set_notice_arg(NoticeKind::General,crate::i18n_core_error::core_error_arg(&error));
                     }
                 }
                 self.format_window = false;
@@ -6162,14 +6359,14 @@ impl App {
                     self.drag_page=None;
                     let current=self.project.as_ref().and_then(|p|PageRowsVersion::read(&p.db));
                     if gesture.epoch!=self.image_project_epoch||current.as_ref()!=Some(&gesture.version){
-                        self.drag_link=None;self.refresh_pages();self.status="Список страниц изменился. Повторите перетаскивание ссылки.".into();return Task::none();
+                        self.drag_link=None;self.refresh_pages();self.set_notice_label(NoticeKind::General,UiKey::ShellPageListChangedDragLink);return Task::none();
                     }
                 }
                 if let Some((url, title, from)) = self.drag_link.take() {
                     if (self.cursor_pos.0 - from.0).abs() + (self.cursor_pos.1 - from.1).abs() > 8.0 {
                         if let Some(caret) = self.layout.visual_position_at(self.editor.document(), &measurer(), page, x, y) {
                             if self.editor.inside_link(caret.position) {
-                                self.status = "Нельзя вставить ссылку внутрь другой ссылки".into();
+                                self.set_notice_label(NoticeKind::General,UiKey::ShellLinkInsideLinkInvalid);
                                 return Task::none();
                             }
                             self.editor.set_visual_cursor(caret, false);
@@ -6248,9 +6445,7 @@ impl App {
             }
         }
         self.relayout();
-        if let Some(notice) = self.settings.take_notice() {
-            self.status = notice;
-        }
+        if self.settings.take_notice().is_some(){self.set_settings_notice();}
         if let Some(panes) = self.pending_detach.take() {
             let key = detached_window_key(&panes).unwrap_or("pages");
             let (width, height) = detached_size_for_key(&self.settings, key);
@@ -6305,7 +6500,7 @@ impl App {
         // Even old queued direct messages must not reach the remembered body
         // paragraph while a cell or another surface is active.
         if self.editor.in_cell() {
-            self.status = CELL_PARAGRAPH_HINT.into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellParagraphFormattingOutsideTable);
             return;
         }
         if self.active_tab() != TabKind::Editor { return; }
@@ -6335,7 +6530,7 @@ impl App {
     fn apply_tool(&mut self, tool: Tool) {
         if matches!(tool, Tool::Bullet | Tool::Numbered | Tool::AlignLeft | Tool::AlignCenter | Tool::AlignRight | Tool::Quote)
             && (self.editor.in_cell() || self.active_tab() != TabKind::Editor) {
-            if self.editor.in_cell() { self.status = CELL_PARAGRAPH_HINT.into(); }
+            if self.editor.in_cell() { self.set_notice_label(NoticeKind::General,UiKey::ShellParagraphFormattingOutsideTable); }
             return;
         }
         if self.map_view && matches!(tool, Tool::Graph | Tool::MapView | Tool::Editor | Tool::MapSelect |
@@ -6369,14 +6564,14 @@ impl App {
             }
             Tool::PageBreak => {
                 if self.editor.in_cell() {
-                    self.status = "Для разрыва страницы поставьте курсор вне таблицы".into();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellPageBreakOutsideTable);
                 } else {
                     self.editor.insert_page_break();
                 }
             }
             Tool::Table => {
                 if self.editor.in_cell() {
-                    self.status = "Для вставки таблицы поставьте курсор вне ячейки".into();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellTableOutsideCell);
                 } else if let Some(origin)=self.next_editor_float() {
                     self.table_window=true;
                     self.table_float_origin=Some(origin);
@@ -6395,18 +6590,19 @@ impl App {
                 if self.graph_view {
                     self.map_view = false;
                     self.load_graph();
-                }
+                    if self.board_ux.loaded_file_scope.is_some(){self.fit_board_on_entry();}
+                } else { self.board_entry_fit_pending=None; }
             }
             Tool::AddNode => self.add_node(),
             Tool::BoardSelect => {
                 self.cancel_board_link();
-                self.status = "Режим выбора и перемещения карточек".to_string();
+                self.set_notice_label(NoticeKind::General,UiKey::BoardCardSelectionAndMovementMode);
             }
             Tool::Link => {
                 let active = !self.link_mode;
                 self.cancel_board_link();
                 self.link_mode = active;
-                self.status = if active { "Укажите исходную карточку" } else { "Создание связи отменено" }.into();
+                self.set_notice_label(NoticeKind::General,if active{UiKey::ShellSpecifySourceCard}else{UiKey::ShellConnectionCreationCanceled});
             }
             Tool::DeleteNode => self.delete_selected(),
             Tool::MapView => {
@@ -6418,6 +6614,8 @@ impl App {
                 self.map_view = !self.map_view;
                 if self.map_view {
                     self.graph_view = false;
+                    self.board_entry_fit_pending=None;
+                    self.map_studio.folded=self.settings.map_guide_folded;
                     self.load_map();
                 }
             }
@@ -6425,36 +6623,36 @@ impl App {
                 let enable = !self.map_studio.placing;
                 self.cancel_map_tool();
                 self.map_studio.placing = enable;
-                self.status = if enable { "Укажите точку для нового места. Esc — отменить." } else { "Добавление места отменено" }.into();
+                self.set_notice_label(NoticeKind::General,if enable{UiKey::ShellSelectNewPlacePoint}else{UiKey::ShellPlaceCreationCanceled});
             }
-            Tool::MapSelect => { self.cancel_map_tool(); self.status = "Обзор карты".into(); }
+            Tool::MapSelect => { self.cancel_map_tool(); self.set_notice_label(NoticeKind::MapSelection,UiKey::ShellMapOverview); }
             Tool::NewPage => self.new_page(),
             Tool::Editor => self.show_tab(TabKind::Editor),
             Tool::TableAddRow => {
                 if !self.editor.table_add_row() {
-                    self.status = "Поставьте курсор в ячейку таблицы, чтобы добавить строку".to_string();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellCursorInTableAddRow);
                 }
             }
             Tool::TableAddCol => {
                 if !self.editor.table_add_column() {
-                    self.status = "Поставьте курсор в ячейку таблицы, чтобы добавить столбец".to_string();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellCursorInTableAddColumn);
                 }
             }
             Tool::TableDelRow => {
                 if !self.editor.table_remove_row() {
-                    self.status = "Нельзя удалить строку: поставьте курсор в таблицу из 2+ строк".to_string();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellDeleteRowNeedsTwo);
                 }
             }
             Tool::TableDelCol => {
                 if !self.editor.table_remove_column() {
-                    self.status = "Нельзя удалить столбец: поставьте курсор в таблицу из 2+ столбцов".to_string();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellDeleteColumnNeedsTwo);
                 }
             }
             Tool::CloseProject => {
                 if !self.save_all_now() { return; }
                 if self.remember_project_context() { self.settings.save(); }
                 self.clear_closed_project();
-                self.status = "Проект закрыт".to_string();
+                self.set_notice_label(NoticeKind::General,UiKey::ShellProjectClosed);
             }
             Tool::Quit => { self.request_shutdown(); },
             Tool::SetLight => {
@@ -6478,15 +6676,15 @@ impl App {
             Tool::Diagnostics => {
                 let pages = self.layout.page_count();
                 let breaks = self.editor.document().manual_page_break_count();
-                let format=PAGE_FORMATS[self.page_format()].0;
-                self.status = format!("Листов в документе ({format}): {pages}. Ручных разрывов страниц: {breaks}");
+                use i18n_notice::Arg;
+                self.set_notice_args(NoticeKind::General,UiKey::ShellDocumentSheetStats,vec![("format",Arg::catalog(page_format_key(self.page_format()),vec![])),("pages",Arg::literal(pages.to_string())),("breaks",Arg::literal(breaks.to_string()))]);
             }
             Tool::Shortcuts => { self.help_about=false;self.shortcuts_open=true;self.shortcuts_pos=None; }
             Tool::InsertLink => {
                 if self.link_open {self.close_link_float();}
                 else if let Some(origin)=self.next_editor_float(){self.link_input.clear();self.link_open=true;self.link_float_origin=Some(origin);}
             }
-            Tool::LinkInsertNow => {self.status="Ссылка не добавлена: откройте инструмент снова.".into();}
+            Tool::LinkInsertNow => {self.set_notice_label(NoticeKind::General,UiKey::BoardLinkNotAddedReopenTheTool);}
             Tool::BoardZoomIn => self.board_zoom = clamp_board_zoom(self.board_zoom * 1.25),
             Tool::BoardZoomOut => self.board_zoom = clamp_board_zoom(self.board_zoom / 1.25),
             Tool::BoardZoomReset => self.board_zoom = 1.0,
@@ -6501,7 +6699,7 @@ impl App {
                 let enable = !self.map_drawing_mode || self.map_studio.erasing;
                 self.cancel_map_tool();
                 self.map_drawing_mode = enable;
-                self.status = if enable { "Карандаш: рисуйте левой кнопкой. Esc — закончить." } else { "Рисование выключено" }.into();
+                self.set_notice_label(i18n_notice::Kind::General,if enable{i18n_catalog::UiKey::DrawMapEnabled}else{i18n_catalog::UiKey::DrawMapDisabled});
             }
             Tool::MapUndoDrawing => self.map_ink_history_step(false,true),
             Tool::MapClearDrawings => self.propose_map_removal(MapRemoval::Drawings),
@@ -6522,7 +6720,7 @@ impl App {
             Tool::MapLink => {
                 if self.map_link_mode {
                     self.cancel_map_tool();
-                    self.status = "Создание маршрута отменено".into();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellRouteCreationCanceled);
                 } else {
                     self.start_map_route(None);
                 }
@@ -6532,7 +6730,7 @@ impl App {
                 {
                     let (source_width, source_height) = match manuscript_import_dimensions(&path) {
                         Ok(dimensions) => dimensions,
-                        Err(error) => { self.status = error.into(); return; }
+                        Err(error) => { self.set_notice_label(NoticeKind::General,error); return; }
                     };
                     {
                         let max_width = (A4_WIDTH_PX - 2 * writer_world_core::a4_layout::A4_PAGE_MARGIN_PX) as f32;
@@ -6543,7 +6741,7 @@ impl App {
                             Some(project) => match project.db.add_asset(&path) {
                                 Ok(stored) => Some(stored),
                                 Err(e) => {
-                                    self.status = format!("Не удалось скопировать картинку: {e}");
+                                    self.set_notice_args(NoticeKind::General,UiKey::ShellCopyImageFailed,vec![("e",crate::i18n_core_error::core_error_arg(&e))]);
                                     None
                                 }
                             },
@@ -6552,7 +6750,7 @@ impl App {
                         if let Some(src) = src {
                             self.editor.insert_image(&src, Some(width), Some(height));
                             self.image_handles = self.collect_handles();
-                            self.status = "Картинка вставлена".into();
+                            self.set_notice_label(NoticeKind::General,UiKey::ShellImageInserted);
                         }
                     }
                 }
@@ -6563,23 +6761,23 @@ impl App {
 
     fn select_all_manuscript(&mut self) {
         if self.editor.in_cell() {
-            self.status = "Для выделения всей страницы поставьте курсор вне таблицы".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellSelectPageOutsideTable);
         } else {
             self.editor.select_all();
         }
     }
 
     fn clipboard_notice_current(&self)->bool {
-        ["Вставка отменена:","Вырезание отменено:","Скопирован только текст:",
+        self.notice_is(NoticeKind::Clipboard,|status|["Вставка отменена:","Вырезание отменено:","Скопирован только текст:",
             "В выделении нет текста для копирования.","Меню редактора изменилось."]
-            .iter().any(|prefix|self.status.starts_with(prefix))
+            .iter().any(|prefix|status.starts_with(prefix)))
     }
 
-    fn replace_old_clipboard_notice(&mut self,success:&str) {
+    fn replace_old_clipboard_notice(&mut self,success:UiKey) {
         // A successful retry must not leave the previous clipboard failure
         // visible, but project/save/conflict notices belong to other tasks.
         if self.clipboard_notice_current() {
-            self.status=success.into();
+            self.set_notice_label(NoticeKind::General,success);
         }
     }
 
@@ -6590,22 +6788,22 @@ impl App {
     fn copy_cut_manuscript(&mut self,cut:bool)->Task<Message> {
         let objects=self.editor.selection_has_clipboard_objects();
         if cut&&objects {
-            self.status="Вырезание отменено: буфер только для текста. Уберите из выделения таблицы, изображения и разрывы страниц.".into();
+            self.set_notice_label(NoticeKind::Clipboard,UiKey::ShellCutCanceledStructured);
             return Task::none();
         }
         let selected=self.editor.selected_text();
         if selected.is_empty() {
-            if objects {self.status="В выделении нет текста для копирования. Изображения и таблицы не копируются в текстовый буфер.".into();}
+            if objects {self.set_notice_label(NoticeKind::Clipboard,UiKey::ShellCopyNoTextSelection);}
             return Task::none();
         }
         if cut {
             self.editor.delete_selection();
             self.goal_x=None;
-            self.replace_old_clipboard_notice("Текст вырезан");
+            self.replace_old_clipboard_notice(UiKey::ShellTextCut);
         } else if objects {
-            self.status="Скопирован только текст: изображения, таблицы и разрывы страниц не перенесены.".into();
+            self.set_notice_label(NoticeKind::Clipboard,UiKey::ShellCopyTextOnly);
         } else {
-            self.replace_old_clipboard_notice("Текст скопирован");
+            self.replace_old_clipboard_notice(UiKey::ShellTextCopied);
         }
         iced::clipboard::write(selected)
     }
@@ -6719,7 +6917,7 @@ impl App {
         }
         if self.active_tab() == TabKind::Board && key == Key::Named(Named::Escape) && (self.link_mode || self.port_from.is_some()) {
             self.cancel_board_link();
-            self.status = "Создание связи отменено".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellConnectionCreationCanceled);
             return;
         }
         if matches!(key, Key::Named(Named::Escape)) && (self.ctx.is_some() || self.menu_open.is_some()) {
@@ -6758,13 +6956,13 @@ impl App {
         }
 
         if self.map_view && matches!(key, Key::Named(Named::Escape)) {
-            let status = if self.map_studio.confirm.is_some() { Some("Удаление отменено") }
-                else if self.map_link_mode { Some("Создание маршрута отменено") }
-                else if self.map_studio.placing { Some("Добавление места отменено") }
-                else if self.map_drawing_mode { Some("Рисование выключено") }
+            let status = if self.map_studio.confirm.is_some() { Some(UiKey::ShellDeletionCanceled) }
+                else if self.map_link_mode { Some(UiKey::ShellRouteCreationCanceled) }
+                else if self.map_studio.placing { Some(UiKey::ShellPlaceCreationCanceled) }
+                else if self.map_drawing_mode { Some(UiKey::ShellDrawingDisabled) }
                 else { None };
             self.cancel_map_tool();
-            if let Some(status) = status { self.status = status.into(); }
+            if let Some(status) = status { self.set_notice_label(NoticeKind::General,status); }
             return;
         }
         if self.map_view&&self.ctx.is_none()&&self.menu_open.is_none()&&ctrl&&!modifiers.alt()&&
@@ -6843,7 +7041,7 @@ impl App {
                         .or_else(|| self.map.markers.first().map(|marker| marker.id.clone()));
                     self.map_marker_color_input = self.map_selected.as_deref().and_then(|id| self.map.marker(id))
                         .map(|marker| marker.color.clone()).unwrap_or_default();
-                    self.status = format!("Выбрано меток: {}", self.map_multi.len());
+                    self.set_notice(NoticeKind::MapSelection,UiKey::ShellStatusMarkersCount,&[("p0",&self.map_multi.len().to_string())]);
                 }
             }
             return;
@@ -6988,7 +7186,7 @@ impl App {
     fn open_project(&mut self) {
         if self.project_creation.is_some() { return; }
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Проект Writer World", &["nw", "storyproj"])
+            .add_filter(t(UiKey::ShellProjectFileFilter), &["nw", "storyproj"])
             .pick_file()
         else {
             return;
@@ -7000,7 +7198,7 @@ impl App {
         if self.project_creation.is_some() { return; }
         // A vanished file cannot initiate navigation or flush an unrelated draft.
         if !path.is_file() {
-            self.status = format!("Файл проекта не найден: {}", path.display());
+            self.set_notice(NoticeKind::General,UiKey::ShellProjectFileNotFound,&[("p0",&path.display().to_string())]);
             return;
         }
         // Reject malformed/incompatible candidates before touching an unrelated
@@ -7011,7 +7209,7 @@ impl App {
             Ok(Some(db)) => db,
             Ok(None) => return,
             Err(e) => {
-                self.status = format!("Не удалось открыть проект: {e}");
+                self.set_notice_args(NoticeKind::General,UiKey::ShellOpenProjectFailed,vec![("e",crate::i18n_core_error::core_error_arg(&e))]);
                 return;
             }
         };
@@ -7019,12 +7217,12 @@ impl App {
         let pages = match db.list_pages() {
             Ok(pages) => pages,
             Err(e) => {
-                self.status = format!("Ошибка чтения проекта: {e}");
+                self.set_notice_args(NoticeKind::General,UiKey::ShellProjectReadError,vec![("e",crate::i18n_core_error::core_error_arg(&e))]);
                 return;
             }
         };
         let Some(first) = pages.iter().find(|p| p.node_type == "page" && !p.content.starts_with("ww:")) else {
-            self.status = "В проекте нет страниц".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellProjectNoPages);
             return;
         };
         // Flush and snapshot the departing project before looking up the new
@@ -7044,7 +7242,7 @@ impl App {
         let page = pages.iter().find(|p|p.id==page_id).unwrap_or(first);
         self.editor = Editor::new(Document::from_html(&page.content));
         self.clear_editor_dirty();
-        self.status = format!("Открыто: {}", page.title);
+        self.set_notice(NoticeKind::Opened,UiKey::ShellOpenedNamed,&[("p0",&page.title)]);
         self.board_preview = None;
         let page_id = page.id;
         self.project = Some(OpenProject { db, page_id });
@@ -7115,7 +7313,7 @@ impl App {
         self.var_edit_id = None; self.var_name.clear(); self.var_initial.clear(); self.var_description.clear();
         self.dialogue_import_open = false; self.dialogue_import_title.clear(); self.dialogue_import_purpose.clear();
         self.dialogue_import_script = text_editor::Content::new();
-        self.graph_view = false; self.active_space = None; self.graph_cards.clear(); self.graph_edges.clear(); self.graph_image_handles.clear();self.graph_snapshot_images.clear();board_cards::clear_atlas_preview_cache();
+        self.graph_view = false; self.active_space = None; self.graph_cards.clear(); self.graph_edges.clear(); self.graph_image_handles.clear();self.graph_adaptive_displays.clear();self.graph_snapshot_images.clear();board_cards::clear_atlas_preview_cache();
         self.selected = None; self.selected_edge = None; self.board_multi.clear(); self.board_band = None; self.drag = None; self.graph_pan_last = None;
         self.map_view = false; self.active_map_file = None; self.map = MapData::default(); self.map_multi.clear();
         self.map_selected = None; self.map_connection_selected = None; self.map_rename_text.clear();
@@ -7148,6 +7346,7 @@ impl App {
         self.map_studio.selected_brush_color=None;
         self.map_studio.brush_hsv=None;
         self.map_studio.stroke_color=None;
+        self.map_studio.brush_width=None;self.map_studio.stroke_width=None;
         self.open_tabs = vec![id];
         self.tab_overflow=None;
         self.active_space = None;
@@ -7179,20 +7378,20 @@ impl App {
         if self.project_creation.is_some() { return; }
         self.project_creation_format = format;
         self.project_creation = Some(project_creation::Phase::Choosing);
-        self.status = "Выберите имя и папку нового проекта".into();
-        self.dialog_task = Some(project_creation::pick_destination(self.main_window_id).map(Message::NewProjectPath));
+        self.set_notice_label(NoticeKind::General,UiKey::ProjectChooseNameFolder);
+        self.dialog_task = Some(project_creation::pick_destination(self.main_window_id,self.settings.project_directory().map(std::path::Path::to_path_buf),self.settings.language).map(Message::NewProjectPath));
     }
 
     fn new_project_path_picked(&mut self, path: Option<PathBuf>) {
         if self.project_creation != Some(project_creation::Phase::Choosing) { return; }
         self.project_creation = None;
         let Some(path) = path else {
-            self.status = "Создание проекта отменено".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ProjectCreationCancelled);
             return;
         };
         if !self.save_all_now() { return; }
         self.project_creation = Some(project_creation::Phase::Creating);
-        self.status = "Создаём проект…".into();
+        self.set_notice_label(NoticeKind::General,UiKey::ProjectCreating);
         self.dialog_task = Some(Task::perform(project_creation::create_on_worker(path, self.project_creation_format), Message::NewProjectPrepared));
     }
 
@@ -7200,13 +7399,13 @@ impl App {
         if self.project_creation != Some(project_creation::Phase::Creating) { return; }
         self.project_creation = None;
         let Some(result) = result.take() else {
-            self.status = "Не удалось получить созданный проект. Попробуйте открыть файл вручную.".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ProjectReceiveCreatedFailed);
             return;
         };
         let project_creation::Created { db, page_id } = match result {
             Ok(project) => project,
             Err(error) => {
-                self.status = error;
+                self.set_notice_arg(NoticeKind::General,error);
                 return;
             }
         };
@@ -7214,7 +7413,7 @@ impl App {
         // Editing can continue while the destination is prepared. Flush the last
         // changes before replacing the current project, not just before starting.
         if !self.save_all_now() {
-            self.status = format!("Новый файл создан: {}. Текущий проект не закрыт: {}", path.display(), self.status);
+            let reason=self.current_notice_arg();self.set_notice_args(NoticeKind::General,UiKey::ProjectCreatedCurrentNotClosed,vec![("p0",i18n_notice::Arg::literal(path.display().to_string())),("p1",reason)]);
             return;
         }
         self.remember_project_context();
@@ -7223,7 +7422,7 @@ impl App {
         self.editor = Editor::new(Document::empty());
         self.clear_editor_dirty();
         self.image_handles = self.collect_handles();
-        self.status = format!("Создан проект: {}", path.display());
+        self.set_notice(NoticeKind::General,UiKey::ProjectCreated,&[("p0",&path.display().to_string())]);
         self.board_preview = None;
         self.project = Some(OpenProject { db, page_id });
         self.remember_saved_editor_html(self.editor.document().to_html(), Some(String::new()));
@@ -7258,7 +7457,7 @@ impl App {
         self.page_conflict_needed = false;
         self.page_recovery_needed = true;
         self.defer_editor_retry();
-        self.status = "Страница удалена. Текст остался в редакторе. Файл → Восстановить страницу.".into();
+        self.set_notice_label(NoticeKind::General,UiKey::ShellPageDeletedRecovery);
     }
 
     fn mark_conflicted_editor_page(&mut self, repurposed: bool) {
@@ -7266,11 +7465,7 @@ impl App {
         self.page_recovery_needed = false;
         self.page_conflict_needed = true;
         self.defer_editor_retry();
-        self.status = if repurposed {
-            "Исходная страница больше не является текстовой. Черновик остался в редакторе. Файл → Сохранить копию черновика.".into()
-        } else {
-            "Страница изменена в другом окне. Черновик остался в редакторе. Файл → Сохранить копию черновика.".into()
-        };
+        self.set_notice_label(NoticeKind::General,if repurposed{UiKey::ShellPageNotTextRecovery}else{UiKey::ShellPageChangedInOtherWindow});
     }
 
     /// A page-list refresh already has exact row contents. Only observe actual
@@ -7296,7 +7491,7 @@ impl App {
         self.goal_x=None;
         self.image_handles=self.collect_handles();
         self.remember_saved_editor_html(self.editor.document().to_html(),Some(page.content.clone()));
-        self.status="Страница обновлена из проекта. Локальных правок нет.".into();
+        self.set_notice_label(NoticeKind::General,UiKey::ShellPageRefreshedFromProject);
     }
 
     /// Exact non-writing check for reselecting a tab or saving an unchanged
@@ -7304,7 +7499,7 @@ impl App {
     fn check_current_editor_source(&mut self, automatic: bool) -> bool {
         let Some(project)=&self.project else{return false};
         let Some((_,raw))=self.editor_baseline() else {
-            self.status="Исходная версия страницы неизвестна. Текст остался в редакторе.".into();return false;
+            self.set_notice_label(NoticeKind::General,UiKey::ShellPageSourceUnknown);return false;
         };
         match project.db.text_page_source(project.page_id,raw) {
             Ok(TextPageSource::Current) => {
@@ -7339,8 +7534,7 @@ impl App {
             self.mark_missing_editor_page();
         } else {
             if exists == Some(true) { self.page_recovery_needed = false; }
-            self.status = if automatic { format!("Ошибка автосохранения страницы: {error}") }
-                else { format!("Ошибка сохранения: {error}") };
+            self.set_notice_args(NoticeKind::General,if automatic{UiKey::ShellPageAutosaveError}else{UiKey::ShellSaveError},vec![("error",crate::i18n_core_error::core_error_arg(&error))]);
         }
     }
 
@@ -7363,7 +7557,7 @@ impl App {
                 self.rename_target = None;
                 self.rename_text.clear();
                 self.show_tab(TabKind::Editor);
-                self.status = "Текст восстановлен и сохранён в новой странице".into();
+                self.set_notice_label(NoticeKind::General,UiKey::ShellTextRecoveredNewPage);
             }
             Err(error) => {
                 // In particular, if the original row reappeared, do not redirect
@@ -7373,7 +7567,7 @@ impl App {
                     self.page_recovery_needed = !exists;
                 }
                 self.defer_editor_retry();
-                self.status = format!("Не удалось восстановить страницу: {error}. Текст остался в редакторе.");
+                self.set_notice_args(NoticeKind::General,UiKey::ShellRecoverPageFailed,vec![("error",crate::i18n_core_error::core_error_arg(&error))]);
             }
         }
     }
@@ -7396,9 +7590,9 @@ impl App {
                 self.tree_selected=Some(id);
                 self.rename_target=None;self.rename_text.clear();
                 self.show_tab(TabKind::Editor);
-                self.status="Черновик сохранён как новая страница. Исходная страница не изменена.".into();
+                self.set_notice_label(NoticeKind::General,UiKey::ShellDraftSavedNewPage);
             }
-            Err(error)=>{self.status=format!("Не удалось сохранить копию черновика: {error}");}
+            Err(error)=>{self.set_notice_args(NoticeKind::General,UiKey::ShellSaveDraftCopyFailed,vec![("error",crate::i18n_core_error::core_error_arg(&error))]);}
         }
     }
 
@@ -7408,11 +7602,11 @@ impl App {
     fn save_project_checked(&mut self, automatic: bool) -> bool {
         let Some(project)=&self.project else {
             if automatic {self.clear_editor_dirty();return true;}
-            self.status="Сначала откройте или создайте проект".into();return false;
+            self.set_notice_label(NoticeKind::General,UiKey::ShellOpenCreateProjectFirst);return false;
         };
         let html=self.editor.document().to_html();
         let Some((canonical,raw))=self.editor_baseline() else {
-            self.status="Исходная версия страницы неизвестна. Текст остался в редакторе.".into();return false;
+            self.set_notice_label(NoticeKind::General,UiKey::ShellPageSourceUnknown);return false;
         };
         if html==canonical {
             // No local edits: do not normalize or replace the stored raw HTML,
@@ -7429,7 +7623,7 @@ impl App {
                 self.clear_editor_dirty();
                 self.remember_saved_editor_html(html,None);
                 self.refresh_saved_page(before);
-                self.status=if automatic{"Изменения страницы сохранены автоматически"}else{"Сохранено"}.into();
+                self.set_notice_label(NoticeKind::General,if automatic{UiKey::ShellPageAutosaved}else{UiKey::ShellSaved});
                 true
             }
             Ok(TextPageSource::Changed)=>{self.mark_conflicted_editor_page(false);false}
@@ -7445,37 +7639,38 @@ impl App {
         let (_,epoch)=self.pending_export.take().unwrap();
         let Some(path)=path else{return;};
         if epoch!=self.image_project_epoch || self.project.is_none() || self.shutdown!=ShutdownState::Running {
-            self.status="Экспорт отменён: проект изменился".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::GameExportProjectChanged);
         } else if self.publication.open() || self.vn_export.open() || self.manuscript_export.open() || self.pending_board_delete.is_some() || self.pending_tree_delete.is_some()
             || self.pending_world_delete.is_some() || self.creation_draft.is_some() || self.object_rename.is_some()
             || self.inline_name_open() || self.shortcuts_open || self.map_studio.removal_guard.is_some()
             || self.ink.has_pending() {
-            self.status="Экспорт отменён: сначала завершите открытое действие, затем повторите экспорт.".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::GameExportActionInProgress);
         } else if let Err(e)=self.export_game(&path) {
-            self.status=format!("Экспорт не выполнен: {e}");
+            self.set_notice_args(i18n_notice::Kind::JsonExportError,i18n_catalog::UiKey::ExportFailed,vec![("e",e)]);
         } else {
-            self.status="Экспорт JSON завершён".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::GameJsonExportComplete);
         }
     }
 
-    fn export_game(&mut self, path: &std::path::Path) -> Result<(),String> {
+    fn export_game(&mut self, path: &std::path::Path) -> Result<(),i18n_notice::Arg> {
+        use i18n_catalog::UiKey;use i18n_notice::Arg;
         use std::io::Write;
         if !path.is_absolute() || !path.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("json")) {
-            return Err("Выберите абсолютный путь к новому файлу .json".into());
+            return Err(Arg::catalog(UiKey::GameAbsolutePath,vec![]));
         }
-        let parent=path.parent().ok_or("Недопустимый путь")?;
-        if path.symlink_metadata().is_ok() {return Err("Файл уже существует. Выберите другое имя.".into());}
-        let mut temp=tempfile::NamedTempFile::new_in(parent).map_err(|e|e.to_string())?;
-        if !self.save_all_now() { return Err(self.status.clone()); }
-        let project=self.project.as_ref().ok_or("Нет открытого проекта")?;
-        let data=writer_world_core::game_export::snapshot(&project.db).map_err(|e|e.to_string())?;
-        serde_json::to_writer(temp.as_file_mut(),&data).map_err(|e|e.to_string())?;
-        temp.as_file_mut().flush().map_err(|e|e.to_string())?;
-        if temp.as_file().metadata().map_err(|e|e.to_string())?.len() > 64*1024*1024 {
-            return Err("Игровой экспорт превышает 64 МиБ. Импортёры версии 1 не поддерживают этот размер.".into());
+        let parent=path.parent().ok_or_else(||Arg::catalog(UiKey::ExportInvalidPath,vec![]))?;
+        if path.symlink_metadata().is_ok() {return Err(Arg::catalog(UiKey::ExportFileExists,vec![]));}
+        let mut temp=tempfile::NamedTempFile::new_in(parent).map_err(|e|Arg::literal(e.to_string()))?;
+        if !self.save_all_now() { return Err(self.current_notice_arg()); }
+        let project=self.project.as_ref().ok_or_else(||Arg::catalog(UiKey::ExportNoProject,vec![]))?;
+        let data=writer_world_core::game_export::snapshot(&project.db).map_err(|e|i18n_core_error::core_error_arg(&e))?;
+        serde_json::to_writer(temp.as_file_mut(),&data).map_err(|e|Arg::literal(e.to_string()))?;
+        temp.as_file_mut().flush().map_err(|e|Arg::literal(e.to_string()))?;
+        if temp.as_file().metadata().map_err(|e|Arg::literal(e.to_string()))?.len() > 64*1024*1024 {
+            return Err(Arg::catalog(UiKey::GameExportSizeLimit,vec![]));
         }
-        temp.as_file().sync_all().map_err(|e|e.to_string())?;
-        temp.persist_noclobber(path).map_err(|e|e.error.to_string())?;
+        temp.as_file().sync_all().map_err(|e|Arg::literal(e.to_string()))?;
+        temp.persist_noclobber(path).map_err(|e|Arg::literal(e.error.to_string()))?;
         Ok(())
     }
 
@@ -7486,17 +7681,17 @@ impl App {
         if !self.finish_marker_rename(true) { return false; }
         let mut errors = Vec::new();
         if self.quick_edit_open() && !self.persist_board_quick() { return false; }
-        if self.project.is_some() && !self.save_project() { errors.push(self.status.clone()); }
-        if self.object_dirty_since.is_some() && !self.save_world_object_now(false) { errors.push(self.status.clone()); }
-        if self.card_edit.is_some() && !self.persist_card_edit(false) { errors.push(self.status.clone()); }
-        if self.edge_edit.is_some() && !self.save_edge_label() { errors.push(self.status.clone()); }
+        if self.project.is_some() && !self.save_project() { errors.push(self.current_notice_arg()); }
+        if self.object_dirty_since.is_some() && !self.save_world_object_now(false) { errors.push(self.current_notice_arg()); }
+        if self.card_edit.is_some() && !self.persist_card_edit(false) { errors.push(self.current_notice_arg()); }
+        if self.edge_edit.is_some() && !self.save_edge_label() { errors.push(self.current_notice_arg()); }
         // Изменения карты уже фиксируются её обработчиками при каждой операции;
         // не записываем пустую модель, если пользователь ещё не открывал карту.
         if errors.is_empty() {
-            if self.project.is_some() { self.status = "Все изменения сохранены".to_string(); }
+            if self.project.is_some() { self.set_notice_label(NoticeKind::General,UiKey::ShellAllChangesSaved); }
             true
         } else {
-            self.status = errors.join("; ");
+            self.set_notice_arg(NoticeKind::General,i18n_notice::Arg::join("; ",errors));
             false
         }
     }
@@ -7533,9 +7728,9 @@ impl App {
         } else {
             self.settings.retry_pending_now();
         }
-        if let Some(error)=self.settings.pending_error(){
+        if self.settings.pending_error().is_some(){
             if !without_settings{
-                self.status=error;
+                self.set_settings_notice();
                 if self.settings_exit_prompt.is_none(){
                     self.next_settings_exit_request=self.next_settings_exit_request.wrapping_add(1);
                     self.settings_exit_prompt=Some(self.next_settings_exit_request);
@@ -7607,13 +7802,13 @@ impl App {
         let Some(id) = self.selected_object else { self.object_dirty_since = None; return true; };
         let Some(project) = &self.project else {self.note_world_save_failure();return false;};
         let Some(original) = self.object_form_original.as_ref().filter(|row| row.id == id && Some(row.category_id)==self.selected_category) else {
-            self.status = "Цель редактирования изменилась. Черновик оставлен открытым.".into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeEditTargetChangedDraftOpen);
             self.note_world_save_failure();
             return false;
         };
         if world_crafting::structured_ingredients_pending(self){
             self.object_dirty_since=Some(Instant::now());
-            self.status=world_crafting::INGREDIENTS_DRAFT_NOTICE.into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeCraftIngredientsJsonRequired);
             self.note_world_save_failure();
             return false;
         }
@@ -7632,7 +7827,7 @@ impl App {
                 }
                 Err(error) => {
                     self.object_dirty_since = Some(Instant::now());
-                    self.status = format!("Дополнительные данные не сохранены: {error}");
+                    self.set_notice_args(NoticeKind::General,WKey::WorldTreeWorldExtraSaveFailed,vec![("error",error)]);
                     self.note_world_save_failure();
                     return false;
                 }
@@ -7661,18 +7856,18 @@ impl App {
                     // An explicit retry also repairs mirrors after a previous
                     // failed refresh without rewriting an unchanged source.
                     if !self.sync_linked_board_objects(id,false) {
-                        self.status = format!("Объект сохранён. {}",self.status);
+                        self.set_notice_args(crate::i18n_notice::Kind::General,WKey::WorldTreeObjectSavedDetails,vec![("p0",self.current_notice_arg())]);
                         return true;
                     }
                 }
-                self.status = if automatic {"Изменения объекта Мира сохранены автоматически"}
-                    else if changed {"Объект сохранён; связанные карточки доски обновлены"}
-                    else {"Объект не изменился"}.into();
+                self.set_notice_label(crate::i18n_notice::Kind::General,if automatic {WKey::WorldTreeWorldObjectAutosaved}
+                    else if changed {WKey::WorldTreeObjectSavedMirrorsUpdated}
+                    else {WKey::WorldTreeObjectUnchanged});
                 true
             }
             Err(e) => {
                 self.object_dirty_since = Some(Instant::now());
-                self.status = format!("Ошибка автосохранения объекта: {e}");
+                self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeObjectAutosaveError,&[("e",&format!("{}",e))]);
                 self.note_world_save_failure();
                 false
             },
@@ -7690,7 +7885,7 @@ impl App {
     }
 
     fn card_edit_fingerprint(&self) -> Option<String> {
-        self.card_edit.as_ref().map(|edit| format!("{}\u{1f}{}\u{1f}{:?}\u{1f}{:?}", edit.title, board_dialogue_edit::card_content_text(&edit.original.card_type,&edit.content), (&edit.fields, edit.choice_lines.as_ref().map(|v| v.text())), (&edit.custom,edit.typed.fingerprint())))
+        self.card_edit.as_ref().map(|edit| format!("{}\u{1f}{}\u{1f}{:?}\u{1f}{:?}", edit.title, board_dialogue_edit::card_content_text(&edit.original.card_type,&edit.content), (&edit.fields, edit.choice_lines.as_ref().map(|v| v.text())), (&edit.custom,edit.typed.fingerprint(),edit.adaptive.fingerprint())))
     }
 
     /// Создаёт контейнер «Диалог» и последовательность узлов «Реплика» из вставленного сценария.
@@ -7699,21 +7894,21 @@ impl App {
     fn create_dialogue_from_script(&mut self) {
         let title = self.dialogue_import_title.trim().to_string();
         if title.is_empty() {
-            self.status = "Введите название диалога".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardEnterADialogueTitle);
             return;
         }
         let script = self.dialogue_import_script.text();
         let utterances = parse_dialogue_script(&script);
         if utterances.is_empty() {
-            self.status = "Добавьте хотя бы одну реплику или строку сценария".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardAddAtLeastOneDialogueLineOrScriptLine);
             return;
         }
         let Some(project) = &self.project else {
-            self.status = "Сначала откройте или создайте проект".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardOpenOrCreateAProjectFirst);
             return;
         };
         let Ok(Some(board)) = project.db.get_default_board() else {
-            self.status = "В проекте нет доски".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardTheProjectHasNoBoard);
             return;
         };
 
@@ -7744,12 +7939,9 @@ impl App {
                 self.dialogue_import_purpose.clear();
                 self.load_graph();
                 self.selected = line_ids.last().copied().or(Some(dialogue_id));
-                self.status = format!(
-                    "Создан диалог «{title}»: {} реплик связаны в последовательность",
-                    line_ids.len(),
-                );
+                self.set_notice(NoticeKind::General,UiKey::BoardDialogueTitleCreatedLinesConnectedInSequence,&[("title",&(title).to_string()),("p0",&(line_ids.len()).to_string())]);
             }
-            Err(error) => self.status = format!("Не удалось создать цепочку диалога: {error}"),
+            Err(error) => self.set_notice_args(NoticeKind::General,UiKey::BoardCouldNotCreateDialogueChainError,vec![("error",crate::i18n_core_error::core_error_arg(&error))]),
         }
     }
 
@@ -7759,14 +7951,14 @@ impl App {
         if self.card_edit.is_some() && !self.persist_card_edit(true) { return; }
 
         let Some(id) = self.selected else {
-            self.status = "Выберите узел «Выбор» на доске".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardSelectAChoiceNodeOnTheBoard);
             return;
         };
         let Some(card) = self.graph_cards.iter().find(|c| c.id == id).cloned() else {
             return;
         };
         if !is_answer_card(&card) {
-            self.status = "Нужен узел типа «Выбор»".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardAChoiceNodeIsRequired);
             return;
         }
         let extra_text = if card.extra_json.is_empty() { "{}" } else { card.extra_json.as_str() };
@@ -7775,9 +7967,7 @@ impl App {
         let outgoing: Vec<BoardConnection> = self.story_outgoing(id).cloned().collect();
         let missing = missing_choice_options(&options, &outgoing);
         if missing.is_empty() {
-            self.status = if writer_world_core::story_graph::normalize_choice_options(&options).is_empty() {
-                "Сначала укажите ответы в свойствах выбора или добавьте ветку под доской"
-            } else { "У каждого указанного ответа уже есть ветка" }.into();
+            self.set_notice_label(NoticeKind::General,if writer_world_core::story_graph::normalize_choice_options(&options).is_empty(){UiKey::BoardFirstEnterAnswersInTheChoicePropertiesOrAdd}else{UiKey::BoardEachSpecifiedAnswerAlreadyHasABranch});
             return;
         }
         let Some(project) = &self.project else {
@@ -7805,8 +7995,8 @@ impl App {
             tx.commit().map_err(|e|e.to_string())
         })();
         match result {
-            Ok(()) => { self.load_graph(); self.fit_board(); self.status = format!("Создано веток: {}",missing.len()); }
-            Err(e) => self.status = format!("Ветки не созданы: {e}"),
+            Ok(()) => { self.load_graph(); self.fit_board(); self.set_notice(NoticeKind::General,UiKey::BoardBranchesCreated,&[("p0",&(missing.len()).to_string())]); }
+            Err(e) => self.set_notice_args(NoticeKind::General,UiKey::BoardCouldNotCreateBranchesE,vec![("e",i18n_notice::Arg::literal(e))]),
         }
     }
 
@@ -7814,33 +8004,33 @@ impl App {
     fn flow_layout(&mut self) {
         if self.active_tab() != TabKind::Board { return; }
         if self.drag.is_some() {
-            self.status = "Завершите перемещение карточки перед расстановкой".into();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardFinishMovingTheCardBeforeArrangingTheBoard);
             return;
         }
         let (Some(project), Some(space_id)) = (&self.project,self.active_space) else {
-            self.status = "Сначала откройте пространство".into();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardOpenAWorkspaceFirst);
             return;
         };
         let (Ok(Some(board)), Ok(Some(space))) = (project.db.get_default_board(),project.db.get_page(space_id)) else {
-            self.status = "Не удалось прочитать пространство. Откройте его заново.".into();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardCouldNotReadWorkspaceReopenIt);
             return;
         };
         // Plan against the actual displayed snapshot; a concurrent edit must
         // not silently rearrange another board or use stale dimensions/edges.
         if self.graph_cards.iter().any(|card| {
-            let size = card_size(card);
+            let size = board_adaptive_canvas::footprint(card);
             !size.width.is_finite() || !size.height.is_finite() || !card.x.is_finite() || !card.y.is_finite()
         }) {
-            self.status = "Некорректные размеры карточек. Расстановка отменена.".into();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardInvalidCardDimensionsAutoArrangeCanceled);
             return;
         }
         let options = FlowLayoutOptions { start_x: 80.0, start_y: 80.0, column_gap:0.,row_gap:0. };
         let positions = calculate_mixed_board_layout_with_sizes(&self.graph_cards, &self.graph_edges, options, |card| {
-            let size = card_size(card);
+            let size = board_adaptive_canvas::footprint(card);
             (size.width as f64,size.height as f64)
         });
         if positions.is_empty() {
-            self.status = "Нет карточек для расстановки".into();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardThereAreNoCardsToArrange);
             return;
         }
         match project.db.layout_all_board_cards_verified(&space, &board, &self.graph_cards, &self.graph_edges, &positions) {
@@ -7868,9 +8058,9 @@ impl App {
                     // Reveal the saved arrangement using the existing fit.
                     self.fit_board();
                 }
-                self.status = format!("Авторасположено карточек: {moved}");
+                self.set_notice(NoticeKind::General,UiKey::BoardCardsAutomaticallyArrangedMoved,&[("moved",&(moved).to_string())]);
             }
-            Err(error) => self.status = format!("Не удалось расставить узлы: {error}"),
+            Err(error) => self.set_notice_args(NoticeKind::General,UiKey::BoardCouldNotArrangeNodesError,vec![("error",crate::i18n_core_error::core_error_arg(&error))]),
         }
     }
 
@@ -7896,7 +8086,7 @@ impl App {
         let result = self.project.as_ref().unwrap().db.list_story_variables(origin.board);
         match result {
             Ok(list) => self.variables = list,
-            Err(error) => { self.status = format!("Не удалось прочитать переменные: {error}"); return; }
+            Err(error) => { self.set_notice_args(NoticeKind::General,UiKey::BoardCouldNotReadVariablesError,vec![("error",crate::i18n_core_error::core_error_arg(&error))]); return; }
         }
         self.cancel_var_edit();
         self.board_ux.vars_request = self.board_ux.vars_request.wrapping_add(1);
@@ -7931,7 +8121,7 @@ impl App {
                 if self.var_edit_id == Some(id) { self.cancel_var_edit(); }
                 if let Some(project) = &self.project {
                     if let Err(e) = project.db.delete_story_variable(id) {
-                        self.status = format!("Не удалось удалить переменную: {e}");
+                        self.set_notice_args(NoticeKind::General,UiKey::BoardCouldNotDeleteVariableE,vec![("e",crate::i18n_core_error::core_error_arg(&e))]);
                     }
                 }
                 self.load_vars();
@@ -7957,7 +8147,7 @@ impl App {
     fn add_var(&mut self) {
         let name = self.var_name.trim().to_string();
         if name.is_empty() {
-            self.status = "Введите имя переменной".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellVariableNameRequired);
             return;
         }
         let value_type = self.var_type.clone();
@@ -7972,15 +8162,15 @@ impl App {
             self.var_initial.trim().to_string()
         };
         if value_type == "boolean" && !["true", "false", "да", "нет", "1", "0"].contains(&initial.to_lowercase().as_str()) {
-            self.status = "Для логической переменной используйте true или false".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellBooleanVariableValues);
             return;
         }
         if value_type == "number" && initial.replace(',', ".").parse::<f64>().is_err() {
-            self.status = "Для числовой переменной введите число".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellNumericVariableValue);
             return;
         }
         let Some(project) = &self.project else {
-            self.status = "Сначала откройте или создайте проект".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellOpenCreateProjectFirst);
             return;
         };
         let Ok(Some(board)) = project.db.get_default_board() else {
@@ -7994,16 +8184,16 @@ impl App {
                 self.var_initial.clear();
                 self.var_description.clear();
                 self.load_vars();
-                self.status = format!("Переменная добавлена: {name}");
+                self.set_notice(NoticeKind::General,UiKey::ShellVariableAdded,&[("name",&name.to_string())]);
             }
-            Err(e) => self.status = format!("Не удалось добавить переменную: {e}"),
+            Err(e) => self.set_notice_args(NoticeKind::General,UiKey::ShellAddVariableFailed,vec![("e",crate::i18n_core_error::core_error_arg(&e))]),
         }
     }
 
     /// Заполняет форму выбранной переменной, как StoryVariablesDialog._edit в Python.
     fn begin_var_edit(&mut self, id: i64) {
         let Some(variable) = self.variables.iter().find(|item| item.id == id) else {
-            self.status = "Переменная больше не существует".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellVariableMissing);
             return;
         };
         self.var_edit_id = Some(id);
@@ -8017,7 +8207,7 @@ impl App {
     fn save_var_edit(&mut self) {
         let Some(id) = self.var_edit_id else { return; };
         let Some(original)=self.variables.iter().find(|variable|variable.id==id) else {
-            self.status="Переменная больше не существует".into();return;
+            self.set_notice_label(NoticeKind::General,UiKey::ShellVariableMissing);return;
         };
         // Changing a type or initial value must not normalize an untouched
         // authored description (or overwrite a newer external description).
@@ -8027,15 +8217,15 @@ impl App {
         let value_type = self.var_type.clone();
         let value = self.var_initial.trim().to_string();
         if name.is_empty() {
-            self.status = "Введите имя переменной".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellVariableNameRequired);
             return;
         }
         if value_type == "boolean" && !["true", "false", "да", "нет", "1", "0"].contains(&value.to_lowercase().as_str()) {
-            self.status = "Для логической переменной используйте true или false".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellBooleanVariableValues);
             return;
         }
         if value_type == "number" && value.replace(',', ".").parse::<f64>().is_err() {
-            self.status = "Для числовой переменной введите число".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellNumericVariableValue);
             return;
         }
         let patch = StoryVariablePatch {
@@ -8052,10 +8242,10 @@ impl App {
                 self.var_initial.clear();
                 self.var_description.clear();
                 self.load_vars();
-                self.status = format!("Переменная обновлена: {name}");
+                self.set_notice(NoticeKind::General,UiKey::ShellVariableUpdated,&[("name",&name.to_string())]);
             }
-            Some(Err(error)) => self.status = format!("Не удалось сохранить переменную: {error}"),
-            None => self.status = "Сначала откройте или создайте проект".to_string(),
+            Some(Err(error)) => self.set_notice_args(NoticeKind::General,UiKey::ShellSaveVariableFailed,vec![("error",crate::i18n_core_error::core_error_arg(&error))]),
+            None => self.set_notice_label(NoticeKind::General,UiKey::ShellOpenCreateProjectFirst),
         }
     }
 
@@ -8073,30 +8263,30 @@ impl App {
             return Column::new().into();
         }
         let parsed_count = parse_dialogue_script(&self.dialogue_import_script.text()).len();
-        let script_editor = text_editor(&self.dialogue_import_script)
-            .placeholder("Арина: Где ты был?\nИлья: В старом порту.\n[Арина отворачивается]\nАрина: Тогда нам нужно поговорить.")
+        let script_editor = text_editor(&self.dialogue_import_script).font(board_cards::label_style("",false,false).0)
+            .placeholder(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardArinaWhereWereYouIlyaAtTheOldPort))
             .height(Length::Fixed(160.0))
             .on_action(Message::DialogueImportEdit);
         container(
             column![
                 row![
-                    panel_heading("Диалог из текста"),
+                    panel_heading(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardDialogueFromText)),
                     horizontal_space(),
-                    text(format!("Реплик: {parsed_count}")).size(FONT_SMALL).color(pal_muted()),
+                    crate::i18n_catalog::localized_text(crate::i18n_catalog::f(crate::i18n_catalog::UiKey::BoardDialogueLinesParsedCount,&[("parsed_count",&(parsed_count).to_string())])).size(FONT_SMALL).color(pal_muted()),
                 ],
-                text_input("Название диалога", &self.dialogue_import_title).padding([6.5, 8.0]).style(input_style)
+                text_input(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardDialogueTitle), &self.dialogue_import_title).padding([6.5, 8.0]).style(input_style)
                     .on_input(Message::DialogueImportTitleInput)
                     .width(Length::Fill),
-                text_input("О чём эта беседа? (необязательно)", &self.dialogue_import_purpose).padding([6.5, 8.0]).style(input_style)
+                text_input(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardWhatIsThisConversationAboutOptional), &self.dialogue_import_purpose).padding([6.5, 8.0]).style(input_style)
                     .on_input(Message::DialogueImportPurposeInput)
                     .width(Length::Fill),
                 script_editor,
-                text("Вставьте готовый диалог: Имя: реплика, каждая с новой строки. [Ремарка] — описание действия. Программа создаст связанные карточки реплик автоматически.")
+                crate::i18n_catalog::localized_text(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardPasteADialogueUsingNameLineOnePerLine))
                     .size(FONT_SMALL).color(pal_muted()),
                 row![
                     horizontal_space(),
-                    text_btn("Отмена", Message::DialogueImportCancel),
-                    text_btn("Создать цепочку", Message::DialogueImportCreate),
+                    text_btn(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardCancel), Message::DialogueImportCancel),
+                    text_btn(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardCreateChain), Message::DialogueImportCreate),
                 ].spacing(6),
             ]
             .spacing(7)
@@ -8122,26 +8312,26 @@ impl App {
         let mut list = Column::new().spacing(2);
         for variable in &self.variables {
             let type_label = match variable.value_type.as_str() {
-                "boolean" => "логическая", "number" => "число", "text" => "текст", _ => variable.value_type.as_str(),
+                "boolean" => t(UiKey::ShellBoolean), "number" => t(UiKey::ShellNumberType), "text" => t(UiKey::ShellTextType), _ => variable.value_type.as_str(),
             };
             let title=format!("{}   ·   {} = {}",variable.name,type_label,variable.initial_value);
             let has_description=!variable.description.trim().is_empty();
             // The fixed 520px floating panel leaves 488px for the list,
             // or 472px with its measured scrollbar gutter. Reserve the
             // two actions first; an authored string must not consume them.
-            let button_width=board_cards::label_width("Изменить",FONT_UI,false)
-                +board_cards::label_width("Удалить",FONT_UI,false)+40.;
+            let button_width=board_cards::label_width(t(UiKey::ShellEdit),FONT_UI,false)
+                +board_cards::label_width(t(UiKey::ShellDelete),FONT_UI,false)+40.;
             let bounded=|value:&str|value.chars().take(129).count()<=128&&!value.chars().any(|c|c.is_control());
             let simple=bounded(&title)&&bounded(&variable.description)&&
                 board_cards::label_width(&title,FONT_UI,false)
                 +if has_description{board_cards::label_width(&variable.description,FONT_SMALL,false)}else{0.}
                 +button_width+if has_description{24.}else{18.}<=472.;
-            let edit=text_btn("Изменить",message(VarsAction::Edit(variable.id)));
-            let delete=text_btn("Удалить",message(VarsAction::Delete(variable.id)));
+            let edit=text_btn(t(UiKey::ShellEdit),message(VarsAction::Edit(variable.id)));
+            let delete=text_btn(t(UiKey::ShellDelete),message(VarsAction::Delete(variable.id)));
             if simple {
                 // Preserve the established short single-line row exactly.
-                let mut item=row![text(title).size(FONT_UI),horizontal_space(),edit,delete].spacing(6);
-                if has_description{item=item.push(text(variable.description.clone()).size(FONT_SMALL).color(pal_muted()));}
+                let mut item=row![localized_text(title).size(FONT_UI),horizontal_space(),edit,delete].spacing(6);
+                if has_description{item=item.push(localized_text(variable.description.clone()).size(FONT_SMALL).color(pal_muted()));}
                 list=list.push(item);
             }else{
                 let budget=(472.-button_width-12.).max(0.);
@@ -8149,10 +8339,10 @@ impl App {
                 let prefix=format!("{type_label} = ");
                 let shown_value=world_cards::name_line(&variable.initial_value,(budget-board_cards::label_width(&prefix,FONT_SMALL,false)).max(0.),FONT_SMALL);
                 let mut details=column![
-                    text(shown_name).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None),
-                    text(format!("{prefix}{shown_value}")).size(FONT_SMALL).wrapping(iced::widget::text::Wrapping::None),
+                    localized_text(shown_name).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None),
+                    localized_text(format!("{prefix}{shown_value}")).size(FONT_SMALL).wrapping(iced::widget::text::Wrapping::None),
                 ].spacing(1);
-                if has_description{details=details.push(text(world_cards::name_line(&variable.description,budget,FONT_SMALL))
+                if has_description{details=details.push(localized_text(world_cards::name_line(&variable.description,budget,FONT_SMALL))
                     .size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::None));}
                 // The exact authored values are available in Edit. Bound
                 // the optional hover preview too (imported data can be huge).
@@ -8162,29 +8352,32 @@ impl App {
                 list=list.push(row![details,edit,delete].spacing(6).align_y(iced::alignment::Vertical::Center));
             }
         }
-        let types: Vec<String> = vec!["boolean".to_string(), "number".to_string(), "text".to_string()];
+        let types=if i18n_catalog::current_locale()==i18n::Locale::Ru {
+            ["boolean","number","text"].into_iter().map(|value|LocalizedChoice{canonical:value.to_owned(),label:value}).collect::<Vec<_>>()
+        }else{localized_choices(vec!["boolean".into(),"number".into(),"text".into()],&[UiKey::ShellBoolean,UiKey::ShellNumberType,UiKey::ShellTextType])};
+        let selected_type=selected_localized_choice(&types,Some(self.var_type.clone()));
         let editing = self.var_edit_id.is_some();
         let secondary_action: Element<'_, Message> = if editing {
-            text_btn("Отмена", message(VarsAction::CancelEdit)).into()
+            text_btn(t(UiKey::ShellCancel), message(VarsAction::CancelEdit)).into()
         } else {
-            text("Например, «нашёл ключ»: да/нет. Условие проверяет значение, действие меняет его.").size(FONT_SMALL).color(pal_muted()).into()
+            localized_text(t(UiKey::ShellVariableExample)).size(FONT_SMALL).color(pal_muted()).into()
         };
         let form = column![
             row![
-                world_clipped_control(world_form::board_keyboard_field(text_input("Имя", &self.var_name).padding([6.5, 8.0]).style(input_style).on_input(move |value| message(VarsAction::Name(value))).width(Length::Fixed(160.0)).into())),
-                pick_list(types, Some(self.var_type.clone()), move |value| message(VarsAction::Type(value))).width(Length::Fixed(110.0)).style(combo_style).menu_style(combo_menu_style).padding([6.5, 10.0]),
-                world_clipped_control(world_form::board_keyboard_field(text_input("Начальное значение", &self.var_initial).padding([6.5, 8.0]).style(input_style).on_input(move |value| message(VarsAction::Initial(value))).width(Length::Fixed(160.0)).into())),
+                world_clipped_control(world_form::board_keyboard_field(text_input(t(UiKey::ShellName), &self.var_name).font(localized_pick_font()).padding([6.5, 8.0]).style(input_style).on_input(move |value| message(VarsAction::Name(value))).width(Length::Fixed(160.0)).into())),
+                pick_list(types, selected_type, move |value:LocalizedChoice| message(VarsAction::Type(value.canonical))).font(localized_pick_font()).text_shaping(localized_pick_shaping()).width(Length::Fixed(110.0)).style(combo_style).menu_style(combo_menu_style).padding([6.5, 10.0]),
+                world_clipped_control(world_form::board_keyboard_field(text_input(t(UiKey::ShellInitialValue), &self.var_initial).font(localized_pick_font()).padding([6.5, 8.0]).style(input_style).on_input(move |value| message(VarsAction::Initial(value))).width(Length::Fixed(160.0)).into())),
             ].spacing(4),
-            world_clipped_control(world_form::board_keyboard_field(text_input("Описание переменной", &self.var_description).padding([6.5, 8.0]).style(input_style).on_input(move |value| message(VarsAction::Description(value))).width(Length::Fill).into())),
+            world_clipped_control(world_form::board_keyboard_field(text_input(t(UiKey::ShellVariableDescription), &self.var_description).font(localized_pick_font()).padding([6.5, 8.0]).style(input_style).on_input(move |value| message(VarsAction::Description(value))).width(Length::Fill).into())),
             row![
-                text_btn(if editing { "Сохранить" } else { "Добавить" }, message(if editing { VarsAction::Save } else { VarsAction::Add })),
+                text_btn(if editing { t(UiKey::ShellSave) } else { t(UiKey::ShellAdd) }, message(if editing { VarsAction::Save } else { VarsAction::Add })),
                 secondary_action,
             ].spacing(6),
         ].spacing(5);
         let list_height=(self.window_h*0.25).clamp(100.,230.);
         let list=scrollable(board_property_scroll_gutter(list.into(),list_height)).height(Length::Fixed(list_height));
         container(
-            column![panel_heading("Что меняется по ходу истории"),list,form].spacing(6).padding(6),
+            column![panel_heading(t(UiKey::ShellStoryWhatChanges)),list,form].spacing(6).padding(6),
         )
         .width(Length::Fill)
         .style(|_theme| container::Style { background: Some(Background::Color(pal_panel())), ..Default::default() })
@@ -8195,7 +8388,7 @@ impl App {
     /// Заменяет картинку перед курсором новым файлом с тем же размером.
     fn replace_image(&mut self) {
         let Some((_, _, _)) = self.editor.image_before_cursor() else {
-            self.status = "Поставьте курсор сразу после картинки".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellCursorAfterImage);
             return;
         };
         let Some(path) = self.ask_image(Message::CtxAction(CtxAction::ImageReplace, 0))
@@ -8203,14 +8396,14 @@ impl App {
             return;
         };
         if let Err(error)=manuscript_import_dimensions(&path) {
-            self.status=error.into();
+            self.set_notice_label(NoticeKind::General,error);
             return;
         }
         let src = match &self.project {
             Some(project) => match project.db.add_asset(&path) {
                 Ok(stored) => stored,
                 Err(e) => {
-                    self.status = format!("Не удалось скопировать картинку: {e}");
+                    self.set_notice_args(NoticeKind::General,UiKey::ShellCopyImageFailed,vec![("e",crate::i18n_core_error::core_error_arg(&e))]);
                     return;
                 }
             },
@@ -8221,9 +8414,9 @@ impl App {
         };
         if self.editor.replace_image_before_cursor(&src) {
             self.image_handles = self.collect_handles();
-            self.status = "Картинка заменена".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellImageReplaced);
         } else {
-            self.status = "Картинка не изменилась".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellImageUnchanged);
         }
     }
 
@@ -8262,20 +8455,20 @@ impl App {
             // Long labels use the whole row above the icon/detail line, so
             // even an ID-qualified duplicate stays readable at 205px.
             let wide=board_cards::label_width(&shown,FONT_UI,false)>90.;
-            let title = text(shown.clone()).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None);
-            let details = text(if marker.image_path.is_empty() { kind.to_string() } else { format!("{} · Изображение", kind) })
+            let title = i18n_catalog::localized_text(shown.clone()).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None);
+            let details = i18n_catalog::localized_text(if marker.image_path.is_empty() { kind.to_string() } else { i18n_catalog::f(i18n_catalog::UiKey::MapBrowserWithImage,&[("p0",kind)]) })
                 .size(FONT_SMALL);
             // Inherit text_color from the button for the active row, including hover.
             let (details, arrow) = if selected {
-                (details, text("●").size(FONT_SMALL))
+                (details, i18n_catalog::localized_text("●").size(FONT_SMALL))
             } else {
-                (details.color(pal_muted()), text("›").size(FONT_SMALL).color(pal_muted()))
+                (details.color(pal_muted()), i18n_catalog::localized_text("›").size(FONT_SMALL).color(pal_muted()))
             };
             let row_content:Element<'_,Message>=if wide{
-                column![title,row![text("●").size(17).color(color),details,horizontal_space(),arrow]
+                column![title,row![i18n_catalog::localized_text("●").size(17).color(color),details,horizontal_space(),arrow]
                     .spacing(8).align_y(iced::alignment::Vertical::Center)].spacing(1).into()
             }else{
-                row![text("●").size(17).color(color),Column::new().spacing(1).push(title).push(details),horizontal_space(),arrow]
+                row![i18n_catalog::localized_text("●").size(17).color(color),Column::new().spacing(1).push(title).push(details),horizontal_space(),arrow]
                     .spacing(8).align_y(iced::alignment::Vertical::Center).into()
             };
             let row=button(row_content).width(Length::Fill).padding([6,8]).style(ui_btn_style(selected))
@@ -8283,19 +8476,19 @@ impl App {
             list=list.push(Self::world_category_name_hint(row.into(),&marker.title,&shown));
         }
         if total_count == 0 {
-            list = list.push(panel_heading("Пока нет меток. Выберите значок «Добавить место» и укажите точку на карте."));
+            list = list.push(panel_heading(i18n_catalog::t(i18n_catalog::UiKey::MapBrowserNoMarkers)));
         } else if visible_count == 0 {
-            list = list.push(panel_heading("По названию или типу ничего не найдено."));
+            list = list.push(panel_heading(i18n_catalog::t(i18n_catalog::UiKey::MapBrowserNoMatch)));
         }
-        let search = text_input("Название или тип…", &self.map_marker_search).id(text_input::Id::new("map-search"))
+        let search = text_input(i18n_catalog::t(i18n_catalog::UiKey::MapBrowserSearchPlaceholder), &self.map_marker_search).id(text_input::Id::new("map-search"))
             .padding([6.5, 8.0]).style(input_style)
             .on_input(Message::MapMarkerSearchInput);
         let mut search_row = Row::new().spacing(4).push(world_form::local_clipboard_field(search.width(Length::Fill).into()));
         if !self.map_marker_search.is_empty() {
-            search_row = search_row.push(text_btn("Очистить", Message::MapMarkerSearchClear));
+            search_row = search_row.push(text_btn(i18n_catalog::t(i18n_catalog::UiKey::DrawClearConfirm), Message::MapMarkerSearchClear));
         }
         container(column![
-            text(format!("Поиск мест · {visible_count} из {total_count}")).size(FONT_SMALL).color(pal_muted()),
+            i18n_catalog::localized_text(i18n_catalog::f(i18n_catalog::UiKey::MapBrowserCounts,&[("visible_count",&visible_count.to_string()),("total_count",&total_count.to_string())])).size(FONT_SMALL).color(pal_muted()),
             search_row,
             scrollable(container(list).padding(iced::Padding{top:0.,right:10.,bottom:0.,left:0.})).height(Length::Fixed(220.0)),
         ].spacing(6).padding(6))
@@ -8313,13 +8506,13 @@ impl App {
         self.cancel_graph_drag();
         self.ensure_file(RowKind::Space);
         let Some(project) = &self.project else {
-            self.status = "Сначала откройте или создайте проект".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardOpenOrCreateAProjectFirst);
             return;
         };
         let board = match project.db.get_default_board() {
             Ok(Some(board)) => board,
             _ => {
-                self.status = "В проекте нет доски".to_string();
+                self.set_notice_label(NoticeKind::General,UiKey::BoardTheProjectHasNoBoard);
                 return;
             }
         };
@@ -8328,16 +8521,19 @@ impl App {
         let variables = project.db.list_story_variables(board.id);
         match (cards, edges, variables) {
             (Ok(cards), Ok(edges), Ok(variables)) => self.install_graph_rows(board.id,cards,edges,variables),
-            _ => self.status = "Ошибка чтения доски".to_string(),
+            _ => self.set_notice_label(NoticeKind::General,UiKey::BoardErrorReadingBoard),
         }
     }
 
     fn install_graph_rows(&mut self,board:i64,cards:Vec<BoardCard>,edges:Vec<BoardConnection>,variables:Vec<StoryVariable>){
+        // Refreshes from edits must not initiate or complete an entry fit.
+        self.board_entry_fit_pending=None;
         self.board_ux.loaded_layout_revision=self.board_ux.loaded_layout_revision.wrapping_add(1);
         self.board_ux.loaded_file_scope=self.active_space.map(|space|world_drag::FileScope{epoch:self.image_project_epoch,space,board});
-        self.status = format!("Доска · карточек: {} · связей: {}", cards.len(), edges.len());
+        self.set_notice(NoticeKind::BoardCounts,UiKey::ShellStatusBoardCounts,&[("p0",&cards.len().to_string()),("p1",&edges.len().to_string())]);
         self.variables = variables;
         self.graph_image_handles = self.collect_graph_image_handles(&cards);
+        self.graph_adaptive_displays=self.collect_adaptive_displays(&cards);
         self.graph_snapshot_images = self.collect_graph_snapshot_images(&cards);
         self.graph_cards = cards;
         self.graph_edges = edges;
@@ -8388,10 +8584,10 @@ impl App {
         };
         match project.db.update_board_card(id, &patch) {
             Ok(()) => {
-                self.status = format!("Тип карточки: {}", story_node_type(key).map_or(key, |info| info.title));
+                self.set_notice(NoticeKind::General,UiKey::BoardCardType,&[("p0",board_cards::display_card_type(key))]);
                 self.load_graph();
             }
-            Err(e) => self.status = format!("Не удалось сменить тип: {e}"),
+            Err(e) => self.set_notice_args(NoticeKind::General,UiKey::BoardCouldNotChangeTypeE,vec![("e",crate::i18n_core_error::core_error_arg(&e))]),
         }
     }
 
@@ -8400,7 +8596,7 @@ impl App {
         let patch = ConnectionPatch { connection_type: Some(kind.to_string()), ..Default::default() };
         match project.db.update_board_connection(id, &patch) {
             Ok(()) => self.load_graph(),
-            Err(e) => self.status = format!("Не удалось сменить тип связи: {e}"),
+            Err(e) => self.set_notice_args(NoticeKind::General,UiKey::BoardCouldNotChangeConnectionTypeE,vec![("e",crate::i18n_core_error::core_error_arg(&e))]),
         }
     }
 
@@ -8415,7 +8611,7 @@ impl App {
         let Some(project) = &self.project else { return };
         match project.db.update_board_connection(id, &patch) {
             Ok(()) => self.load_graph(),
-            Err(e) => self.status = format!("Не удалось изменить точки соединения: {e}"),
+            Err(e) => self.set_notice_args(NoticeKind::General,UiKey::BoardCouldNotChangeConnectionPointsE,vec![("e",crate::i18n_core_error::core_error_arg(&e))]),
         }
     }
 
@@ -8424,7 +8620,7 @@ impl App {
             return;
         }
         let Some(edge) = self.graph_edges.iter().find(|e| e.id == id) else {
-            self.status = "Связь больше не существует".into();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardTheConnectionNoLongerExists);
             return;
         };
         let Some(source) = self.graph_cards.iter().find(|c| c.id == edge.source_card_id && c.board_id == edge.board_id) else { return };
@@ -8444,9 +8640,9 @@ impl App {
         // must return to the authoritative same board without an implicit
         // save, file creation or navigation. Ordinary Cancel stays a no-op.
         if edit.save_failed&&self.graph_view&&self.image_project_epoch==edit.epoch&&self.active_space==edit.space {
-            self.status=match self.refresh_board_scope(edit.epoch,edit.space,edit.edge.board_id){
-                Ok(())=>"Несохранённая подпись отменена. Доска обновлена.".into(),
-                Err(error)=>format!("Подпись отменена. Не удалось обновить доску: {error}"),
+            match self.refresh_board_scope(edit.epoch,edit.space,edit.edge.board_id){
+                Ok(())=>self.set_notice_label(NoticeKind::General,UiKey::BoardUnsavedLabelCanceledTheBoardWasRefreshed),
+                Err(error)=>self.set_notice(NoticeKind::General,UiKey::BoardLabelCanceledCouldNotRefreshTheBoardError,&[("error",&error)]),
             };
         }
     }
@@ -8457,15 +8653,15 @@ impl App {
         // another instance has since changed the edge.
         if edit.label == edit.initial_label { return true; }
         let result = (|| -> Result<bool, String> {
-            let project = self.project.as_ref().ok_or("Проект закрыт")?;
+            let project = self.project.as_ref().ok_or(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardProjectIsClosed))?;
             if !self.graph_view || self.image_project_epoch != edit.epoch || self.active_space != edit.space {
-                return Err("Доска изменилась. Откройте подпись заново.".into());
+                return Err(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardTheBoardHasChangedReopenTheLabel).into());
             }
             let tx = project.db.connection().unchecked_transaction().map_err(|e| e.to_string())?;
             if let Some(space) = edit.space {
                 if !project.db.get_page(space).map_err(|e|e.to_string())?
                     .is_some_and(|page|page.node_type == "page" && page.content == format!("{SPACE_MARK}{}", edit.edge.board_id))
-                { return Err("Пространство изменилось. Откройте подпись заново.".into()); }
+                { return Err(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardTheWorkspaceHasChangedReopenTheLabel).into()); }
             }
             let changed = board_journey::persist_edge_label(
                 &project.db, &edit.edge, &edit.source, &edit.target,
@@ -8475,10 +8671,10 @@ impl App {
             Ok(changed)
         })();
         match result {
-            Ok(true) => { self.load_graph(); self.status = "Подпись сохранена".into(); true }
+            Ok(true) => { self.load_graph(); self.set_notice_label(NoticeKind::General,UiKey::BoardLabelSaved); true }
             Ok(false) => true,
             Err(e) => {
-                self.status = format!("Не удалось сохранить подпись: {e}");
+                self.set_notice_args(NoticeKind::General,UiKey::BoardCouldNotSaveLabelE,vec![("e",i18n_notice::Arg::literal(e))]);
                 edit.save_failed=true;
                 self.edge_edit = Some(edit);
                 false
@@ -8490,17 +8686,17 @@ impl App {
     fn add_card_of_type(&mut self, key: &str) {self.add_card_of_type_at(key,None);}
     fn add_card_of_type_at(&mut self, key: &str, origin:Option<Point>) {
         let Some(project) = &self.project else {
-            self.status = "Сначала откройте или создайте проект".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardOpenOrCreateAProjectFirst);
             return;
         };
         let Ok(Some(board)) = project.db.get_default_board() else {
-            self.status = "В проекте нет доски".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardTheProjectHasNoBoard);
             return;
         };
         let info = story_node_type(key);
-        let title = info.map_or(match key{"character"=>"Персонаж","location"=>"Локация","note"=>"Заметка","page"=>"Страница","item"=>"Предмет","organization"=>"Организация","craft"=>"Крафт",_=>"Новая карточка"}, |info| info.title);
+        let title = info.map_or(match key{"character"=>crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardCharacter),"location"=>crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardLocation),"note"=>crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardNote),"page"=>crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardPage),"item"=>crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardItem),"organization"=>crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardOrganization),"craft"=>crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardCrafting),_=>"Новая карточка"}, |info| info.title);
         let Some(space)=self.active_space else {
-            self.status="Не удалось добавить карточку: откройте пространство.".into();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardCouldNotAddCardOpenAWorkspace);
             return;
         };
         let position = self.board_free_position(origin.map(|p|(p.x as f64,p.y as f64)).unwrap_or_else(||self.board_view_origin()));
@@ -8516,9 +8712,9 @@ impl App {
                 // Keep the actual clicked location on screen when the new card and
                 // exterior type already fit. Toolbar placement is unchanged.
                 if origin.is_none() || !self.board_card_fully_visible(id) {self.focus_board_card(id);}
-                self.status = format!("Добавлена карточка «{title}»");
+                self.set_notice(NoticeKind::General,UiKey::BoardCardTitleAdded,&[("title",&(title).to_string())]);
             }
-            Err(e) => self.status = format!("Не удалось добавить карточку: {e}"),
+            Err(e) => self.set_notice_args(NoticeKind::General,UiKey::BoardCouldNotAddCardE,vec![("e",crate::i18n_core_error::core_error_arg(&e))]),
         }
     }
 
@@ -8554,7 +8750,7 @@ impl App {
     /// Проверка сюжетной схемы: результаты открываются отдельной панелью, а не строкой статуса.
     fn open_flow_report(&mut self) {
         if self.graph_cards.is_empty() {
-            self.status = "На доске пока нет карточек для проверки".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardThereAreNoCardsOnTheBoardToCheck);
             return;
         }
         let findings = validate_story_flow(&self.graph_cards, &self.graph_edges, &self.variables);
@@ -8586,15 +8782,20 @@ impl App {
             }
             findings.iter().map(|f|repeated.contains(f.message.as_str())).collect::<Vec<_>>()
         };
-        let report: Vec<(Level, String)> = findings.into_iter().zip(ambiguous).map(|(f,ambiguous)| {
-            let message=if let Some(id)=f.card_id.filter(|id|ambiguous||names.get(id).is_some_and(|(key,long)|*long||counts.get(key).copied().unwrap_or(0)>1)){
-                // Keep the entire original warning unchanged, including
-                // authored branch text. Long names get identity first.
-                format!("#{} · {}",id,f.message)
-            }else{f.message};
-            (f.level,message)
-        }).collect();
-        self.flow_report = Some(report);
+        let mut canonical=Vec::with_capacity(findings.len());
+        let mut presentation=Vec::with_capacity(findings.len());
+        for (f,ambiguous) in findings.into_iter().zip(ambiguous) {
+            let arg=crate::i18n_core_error::finding_arg(&f);
+            let (message,arg)=if let Some(id)=f.card_id.filter(|id|ambiguous||names.get(id).is_some_and(|(key,long)|*long||counts.get(key).copied().unwrap_or(0)>1)){
+                // Keep the original warning unchanged, including authored
+                // branch text. Identity comes first for both projections.
+                (format!("#{} · {}",id,f.message),i18n_notice::Arg::join("",
+                    vec![i18n_notice::Arg::literal(format!("#{} · ",id)),arg]))
+            }else{(f.message,arg)};
+            canonical.push((f.level,message));
+            presentation.push(arg);
+        }
+        self.flow_report = Some(FlowReport{canonical,presentation});
     }
 
     fn select_board_edge(&mut self, id: i64) {
@@ -8629,28 +8830,28 @@ impl App {
             ||(context&&!matches!(self.ctx.as_ref(),Some(CtxMenu::BoardEdge(id))if *id==edge.id))
             ||self.edge_edit.is_some()||self.card_edit.is_some()||self.quick_edit_open()||self.vars_open||self.dialogue_import_open
             ||!self.graph_edges.iter().any(|e|e==&edge){
-            self.status="Связь или выбор изменились. Удаление отменено.".into();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardTheConnectionOrChoiceHasChangedDeletionCanceled);
             return;
         }
         let board=edge.board_id;
         if matches!(self.ctx.as_ref(),Some(CtxMenu::BoardEdge(id))if *id==edge.id){self.ctx=None;}
         let result=(||->Result<(),String>{
-            let space=space.ok_or("Исходная доска недоступна.")?;
-            let db=&self.project.as_ref().ok_or("Проект закрыт.")?.db;
+            let space=space.ok_or(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardSourceBoardIsUnavailable2))?;
+            let db=&self.project.as_ref().ok_or(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardProjectIsClosed2))?.db;
             let tx=db.connection().unchecked_transaction().map_err(|e|e.to_string())?;
             if !db.get_page(space).map_err(|e|e.to_string())?
                 .is_some_and(|page|page.node_type=="page"&&page.content==format!("{SPACE_MARK}{board}"))
                 ||db.get_default_board().map_err(|e|e.to_string())?.map(|b|b.id)!=Some(board){
-                return Err("Доска изменилась.".into());
+                return Err(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardTheBoardHasChanged).into());
             }
             let mut expected=db.list_board_connections(board).map_err(|e|e.to_string())?;
-            if !expected.iter().any(|e|e==&edge){return Err("Связь изменена в другом окне.".into());}
+            if !expected.iter().any(|e|e==&edge){return Err(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardTheConnectionChangedInAnotherWindow).into());}
             expected.retain(|e|e.id!=edge.id);
             let before=tx.total_changes();
             db.delete_board_connection(edge.id).map_err(|e|e.to_string())?;
             if tx.total_changes().checked_sub(before)!=Some(1)
                 ||db.list_board_connections(board).map_err(|e|e.to_string())?!=expected{
-                return Err("Не удалось подтвердить удаление только выбранной связи.".into());
+                return Err(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardCouldNotConfirmDeletionOfOnlyTheSelectedConnection).into());
             }
             tx.commit().map_err(|e|e.to_string())
         })();
@@ -8659,11 +8860,11 @@ impl App {
         self.selected_edge=None;
         self.board_ux.edge_selection_revision=self.board_ux.edge_selection_revision.wrapping_add(1);
         let refreshed=self.refresh_board_scope(epoch,space,board);
-        self.status=match (result,refreshed){
-            (Ok(()),Ok(()))=>"Связь удалена".into(),
-            (Ok(()),Err(error))=>format!("Связь удалена; не удалось обновить доску: {error}"),
-            (Err(error),Ok(()))=>format!("Связь не удалена: {error} Выберите связь заново."),
-            (Err(error),Err(refresh))=>format!("Связь не удалена: {error} Не удалось обновить доску: {refresh}"),
+        match (result,refreshed){
+            (Ok(()),Ok(()))=>self.set_notice_label(NoticeKind::General,UiKey::BoardConnectionDeleted),
+            (Ok(()),Err(error))=>self.set_notice(NoticeKind::General,UiKey::BoardConnectionDeletedCouldNotRefreshTheBoardError,&[("error",&error)]),
+            (Err(error),Ok(()))=>self.set_notice_args(NoticeKind::General,UiKey::BoardConnectionNotDeletedErrorSelectTheConnectionAgain,vec![("error",i18n_notice::Arg::literal(error))]),
+            (Err(error),Err(refresh))=>self.set_notice_args(NoticeKind::General,UiKey::BoardConnectionNotDeletedErrorCouldNotRefreshTheBoard,vec![("error",i18n_notice::Arg::literal(error)),("refresh",i18n_notice::Arg::literal(refresh))]),
         };
     }
 
@@ -8672,7 +8873,7 @@ impl App {
         if self.card_edit.as_ref().is_some_and(|edit| Some(edit.id) == self.selected) { return; }
         if !self.persist_card_edit(true) { return; }
         let Some(id) = self.selected else {
-            self.status = "Сначала выберите карточку".to_string();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardSelectACardFirst);
             return;
         };
         let Some(card) = self.graph_cards.iter().find(|c| c.id == id) else { return };
@@ -8699,6 +8900,7 @@ impl App {
         };
         self.board_ux.card_edit_request=self.board_ux.card_edit_request.wrapping_add(1).max(1);
         let typed=board_dialogue_edit::Draft::new(self.board_ux.card_edit_request,&card.extra_json);
+        let adaptive=board_adaptive_ui::Draft::new(&card.extra_json);
         let initial_text=if card.card_type=="page" {
             typed.fields.as_ref().and_then(|f|f.page_text.as_deref()).unwrap_or(&card.content)
         }else{&card.content};
@@ -8710,7 +8912,7 @@ impl App {
         let custom_raw = values.get("custom_fields").and_then(Value::as_array)
             .map(|items| items.iter().cloned().map(Some).collect()).unwrap_or_default();
         self.card_edit = Some(CardEdit {
-            typed, id, epoch: self.image_project_epoch, space: self.active_space, original: card.clone(),
+            typed, adaptive, id, epoch: self.image_project_epoch, space: self.active_space, original: card.clone(),
             initial_title: card.title.clone(), initial_content: board_dialogue_edit::card_content_text(&card.card_type,&content),
             initial_choice_lines: choice_lines.as_ref().map(|lines| lines.text()),
             initial_fields: fields.clone(),
@@ -8756,7 +8958,7 @@ impl App {
                     next.extra_json = Value::Object(proposed).to_string();
                     let count = board_cards::answer_entries(&next, &self.graph_cards, &self.graph_edges).len();
                     if count > MAX_AUTHORED_ANSWERS && count > old {
-                        return Err("У карточки не может быть больше десяти новых вариантов".into());
+                        return Err(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardACardCannotHaveMoreThanTenNewOptions).into());
                     }
                     values.insert("choice_options".into(), json!(options));
                 }
@@ -8776,7 +8978,7 @@ impl App {
                         // Updating a recognized field retains every unrelated
                         // typed key, even incomplete or non-string siblings.
                         let mut updated = old.as_object().cloned()
-                            .ok_or("Старое пользовательское поле нельзя безопасно изменить")?;
+                            .ok_or(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardTheLegacyCustomFieldCannotBeEditedSafely))?;
                         if label != old_label { updated.insert("label".into(), json!(label)); }
                         if value != old_value { updated.insert("value".into(), json!(value)); }
                         Some(Value::Object(updated))
@@ -8795,26 +8997,33 @@ impl App {
                 }
             } else if !custom.is_empty() {
                 if old_custom.is_some() {
-                    return Err("Старые пользовательские поля нельзя безопасно заменить".into());
+                    return Err(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardLegacyCustomFieldsCannotBeReplacedSafely).into());
                 }
                 values.insert("custom_fields".into(), Value::Array(custom));
             }
             let typed_changed=edit.typed.fields!=edit.typed.initial;
             let typed_page_changed=original.card_type=="page" && content_changed;
             if typed_changed || typed_page_changed {
-                let mut fields=edit.typed.fields.clone().ok_or("Неизвестный формат данных документа; исходный текст не изменён.")?;
+                let mut fields=edit.typed.fields.clone().ok_or(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardUnknownDocumentDataFormatTheOriginalTextWasNot))?;
                 if typed_page_changed {fields.page_text=Some(expected.content.clone());}
                 // Combine title, content, legacy fields and typed changes in
                 // the same guarded transaction below. Preserve unrelated keys.
                 if !serde_json::from_str::<Value>(&original.extra_json).is_ok_and(|v|v.is_object()) {
-                    return Err("Неизвестный формат полей карточки.".into());
+                    return Err(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardUnknownCardFieldFormat).into());
                 }
                 let raw=fields.write(&Value::Object(values.clone()).to_string()).map_err(|e|e.to_string())?;
                 values=card_field_values(&raw);
             }
+            if edit.adaptive.fields!=edit.adaptive.initial {
+                let fields=edit.adaptive.fields.as_ref().ok_or(i18n_catalog::t(i18n_catalog::UiKey::AdaptiveUnknownFormat))?;
+                let prior=writer_world_core::board_adaptive::AdaptiveFields::read(&original.extra_json).map_err(board_adaptive_ui::adaptive_error_text)?;
+                fields.verify_transition(&prior,None).map_err(board_adaptive_ui::adaptive_error_text)?;
+                let raw=fields.write(&Value::Object(values.clone()).to_string()).map_err(board_adaptive_ui::adaptive_error_text)?;
+                values=card_field_values(&raw);
+            }
             if before != values {
                 if !serde_json::from_str::<Value>(&original.extra_json).is_ok_and(|v|v.is_object()) {
-                    return Err("Дополнительные данные карточки имеют неизвестный формат. Текст и название можно сохранить отдельно.".into());
+                    return Err(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardTheCardSAdditionalDataUsesAnUnknownFormat).into());
                 }
                 expected.extra_json = Value::Object(values).to_string();
                 patch.extra_json = Some(expected.extra_json.clone());
@@ -8823,28 +9032,28 @@ impl App {
             // even open a transaction when every visible value is unchanged.
             if expected == *original { return Ok((expected, raw_slots, false)); }
 
-            let project = self.project.as_ref().ok_or("Проект закрыт")?;
+            let project = self.project.as_ref().ok_or(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardProjectIsClosed))?;
             if !self.graph_view || self.image_project_epoch != edit.epoch || self.active_space != edit.space {
-                return Err("Доска изменилась. Откройте карточку заново.".into());
+                return Err(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardTheBoardHasChangedReopenTheCard).into());
             }
             let db = &project.db;
             let tx = db.connection().unchecked_transaction().map_err(|e|e.to_string())?;
             if let Some(space) = edit.space {
                 if !db.get_page(space).map_err(|e|e.to_string())?
                     .is_some_and(|page|page.node_type == "page" && page.content == format!("{SPACE_MARK}{}", original.board_id))
-                { return Err("Пространство изменилось. Откройте карточку заново.".into()); }
+                { return Err(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardTheWorkspaceHasChangedReopenTheCard).into()); }
             }
             if db.get_default_board().map_err(|e|e.to_string())?.map(|b|b.id) != Some(original.board_id)
                 || !db.list_board_cards(original.board_id).map_err(|e|e.to_string())?.iter().any(|row|row == original)
             {
-                return Err("Карточка изменилась. Черновик оставлен открытым.".into());
+                return Err(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardTheCardHasChangedYourDraftIsStillOpen).into());
             }
             let writes = db.connection().total_changes();
             db.update_board_card(edit.id, &patch).map_err(|e|e.to_string())?;
             if db.connection().total_changes().saturating_sub(writes) != 1
                 || !db.list_board_cards(original.board_id).map_err(|e|e.to_string())?.iter().any(|row|row == &expected)
             {
-                return Err("Не удалось подтвердить сохранение карточки".into());
+                return Err(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardCouldNotConfirmThatTheCardWasSaved).into());
             }
             tx.commit().map_err(|e|e.to_string())?;
             Ok((expected, raw_slots, true))
@@ -8855,6 +9064,7 @@ impl App {
                 if close_after { self.card_edit = None; if self.vars_open { self.close_card_variables(); } }
                 else if let Some(edit) = self.card_edit.as_mut() {
                     edit.typed.finish_save(&saved.extra_json);
+                    edit.adaptive.finish_save(&saved.extra_json);
                     edit.original = saved;
                     edit.save_failed = false;
                     edit.initial_title = edit.title.clone();
@@ -8876,8 +9086,8 @@ impl App {
                     // A successful graph refresh writes its own generic
                     // summary. Do not lose the save acknowledgement, and
                     // do not hide an actual graph read error.
-                    if self.status.starts_with("Доска · карточек: ") {
-                        self.status = if close_after { "Карточка сохранена" } else { "Изменения карточки сохранены автоматически" }.to_owned();
+                    if self.notice_is(NoticeKind::BoardCounts,|status|status.starts_with("Доска · карточек: ")) {
+                        self.set_notice_label(NoticeKind::General,if close_after{crate::i18n_catalog::UiKey::BoardCardSaved}else{crate::i18n_catalog::UiKey::BoardCardChangesSavedAutomatically});
                     }
                 }
                 true
@@ -8885,7 +9095,7 @@ impl App {
             Err(error) => {
                 self.card_dirty_since = Some(Instant::now());
                 if let Some(edit) = self.card_edit.as_mut() { edit.save_failed = true; }
-                self.status = format!("Не удалось сохранить карточку: {error}");
+                self.set_notice_args(NoticeKind::General,UiKey::BoardCouldNotSaveCardError,vec![("error",i18n_notice::Arg::literal(error))]);
                 false
             }
         }
@@ -8895,16 +9105,16 @@ impl App {
     // recovery. Do not ensure/create/switch a file while recovering.
     fn refresh_board_scope(&mut self,epoch:u64,space:Option<i64>,board:i64)->Result<(),String>{
         if !self.graph_view||self.image_project_epoch!=epoch||self.active_space!=space{
-            return Err("Доска изменилась. Откройте её заново.".into());
+            return Err(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardTheBoardHasChangedReopenIt).into());
         }
         let (cards,edges,variables)={
-            let space=space.ok_or("Исходная доска недоступна")?;
-            let db=&self.project.as_ref().ok_or("Проект закрыт")?.db;
+            let space=space.ok_or(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardSourceBoardIsUnavailable))?;
+            let db=&self.project.as_ref().ok_or(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardProjectIsClosed))?.db;
             let tx=db.connection().unchecked_transaction().map_err(|e|e.to_string())?;
             if !db.get_page(space).map_err(|e|e.to_string())?
                 .is_some_and(|page|page.node_type=="page"&&page.content==format!("{SPACE_MARK}{board}"))
                 ||db.get_default_board().map_err(|e|e.to_string())?.map(|b|b.id)!=Some(board){
-                return Err("Доска изменилась. Откройте её заново.".into());
+                return Err(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardTheBoardHasChangedReopenIt).into());
             }
             let cards=db.list_board_cards(board).map_err(|e|e.to_string())?;
             let edges=db.list_board_connections(board).map_err(|e|e.to_string())?;
@@ -8932,11 +9142,11 @@ impl App {
         self.card_dirty_since=None;
         if same_scope {
             if let Err(error)=self.refresh_board_scope(epoch,space,board){
-                self.status=format!("Черновик отброшен. Не удалось обновить доску: {error}");
+                self.set_notice(NoticeKind::General,UiKey::BoardDraftDiscardedCouldNotRefreshTheBoardError,&[("error",&(error).to_string())]);
                 return;
             }
         }
-        self.status="Несохранённые изменения карточки отброшены".into();
+        self.set_notice_label(NoticeKind::General,UiKey::BoardUnsavedCardChangesDiscarded);
     }
 
     fn finish_board_property_drafts(&mut self) -> bool {
@@ -8962,7 +9172,7 @@ impl App {
         match hit {
             Some(target) => {
                 let named=self.choice_cable_label.take();
-                if let Some(reason)=target.error { self.status=reason; }
+                if let Some(reason)=target.error { self.set_notice_label(NoticeKind::General,reason); }
                 else if let Some(label)=named {
                     self.drop_named_choice(source,&label,target.id,source_anchor,Some(target.anchor));
                 } else { self.connect_board_cards(source,target.id,source_anchor,Some(target.anchor)); }
@@ -8971,8 +9181,7 @@ impl App {
                 self.board_cable_menu=source_anchor.filter(|_|moved).and_then(|anchor|
                     board_workspace::cable_spawn_menu(&self.graph_cards,&self.graph_edges,source,anchor,Point::new(x,y),self.board_zoom));
                 if self.board_cable_menu.is_none() { self.choice_cable_label=None; }
-                self.status=if self.board_cable_menu.is_some() { "Выберите, какую карточку создать" }
-                    else { "Связь отменена: здесь нельзя поставить новую карточку" }.into();
+                self.set_notice_label(NoticeKind::General,if self.board_cable_menu.is_some(){UiKey::BoardChooseACardToCreate}else{UiKey::BoardConnectionCanceledANewCardCannotBePlacedHere});
             }
         }
     }
@@ -9007,7 +9216,7 @@ impl App {
         if !self.graph_drag_project_matches(&drag) || self.active_space != Some(drag.space_id) {
             // Never apply old gesture coordinates to a new project or board.
             if self.graph_drag_project_matches(&drag) { self.restore_graph_drag_preview(&drag); }
-            self.status = "Перемещение отменено: открыто другое пространство".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellMoveCanceledOtherSpace);
             return false;
         }
         let changes: Vec<_> = self.graph_cards.iter().filter_map(|card| {
@@ -9017,15 +9226,16 @@ impl App {
         if changes.len() == drag.originals.len() && changes.iter().all(|change| change.original == change.proposed) {
             return true; // Selecting without moving performs no SQLite writes.
         }
-        let result = if changes.len() != drag.originals.len() {
+        let group_changed=changes.len()!=drag.originals.len();
+        let result = if group_changed {
             Err(writer_world_core::Error::Validation("Состав перемещаемой группы изменился".into()))
         } else {
             self.project.as_ref().expect("checked drag project").db.move_board_cards_verified(drag.space_id, drag.board_id, &changes)
         };
         match result {
             Ok(()) => {
-                if self.status.starts_with("Не сохранилось перемещение карточек") {
-                    self.status = "Положение карточек сохранено".into();
+                if self.notice_is(NoticeKind::CardMoveFailed,|status|status.starts_with("Не сохранилось перемещение карточек")) {
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellCardPositionsSaved);
                 }
                 true
             }
@@ -9057,11 +9267,8 @@ impl App {
                         self.selected_edge = None;
                     }
                 }
-                self.status = if refreshed {
-                    format!("Не сохранилось перемещение карточек: {error}. Позиции восстановлены; повторите перемещение.")
-                } else {
-                    format!("Не сохранилось перемещение карточек: {error}. Вернули исходный вид; откройте пространство заново.")
-                };
+                let reason=if group_changed{i18n_notice::Arg::catalog(UiKey::ShellMovedGroupChanged,vec![])}else{crate::i18n_core_error::core_error_arg(&error)};
+                self.set_notice_args(NoticeKind::CardMoveFailed,if refreshed{UiKey::ShellCardMoveSaveFailedRetry}else{UiKey::ShellCardMoveSaveFailedReopen},vec![("error",reason)]);
                 false
             }
         }
@@ -9073,7 +9280,7 @@ impl App {
         let (min_y, max_y) = (start.y.min(end.y), start.y.max(end.y));
         let inside: HashSet<i64> = self.graph_cards.iter()
             .filter(|c| {
-                let size = card_size(c);
+                let size = board_adaptive_canvas::footprint(c);
                 let (x, y) = (c.x as f32, c.y as f32);
                 x >= min_x && y >= min_y && x + size.width <= max_x && y + size.height <= max_y
             })
@@ -9104,19 +9311,19 @@ impl App {
             || self.pending_world_delete.is_some() || self.creation_draft.is_some()
             || self.active_tab() != TabKind::Board || self.board_preview.is_some() { return; }
         if self.card_edit.is_some()||self.quick_edit_open()||self.edge_edit.is_some()||self.vars_open||self.dialogue_import_open {
-            self.status="Сначала завершите редактирование на доске.".into();return;
+            self.set_notice_label(NoticeKind::General,UiKey::BoardFinishEditingOnTheBoardFirst);return;
         }
         let Some(space) = self.active_space else { return; };
         let Some(project) = &self.project else { return; };
         let Ok(Some(board)) = project.db.get_default_board() else { return; };
         if ids.is_empty() || ids.iter().any(|id| !self.graph_cards.iter().any(|c| c.id == *id && c.board_id == board.id)) {
-            self.status = "Выбранные карточки изменились".into();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardTheSelectedCardsHaveChanged);
             return;
         }
         let (epoch,board_id,path)=(self.image_project_epoch,board.id,project.db.path().to_path_buf());
         let scope = match project.db.board_delete_scope(space, board_id, ids) {
             Ok(scope) => scope,
-            Err(error) => { self.board_delete_recovery(epoch,space,board_id,&format!("Не удалось проверить удаление: {error}")); return; }
+            Err(error) => { self.board_delete_recovery(epoch,space,board_id,&crate::i18n_catalog::f(crate::i18n_catalog::UiKey::BoardCouldNotVerifyDeletionError,&[("error",&(error).to_string())])); return; }
         };
         // A new confirmation is not permission to silently replace the
         // painted selection or incident cables with unseen external data.
@@ -9125,7 +9332,7 @@ impl App {
         visible_edges.sort_by_key(|e|e.id);
         if !scope.cards.iter().all(|card|self.graph_cards.iter().any(|visible|visible==card))
             ||scope.connections!=visible_edges {
-            self.board_delete_recovery(epoch,space,board_id,"Карточки или связи изменились. Удаление отменено.");
+            self.board_delete_recovery(epoch,space,board_id,crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardCardsOrConnectionsHaveChangedDeletionCanceled));
             return;
         }
         self.next_board_delete_request = self.next_board_delete_request.wrapping_add(1);
@@ -9140,9 +9347,9 @@ impl App {
     }
 
     fn board_delete_recovery(&mut self,epoch:u64,space:i64,board:i64,message:&str){
-        self.status=match self.refresh_board_scope(epoch,Some(space),board){
-            Ok(())=>format!("Не удалено. Доска обновлена, выберите заново. {message}"),
-            Err(error)=>format!("Не удалено. Откройте доску заново. {message} Не удалось обновить: {error}"),
+        match self.refresh_board_scope(epoch,Some(space),board){
+            Ok(())=>self.set_notice(NoticeKind::General,UiKey::BoardNotDeletedTheBoardWasRefreshedSelectAgainMessage,&[("message",message)]),
+            Err(error)=>self.set_notice(NoticeKind::General,UiKey::BoardNotDeletedReopenTheBoardMessageCouldNotRefresh,&[("message",message),("error",&error)]),
         };
     }
 
@@ -9153,7 +9360,7 @@ impl App {
 
     fn cancel_board_delete(&mut self, request: u64) {
         if self.pending_board_delete.as_ref().is_some_and(|d| d.request == request) {
-            self.clear_board_delete(); self.status = "Удаление отменено".into();
+            self.clear_board_delete(); self.set_notice_label(NoticeKind::General,UiKey::BoardDeletionCanceled);
         }
     }
 
@@ -9166,13 +9373,13 @@ impl App {
             || self.selected != draft.primary || self.selected_edge != draft.edge
             || !self.project.as_ref().is_some_and(|p| p.db.path() == draft.path &&
                 p.db.get_default_board().ok().flatten().is_some_and(|board| board.id == draft.scope.board.id)) {
-            self.status = "Удаление отменено: проект, доска или выделение изменились.".into(); return;
+            self.set_notice_label(NoticeKind::General,UiKey::BoardDeletionCanceledTheProjectBoardOrSelectionHasChanged); return;
         }
         if self.card_edit.is_some() || self.quick_edit_open() {
-            self.status = "Сначала завершите редактирование карточки.".into(); return;
+            self.set_notice_label(NoticeKind::General,UiKey::BoardFinishEditingTheCardFirst); return;
         }
         if let Err(error) = self.project.as_ref().unwrap().db.delete_board_confirmed(&draft.scope) {
-            self.board_delete_recovery(draft.project_epoch,draft.scope.space,draft.scope.board.id,&format!("Не удалось удалить карточки: {error}")); return;
+            self.board_delete_recovery(draft.project_epoch,draft.scope.space,draft.scope.board.id,&crate::i18n_catalog::f(crate::i18n_catalog::UiKey::BoardCouldNotDeleteCardsError,&[("error",&(error).to_string())])); return;
         }
         let removed: HashSet<_> = draft.scope.cards.iter().map(|c| c.id).collect();
         self.board_multi.retain(|id| !removed.contains(id));
@@ -9180,7 +9387,7 @@ impl App {
         self.sync_primary();
         self.cancel_board_link();
         self.load_graph();
-        self.status = format!("Удалено карточек: {} · связей: {}", draft.scope.cards.len(), draft.scope.connections.len());
+        self.set_notice(NoticeKind::General,UiKey::BoardCardsDeletedConnections,&[("p0",&(draft.scope.cards.len()).to_string()),("p1",&(draft.scope.connections.len()).to_string())]);
     }
 
     /// Нажатие на узел: выделяет его; в режиме связи соединяет два узла, иначе начинает перетаскивание.
@@ -9220,7 +9427,7 @@ impl App {
         let originals: HashMap<_, _> = self.graph_cards.iter().filter(|card| card.board_id == board_id && self.board_multi.contains(&card.id))
             .map(|card| (card.id, (card.x, card.y))).collect();
         if originals.len() != self.board_multi.len() {
-            self.status = "Перемещение отменено: состав выделения изменился".into();
+            self.set_notice_label(NoticeKind::General,UiKey::BoardMoveCanceledTheSelectionHasChanged);
             return;
         }
         let pointer_origin=pointer.unwrap_or_else(||Point::new(primary.x as f32+dx,primary.y as f32+dy));
@@ -9232,7 +9439,7 @@ impl App {
         match self.link_from.take() {
             None => {
                 self.link_from = Some(id);
-                self.status = "Выберите второй узел для связи".to_string();
+                self.set_notice_label(NoticeKind::General,UiKey::BoardSelectTheSecondNodeToConnect);
             }
             Some(source) => {
                 self.connect_board_cards(source, id, None, None);
@@ -9243,7 +9450,7 @@ impl App {
     fn delete_selected(&mut self) {
         self.cancel_graph_drag();
         let Some(id) = self.selected else {
-            self.status = "Сначала выберите узел".into(); return;
+            self.set_notice_label(NoticeKind::General,UiKey::ShellSelectNodeFirst); return;
         };
         self.propose_board_delete(&[id]);
     }
@@ -9263,7 +9470,7 @@ impl App {
         let has_file = self.pages.iter().any(|row| row.kind == RowKind::Map);
         if has_file { self.ensure_file(RowKind::Map); } else { self.active_map_file = None; }
         let Some(project) = &self.project else {
-            self.status = "Сначала откройте или создайте проект".to_string();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::DrawMapOpenOrCreateProject);
             return false;
         };
         // This connection-local version detects writes from other connections.
@@ -9300,9 +9507,9 @@ impl App {
                 true
             }
             result => {
-                self.map_studio.read_error = Some(result.err().map(|e| e.to_string()).unwrap_or_else(|| "Данные карты имеют неизвестный формат.".into()));
+                self.map_studio.read_error = Some(match result {Err(error)=>map_workspace::MapError::new(crate::i18n_core_error::core_error_arg(&error)),Ok(_)=>map_workspace::MapError::label(UiKey::DrawMapUnknownFormatPeriod)});
                 self.map = MapData::default();
-                self.status = "Не удалось открыть карту. Сохранённые данные не изменены.".into();
+                self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::DrawMapOpenFailed);
                 false
             }
         }
@@ -9352,66 +9559,66 @@ impl App {
         // Validate the actual image payload before copying anything or changing
         // the map. A readable header alone can belong to a truncated image.
         if let Err(error) = manuscript_import_dimensions(&path) {
-            self.status = format!("Фон карты не изменён. {error}");
+            self.set_notice_args(NoticeKind::General,UiKey::MapBackgroundUnchanged,vec![("error",i18n_notice::Arg::catalog(error,vec![]))]);
             return;
         }
         let stored = match self.project.as_ref().map(|p| p.db.add_asset(&path)) {
             Some(Ok(value)) => value,
-            Some(Err(e)) => { self.status = format!("Не удалось добавить фон карты: {e}"); return; },
-            None => { self.status = "Сначала откройте проект".to_string(); return; }
+            Some(Err(e)) => { self.set_notice_args(NoticeKind::General,UiKey::MapBackgroundAddFailed,vec![("e",crate::i18n_core_error::core_error_arg(&e))]); return; },
+            None => { self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::DrawOpenProjectFirst); return; }
         };
         if self.commit_map_background(&stored) {
-            self.status = "Фоновое изображение карты добавлено в проект".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapBackgroundAdded);
         } else {
             // Assets are content-addressed and may already be referenced by another
             // page, map, object, or process. Never delete them on a failed map write.
-            self.status.push_str(". Файл оставлен в ресурсах проекта; повторите выбор изображения.");
+            self.set_notice_arg(i18n_notice::Kind::General,i18n_notice::Arg::join("",vec![self.current_notice_arg(),i18n_notice::Arg::catalog(i18n_catalog::UiKey::MapImageRetainedSuffix,vec![])]));
         }
     }
 
     fn clear_map_background(&mut self) -> bool {
         if self.commit_map_background("") {
-            self.status = "Фон карты очищен".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapBackgroundRemoved);
             true
         } else { false }
     }
 
     fn choose_selected_marker_image(&mut self) {
-        let Some(id) = self.map_selected.clone() else { self.status = "Сначала выберите метку".to_string(); return; };
+        let Some(id) = self.map_selected.clone() else { self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapSelectMarkerFirst); return; };
         let Some(path) = self.ask_image(Message::MapChooseMarkerImage) else { return; };
         if !self.map_mutation_allowed() || self.map_drag.is_some() { return; }
         if self.map.marker(&id).is_none() {
-            self.status = "Выбранная метка больше не существует".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapSelectedMarkerGone);
             return;
         }
         match image::image_dimensions(&path) {
             Ok((width, height)) if width > 0 && height > 0 => {},
-            Ok(_) => { self.status = "Изображение метки имеет нулевой размер".to_string(); return; },
-            Err(error) => { self.status = format!("Не удалось открыть изображение метки: {error}"); return; },
+            Ok(_) => { self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapMarkerImageZeroSize); return; },
+            Err(error) => { self.set_notice(i18n_notice::Kind::General,i18n_catalog::UiKey::MapMarkerImageOpenFailed,&[("error",&error.to_string())]); return; },
         }
         let stored = match self.project.as_ref().map(|p| p.db.add_asset(&path)) {
             Some(Ok(value)) => value,
-            Some(Err(e)) => { self.status = format!("Не удалось добавить изображение метки: {e}"); return; },
-            None => { self.status = "Сначала откройте проект".to_string(); return; }
+            Some(Err(e)) => { self.set_notice_args(NoticeKind::General,UiKey::MapMarkerImageAddFailed,vec![("e",crate::i18n_core_error::core_error_arg(&e))]); return; },
+            None => { self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::DrawOpenProjectFirst); return; }
         };
         match self.commit_map_marker(&id, |map| map.set_marker_image(&id, &stored)) {
             MapMutationResult::Saved => {
                 self.refresh_map_image_handles();
-                self.status = "Изображение метки сохранено".into();
+                self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapMarkerImageSaved);
             }
-            MapMutationResult::Rejected => self.status = "Выбранная метка больше не существует".into(),
-            MapMutationResult::Failed => self.status.push_str(". Файл оставлен в ресурсах проекта; повторите выбор изображения."),
+            MapMutationResult::Rejected => self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapSelectedMarkerGone),
+            MapMutationResult::Failed => self.set_notice_arg(i18n_notice::Kind::General,i18n_notice::Arg::join("",vec![self.current_notice_arg(),i18n_notice::Arg::catalog(i18n_catalog::UiKey::MapImageRetainedSuffix,vec![])])),
         }
     }
 
     fn clear_selected_marker_image(&mut self) {
-        let Some(id) = self.map_selected.clone() else { self.status = "Сначала выберите метку".to_string(); return; };
+        let Some(id) = self.map_selected.clone() else { self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapSelectMarkerFirst); return; };
         match self.commit_map_marker(&id, |map| map.set_marker_image(&id, "")) {
             MapMutationResult::Saved => {
                 self.refresh_map_image_handles();
-                self.status = "Изображение метки удалено".into();
+                self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapMarkerImageRemoved);
             }
-            MapMutationResult::Rejected => self.status = "Выбранная метка больше не существует".into(),
+            MapMutationResult::Rejected => self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapSelectedMarkerGone),
             MapMutationResult::Failed => {}
         }
     }
@@ -9434,7 +9641,7 @@ impl App {
         self.map_zoom = ((viewport.width - 48.).max(1.) / (x1-x0).max(1.))
             .min((viewport.height - 48.).max(1.) / (y1-y0).max(1.)).clamp(f32::EPSILON,1.6);
         self.map_offset=((viewport.width-(x0+x1)*self.map_zoom)*0.5,(viewport.height-(y0+y1)*self.map_zoom)*0.5);
-        self.status = "Обзор всей карты".into();
+        self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapFit);
     }
 
     /// Пересчитывает экранное смещение камеры после изменения масштаба.
@@ -9451,34 +9658,33 @@ impl App {
 
     fn map_mutation_allowed(&mut self) -> bool {
         if self.project.is_none() {
-            self.status = "Сначала откройте проект".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::DrawOpenProjectFirst);
             return false;
         }
         if self.map_studio.read_error.is_some() {
-            self.status = "Карта недоступна для редактирования. Данные не изменены.".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::DrawMapNotEditable);
             return false;
         }
         if self.pending_map_stroke.is_some() {
-            self.status = "Сначала сохраните или отмените несохранённый штрих".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::DrawMapPendingResolve);
             return false;
         }
         true
     }
 
-    fn map_save_failed(&mut self, error: impl std::fmt::Display) -> bool {
-        let error = error.to_string();
-        self.status = format!("Не удалось сохранить карту: {error}");
-        self.map_studio.save_error = Some(error);
+    fn map_save_failed(&mut self, error: i18n_notice::Arg) -> bool {
+        self.set_notice_args(NoticeKind::General,UiKey::DrawMapSaveError,vec![("error",error.clone())]);
+        self.map_studio.save_error = Some(map_workspace::MapError::new(error));
         false
     }
 
     fn save_map(&mut self) -> bool {
         if !self.map_mutation_allowed() { return false; }
-        if self.map_drag.is_some() { return self.map_save_failed("Сначала завершите перемещение метки"); }
+        if self.map_drag.is_some() { return self.map_save_failed(i18n_notice::Arg::catalog(UiKey::DrawMapFinishMoveFirst,vec![])); }
         let Some(project) = &self.project else { return false; };
         if self.map_studio.needs_file {
             if self.active_map_file.is_some() {
-                return self.map_save_failed("Исходная карта изменилась. Откройте её снова.");
+                return self.map_save_failed(i18n_notice::Arg::catalog(UiKey::DrawMapOriginalChanged,vec![]));
             }
             let rebind_palette=self.palette_origin.as_ref().is_some_and(|(_,owner)|
                 matches!(owner,PaletteOwner::Map{..})&&self.palette_owner_current(owner));
@@ -9486,7 +9692,7 @@ impl App {
             let initial = self.map.to_value();
             let raw = match serde_json::to_string(&initial) {
                 Ok(raw) => raw,
-                Err(error) => return self.map_save_failed(error),
+                Err(error) => return self.map_save_failed(i18n_notice::Arg::literal(error.to_string())),
             };
             return match project.db.create_map_file_verified(None, Some(initial)) {
                 Ok((id, suffix)) => {
@@ -9507,19 +9713,19 @@ impl App {
                     self.remember_loaded_map(read_version);
                     true
                 }
-                Err(error) => self.map_save_failed(error),
+                Err(error) => self.map_save_failed(crate::i18n_core_error::core_error_arg(&error)),
             };
         }
         let Some((epoch,target,expected)) = self.map_studio.save_snapshot.as_ref() else {
-            return self.map_save_failed("Исходная карта недоступна. Откройте её снова.");
+            return self.map_save_failed(i18n_notice::Arg::catalog(UiKey::DrawMapOriginalUnavailableReopen,vec![]));
         };
         if *epoch != self.image_project_epoch || self.current_map_target().as_ref() != Some(target) {
-            return self.map_save_failed("Исходная карта изменилась. Откройте её снова.");
+            return self.map_save_failed(i18n_notice::Arg::catalog(UiKey::DrawMapOriginalChanged,vec![]));
         }
         let result = self.map.save_preserving_legacy_checked(&project.db, self.active_map_file, expected.as_deref());
         match result {
             Ok(committed) => { self.remember_map_save_snapshot(Some(committed)); self.map_studio.save_error = None; true }
-            Err(error) => self.map_save_failed(error),
+            Err(error) => self.map_save_failed(crate::i18n_core_error::core_error_arg(&error)),
         }
     }
 
@@ -9558,7 +9764,7 @@ impl App {
     /// Создаёт метку в координатах карты, полученных из позиции указателя на холсте.
     fn add_marker_at(&mut self, x: f64, y: f64) -> Option<String> {
         if self.project.is_none() {
-            self.status = "Сначала откройте или создайте проект".to_string();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::DrawMapOpenOrCreateProject);
             return None;
         }
         if !self.rename_selected_map_connection() || !self.map_mutation_allowed() || !self.finish_marker_rename(true) { return None; }
@@ -9584,7 +9790,7 @@ impl App {
         self.map_multi.insert(id.clone());
         self.map_marker_color_input.clear();
         self.map_drawing_mode = false;self.map_studio.erasing=false;
-        self.status = "Метка создана. Введите название или нажмите Enter.".into();
+        self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapMarkerCreated);
         Some(id)
     }
 
@@ -9595,7 +9801,7 @@ impl App {
 
     fn map_context_select_with_group(&mut self, id: String, keep_group: bool) -> bool {
         if !self.map_view || self.map.marker(&id).is_none() {
-            self.status = "Метка больше не существует или карта изменилась.".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapMarkerChanged);
             return false;
         }
         if !self.rename_selected_map_connection() { return false; }
@@ -9612,7 +9818,7 @@ impl App {
         self.map_marker_color_input = self.map.marker(&id).map(|marker| marker.color.clone()).unwrap_or_default();
         self.map_link_mode = false;
         self.map_link_from = None;
-        self.status = "Метка выбрана: действия доступны на панели карты".to_string();
+        self.set_notice_label(NoticeKind::MapSelection,UiKey::ShellMapMarkerSelectedHint);
         true
     }
 
@@ -9648,7 +9854,7 @@ impl App {
     /// Выбирает связь по контекстному нажатию на её линию.
     fn map_context_select_connection(&mut self, id: String) -> bool {
         if !self.map_view || self.map.connection(&id).is_none() {
-            self.status = "Маршрут больше не существует или карта изменилась.".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapRouteChanged);
             return false;
         }
         if !self.rename_selected_map_connection() { return false; }
@@ -9668,7 +9874,7 @@ impl App {
         self.map_multi.clear();
         self.map_link_mode = false;
         self.map_link_from = None;
-        self.status = "Связь выбрана: можно изменить концы, подпись, цвет или удалить её".to_string();
+        self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapRouteSelected);
         true
     }
 
@@ -9680,9 +9886,9 @@ impl App {
             // Reserve every literal title even if that marker is not unique.
             used.insert(marker.title.clone());
         }
-        used.insert("Метка не найдена".to_string());
+        used.insert(i18n_catalog::t(i18n_catalog::UiKey::MapMarkerNotFound).to_string());
         self.map.markers.iter().map(|marker| {
-            let label = if counts[marker.title.as_str()] == 1 && marker.title != "Метка не найдена" {
+            let label = if counts[marker.title.as_str()] == 1 && marker.title != i18n_catalog::t(i18n_catalog::UiKey::MapMarkerNotFound) {
                 marker.title.clone()
             } else {
                 let suffix: String = marker.id.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
@@ -9741,13 +9947,13 @@ impl App {
         // option. Existing short labels (including prior ID disambiguation)
         // are unchanged, with the original identity kept separately.
         let mut used:HashSet<String>=candidates.iter().cloned().collect();
-        used.insert("Метка не найдена".into());
+        used.insert(i18n_catalog::t(i18n_catalog::UiKey::MapMarkerNotFound).into());
         // Compute suffix frequencies lazily only at lengths actually needed
         // by a colliding label. A suffix must identify the marker itself,
         // not merely differ from a previously formatted display string.
         let mut suffix_counts:HashMap<usize,HashMap<String,usize>>=HashMap::new();
         options.iter().zip(titles).zip(short).zip(&candidates).map(|(((option,title),short),candidate)|{
-            let label=if short||counts[candidate.as_str()]==1&&candidate!="Метка не найдена"{
+            let label=if short||counts[candidate.as_str()]==1&&candidate!=i18n_catalog::t(i18n_catalog::UiKey::MapMarkerNotFound){
                 candidate.clone()
             }else{
                 let mut distinct=None;
@@ -9813,14 +10019,14 @@ impl App {
             let marker_id = choice.id;
             if source_end { Message::MapConnectionSource { marker_id, scope: scope.clone() } }
             else { Message::MapConnectionTarget { marker_id, scope: scope.clone() } }
-        }).placeholder("Метка не найдена").text_size(FONT_SMALL).width(Length::Fill).style(combo_style).menu_style(combo_menu_style).into()
+        }).placeholder(i18n_catalog::t(i18n_catalog::UiKey::MapMarkerNotFound)).font(localized_pick_font()).text_shaping(localized_pick_shaping()).text_size(FONT_SMALL).width(Length::Fill).style(combo_style).menu_style(combo_menu_style).into()
     }
 
     fn map_endpoint_context_current(&mut self, scope: &MapEndpointScope) -> bool {
         if !self.map_view || scope.workspace.is_none() || scope.data_version.is_none()
             || &self.map_endpoint_scope() != scope || !self.map_reselect_is_current()
             || !scope.route_id.as_deref().is_some_and(|id| self.map.connection(id).is_some()) {
-            self.status = "Карта или выбранный маршрут изменились. Откройте карту и список снова.".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapEndpointChanged);
             return false;
         }
         true
@@ -9831,11 +10037,11 @@ impl App {
         if !self.map_endpoint_context_current(scope) { return; }
         let Some(connection_id) = self.map_connection_selected.clone() else { return; };
         if self.map.marker(marker_id).is_none() {
-            self.status = "Метка больше не существует. Выберите другую метку.".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapEndpointMarkerGone);
             return;
         }
         let Some(connection) = self.map.connection(&connection_id) else {
-            self.status = "Маршрут больше не существует.".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapEndpointRouteGone);
             return;
         };
         let old_source = connection.get("source_id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -9843,11 +10049,11 @@ impl App {
         let new_marker_id = marker_id.to_string();
         let (source, target) = if source_end { (new_marker_id, old_target) } else { (old_source, new_marker_id) };
         if source == target {
-            self.status = "Нельзя соединить метку саму с собой".to_string();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapEndpointSelf);
             return;
         }
         if self.map.marker(&source).is_none() || self.map.marker(&target).is_none() {
-            self.status = "Другой конец маршрута отсутствует; нужны две существующие метки.".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapEndpointOtherMissing);
             return;
         }
         if connection.get("source_id").and_then(Value::as_str) == Some(source.as_str()) &&
@@ -9856,9 +10062,9 @@ impl App {
             MapMutationResult::Saved => {
                 self.map_connection_source = source;
                 self.map_connection_target = target;
-                self.status = "Конец связи переназначен".into();
+                self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapEndpointRetargeted);
             }
-            MapMutationResult::Rejected => self.status = "Другой конец маршрута отсутствует; нужны две существующие метки.".into(),
+            MapMutationResult::Rejected => self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapEndpointOtherMissing),
             MapMutationResult::Failed => {}
         }
     }
@@ -9899,49 +10105,40 @@ impl App {
 
     /// Формирует однозначную подпись привязанного объекта Мира.
     fn map_connection_world_object_label(&self, object_id: Option<i64>) -> String {
-        let Some(object_id) = object_id else { return "Без привязки".to_string(); };
-        let Some(project) = &self.project else { return "Без привязки".to_string(); };
-        let Ok(Some(object)) = project.db.get_world_object(object_id) else { return "Без привязки".to_string(); };
+        let Some(object_id) = object_id else { return i18n_catalog::t(i18n_catalog::UiKey::MapUnlinked).to_string(); };
+        let Some(project) = &self.project else { return i18n_catalog::t(i18n_catalog::UiKey::MapUnlinked).to_string(); };
+        let Ok(Some(object)) = project.db.get_world_object(object_id) else { return i18n_catalog::t(i18n_catalog::UiKey::MapUnlinked).to_string(); };
         let category = project.db.list_categories().ok().and_then(|items| items.into_iter().find(|c| c.id == object.category_id));
         Self::map_world_object_compact_label(category.as_ref().map(|c|c.name.as_str()),&object)
     }
 
     /// Варианты привязки включают все категории и объекты текущего проекта.
-    fn map_connection_world_object_options(&self) -> Vec<String> {
-        let mut options = vec!["Без привязки".to_string()];
+    fn map_connection_world_object_options(&self) -> Vec<MapWorldObjectOption> {
+        let mut options = vec![MapWorldObjectOption {object_id:None,label:i18n_catalog::t(i18n_catalog::UiKey::MapUnlinked).into()}];
         let Some(project) = &self.project else { return options; };
         let Ok(categories) = project.db.list_categories() else { return options; };
         for category in categories {
             if let Ok(objects) = project.db.list_world_objects(category.id) {
                 for object in objects {
-                    options.push(Self::map_world_object_compact_label(Some(&category.name),&object));
+                    options.push(MapWorldObjectOption {object_id:Some(object.id),label:Self::map_world_object_compact_label(Some(&category.name),&object)});
                 }
             }
         }
         options
     }
 
-    /// Обновляет или снимает привязку связи к объекту Мира.
-    fn set_map_connection_world_object(&mut self, label: &str) {
+    /// The displayed caption is never parsed as a database ID or unlink sentinel.
+    fn set_map_connection_world_object(&mut self, object_id: Option<i64>) {
         let Some(id) = self.map_connection_selected.clone() else { return; };
-        let object_id = if label == "Без привязки" {
-            None
-        } else {
-            let Some(raw_id) = label.rsplit_once("[#").and_then(|(_, tail)| tail.strip_suffix(']')) else { return; };
-            let Ok(parsed) = raw_id.parse::<i64>() else { return; };
-            let Some(project) = &self.project else { return; };
-            if !matches!(project.db.get_world_object(parsed), Ok(Some(_))) {
-                self.status = "Объект Мира больше не существует".to_string();
-                return;
+        if let Some(object_id)=object_id {
+            let Some(project)=&self.project else { return; };
+            if !matches!(project.db.get_world_object(object_id),Ok(Some(_))) {
+                self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapWorldObjectGone);return;
             }
-            Some(parsed)
-        };
+        }
         if matches!(self.commit_map_connection(&id, |map| map.set_connection_world_object(&id, object_id)), MapMutationResult::Saved) {
-            // The picker callback carries a stable ID plus a painted
-            // caption; a same-project rename may change that caption before
-            // delivery. Derive the committed label from the actual row.
             self.map_connection_world_object = self.map_connection_world_object_label(object_id);
-            self.status = if object_id.is_some() { "Связь привязана к объекту Мира" } else { "Привязка объекта Мира снята" }.to_string();
+            self.set_notice_label(i18n_notice::Kind::General,if object_id.is_some(){i18n_catalog::UiKey::MapWorldObjectLinked}else{i18n_catalog::UiKey::MapWorldObjectUnlinked});
         }
     }
 
@@ -9956,7 +10153,7 @@ impl App {
         if !self.map_view || scope.workspace.is_none() || *scope != self.map_route_name_scope()
             || !scope.route.as_deref().is_some_and(|id| self.map.connection(id).is_some())
         {
-            self.status = "Карта или маршрут изменились. Выберите маршрут заново.".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapRoutePickAgain);
             return false;
         }
         true
@@ -9973,7 +10170,7 @@ impl App {
             self.map_connection_title = route.get("title").and_then(Value::as_str).unwrap_or("").to_string();
         }
         self.map_studio.route_name_revision = self.map_studio.route_name_revision.wrapping_add(1);
-        self.status = "Несохранённое название маршрута отменено.".into();
+        self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapRouteNameDiscarded);
     }
 
     /// The inspector keeps the draft separate from persisted map data.
@@ -9993,13 +10190,13 @@ impl App {
             MapMutationResult::Saved => {
                 self.map_connection_title = title;
                 self.map_studio.route_name_revision = self.map_studio.route_name_revision.wrapping_add(1);
-                self.status = "Подпись связи обновлена".into();
+                self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapRouteNameUpdated);
                 true
             }
             MapMutationResult::Rejected | MapMutationResult::Failed => {
                 self.map_studio.folded = false;
                 self.browser_open = false;
-                self.status = format!("Не удалось сохранить название маршрута: {}. Черновик оставлен; сохраните или отмените имя.", self.status);
+                self.set_notice_args(i18n_notice::Kind::General,i18n_catalog::UiKey::MapRouteNameSaveFailed,vec![("p0",self.current_notice_arg())]);
                 false
             }
         }
@@ -10024,14 +10221,14 @@ impl App {
             || !scope.selection.route.as_deref().is_some_and(|id|
                 self.map.connections.iter().filter(|r|r.get("id").and_then(Value::as_str)==Some(id)).take(2).count()==1)
         {
-            self.status = "Карта или маршрут изменились. Откройте карту и выберите маршрут заново; цвет не сохранён.".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapRouteColorPickAgain);
             return false;
         }
         if !self.map_reselect_is_current() {
             // A valid control on an outdated loaded map needs the same
             // existing reload affordance as the marker color inspector.
             // An obsolete callback rejected above must not raise it.
-            return self.map_save_failed("Карта или маршрут изменились. Обновите карту; цвет не сохранён.");
+            return self.map_save_failed(i18n_notice::Arg::catalog(UiKey::MapRouteColorReload,vec![]));
         }
         true
     }
@@ -10039,7 +10236,7 @@ impl App {
     fn color_selected_map_connection(&mut self, color: &str) {
         let Some(id) = self.map_connection_selected.clone() else { return; };
         if !is_valid_map_hex_color(color) {
-            self.status = "Введите цвет в формате #RRGGBB".to_string();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapColorHexInput);
             return;
         }
         let color = color.to_ascii_uppercase();
@@ -10047,13 +10244,13 @@ impl App {
             .is_some_and(|old|old.eq_ignore_ascii_case(&color)) {
             self.map_connection_color_input = color;
             self.map_studio.route_color_revision = self.map_studio.route_color_revision.wrapping_add(1);
-            self.status = "Цвет связи не изменился".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapRouteColorUnchanged);
             return;
         }
         if matches!(self.commit_map_connection(&id, |map| map.set_connection_color(&id,&color)),MapMutationResult::Saved) {
             self.map_connection_color_input = color;
             self.map_studio.route_color_revision = self.map_studio.route_color_revision.wrapping_add(1);
-            self.status = "Цвет связи изменён".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapRouteColorChanged);
         }
     }
 
@@ -10077,7 +10274,7 @@ impl App {
         self.map_connection_target.clear();
         self.map_connection_world_object.clear();
         self.map_connection_color_input.clear();
-        self.status = "Связь удалена".into();
+        self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::BoardConnectionDeleted);
         true
     }
 
@@ -10106,7 +10303,7 @@ impl App {
         let (viewport_w, viewport_h) = (viewport.width, viewport.height);
         self.map_offset = (viewport_w * 0.5 - center_x * self.map_zoom, viewport_h * 0.5 - center_y * self.map_zoom);
         if self.map_link_mode {
-            self.status = format!("Приближение группы: {} меток. Выберите место на карте или через поиск.", members.len());
+            self.set_notice(i18n_notice::Kind::General,i18n_catalog::UiKey::MapClusterZoomChoose,&[("p0",&members.len().to_string())]);
             return;
         }
         let Some(id) = ids.into_iter().find(|id| self.map.marker(id).is_some()) else { return; };
@@ -10124,7 +10321,7 @@ impl App {
         self.map_link_mode = false;
         self.map_link_from = None;
         self.map_marker_color_input = self.map.marker(&id).map(|marker| marker.color.clone()).unwrap_or_default();
-        self.status = format!("Приближение группы: {} меток", member_count);
+        self.set_notice(i18n_notice::Kind::General,i18n_catalog::UiKey::MapClusterZoom,&[("p0",&member_count.to_string())]);
     }
 
     /// Удаляет выделенные метки карты (Ctrl+клик или Ctrl+A) и сохраняет карту.
@@ -10135,7 +10332,7 @@ impl App {
         let actual: HashSet<String> = self.map.markers.iter()
             .filter(|m| ids.contains(&m.id)).map(|m| m.id.clone()).collect();
         if actual.is_empty() {
-            self.status = "Метки не найдены".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapMarkersMissing);
             return false;
         }
         let removed_markers = take_matching_records(&mut self.map.markers, |m| actual.contains(&m.id));
@@ -10273,7 +10470,7 @@ impl App {
         let Some(drag) = self.map_drag.take() else { return true; };
         // With a replaced model, never apply old coordinates to another map.
         if self.image_project_epoch!=drag.project_epoch || self.current_map_target() != drag.target {
-            self.status = "Перемещение отменено: исходная карта сменилась".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapMoveSourceChanged);
             return false;
         }
         let same=|m:&writer_world_core::map_model::MapMarker,old:(f64,f64)|
@@ -10289,12 +10486,12 @@ impl App {
         };
         if !found{
             self.restore_map_drag_positions(&drag);
-            self.status="Перемещение отменено: выбранные метки изменились".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapMoveSelectionChanged);
             return false;
         }
         if !changed{return true;} // a stationary click makes no map write
         if self.save_map() {
-            self.status = if drag.originals.is_empty(){"Положение метки сохранено"}else{"Положение группы меток сохранено"}.into();
+            self.set_notice_label(i18n_notice::Kind::General,if drag.originals.is_empty(){i18n_catalog::UiKey::MapMarkerPositionSaved}else{i18n_catalog::UiKey::MapGroupPositionSaved});
             true
         } else {
             self.restore_map_drag_positions(&drag);
@@ -10350,12 +10547,12 @@ impl App {
     fn finish_map_drawing(&mut self) -> bool {
         if self.map_drawing_points.is_empty() { return true; }
         let Some(target) = self.pending_map_stroke.take().or_else(|| self.current_map_target()) else {
-            self.status = "Сначала откройте проект".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::DrawOpenProjectFirst);
             return false;
         };
         if self.current_map_target().as_ref() != Some(&target) {
             self.pending_map_stroke = Some(target);
-            self.status = "Исходная карта недоступна. Штрих не сохранён и остался в редакторе.".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::DrawMapStrokeOriginalUnavailable);
             return false;
         }
         let points = std::mem::take(&mut self.map_drawing_points);
@@ -10366,18 +10563,19 @@ impl App {
         if self.map.drawings.len() > before {
             if let Some(record) = self.map.drawings.last_mut().and_then(Value::as_object_mut) {
                 record.insert("color".to_owned(), json!(self.map_studio.stroke_color()));
+                if let Some(width)=self.map_studio.stroke_width{record.insert("width".to_owned(),json!(width));}
             }
         }
         if self.save_map() {
             self.map_drawing_added(before);
             if matches!(self.map_studio.confirm, Some(MapRemoval::PendingStroke)) { self.invalidate_map_removal(); }
-            self.status = "Рисунок сохранён на карте".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::DrawMapSaved);
             true
         } else {
             self.map.drawings.truncate(before);
             self.map_drawing_points = points;
             self.pending_map_stroke = Some(target);
-            self.status.push_str(". Штрих остался в редакторе; повторите сохранение или отмените его.");
+            self.set_notice_arg(i18n_notice::Kind::General,i18n_notice::Arg::join("",vec![self.current_notice_arg(),i18n_notice::Arg::catalog(i18n_catalog::UiKey::DrawMapStrokeRetainedSuffix,vec![])]));
             false
         }
     }
@@ -10411,13 +10609,13 @@ impl App {
             || !scope.marker_id.as_deref().is_some_and(|id|
                 self.map.markers.iter().filter(|marker|marker.id==id).take(2).count()==1)
         {
-            self.status = "Карта или метка изменились. Выберите метку заново; цвет не сохранён.".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapMarkerColorPickAgain);
             return false;
         }
         if !self.map_reselect_is_current() {
             // The currently loaded workspace itself is outdated. Keep the
             // existing reload affordance, without overwriting the color draft.
-            return self.map_save_failed("Карта изменилась. Откройте её снова; цвет не сохранён.");
+            return self.map_save_failed(i18n_notice::Arg::catalog(UiKey::MapMarkerColorReload,vec![]));
         }
         true
     }
@@ -10426,7 +10624,7 @@ impl App {
     fn apply_selected_marker_color(&mut self) {
         let color = self.map_marker_color_input.trim().to_string();
         if !is_valid_map_hex_color(&color) {
-            self.status = "Введите цвет в формате #RRGGBB, например #4C91C7".to_string();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapColorHexExample);
             return;
         }
         self.color_selected_marker(&color.to_ascii_uppercase());
@@ -10444,29 +10642,28 @@ impl App {
             // the stored workspace (including unrelated legacy formatting).
             self.map_marker_color_input = color.to_string();
             self.map_studio.marker_color_revision = self.map_studio.marker_color_revision.wrapping_add(1);
-            self.status = "Цвет метки не изменился".into();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapMarkerColorUnchanged);
             return;
         }
         match self.commit_map_marker(&id, |map| map.set_marker_color(&id, color)) {
             MapMutationResult::Saved => {
                 self.map_marker_color_input = color.to_string();
                 self.map_studio.marker_color_revision = self.map_studio.marker_color_revision.wrapping_add(1);
-                self.status = if color.is_empty() { "Восстановлен стандартный цвет типа метки".into() }
-                    else { "Цвет метки обновлён".into() };
+                self.set_notice_label(i18n_notice::Kind::General,if color.is_empty(){i18n_catalog::UiKey::MapMarkerColorRestored}else{i18n_catalog::UiKey::MapMarkerColorUpdated});
             }
-            MapMutationResult::Rejected => self.status = "Выбранная метка больше не существует".into(),
+            MapMutationResult::Rejected => self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapSelectedMarkerGone),
             MapMutationResult::Failed => {}
         }
     }
 
     fn set_selected_marker_kind(&mut self, kind: &str) {
         let Some(id) = self.map_selected.clone() else {
-            self.status = "Сначала выберите метку".to_string();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapSelectMarkerFirst);
             return;
         };
         match self.commit_map_marker(&id, |map| map.set_marker_kind(&id, kind)) {
-            MapMutationResult::Saved => self.status = format!("Тип метки изменён: {}", map_marker_kind_label(kind)),
-            MapMutationResult::Rejected => self.status = "Выбранная метка больше не существует".into(),
+            MapMutationResult::Saved => self.set_notice(i18n_notice::Kind::General,i18n_catalog::UiKey::MapMarkerTypeChanged,&[("p0",&map_marker_kind_label(kind).to_string())]),
+            MapMutationResult::Rejected => self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::MapSelectedMarkerGone),
             MapMutationResult::Failed => {}
         }
     }
@@ -10543,7 +10740,7 @@ impl App {
     /// Поле поиска страниц: видно, только когда открыто кнопкой с лупой.
     fn page_search_field(&self) -> Element<'_, Message> {
         if self.page_search_open {
-            text_input("Поиск по названию", &self.search).id(text_input::Id::new("page-search")).padding([6.5, 8.0]).style(input_style).on_input(Message::SearchInput).into()
+            text_input(t(UiKey::ShellSearchByName), &self.search).font(localized_pick_font()).id(text_input::Id::new("page-search")).padding([6.5, 8.0]).style(input_style).on_input(Message::SearchInput).into()
         } else {
             Column::new().into()
         }
@@ -10572,11 +10769,11 @@ impl App {
             Ok(changed)=>{
                 if let Some(parent)=self.project.as_ref().and_then(|p|p.db.get_page(id).ok().flatten()).and_then(|r|r.parent_id){self.expanded.insert(parent);}
                 self.refresh_pages();
-                self.status=if changed{"Перемещено"}else{"Положение не изменилось"}.into();
+                self.set_notice_label(NoticeKind::General,if changed{UiKey::ShellMoved}else{UiKey::ShellPositionUnchanged});
             }
             Err(error)=>{
                 self.refresh_pages();
-                self.status=format!("Не перемещено. Повторите перетаскивание. {error}");
+                self.set_notice_args(NoticeKind::General,UiKey::ShellMoveFailedRetry,vec![("error",crate::i18n_core_error::core_error_arg(&error))]);
             }
         }
     }
@@ -10608,7 +10805,7 @@ impl App {
             CtxAction::ObjDuplicate{..} | CtxAction::ObjDelete{..} | CtxAction::ObjAddToBoard{..}
             | CtxAction::CategoryCreateObject | CtxAction::CategoryRename{..} | CtxAction::CategoryDelete{..})
         {
-            self.status = "Сначала сохраните или отмените переименование объекта.".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellFinishObjectRenameFirst);
             return;
         }
         match action {
@@ -10616,7 +10813,7 @@ impl App {
                 // A successful preflight may itself have flushed a draft and
                 // refreshed the tree. Recheck before acting on the row.
                 if !self.page_context_current(action, scope, id) {
-                    self.status = "Проект или элемент изменились. Откройте меню страницы заново.".into();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellProjectOrItemChanged);
                     return;
                 }
                 match action {
@@ -10631,10 +10828,10 @@ impl App {
                     }
                     PageCtxAction::Rename => {
                         let identity=self.project.as_ref().and_then(|p|p.db.page_name_identity(id).ok().flatten());
-                        let Some(identity)=identity else{self.refresh_pages();self.status="Элемент изменился. Откройте меню страницы заново.".into();return;};
+                        let Some(identity)=identity else{self.refresh_pages();self.set_notice_label(NoticeKind::General,UiKey::ShellItemChangedPageMenu);return;};
                         if !self.pages.iter().any(|r|r.id==id&&r.title==identity.title&&r.parent_id==identity.parent_id
                             &&r.created_at==identity.created_at&&r.source_marker==identity.marker&&r.is_folder==(identity.node_type=="folder")){
-                            self.refresh_pages();self.status="Название или положение изменилось. Откройте меню страницы заново.".into();return;
+                            self.refresh_pages();self.set_notice_label(NoticeKind::General,UiKey::ShellPageTitleOrPositionChanged);return;
                         }
                         self.tree_selected = Some(id);
                         self.rename_text = identity.title.clone();
@@ -10662,7 +10859,7 @@ impl App {
                 if project_epoch == self.image_project_epoch && self.selected_category == Some(category_id) {
                     self.object_duplicate(id);
                 } else {
-                    self.status = "Проект или категория изменились. Откройте меню объекта заново.".into();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellProjectOrCategoryChanged);
                 }
             },
             CtxAction::ObjDelete{project_epoch} => {
@@ -10672,7 +10869,7 @@ impl App {
                 if project_epoch == self.image_project_epoch && self.selected_category == Some(category_id) {
                     self.add_world_object_to_board(id, target);
                 } else {
-                    self.status = "Проект или категория изменились. Откройте меню объекта заново.".into();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellProjectOrCategoryChanged);
                 }
             },
             CtxAction::CategoryCreateObject => {
@@ -10691,7 +10888,7 @@ impl App {
                 if let Some(object_id) = self.selected_object {
                     self.link_board_card_to_world(id, object_id);
                 } else {
-                    self.status = "Сначала выберите объект в панели «Мир».".to_string();
+                    self.set_notice_label(NoticeKind::General,UiKey::ShellSelectWorldObjectFirst);
                 }
             }
             CtxAction::BoardOpenWorld { project_epoch, board_id, object_id } => {
@@ -10717,13 +10914,13 @@ impl App {
             }
             CtxAction::ImageDelete => {
                 // User-facing image actions carry a clicked target token.
-                self.status="Изображение не изменено: откройте его контекстное меню".into();
+                self.set_notice_label(NoticeKind::General,UiKey::ShellImageChangeOpenContext);
             }
             CtxAction::ImageReplace => {
                 // Only the already verified file-picker callback uses this
                 // internal retry. Opening a picker requires a scoped hit.
                 if self.picked_image.is_some(){self.replace_image();}
-                else {self.status="Изображение не изменено: откройте его контекстное меню".into();}
+                else {self.set_notice_label(NoticeKind::General,UiKey::ShellImageChangeOpenContext);}
             }
         }
     }
@@ -10732,11 +10929,11 @@ impl App {
     /// a half-created row. Commit an open form before inserting anything.
     fn object_duplicate(&mut self, id: i64) {
         let Some(cached) = self.objects.iter().find(|o| o.id == id && Some(o.category_id)==self.selected_category).cloned() else {
-            self.status="Объект больше не находится в выбранной категории.".into();return;
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeObjectNotInCategory);return;
         };
         let Some(project)=&self.project else{return;};
         if !matches!(project.db.get_world_object(id),Ok(Some(actual)) if actual==cached) {
-            self.status="Исходный объект изменился. Откройте его заново.".into();return;
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeWorldObjectChangedReopen);return;
         }
         let saving_source=self.object_dirty_since.is_some()&&self.selected_object==Some(id);
         if self.object_dirty_since.is_some() && !self.save_world_object_now(false) {return;}
@@ -10752,12 +10949,12 @@ impl App {
                 self.load_objects(copy.category_id);
                 if self.objects.iter().any(|row|row.id==copy.id) {
                     self.select_object(copy.id);
-                    self.status=format!("Создана копия объекта: {}",copy.name);
+                    self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeObjectCopyCreated,&[("p0",&format!("{}",copy.name))]);
                 } else {
-                    self.status=format!("Копия создана, но не удалось открыть: {}",copy.name);
+                    self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeCopyCreatedOpenFailed,&[("p0",&format!("{}",copy.name))]);
                 }
             }
-            Err(error)=>self.status=format!("Не удалось создать копию объекта: {error}"),
+            Err(error)=>self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeDuplicateObjectFailed,&[("error",&format!("{}",error))]),
         }
     }
 
@@ -10793,7 +10990,7 @@ impl App {
     fn tree_action(&mut self, action: TreeAction) {
         if matches!(action, TreeAction::Delete) {
             if let Some(id) = self.tree_selected { self.propose_tree_delete(id); }
-            else { self.status = "Сначала выберите элемент".into(); }
+            else { self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeSelectItemFirst); }
             return;
         }
         if self.map_view && !self.finish_pending_map_work() { return; }
@@ -10828,7 +11025,7 @@ impl App {
     fn begin_creation(&mut self, kind: CreationKind, parent: Option<i64>) {
         if self.creation_draft.is_some() || self.project_creation.is_some() { return; }
         if kind != CreationKind::Project && self.project.is_none() {
-            self.status = "Сначала откройте или создайте проект".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellOpenCreateProjectFirst);
             return;
         }
         let format = if kind == CreationKind::Project { 0 } else { self.project_page_format() };
@@ -10866,7 +11063,7 @@ impl App {
             return;
         }
         if draft.project_epoch != self.image_project_epoch || self.project.is_none() {
-            self.status = "Создание отменено: проект изменился".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellCreationCanceledProjectChanged);
             return;
         }
         let title = draft.title.trim().to_owned();
@@ -10884,11 +11081,11 @@ impl App {
                 self.refresh_pages();
                 self.tree_selected = Some(id);
                 self.rename_text = title.clone();
-                self.status = format!("Создано: {title}");
+                self.set_notice(NoticeKind::General,UiKey::ShellCreatedNamed,&[("title",&title)]);
                 if !folder { self.select_page(id); }
             }
             Err(e) => {
-                self.status = format!("Не удалось создать элемент: {e}");
+                self.set_notice_args(NoticeKind::General,UiKey::ShellCreateItemFailed,vec![("e",crate::i18n_core_error::core_error_arg(&e))]);
                 self.creation_draft = Some(draft);
             }
         }
@@ -10898,12 +11095,12 @@ impl App {
         if !self.validate_inline_name(){return;}
         // Target is the item whose name the user actually edited.
         let Some(id) = self.rename_target else {
-            self.status = "Сначала выберите элемент".to_string();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeSelectItemFirst);
             return;
         };
         let title = self.rename_text.trim().to_string();
         if title.is_empty() {
-            self.status = "Введите новое название".to_string();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeEnterNewName);
             return;
         }
         let Some(project) = &self.project else {
@@ -10916,16 +11113,16 @@ impl App {
                 self.refresh_pages();
                 self.rename_target = None;
                 self.inline_name=None;
-                self.status = if changed{format!("Переименовано: {title}")}else{"Название не изменилось".into()};
+                if changed{self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeRenamedTitle,&[("title",&title)])}else{self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeNameUnchanged)};
             }
-            Err(e) => { self.refresh_pages(); self.status = format!("Не переименовано. Черновик оставлен. {e}");
-                self.name_form_notice(format!("Не переименовано. Черновик оставлен. {e}")); },
+            Err(e) => { self.refresh_pages(); self.set_notice_args(crate::i18n_notice::Kind::General,WKey::WorldTreeRenameFailedDraftRetainedDetails,vec![("e",crate::i18n_core_error::core_error_arg(&e))]);
+                self.name_form_notice(self.display_notice(&self.status)); },
         }
     }
 
     fn tree_duplicate(&mut self) {
         let Some(row) = self.selected_row() else {
-            self.status = "Сначала выберите элемент".to_string();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeSelectItemFirst);
             return;
         };
         let (id, title, is_folder) =
@@ -10944,22 +11141,22 @@ impl App {
                 self.refresh_pages();
                 if keep_original_open {
                     // Keeping this editor instance also keeps the caret and undo history.
-                    self.status = format!("Создана копия: {title}");
+                    self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeCopyCreatedTitle,&[("title",&format!("{}",title))]);
                 } else {
                     self.tree_selected = Some(new_id);
                     if is_folder {
-                        self.status = format!("Папка скопирована без содержимого: {title}");
+                        self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeFolderCopyWithoutContents,&[("title",&format!("{}",title))]);
                     } else {
                         self.select_page(new_id);
                         // Do not overwrite any navigation/save failure. The
                         // copy exists atomically even if it cannot be opened.
                         if self.active_file() == Some(new_id) && self.status == format!("Открыто: {title}") {
-                            self.status = format!("Создана копия: {title}");
+                            self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeCopyCreatedTitle,&[("title",&format!("{}",title))]);
                         }
                     }
                 }
             }
-            Err(e) => self.status = format!("Не удалось создать копию: {e}"),
+            Err(e) => self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeCreateCopyFailed,&[("e",&format!("{}",e))]),
         }
     }
 
@@ -10970,7 +11167,7 @@ impl App {
         let pages = match project.db.list_pages() {
             Ok(pages) => pages,
             Err(error) => {
-                self.status = format!("Не удалось проверить страницы проекта: {error}");
+                self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeCheckProjectPagesFailed,&[("error",&format!("{}",error))]);
                 return false;
             }
         };
@@ -11008,7 +11205,7 @@ impl App {
         {
             return true;
         }
-        self.status = "В проекте должна остаться хотя бы одна текстовая страница. Сначала создайте ещё одну.".into();
+        self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeRequireTextPage);
         false
     }
 
@@ -11023,32 +11220,32 @@ impl App {
         if self.pending_tree_delete.is_some()||self.pending_world_delete.is_some()||self.pending_board_delete.is_some()
             ||self.creation_draft.is_some()||self.object_rename.is_some() {return;}
         let Some((id,row_kind))=self.selected_row().map(|row|(row.id,row.kind)) else {
-            self.status="Сначала выберите элемент".into();return;
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeSelectItemFirst);return;
         };
         if !matches!(row_kind,RowKind::Page|RowKind::Folder){
-            self.status="Можно менять тип только обычной страницы или папки".into();return;
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeOnlyPageFolderConvertible);return;
         }
         let Some(project)=&self.project else{return;};
         let source=match project.db.page_kind_snapshot(id){
             Ok(Some(source))=>source,
-            Ok(None)=>{self.status="Элемент больше не существует".into();return;},
-            Err(e)=>{self.status=format!("Не удалось проверить страницу: {e}");return;}
+            Ok(None)=>{self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeItemNoLongerExists);return;},
+            Err(e)=>{self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeCheckPageFailed,&[("e",&format!("{}",e))]);return;}
         };
         let to_folder=row_kind==RowKind::Page;
         if source.page.node_type!=if to_folder{"page"}else{"folder"} || source.page.content.starts_with("ww:"){
-            self.status="Тип элемента изменился. Откройте меню заново.".into();return;
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeItemTypeChangedReopenMenu);return;
         }
         let was_active=project.page_id==id;
         let (active_editor,dirty_html)=if was_active{
             if !to_folder||self.ink.mode() {
-                self.status="Сначала завершите рисование или откройте обычную страницу.".into();return;
+                self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeFinishDrawingOrOpenPage);return;
             }
             let Some((canonical,raw))=self.editor_baseline() else {
-                self.status="Исходная версия страницы неизвестна. Текст остался в редакторе.".into();return;
+                self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreePageUnknownSourceVersion);return;
             };
             if raw!=source.page.content {
                 let _=self.check_current_editor_source(false);
-                self.status="Исходная страница изменилась. Сначала разрешите конфликт или повторите смену типа.".into();
+                self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreePageChangedTypeConflict);
                 return;
             }
             let html=self.editor.document().to_html();
@@ -11079,7 +11276,7 @@ impl App {
         self.clear_tree_delete();
         if pending.project_epoch!=self.image_project_epoch||self.tree_selected!=Some(pending.id)
             ||!self.project.as_ref().is_some_and(|p|p.db.path()==pending.path){
-            self.status="Смена типа отменена: проект или выбранный элемент изменился.".into();return;
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeChangeTypeCancelledTargetChanged);return;
         }
         self.apply_tree_type(pending.conversion.take().unwrap());
     }
@@ -11092,7 +11289,7 @@ impl App {
         if active!=draft.active_editor.is_some()||draft.active_editor.as_ref().is_some_and(|(instance,revision,html)|
             *instance!=self.editor.document_instance()||*revision!=self.editor.document_revision()
             ||*html!=self.editor.document().to_html()){
-            self.status="Смена типа отменена: открытый черновик изменился.".into();return;
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeChangeTypeCancelledDraftChanged);return;
         }
         match project.db.convert_page_kind_verified(&draft.source,project.page_id,draft.dirty_html.as_deref()){
             Ok(replacement)=>{
@@ -11108,9 +11305,9 @@ impl App {
                     if !self.open_tabs.contains(&page.id){self.open_tabs.push(page.id);}
                 }
                 self.refresh_pages();
-                self.status=if to_folder{"Страница стала папкой. Данные сохранены."}else{"Папка стала страницей."}.into();
+                self.set_notice_label(crate::i18n_notice::Kind::General,if to_folder{WKey::WorldTreePageConvertedToFolder}else{WKey::WorldTreeFolderConvertedToPage});
             }
-            Err(e)=>self.status=format!("Не удалось сменить тип: {e}"),
+            Err(e)=>self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeChangeTypeFailed,&[("e",&format!("{}",e))]),
         }
     }
 
@@ -11120,10 +11317,10 @@ impl App {
         let path=project.db.path().to_path_buf();
         let scope = match project.db.page_delete_scope(id) {
             Ok(scope) => scope,
-            Err(error) => { self.tree_delete_recovery(id,&format!("Не удалось проверить удаляемый элемент: {error}")); return; }
+            Err(error) => { self.tree_delete_recovery(id,&wf(WKey::WorldTreeCheckItemForDeletionFailed,&[("error",&format!("{}",error))])); return; }
         };
         let Some(target) = scope.iter().find(|r| r.id == id) else {
-            self.tree_delete_recovery(id,"Элемент больше не существует."); return;
+            self.tree_delete_recovery(id,wt(WKey::WorldTreeItemNoLongerExistsPeriod)); return;
         };
         // Compare the entire cached hierarchy of the painted target,
         // including hidden/collapsed descendants, before asking consent.
@@ -11139,7 +11336,7 @@ impl App {
         if visible.len()!=scope.len()||!scope.iter().all(|entry|visible.contains(&entry.id)
             &&visible_rows.get(&entry.id).is_some_and(|row|row.parent_id==entry.parent_id&&row.title==entry.title&&row.kind==kind_of(entry)
                 &&row.source_marker==entry.marker&&row.created_at==entry.created_at)){
-            self.tree_delete_recovery(id,"Элемент или его вложения изменились.");return;
+            self.tree_delete_recovery(id,wt(WKey::WorldTreeItemOrNestedItemsChanged));return;
         }
         // If the affected file is visibly open, don't silently confirm newer
         // saved content than the open editor/map/owned graph actually shows.
@@ -11149,7 +11346,7 @@ impl App {
             let ink_changed=!self.tree_delete_ink_matches(active,entry.ink.as_deref());
             let format_changed=self.layout_format_source!=Some((self.image_project_epoch,active,entry.format));
             if text_changed||ink_changed||format_changed{
-                self.tree_delete_recovery(id,"Текст, пометки или формат изменились в другом окне.");return;
+                self.tree_delete_recovery(id,wt(WKey::WorldTreePageContentChangedOtherWindow));return;
             }
         }
         if self.map_view {
@@ -11157,7 +11354,7 @@ impl App {
                 if self.map_studio.save_snapshot.as_ref().is_some_and(|(epoch,origin,raw)|
                     *epoch==self.image_project_epoch&&origin.file==Some(entry.id)
                     &&(entry.marker.as_deref()!=Some(format!("{MAP_MARK}{}",origin.suffix).as_str())||raw!=&entry.map_raw)){
-                    self.tree_delete_recovery(id,"Карта изменена в другом окне.");return;
+                    self.tree_delete_recovery(id,wt(WKey::WorldTreeMapChangedOtherWindow));return;
                 }
             }
         }
@@ -11169,7 +11366,7 @@ impl App {
                     let mut variables=self.variables.clone();variables.sort_by_key(|v|v.id);
                     self.graph_cards!=s.cards||self.graph_edges!=s.connections||variables!=s.variables
                 }){
-                    self.tree_delete_recovery(id,"Доска изменена в другом окне.");return;
+                    self.tree_delete_recovery(id,wt(WKey::WorldTreeBoardChangedOtherWindow));return;
                 }
             }
         }
@@ -11213,7 +11410,7 @@ impl App {
         let before=PageRowsVersion::read(&project.db);
         let rows=match project.db.list_pages(){
             Ok(rows)=>rows,
-            Err(error)=>{self.status=format!("Не удалено. Откройте проект заново. {message} Не удалось обновить страницы: {error}");return;}
+            Err(error)=>{self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeDeleteFailedPagesRefreshError,&[("message",&format!("{}",message)),("error",&format!("{}",error))]);return;}
         };
         match rows.iter().find(|page|page.id==active){
             Some(page) if page.node_type=="page"&&!page.content.starts_with("ww:")=>self.observe_current_text_page(page),
@@ -11234,32 +11431,31 @@ impl App {
         let workspace=if open_board{
             if self.card_edit.is_some()||self.quick_edit_open()||self.edge_edit.is_some()||self.vars_open
                 ||self.dialogue_import_open||self.drag.is_some()||self.board_preview.is_some(){
-                Some("Черновик доски сохранён. Завершите редактирование перед удалением.".to_owned())
+                Some(wt(WKey::WorldTreeBoardDraftSavedFinishBeforeDelete).to_owned())
             }else{
                 let board=self.project.as_ref().and_then(|p|p.db.get_default_board().ok().flatten()).map(|b|b.id);
                 match (self.active_space,board){
                     (Some(space),Some(board))=>match self.refresh_board_scope(self.image_project_epoch,Some(space),board){
-                        Ok(())=>Some("Доска и Страницы обновлены, выберите заново.".into()),
-                        Err(error)=>Some(format!("Откройте доску заново. {error}")),
+                        Ok(())=>Some(wt(WKey::WorldTreeBoardPagesRefreshed).into()),
+                        Err(error)=>Some(wf(WKey::WorldTreeReopenBoardError,&[("error",&format!("{}",error))])),
                     },
-                    _=>Some("Откройте доску заново.".into()),
+                    _=>Some(wt(WKey::WorldTreeReopenBoard).into()),
                 }
             }
         }else if open_map{
             // The existing explicit map-reload control preserves the user
             // choice to retry/discard any pending stroke/name. Never auto-call
             // load_map here: it can finish writes or select/create a file.
-            let error="Карта изменилась в другом окне. Обновите карту перед повторным удалением.";
             if self.pending_map_stroke.is_none()&&self.map_drag.is_none()&&!self.route_name_dirty()&&self.map_studio.renaming.is_none(){
-                self.map_studio.save_error=Some(error.into());
-                Some("Страницы обновлены. Нажмите «Обновить карту».".into())
+                self.map_studio.save_error=Some(map_workspace::MapError::label(WKey::WorldTreeMapChangedRefreshBeforeDelete));
+                Some(wt(WKey::WorldTreePagesRefreshedRefreshMap).into())
             }else{
-                Some("Страницы обновлены. Завершите черновик карты, затем обновите её.".into())
+                Some(wt(WKey::WorldTreePagesRefreshedFinishMapDraft).into())
             }
         }else{None};
-        self.status=if let Some(recovery)=recovery{format!("Не удалено. {recovery} {message}")}
-            else if let Some(workspace)=workspace{format!("Не удалено. {workspace} {message}")}
-            else{format!("Не удалено. Страницы обновлены, выберите заново. {message}")};
+        if let Some(recovery)=recovery{self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeDeleteFailedRecoveryDetails,&[("recovery",&recovery),("message",message)])}
+            else if let Some(workspace)=workspace{self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeDeleteFailedWorkspaceDetails,&[("workspace",&workspace),("message",message)])}
+            else{self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeDeleteFailedPagesRefreshed,&[("message",message)])};
     }
 
     fn clear_tree_delete(&mut self) {
@@ -11271,7 +11467,7 @@ impl App {
         if self.pending_tree_delete.as_ref().is_some_and(|d| d.request == request) {
             let conversion=self.pending_tree_delete.as_ref().is_some_and(|d|d.conversion.is_some());
             self.clear_tree_delete();
-            self.status = if conversion{"Смена типа отменена"}else{"Удаление отменено"}.into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,if conversion{WKey::WorldTreeChangeTypeCancelled}else{WKey::WorldTreeDeletionCancelled});
         }
     }
 
@@ -11280,14 +11476,14 @@ impl App {
         let Some(draft) = self.pending_tree_delete.take() else { return; };
         self.clear_tree_delete();
         if draft.project_epoch != self.image_project_epoch || !self.project.as_ref().is_some_and(|p| p.db.path() == draft.path) {
-            self.status = "Удаление отменено: проект изменился".into(); return;
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeDeletionCancelledProjectChanged); return;
         }
         // Check before touching any pending work; check again transactionally
         // inside delete_page_confirmed to catch external changes after this read.
         match self.project.as_ref().unwrap().db.page_delete_scope(draft.id) {
             Ok(scope) if scope == draft.scope => {}
-            Ok(_) => { self.tree_delete_recovery(draft.id,"Элемент или его содержимое изменились."); return; }
-            Err(error) => { self.tree_delete_recovery(draft.id,&format!("Не удалось проверить удаляемый элемент: {error}")); return; }
+            Ok(_) => { self.tree_delete_recovery(draft.id,wt(WKey::WorldTreeItemOrContentsChanged)); return; }
+            Err(error) => { self.tree_delete_recovery(draft.id,&wf(WKey::WorldTreeCheckItemForDeletionFailed,&[("error",&format!("{}",error))])); return; }
         }
         self.tree_delete(draft.id, &draft.scope);
     }
@@ -11334,11 +11530,11 @@ impl App {
                 match affected {
                     Ok(false) => {}
                     Ok(true) => {
-                        self.status = "Сначала завершите или отмените редактирование карточки или связи, затем удалите пространство.".into();
+                        self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeFinishBoardDraftsBeforeDelete);
                         return;
                     }
                     Err(error) => {
-                        self.status = format!("Не удалось проверить удаляемое пространство: {error}");
+                        self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeCheckWorkspaceForDeletionFailed,&[("error",&format!("{}",error))]);
                         return;
                     }
                 }
@@ -11353,7 +11549,7 @@ impl App {
                 // Закрываем вкладки удалённых страниц, включая вложенные.
                 let pages = &self.pages;
                 self.open_tabs.retain(|tab| pages.iter().any(|r| r.id == *tab));
-                self.status = "Удалено".to_string();
+                self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeDeleted);
                 if self.active_space.is_some_and(|space| self.row_kind(space).is_none()) {
                     // The transaction committed; any selected graph was bound to
                     // the deleted space. Do not retain stale card/edge targets.
@@ -11362,7 +11558,7 @@ impl App {
                     self.active_space = None;
                     self.graph_cards.clear();
                     self.graph_edges.clear();
-                    self.graph_image_handles.clear();self.graph_snapshot_images.clear();board_cards::clear_atlas_preview_cache();
+                    self.graph_image_handles.clear();self.graph_adaptive_displays.clear();self.graph_snapshot_images.clear();board_cards::clear_atlas_preview_cache();
                     self.selected = None;
                     self.selected_edge = None;
                     self.board_multi.clear();
@@ -11396,7 +11592,7 @@ impl App {
                 }
             }
             Err(e) => {
-                self.tree_delete_recovery(id,&format!("Не удалось удалить: {e}"));
+                self.tree_delete_recovery(id,&wf(WKey::WorldTreeDeleteErrorShort,&[("e",&format!("{}",e))]));
             }
         }
     }
@@ -11432,19 +11628,19 @@ impl App {
         let page = match project.db.get_page(id) {
             Ok(Some(page)) => page,
             _ => {
-                self.status = "Страница не найдена".to_string();
+                self.set_notice_label(NoticeKind::General,UiKey::ShellPageNotFound);
                 return;
             }
         };
         if page.node_type!="page" || page.content.starts_with("ww:") {
             self.refresh_pages_if_changed();
-            self.status="Тип страницы изменился. Выберите её в обновлённом дереве.".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellPageTypeChanged);
             return;
         }
         self.editor = Editor::new(Document::from_html(&page.content));
         self.clear_editor_dirty();
         self.image_handles = self.collect_handles();
-        self.status = format!("Открыто: {}", page.title);
+        self.set_notice(NoticeKind::Opened,UiKey::ShellOpenedNamed,&[("p0",&page.title)]);
         if let Some(project) = &mut self.project {
             project.page_id = id;
         }
@@ -11491,13 +11687,13 @@ impl App {
         if kind == RowKind::Map {
             return match project.db.create_map_file_verified(parent, None) {
                 Ok((id, _)) => { self.refresh_pages(); Some(id) }
-                Err(error) => { self.status = format!("Не удалось создать файл карты: {error}"); None }
+                Err(error) => { self.set_notice_args(NoticeKind::General,UiKey::ShellCreateMapFileFailed,vec![("error",crate::i18n_core_error::core_error_arg(&error))]); None }
             };
         }
         let result = project.db.create_space_file_verified(parent);
         match result {
             Ok(id) => { self.refresh_pages(); Some(id) }
-            Err(e) => { self.status = format!("Не удалось создать файл: {e}"); None }
+            Err(e) => { self.set_notice_args(NoticeKind::General,UiKey::ShellCreateFileFailed,vec![("e",crate::i18n_core_error::core_error_arg(&e))]); None }
         }
     }
 
@@ -11544,14 +11740,13 @@ impl App {
         self.map_drawing_points.clear();self.map_studio.eraser_preview=None;
         if self.row_kind(id) == Some(RowKind::Space) {
             self.active_space = Some(id);
-            self.graph_offset = (0.0, 0.0);
             self.show_tab(TabKind::Board);
         } else {
             self.active_map_file = Some(id);
             self.map_offset = (0.0, 0.0);
             self.show_tab(TabKind::Map);
         }
-        self.status = format!("Открыто: {}", self.row_title(id));
+        let title=self.row_title(id); self.set_notice(NoticeKind::Opened,UiKey::ShellOpenedNamed,&[("p0",&title)]);
     }
 
     fn active_tab(&self) -> TabKind {
@@ -11618,17 +11813,24 @@ impl App {
         self.cancel_board_link();
         match kind {
             TabKind::Editor => {
+                self.board_entry_fit_pending=None;
                 self.graph_view = false;
                 self.map_view = false;
             }
             TabKind::Board => {
+                let prior=self.graph_view.then_some(self.board_ux.loaded_file_scope).flatten();
                 self.map_view = false;
                 self.graph_view = true;
                 self.load_graph();
+                if self.board_ux.loaded_file_scope.is_some() && self.board_ux.loaded_file_scope!=prior {
+                    self.fit_board_on_entry();
+                }
             }
             TabKind::Map => {
+                self.board_entry_fit_pending=None;
                 self.graph_view = false;
                 self.map_view = true;
+                self.map_studio.folded=self.settings.map_guide_folded;
                 self.load_map();
             }
         }
@@ -11646,24 +11848,22 @@ impl App {
             )
             .on_enter(Message::MenuHover(menu))
         };
-        let mut bar = row![menu_item("Файл", Menu::File),menu_item("Вид", Menu::View)];
-        if self.menu_available(Menu::Window){bar=bar.push(menu_item("Окна", Menu::Window));}
-        bar=bar.push(menu_item("Справка",Menu::Help)).push(horizontal_space());
+        let mut bar = row![menu_item(t(UiKey::ShellMenuFile), Menu::File),menu_item(t(UiKey::ShellMenuView), Menu::View)];
+        if self.menu_available(Menu::Window){bar=bar.push(menu_item(t(UiKey::ShellMenuWindows), Menu::Window));}
+        bar=bar.push(menu_item(t(UiKey::ShellMenuHelp),Menu::Help)).push(horizontal_space());
         if self.menu_available(Menu::Export){bar=bar.push(self.motion_dropdown(popup_motion::Quick::Export,self.menu_open==Some(Menu::Export),
-                top_menu_button("Экспорт", Menu::Export, self.menu_open == Some(Menu::Export))
+                top_menu_button(t(UiKey::ShellMenuExport), Menu::Export, self.menu_open == Some(Menu::Export))
                     .on_press_maybe(self.project.is_some().then_some(Message::ToggleMenu(Menu::Export))).into(),
                 || {
                     let (items,_,_)=Self::popup_column(vec![
-                        ("Текст рукописи (.txt)…".into(),Message::ManuscriptExport(manuscript_export_ui::Action::Open(writer_world_core::manuscript_export::ManuscriptFormat::Txt,manuscript_export_ui::Origin::capture(self)))),
-                        ("Markdown (.md)…".into(),Message::ManuscriptExport(manuscript_export_ui::Action::Open(writer_world_core::manuscript_export::ManuscriptFormat::Markdown,manuscript_export_ui::Origin::capture(self)))),
-                        ("Веб-страница (.html)…".into(),Message::ManuscriptExport(manuscript_export_ui::Action::Open(writer_world_core::manuscript_export::ManuscriptFormat::Html,manuscript_export_ui::Origin::capture(self)))),
-                        ("Вёрстка и PDF…".into(),Message::Publication(publication_ui::Action::Open)),
-                        ("Игровые данные (JSON)…".into(),Message::ExportGame),
-                        ("Визуальная новелла / Ren’Py (.rpy)…".into(),Message::VnExport(vn_export_ui::Action::Open(vn_export_ui::Scope::capture(self))))]);
-                    let hint=if vn_export_ui::Scope::capture(self).is_some(){"Ren’Py: текстовый сценарий, без изображений"}else{"Ren’Py: выберите сюжетную карточку на доске"};
-                    column![items, text("JSON: изображения — ссылки, без файлов").size(FONT_SMALL).color(pal_muted()),
-                        text(hint).size(FONT_SMALL).color(pal_muted())].spacing(5).into()
-                }, 330., Message::MenuClose));}
+                        (i18n_catalog::t(i18n_catalog::UiKey::DrawExportTxtMenu).into(),Message::ManuscriptExport(manuscript_export_ui::Action::Open(writer_world_core::manuscript_export::ManuscriptFormat::Txt,manuscript_export_ui::Origin::capture(self)))),
+                        (i18n_catalog::t(i18n_catalog::UiKey::DrawExportMarkdownMenu).into(),Message::ManuscriptExport(manuscript_export_ui::Action::Open(writer_world_core::manuscript_export::ManuscriptFormat::Markdown,manuscript_export_ui::Origin::capture(self)))),
+                        (i18n_catalog::t(i18n_catalog::UiKey::DrawExportHtmlMenu).into(),Message::ManuscriptExport(manuscript_export_ui::Action::Open(writer_world_core::manuscript_export::ManuscriptFormat::Html,manuscript_export_ui::Origin::capture(self)))),
+                        (i18n_catalog::t(i18n_catalog::UiKey::DrawExportPdfMenu).into(),Message::Publication(publication_ui::Action::Open)),
+                        (i18n_catalog::t(i18n_catalog::UiKey::DrawExportJsonMenu).into(),Message::ExportGame),
+                        (i18n_catalog::t(i18n_catalog::UiKey::DrawExportRenpyMenu).into(),Message::VnExport(vn_export_ui::Action::Open(vn_export_ui::Scope::capture(self))))]);
+                    items.into()
+                }, 220., Message::MenuClose));}
         let bar=bar.spacing(MENU_BUTTON_GAP)
         .padding([MENU_INSET_Y, MENU_INSET_X])
         .align_y(iced::alignment::Vertical::Center);
@@ -11688,7 +11888,9 @@ impl App {
     /// separate; only the popup can scroll when many documents are open.
     fn open_tabs_row(&self) -> Element<'_, Message> {
         let active = self.active_file();
+        let locale=self.settings.language;
         let bar = iced::widget::responsive(move |size| {
+            let _locale=i18n_catalog::enter(locale);
             let partition=self.tab_partition(size.width);
             let tab_width=partition.width;
             let mut tabs=Row::new().spacing(navigation::TAB_GAP).padding([0,navigation::TAB_PADDING as u16]).height(Length::Fixed(28.)).clip(true);
@@ -11705,7 +11907,7 @@ impl App {
                 let duplicate=title_counts.get(title.as_str()).copied().unwrap_or(0)>1;
                 let label=navigation::tab_title(&title,id,(tab_width-42.).max(0.),duplicate);
                 let tab=row![
-                    tip(button(text(label).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None))
+                    tip(button(localized_text(label).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None))
                         .width(Length::Fill).clip(true).style(button::text).padding([4,8]).on_press(Message::SelectTab(id)),title,tooltip::Position::Bottom),
                     button(toolbar_icon(ICON_CLOSE,false)).style(button::text).padding([3,4]).on_press(Message::CloseTab(id)),
                 ];
@@ -11715,7 +11917,7 @@ impl App {
                 }));
             }
             if !partition.hidden.is_empty(){
-                tabs=tabs.push(button(text(format!("Ещё {}",partition.hidden.len())).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None))
+                tabs=tabs.push(button(localized_text(f(UiKey::ShellMoreCount,&[("p0",&partition.hidden.len().to_string())])).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None))
                     .width(Length::Fixed(navigation::OVERFLOW_W)).height(Length::Fixed(28.)).padding([4,8])
                     .style(ui_btn_style(self.tab_overflow.is_some())).on_press(Message::TabOverflowOpen(size.width)));
             }
@@ -11740,17 +11942,17 @@ impl App {
             let shown_path=navigation::clipped_path(if shown_title.ends_with(&id_suffix){
                 path.strip_suffix(&id_suffix).unwrap_or(&path)
             }else{&path},292.);
-            let body=column![text(shown_title.clone()).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None),
-                text(shown_path.clone()).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::None)].spacing(2);
+            let body=column![localized_text(shown_title.clone()).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None),
+                localized_text(shown_path.clone()).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::None)].spacing(2);
             let select:Element<'_,Message>=button(body).width(Length::Fill).padding([6,8]).style(flat_button_style(false)).on_press(Message::SelectTab(id)).into();
             let select=if shown_title!=row.title||shown_path!=path{
                 Self::world_category_name_hint(select,&format!("{} — {}",row.title,path),"")
             }else{select};
             rows=rows.push(row![select,
-                outlined_icon_button(ICON_CLOSE,"Закрыть вкладку",Message::CloseTab(id),false,TOOL_BTN,TOOL_BTN)].align_y(iced::alignment::Vertical::Center).spacing(4));
+                outlined_icon_button(ICON_CLOSE,t(UiKey::BoardCloseTab),Message::CloseTab(id),false,TOOL_BTN,TOOL_BTN)].align_y(iced::alignment::Vertical::Center).spacing(4));
         }
         let height=(count as f32*46.).clamp(48.,(self.window_h-190.).clamp(120.,460.));
-        Some(container(column![row![text(format!("Скрытые вкладки: {count}")).size(FONT_UI),horizontal_space(),outlined_icon_button(ICON_CLOSE,"Закрыть список",Message::TabOverflowClose,false,TOOL_BTN,TOOL_BTN)].align_y(iced::alignment::Vertical::Center),hline(),
+        Some(container(column![row![localized_text(f(UiKey::BoardHiddenTabsCount,&[("count",&count.to_string())])).size(FONT_UI),horizontal_space(),outlined_icon_button(ICON_CLOSE,t(UiKey::BoardCloseList),Message::TabOverflowClose,false,TOOL_BTN,TOOL_BTN)].align_y(iced::alignment::Vertical::Center),hline(),
             scrollable(rows).height(Length::Fixed(height))].spacing(6)).width(Length::Fixed(380.)).padding(8).style(popup_box_style).into())
     }
 
@@ -11770,11 +11972,11 @@ impl App {
 
     /// Название активной рабочей области; сообщения об операциях остаются в footer.
     fn workspace_label(&self) -> &'static str {
-        if self.project.is_none() { return "Проект не открыт"; }
+        if self.project.is_none() { return t(UiKey::ShellProjectNotOpen); }
         match self.active_tab() {
-            TabKind::Editor => "Текстовый редактор",
-            TabKind::Board => "Сюжетная доска",
-            TabKind::Map => "Карта мира",
+            TabKind::Editor => t(UiKey::ShellTextEditor),
+            TabKind::Board => t(UiKey::ShellStoryBoard),
+            TabKind::Map => t(UiKey::ShellWorldMap),
         }
     }
 
@@ -11783,11 +11985,11 @@ impl App {
         let active = self.active_tab();
         let status = self.workspace_label();
         let tab_row = row![
-            tab_button("Редактор", active == TabKind::Editor, TabKind::Editor),
-            tab_button("Доска", active == TabKind::Board, TabKind::Board),
-            tab_button("Карта", active == TabKind::Map, TabKind::Map),
+            tab_button(t(UiKey::ShellEditor), active == TabKind::Editor, TabKind::Editor),
+            tab_button(t(UiKey::ShellBoard), active == TabKind::Board, TabKind::Board),
+            tab_button(t(UiKey::ShellMap), active == TabKind::Map, TabKind::Map),
             self.open_tabs_row(),
-            text(status).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::None),
+            localized_text(status).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::None),
         ].spacing(4).align_y(iced::alignment::Vertical::Center);
         let tabs_bar=container(tab_row.padding(6))
         .width(Length::Fill)
@@ -11801,12 +12003,12 @@ impl App {
     /// Стартовый экран без открытого проекта: как в Python — кнопки слева, недавние справа, «Настройки» внизу.
     fn welcome_view(&self) -> Element<'_, Message> {
         let actions = column![
-            button(text("Создать проект…").size(FONT_UI))
+            button(localized_text(t(UiKey::ShellCreateProject)).size(FONT_UI))
                 .width(Length::Fixed(204.0))
                 .padding([9, 10])
                 .style(ui_btn_style(false))
                 .on_press_maybe(self.project_creation.is_none().then_some(Message::Tool(Tool::New))),
-            button(text("Открыть проект…").size(FONT_UI))
+            button(localized_text(t(UiKey::ShellOpenProjectEllipsis)).size(FONT_UI))
                 .width(Length::Fixed(204.0))
                 .padding([9, 10])
                 .style(ui_btn_style(false))
@@ -11823,13 +12025,13 @@ impl App {
             let duplicate = self.settings.recent.iter().take(8).any(|other| other!=path &&
                 std::path::Path::new(other).file_stem() == p.file_stem());
             let name = if duplicate { Self::recent_file_name(path) } else { stem };
-            let shown_path = if p.is_file() { path.clone() } else { format!("Файл не найден: {path}") };
+            let shown_path = if p.is_file() { path.clone() } else { f(UiKey::ShellFileNotFoundNamed,&[("path",path.as_str())]) };
             (path.clone(), name, shown_path)
         }).collect();
         let mut list = Column::new().spacing(8);
         if recent.is_empty() {
             list = list.push(
-                container(text("Недавних проектов пока нет.").size(FONT_SMALL).color(pal_muted()))
+                container(localized_text(t(UiKey::ShellNoRecentProjects)).size(FONT_SMALL).color(pal_muted()))
                     .padding(14)
                     .width(Length::Fill)
                     .style(|_theme| container::Style {
@@ -11841,7 +12043,7 @@ impl App {
         } else {
             for (path, name, shown_path) in recent {
                 list = list.push(tip(
-                    button(column![text(name).size(FONT_UI), text(shown_path).size(FONT_SMALL).color(pal_muted())].spacing(2))
+                    button(column![localized_text(name).size(FONT_UI), localized_text(shown_path).size(FONT_SMALL).color(pal_muted())].spacing(2))
                         .width(Length::Fill)
                         .padding(10)
                         .style(ui_btn_style(false))
@@ -11852,7 +12054,7 @@ impl App {
         }
         let panel = container(
             column![
-                text("Недавние проекты").size(FONT_UI).color(pal_text()),
+                localized_text(t(UiKey::ShellRecentProjects)).size(FONT_UI).color(pal_text()),
                 scrollable(list).height(Length::Fill),
             ]
             .spacing(12)
@@ -11864,8 +12066,8 @@ impl App {
 
         let content = row![actions, panel].spacing(42).height(Length::Fill);
         let footer = row![
-            text(if self.settings.pending_error().is_some()&&self.status.starts_with("Настройки не сохранены:"){""}else{self.status.as_str()}).size(FONT_SMALL).color(pal_text()).width(Length::Fill),
-            button(text(if is_dark() { "Включить светлую тему" } else { "Включить тёмную тему" }).size(FONT_UI))
+            localized_text(if self.settings.pending_error().is_some()&&self.notice_is(NoticeKind::SettingsError,|s|s.starts_with("Настройки не сохранены:")){String::new()}else{self.display_notice(&self.status)}).size(FONT_SMALL).color(pal_text()).width(Length::Fill),
+            button(text(if is_dark() { t(UiKey::ShellEnableLightTheme) } else { t(UiKey::ShellEnableDarkTheme) }).size(FONT_UI))
                 .width(Length::Shrink)
                 .padding([9, 10])
                 .style(ui_btn_style(false))
@@ -11875,7 +12077,7 @@ impl App {
         let layout = column![
             column![
                 text("Writer World").size(24).color(pal_text()),
-                text("Редактор историй · Текст, доска сюжета и мир в одном проекте").size(FONT_UI).color(pal_muted()),
+                localized_text(t(UiKey::ShellWelcomeTagline)).size(FONT_UI).color(pal_muted()),
             ].spacing(3),
             content,
             footer,
@@ -11890,6 +12092,38 @@ impl App {
                 ..Default::default()
             })
             .into()
+    }
+
+    // A native PickList has one font/shaping strategy for all its menu
+    // rows. Authored CJK must remain readable even when the interface is RU/EN/ES.
+    fn page_picker_style(&self)->(iced::Font,iced::widget::text::Shaping){
+        let font=localized_pick_font();
+        let shaping=if self.pages.iter().any(|row|matches!(row.kind,RowKind::Page|RowKind::Folder)&&board_cards::contains_cjk(&row.title)){
+            iced::widget::text::Shaping::Advanced
+        }else{localized_pick_shaping()};
+        (font,shaping)
+    }
+    #[cfg(test)]
+    fn page_picker_width(&self,value:&str)->f32{
+        let (font,shaping)=self.page_picker_style();
+        Self::page_picker_width_styled(value,font,shaping)
+    }
+    fn page_picker_width_styled(value:&str,font:iced::Font,shaping:iced::widget::text::Shaping)->f32{
+        // Reuse the bounded board measurement cache if its exact style agrees.
+        if board_cards::label_style(value,false,false)==(font,shaping){return board_cards::label_width(value,FONT_UI,false);}
+        use iced::advanced::graphics::text::Paragraph;
+        use iced::advanced::text::{Paragraph as _,Text as MeasuredText,LineHeight,Wrapping};
+        // Mixed projects can have thousands of non-CJK rows. Avoid reshaping
+        // all of them every time the page-link menu is laid out.
+        type Widths=std::cell::RefCell<HashMap<(String,iced::Font,iced::widget::text::Shaping),f32>>;
+        thread_local!{static WIDTHS:Widths=Widths::default();}
+        let key=(value.to_owned(),font,shaping);
+        if let Some(width)=WIDTHS.with(|cache|cache.borrow().get(&key).copied()){return width;}
+        let width=Paragraph::with_text(MeasuredText{content:value,bounds:Size::INFINITY,size:iced::Pixels(FONT_UI),
+            line_height:LineHeight::Relative(1.2),font,horizontal_alignment:iced::alignment::Horizontal::Left,
+            vertical_alignment:iced::alignment::Vertical::Top,shaping,wrapping:Wrapping::None}).min_width();
+        WIDTHS.with(|cache|{let mut cache=cache.borrow_mut();if cache.len()>=4096{cache.clear();}cache.insert(key,width);});
+        width
     }
 
     /// Варианты выбора страницы для ссылки. Для уникальных названий вид
@@ -11916,7 +12150,7 @@ impl App {
                     parent = ancestor.parent_id;
                 }
                 ancestors.reverse();
-                let path = if ancestors.is_empty() { "Корень проекта".into() } else { ancestors.join(" / ") };
+                let path = if ancestors.is_empty() { t(UiKey::WorldTreeProjectRoot).into() } else { ancestors.join(" / ") };
                 format!("{path} / {}", row.title)
             };
             options.push((row, PageLinkOption { id: row.id, label }));
@@ -11939,9 +12173,11 @@ impl App {
         // rows have 10 px horizontal padding; reserve the scrollbar when
         // the list can scroll. A small list (<=10 rows) fits above or below
         // the picker at the 800px minimum window height. The measured
-        // short duplicate labels (279.7 px) must stay entirely unchanged.
+        // short labels stay entirely unchanged whenever they fit in the
+        // actual menu font, including CJK glyphs rather than substitute boxes.
         let label_w=if options.len()<=10{286.}else{280.};
-        let width=|value:&str|board_cards::label_width(value,FONT_UI,false);
+        let (font,shaping)=self.page_picker_style();
+        let width=|value:&str|Self::page_picker_width_styled(value,font,shaping);
         let fits=|value:&str|value.chars().take(129).count()<=128
             && !value.chars().any(|ch|ch.is_control()) && width(value)<=label_w;
         let mut displayed:HashSet<String>=options.iter().filter(|(_,o)|fits(&o.label)).map(|(_,o)|o.label.clone()).collect();
@@ -11951,15 +12187,33 @@ impl App {
                 row.parent_id.and_then(|id|by_id.get(&id)).map(|p|navigation::page_title(&p.title,p.id,88.,false))
             } else {None};
             let prefix=parent.as_ref().map(|p|format!("{p} / ")).unwrap_or_default();
-            let compact=navigation::page_title(&row.title,row.id,(label_w-width(&prefix)).max(0.),true);
+            let mut room=(label_w-width(&prefix)).max(0.);
+            let mut compact=navigation::page_title(&row.title,row.id,room,true);
             let mut shown=format!("{prefix}{compact}");
+            // Navigation's compact-title helper measures per-string style.
+            // A native picker shares the style across every row, so verify
+            // the assembled label against the actual menu strategy as well.
+            while width(&shown)>label_w&&room>0. {
+                room=(room-(width(&shown)-label_w).max(1.)-1.).max(0.);
+                compact=navigation::page_title(&row.title,row.id,room,true);
+                shown=format!("{prefix}{compact}");
+            }
+            if width(&shown)>label_w||!shown.ends_with(&format!("#{}",row.id)){
+                shown=format!("{prefix}#{}",row.id);
+            }
+            if width(&shown)>label_w{shown=format!("#{}",row.id);}
             // An authored short title could already equal a compact label.
             // Keep the names distinct without changing their stable ID lookup.
             let mut disambiguator=0usize;
             while displayed.contains(&shown) {
                 disambiguator+=1;
                 let prefix=format!("[#{}:{}] ",row.id,disambiguator);
-                shown=format!("{prefix}{}",world_cards::name_line(&row.title,(label_w-width(&prefix)).max(0.),FONT_UI));
+                let mut room=(label_w-width(&prefix)).max(0.);
+                shown=format!("{prefix}{}",world_cards::name_line(&row.title,room,FONT_UI));
+                while width(&shown)>label_w&&room>0.{
+                    room=(room-(width(&shown)-label_w).max(1.)-1.).max(0.);
+                    shown=format!("{prefix}{}",world_cards::name_line(&row.title,room,FONT_UI));
+                }
             }
             displayed.insert(shown.clone());
             option.label=shown;
@@ -11976,7 +12230,7 @@ impl App {
     }
 
     fn external_link_button(&self) -> button::Button<'static, Message> {
-        button(text("Вставить").size(FONT_UI))
+        button(localized_text(t(UiKey::ShellPaste)).size(FONT_UI))
             .height(Length::Fixed(TOOL_BTN)).padding([4,10])
             .style(ui_btn_style(false)).on_press_maybe(self.external_link_submit())
     }
@@ -11987,9 +12241,10 @@ impl App {
         let project_epoch = self.image_project_epoch;
         let editor_instance = self.editor.document_instance();
         let request=self.link_float_origin.as_ref().map_or(0,|(id,_)|*id);
+        let (font,shaping)=self.page_picker_style();
         pick_list(self.page_options(), None::<PageLinkOption>, move |choice| Message::LinkPagePicked {
             page_id: choice.id, project_epoch, editor_instance, request,
-        }).width(Length::Fill).style(combo_style).menu_style(combo_menu_style).text_size(FONT_UI).into()
+        }).font(font).text_shaping(shaping).width(Length::Fill).style(combo_style).menu_style(combo_menu_style).text_size(FONT_UI).into()
     }
 
     fn world_rename_scope(&self)->WorldRenameScope{
@@ -12031,98 +12286,98 @@ impl App {
             CtxMenu::Page(id) => {
                 let is_folder = self.pages.iter().find(|r| r.id == id)?.is_folder;
                 let page = |action| self.page_context_action(action, id).expect("painted page row");
-                entries.push(("Открыть".into(), page(PageCtxAction::Open)));
+                entries.push((wt(WKey::ShellOpen).into(), page(PageCtxAction::Open)));
                 if is_folder {
-                    entries.push(("Создать страницу внутри".into(), page(PageCtxAction::NewInside)));
-                    entries.push(("Создать папку внутри".into(), page(PageCtxAction::NewFolderInside)));
+                    entries.push((wt(WKey::ShellCreatePageInside).into(), page(PageCtxAction::NewInside)));
+                    entries.push((wt(WKey::ShellCreateFolderInside).into(), page(PageCtxAction::NewFolderInside)));
                 } else {
-                    entries.push(("Создать страницу рядом".into(), page(PageCtxAction::NewInside)));
-                    entries.push(("Создать папку рядом".into(), page(PageCtxAction::NewFolderInside)));
+                    entries.push((wt(WKey::ShellCreatePageBeside).into(), page(PageCtxAction::NewInside)));
+                    entries.push((wt(WKey::ShellCreateFolderBeside).into(), page(PageCtxAction::NewFolderInside)));
                 }
                 entries.push(("---".into(), Message::Noop));
-                entries.push(("Переименовать".into(), page(PageCtxAction::Rename)));
+                entries.push((wt(WKey::ShellRename).into(), page(PageCtxAction::Rename)));
                 // У пространств и карт нет копирования и смены типа.
                 if matches!(self.row_kind(id), Some(RowKind::Page | RowKind::Folder)) {
-                    entries.push(((if is_folder { "Копировать без содержимого" } else { "Дублировать" }).into(), page(PageCtxAction::Duplicate)));
+                    entries.push(((if is_folder { wt(WKey::ShellCopyWithoutContent) } else { wt(WKey::ShellDuplicate) }).into(), page(PageCtxAction::Duplicate)));
                     entries.push((
-                        if is_folder { "Сделать страницей".into() } else { "Сделать папкой".into() },
+                        if is_folder { wt(WKey::ShellConvertToPage).into() } else { wt(WKey::WorldTreeConvertToFolder).into() },
                         page(PageCtxAction::ToggleType),
                     ));
                 }
                 entries.push(("---".into(), Message::Noop));
-                entries.push(("Удалить".into(), act(CtxAction::Delete { project_epoch: self.image_project_epoch }, id)));
+                entries.push((wt(WKey::WorldTreeDelete).into(), act(CtxAction::Delete { project_epoch: self.image_project_epoch }, id)));
             }
             CtxMenu::Object(id) => {
-                entries.push(("Открыть".into(), act(CtxAction::ObjOpen, id)));
+                entries.push((wt(WKey::ShellOpen).into(), act(CtxAction::ObjOpen, id)));
                 if let (Some(category_id), Ok(target)) = (self.selected_category, self.world_context_board_target()) {
-                    entries.push(("Добавить связанную карточку на доску".into(), act(CtxAction::ObjAddToBoard {
+                    entries.push((wt(WKey::ShellAddLinkedBoardCard).into(), act(CtxAction::ObjAddToBoard {
                         project_epoch: self.image_project_epoch, category_id, target }, id)));
                 }
                 entries.push(("---".into(), Message::Noop));
-                entries.push(("Переименовать".into(), act(CtxAction::ObjRename{scope:self.world_rename_scope()}, id)));
+                entries.push((wt(WKey::ShellRename).into(), act(CtxAction::ObjRename{scope:self.world_rename_scope()}, id)));
                 if let Some(category_id)=self.selected_category {
-                    entries.push(("Дублировать".into(), act(CtxAction::ObjDuplicate {
+                    entries.push((wt(WKey::ShellDuplicate).into(), act(CtxAction::ObjDuplicate {
                         project_epoch:self.image_project_epoch,category_id }, id)));
                 }
                 entries.push(("---".into(), Message::Noop));
-                entries.push(("Удалить".into(), act(CtxAction::ObjDelete{project_epoch:self.image_project_epoch}, id)));
+                entries.push((wt(WKey::WorldTreeDelete).into(), act(CtxAction::ObjDelete{project_epoch:self.image_project_epoch}, id)));
             }
             CtxMenu::Category(id) => {
                 let category = self.categories.iter().find(|category| category.id == id)?;
-                entries.push(("Создать объект".into(), act(CtxAction::CategoryCreateObject, id)));
+                entries.push((wt(WKey::WorldTreeCreateObject).into(), act(CtxAction::CategoryCreateObject, id)));
                 if !category.is_default {
-                    entries.push(("Переименовать".into(), act(CtxAction::CategoryRename{scope:self.world_rename_scope()}, id)));
-                    entries.push(("Удалить категорию".into(), act(CtxAction::CategoryDelete{project_epoch:self.image_project_epoch}, id)));
+                    entries.push((wt(WKey::ShellRename).into(), act(CtxAction::CategoryRename{scope:self.world_rename_scope()}, id)));
+                    entries.push((wt(WKey::ShellDeleteCategory).into(), act(CtxAction::CategoryDelete{project_epoch:self.image_project_epoch}, id)));
                 }
             }
             CtxMenu::BoardCard(id) => {
                 let card = self.graph_cards.iter().find(|card| card.id == id)?;
-                for (name,rename) in [("Переименовать",true),("Текст и свойства",false)] {
+                for (name,rename) in [(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellRename),true),(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellTextAndProperties),false)] {
                     entries.push((name.into(),Message::BoardContextEdit{project_epoch:self.image_project_epoch,board_id:card.board_id,id,rename}));
                 }
                 entries.push(("---".into(),Message::Noop));
                 if matches!(card.card_type.as_str(),"jump"|"choice") &&
                     board_options::can_grow(card,&self.graph_cards,&self.graph_edges).is_ok() {
-                    entries.push(("Добавить выбор".into(),Message::BoardAddOption(id)));
+                    entries.push((crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardAddChoice2).into(),Message::BoardAddOption(id)));
                 }
                 // Linking mirrors an atlas card's source fields; it is not a
                 // narrative association and would overwrite a story node.
                 if story_node_type(&card.card_type).is_none() {
                     if let Some(object_id) = self.selected_object {
                         let object_name = self.objects.iter().find(|object| object.id == object_id)
-                            .map(|object| object.name.clone()).unwrap_or_else(|| "выбранным объектом".into());
-                        entries.push((format!("Связать с объектом: {object_name}"), act(CtxAction::BoardLinkSelectedWorld, id)));
+                            .map(|object| object.name.clone()).unwrap_or_else(|| crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellSelectedObjectInstrumental).into());
+                        entries.push((crate::i18n_catalog::f(crate::i18n_catalog::UiKey::ShellLinkToNamedObject,&[("object_name",&object_name)]), act(CtxAction::BoardLinkSelectedWorld, id)));
                     }
                 }
                 if let Some(object_id) = card.linked_object_id.filter(|_| card.linked_object_type == "world") {
-                    entries.push(("Открыть исходный объект в «Мире»".into(), act(CtxAction::BoardOpenWorld {
+                    entries.push((crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellOpenSourceWorldObject).into(), act(CtxAction::BoardOpenWorld {
                         project_epoch:self.image_project_epoch,board_id:card.board_id,object_id }, id)));
-                    entries.push(("Отвязать от объекта «Мира»".into(), act(CtxAction::BoardUnlinkWorld, id)));
+                    entries.push((crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellUnlinkWorldObject).into(), act(CtxAction::BoardUnlinkWorld, id)));
                 }
                 entries.push(("---".into(), Message::Noop));
-                entries.push(("Тип карточки".into(), Message::Noop));
+                entries.push((crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellCardType).into(), Message::Noop));
                 for info in STORY_NODE_TYPES.iter().filter(|info|info.key!="line"||card.card_type=="line") {
                     let mark = if card.card_type == info.key { "● " } else { "    " };
-                    entries.push((format!("{mark}{}", info.title), Message::BoardSetCardType { id, key: info.key.to_string() }));
+                    entries.push((format!("{mark}{}",board_cards::display_card_type(info.key)), Message::BoardSetCardType { id, key: info.key.to_string() }));
                 }
                 entries.push(("---".into(), Message::Noop));
-                entries.push(("Удалить карточку".into(), act(CtxAction::BoardDelete { project_epoch: self.image_project_epoch, board_id: card.board_id }, id)));
+                entries.push((crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellDeleteCard).into(), act(CtxAction::BoardDelete { project_epoch: self.image_project_epoch, board_id: card.board_id }, id)));
             }
             CtxMenu::BoardEdge(id) => {
                 let current = self.graph_edges.iter().find(|e| e.id == id).map(|e| e.connection_type.clone()).unwrap_or_default();
-                for (kind, label) in [("next", "Далее"), ("true", "Да"), ("false", "Нет"), ("choice", "Вариант"), ("jump", "Переход")] {
+                for (kind, label) in [("next", crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellNext)), ("true", crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellYes)), ("false", crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellNo)), ("choice", crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellOption)), ("jump", crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellTransition))] {
                     let mark = if current == kind { "● " } else { "    " };
                     entries.push((format!("{mark}{label}"), Message::BoardSetEdgeType { id, kind: kind.to_string() }));
                 }
                 entries.push(("---".into(), Message::Noop));
-                entries.push(("Подпись…".into(), Message::BoardEdgeLabelOpen(id)));
-                entries.push(("Точки: справа → слева".into(), Message::BoardSetEdgeAnchors { id, source: "right".into(), target: "left".into() }));
-                entries.push(("Точки: снизу → сверху".into(), Message::BoardSetEdgeAnchors { id, source: "bottom".into(), target: "top".into() }));
-                entries.push(("Точки: сверху → снизу".into(), Message::BoardSetEdgeAnchors { id, source: "top".into(), target: "bottom".into() }));
-                entries.push(("Точки: слева → справа".into(), Message::BoardSetEdgeAnchors { id, source: "left".into(), target: "right".into() }));
+                entries.push((crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellLabelEllipsis).into(), Message::BoardEdgeLabelOpen(id)));
+                entries.push((crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellPointsRightToLeft).into(), Message::BoardSetEdgeAnchors { id, source: "right".into(), target: "left".into() }));
+                entries.push((crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellPointsBottomToTop).into(), Message::BoardSetEdgeAnchors { id, source: "bottom".into(), target: "top".into() }));
+                entries.push((crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellPointsTopToBottom).into(), Message::BoardSetEdgeAnchors { id, source: "top".into(), target: "bottom".into() }));
+                entries.push((crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellPointsLeftToRight).into(), Message::BoardSetEdgeAnchors { id, source: "left".into(), target: "right".into() }));
                 entries.push(("---".into(), Message::Noop));
                 if let Some(edge)=self.graph_edges.iter().find(|edge|edge.id==id){
-                    entries.push(("Удалить связь".into(), self.board_edge_delete_message(edge,true)));
+                    entries.push((crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardDeleteConnection).into(), self.board_edge_delete_message(edge,true)));
                 }
             }
             CtxMenu::BoardEmpty => {
@@ -12137,52 +12392,53 @@ impl App {
                     (label,action)
                 }));
                 entries.push(("---".into(), Message::Noop));
-                entries.push(("Проверить ветки и связи…".into(), Message::Tool(Tool::FlowValidate)));
-                entries.push(("Авторасположить узлы".into(), self.board_layout_message(true)));
+                entries.push((crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellValidateBranches).into(), Message::Tool(Tool::FlowValidate)));
+                entries.push((crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellAutoArrangeNodes).into(), self.board_layout_message(true)));
                 if self.selected.and_then(|id| self.graph_cards.iter().find(|c| c.id == id)).is_some_and(is_answer_card) {
-                    entries.push(("Создать сцены для вариантов выбора".into(), Message::Tool(Tool::ChoiceBranches)));
+                    entries.push((crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellCreateScenesForChoiceOptions).into(), Message::Tool(Tool::ChoiceBranches)));
                 }
                 if self.link_mode {
-                    entries.push(("Отменить соединение карточек".into(),Message::Tool(Tool::Link)));
+                    entries.push((crate::i18n_catalog::t(crate::i18n_catalog::UiKey::ShellCancelCardConnection).into(),Message::Tool(Tool::Link)));
                 }
             }
             CtxMenu::MapMarker(id) => {
                 let Some(marker) = self.map.marker(&id) else { return None; };
-                entries.push((format!("Редактировать «{}»", marker.title), Message::MapContextSelect(id.clone())));
-                entries.push(("Переименовать…".into(), Message::MapBeginRename(id.clone())));
-                entries.push(("Создать связь с другой меткой…".into(), Message::MapContextStartLink(id.clone())));
-                entries.push(("Изменить цвет метки…".into(), Message::MapContextSelect(id.clone())));
-                entries.push(("Выбрать изображение…".into(), Message::MapContextSelectAndImage(id.clone())));
+                entries.push((i18n_catalog::f(i18n_catalog::UiKey::ShellEditNamed,&[("p0",&marker.title)]), Message::MapContextSelect(id.clone())));
+                entries.push((i18n_catalog::t(i18n_catalog::UiKey::MapRenameButton).into(), Message::MapBeginRename(id.clone())));
+                entries.push((i18n_catalog::t(i18n_catalog::UiKey::ShellConnectOtherMarker).into(), Message::MapContextStartLink(id.clone())));
+                entries.push((i18n_catalog::t(i18n_catalog::UiKey::ShellEditMarkerColor).into(), Message::MapContextSelect(id.clone())));
+                entries.push((i18n_catalog::t(i18n_catalog::UiKey::ShellChooseImage).into(), Message::MapContextSelectAndImage(id.clone())));
                 if !marker.image_path.is_empty() {
-                    entries.push(("Убрать изображение".into(), Message::MapContextSelectAndClearImage(id.clone())));
+                    entries.push((i18n_catalog::t(i18n_catalog::UiKey::ShellRemoveImage).into(), Message::MapContextSelectAndClearImage(id.clone())));
                 }
                 entries.push(("---".into(), Message::Noop));
-                entries.push(("Тип метки".into(), Message::Noop));
-                for (label, kind) in writer_world_core::map_model::MARKER_KINDS {
+                entries.push((i18n_catalog::t(i18n_catalog::UiKey::MapMarkerType).into(), Message::Noop));
+                for (_, kind) in writer_world_core::map_model::MARKER_KINDS {
+                    let label=map_marker_kind_label(kind);
                     let mark = if marker.kind == kind { "● " } else { "    " };
                     entries.push((format!("{mark}{label}"), Message::MapContextSetKind { id: id.clone(), kind: kind.to_string() }));
                 }
                 entries.push(("---".into(), Message::Noop));
                 if self.map_multi.len() > 1 && self.map_multi.contains(&id) {
-                    entries.push((format!("Удалить группу меток ({})", self.map_multi.len()), self.map_removal_message(MapRemoval::Markers(self.map_multi.iter().cloned().collect()))));
+                    entries.push((i18n_catalog::f(i18n_catalog::UiKey::ShellDeleteMarkerGroup,&[("p0",&self.map_multi.len().to_string())]), self.map_removal_message(MapRemoval::Markers(self.map_multi.iter().cloned().collect()))));
                 }
-                entries.push(("Удалить метку".into(), self.map_removal_message(MapRemoval::Markers(vec![id]))));
+                entries.push((i18n_catalog::t(i18n_catalog::UiKey::ShellDeleteMarker).into(), self.map_removal_message(MapRemoval::Markers(vec![id]))));
             }
             CtxMenu::MapConnection(id) => {
                 let Some(connection) = self.map.connection(&id) else { return None; };
-                entries.push(("Редактировать связь…".into(), Message::MapContextSelectConnection(id.clone())));
+                entries.push((i18n_catalog::t(i18n_catalog::UiKey::ShellEditLink).into(), Message::MapContextSelectConnection(id.clone())));
                 if let Some(object_id) = connection.get("world_object_id").and_then(serde_json::Value::as_i64) {
-                    let name = self.map_world_object_names.get(&object_id).cloned().unwrap_or_else(|| format!("объект #{object_id}"));
-                    entries.push((format!("Открыть объект Мира: {name}"), Message::MapOpenWorldObject(object_id)));
-                    entries.push(("Снять привязку к объекту Мира".into(), Message::MapContextUnlinkWorldObject(id.clone())));
+                    let name = self.map_world_object_names.get(&object_id).cloned().unwrap_or_else(|| i18n_catalog::f(i18n_catalog::UiKey::ShellObjectId,&[("object_id",&object_id.to_string())]));
+                    entries.push((i18n_catalog::f(i18n_catalog::UiKey::ShellOpenNamedWorldObject,&[("name",&name)]), Message::MapOpenWorldObject(object_id)));
+                    entries.push((i18n_catalog::t(i18n_catalog::UiKey::ShellUnlinkObject).into(), Message::MapContextUnlinkWorldObject(id.clone())));
                 } else {
-                    entries.push(("Редактировать связь и привязать объект Мира…".into(), Message::MapContextSelectConnection(id.clone())));
+                    entries.push((i18n_catalog::t(i18n_catalog::UiKey::ShellEditLinkBindObject).into(), Message::MapContextSelectConnection(id.clone())));
                 }
                 entries.push(("---".into(), Message::Noop));
-                entries.push(("Удалить связь".into(), self.map_removal_message(MapRemoval::Route(id))));
+                entries.push((i18n_catalog::t(i18n_catalog::UiKey::ShellDeleteLink).into(), self.map_removal_message(MapRemoval::Route(id))));
             }
             CtxMenu::MapCluster(ids) => {
-                entries.push((format!("Удалить группу меток ({})", ids.len()), self.map_removal_message(MapRemoval::Markers(ids.clone()))));
+                entries.push((i18n_catalog::f(i18n_catalog::UiKey::ShellDeleteMarkerGroup,&[("p0",&ids.len().to_string())]), self.map_removal_message(MapRemoval::Markers(ids.clone()))));
                 entries.push(("---".into(), Message::Noop));
                 let labels:HashMap<_,_> = self.map_compact_marker_options(self.map_marker_options(),324.,FONT_UI,true)
                     .into_iter().map(|option|(option.id,option.label)).collect();
@@ -12193,23 +12449,23 @@ impl App {
                 }
             }
             CtxMenu::MapEmpty { x, y } => {
-                entries.push(("Создать метку здесь".into(), Message::MapAddMarkerAt { x, y }));
-                entries.push(("Включить режим рисования".into(), Message::Tool(Tool::MapDraw)));
-                entries.push(("Обзор всей карты".into(), Message::MapFitAll));
+                entries.push((i18n_catalog::t(i18n_catalog::UiKey::ShellCreateMarkerHere).into(), Message::MapAddMarkerAt { x, y }));
+                entries.push((i18n_catalog::t(i18n_catalog::UiKey::DrawMapEnableContext).into(), Message::Tool(Tool::MapDraw)));
+                entries.push((i18n_catalog::t(i18n_catalog::UiKey::MapFit).into(), Message::MapFitAll));
                 entries.push(("---".into(), Message::Noop));
-                entries.push((if self.map.background_asset.is_empty(){"Добавить фон…".into()}else{"Заменить фон…".into()},Message::MapChooseBackground));
-                if !self.map.background_asset.is_empty(){entries.push(("Убрать фон…".into(),self.map_removal_message(MapRemoval::Background)));}
+                entries.push((if self.map.background_asset.is_empty(){i18n_catalog::t(i18n_catalog::UiKey::ShellAddBackground).into()}else{i18n_catalog::t(i18n_catalog::UiKey::ShellReplaceBackground).into()},Message::MapChooseBackground));
+                if !self.map.background_asset.is_empty(){entries.push((i18n_catalog::t(i18n_catalog::UiKey::ShellRemoveBackground).into(),self.map_removal_message(MapRemoval::Background)));}
 
             }
             CtxMenu::PagesEmpty => {
-                entries.push(("Создать страницу".into(), Message::TreeAction(TreeAction::NewPage)));
-                entries.push(("Создать папку".into(), Message::TreeAction(TreeAction::NewFolder)));
-                entries.push(("Создать доску сюжета".into(), Message::TreeAction(TreeAction::NewSpace)));
-                entries.push(("Создать карту".into(), Message::TreeAction(TreeAction::NewMap)));
+                entries.push((wt(WKey::ShellCreatePage).into(), Message::TreeAction(TreeAction::NewPage)));
+                entries.push((wt(WKey::ShellCreateFolder).into(), Message::TreeAction(TreeAction::NewFolder)));
+                entries.push((wt(WKey::ShellCreateStoryBoard).into(), Message::TreeAction(TreeAction::NewSpace)));
+                entries.push((wt(WKey::ShellCreateMap).into(), Message::TreeAction(TreeAction::NewMap)));
             }
             CtxMenu::WorldEmpty => {
-                entries.push(("Создать объект".into(), Message::WorldAction(WorldAction::NewObject)));
-                entries.push(("Создать категорию".into(), Message::WorldAction(WorldAction::NewCategory)));
+                entries.push((wt(WKey::WorldTreeCreateObject).into(), Message::WorldAction(WorldAction::NewObject)));
+                entries.push((wt(WKey::WorldTreeCreateCategory).into(), Message::WorldAction(WorldAction::NewCategory)));
             }
             CtxMenu::Editor => {
                 // Both text and structural commands are bound to the exact
@@ -12222,28 +12478,28 @@ impl App {
                     } else {(format!("~{label}"),Message::Noop)}
                 };
                 let has_selection=self.editor.selection_range().is_some();
-                entries.push(item("Вырезать",has_selection,EditorContextAction::Cut));
-                entries.push(item("Копировать",has_selection,EditorContextAction::Copy));
-                entries.push(item("Вставить",true,EditorContextAction::Paste));
-                entries.push(item("Удалить",has_selection,EditorContextAction::Delete));
+                entries.push(item(t(UiKey::ShellCut),has_selection,EditorContextAction::Cut));
+                entries.push(item(t(UiKey::ShellCopy),has_selection,EditorContextAction::Copy));
+                entries.push(item(t(UiKey::ShellPaste),true,EditorContextAction::Paste));
+                entries.push(item(t(UiKey::ShellDelete),has_selection,EditorContextAction::Delete));
                 entries.push(if self.editor.in_cell() {
-                    ("~Выделить всю страницу (курсор вне таблицы)".into(), Message::Noop)
-                } else { item("Выделить всё",true,EditorContextAction::SelectAll) });
+                    (t(UiKey::ShellMenuSelectPageOutsideTable).into(), Message::Noop)
+                } else { item(t(UiKey::ShellSelectAll),true,EditorContextAction::SelectAll) });
                 entries.push(("---".into(), Message::Noop));
-                entries.push(item("Отменить",self.editor_history_available(false),EditorContextAction::Undo));
-                entries.push(item("Повторить",self.editor_history_available(true),EditorContextAction::Redo));
+                entries.push(item(t(UiKey::ShellUndo),self.editor_history_available(false),EditorContextAction::Undo));
+                entries.push(item(t(UiKey::ShellRedo),self.editor_history_available(true),EditorContextAction::Redo));
                 entries.push(("---".into(), Message::Noop));
-                entries.push(item("Разрыв страницы",!self.editor.in_cell(),EditorContextAction::PageBreak));
+                entries.push(item(t(UiKey::ShellPageBreak),!self.editor.in_cell(),EditorContextAction::PageBreak));
                 if let Some((request,_))=self.table_menu_origin.as_ref().filter(|(_,origin)|self.editor.in_cell()&&self.editor_scope_matches(origin)) {
                     let table=|action|act(CtxAction::Table{request:*request,action},0);
-                    entries.push(("Строка +".into(), table(TableContextAction::AddRow)));
-                    entries.push(("Столбец +".into(), table(TableContextAction::AddColumn)));
-                    entries.push(("Строка −".into(), table(TableContextAction::RemoveRow)));
-                    entries.push(("Столбец −".into(), table(TableContextAction::RemoveColumn)));
+                    entries.push((t(UiKey::ShellRowPlus).into(), table(TableContextAction::AddRow)));
+                    entries.push((t(UiKey::ShellColumnPlus).into(), table(TableContextAction::AddColumn)));
+                    entries.push((t(UiKey::ShellRowMinus).into(), table(TableContextAction::RemoveRow)));
+                    entries.push((t(UiKey::ShellColumnMinus).into(), table(TableContextAction::RemoveColumn)));
                 }
                 if let Some((request,_))=self.image_menu_origin.as_ref().filter(|(_,origin)| self.editor_scope_matches(origin)) {
-                    entries.push(("Поменять изображение".into(), Message::EditorImageAction{request:*request,replace:true}));
-                    entries.push(("Удалить изображение".into(), Message::EditorImageAction{request:*request,replace:false}));
+                    entries.push((t(UiKey::ShellChangeImage).into(), Message::EditorImageAction{request:*request,replace:true}));
+                    entries.push((t(UiKey::ShellDeleteImage).into(), Message::EditorImageAction{request:*request,replace:false}));
                 }
             }
         }
@@ -12292,14 +12548,14 @@ impl App {
                 // names and make just those rows double in height. Preserve
                 // the compact label and actual full path, sizing by its font.
                 width = width.max(Self::ui_text_w(&label, FONT_UI).max(board_cards::label_width(&label,FONT_UI,false)) + 40.0);
-                items = items.push(tip(button(text(label).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None)).width(Length::Fill)
+                items = items.push(tip(button(localized_text(label).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None)).width(Length::Fill)
                     .padding([5, 10]).style(flat_button_style(false)).on_press(message),
                     hint, tooltip::Position::Right));
                 height += 28.0 + 1.0;
             } else if matches!(&message,Message::MapScopedAction{menu:Some(CtxMenu::MapCluster(_)),action,..}
                 if matches!(action.as_ref(),Message::MapContextSelect(_))) {
                 width=width.max(board_cards::label_width(&label,FONT_UI,false)+48.);
-                items=items.push(button(text(label).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None))
+                items=items.push(button(localized_text(label).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None))
                     .width(Length::Fill).padding([5,10]).style(flat_button_style(false)).on_press(message));
                 height+=29.;
             } else if label == "---" {
@@ -12308,11 +12564,11 @@ impl App {
             } else if is_noop && label.starts_with('~') {
                 let shown = label.trim_start_matches('~').to_string();
                 width = width.max(Self::ui_text_w(&shown, FONT_UI) + 40.0);
-                items = items.push(container(text(shown).size(FONT_UI).color(pal_muted())).padding([5, 10]));
+                items = items.push(container(localized_text(shown).size(FONT_UI).color(pal_muted())).padding([5, 10]));
                 height += 28.0 + 1.0;
             } else if is_noop {
                 width = width.max(Self::ui_text_w(&label, FONT_SMALL) + 40.0);
-                items = items.push(container(text(label).size(FONT_SMALL).color(pal_muted())).padding([4, 10]));
+                items = items.push(container(localized_text(label).size(FONT_SMALL).color(pal_muted())).padding([4, 10]));
                 height += 24.0 + 1.0;
             } else {
                 let (left, hint) = match label.split_once('\t') {
@@ -12334,14 +12590,14 @@ impl App {
                             background: selected.then_some(Background::Color(pal_text())),
                             border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default()
                         });
-                    row![dot, text(label).size(FONT_UI)].spacing(5).align_y(iced::Alignment::Center).into()
-                } else { text(label).size(FONT_UI).into() };
+                    row![dot, localized_text(label).size(FONT_UI)].spacing(5).align_y(iced::Alignment::Center).into()
+                } else { localized_text(label).size(FONT_UI).into() };
                 items = items.push(
                     button(
                         row![
                             label,
                             horizontal_space(),
-                            text(hint).size(FONT_SMALL).color(pal_muted()),
+                            localized_text(hint).size(FONT_SMALL).color(pal_muted()),
                         ]
                         .spacing(12)
                         .width(Length::Fill),
@@ -12389,12 +12645,14 @@ impl App {
     fn menu_button_w(label: &str) -> f32 {
         // The narrow estimate used elsewhere can undercount the Cyrillic fallback font.
         // Reserve both horizontal paddings, the label only.
-        (label.chars().count() as f32 * FONT_UI * 0.75 + 2.0*MENU_BUTTON_PAD_X).ceil()
+        let text_width=if i18n_catalog::current_locale()==i18n::Locale::Ru {label.chars().count() as f32*FONT_UI*0.75}
+            else {board_cards::label_width(label,FONT_UI,false).max(label.chars().count() as f32*FONT_UI*0.58)};
+        (text_width + 2.0*MENU_BUTTON_PAD_X).ceil()
     }
 
     fn menu_x(&self,menu: Menu) -> f32 {
         let mut x = MENU_INSET_X;
-        for (item, label) in [(Menu::File, "Файл"), (Menu::View, "Вид"), (Menu::Window, "Окна"), (Menu::Help, "Справка")] {
+        for (item, label) in [(Menu::File, t(UiKey::ShellMenuFile)), (Menu::View, t(UiKey::ShellMenuView)), (Menu::Window, t(UiKey::ShellMenuWindows)), (Menu::Help, t(UiKey::ShellMenuHelp))] {
             if !self.menu_available(item){continue;}
             if item == menu {
                 return x;
@@ -12488,72 +12746,73 @@ impl App {
         match menu {
             Menu::Export => unreachable!("export uses anchored overlay"),
             Menu::File => {
-                entries.push(item("Новый проект", Tool::New));
-                entries.push(item("Открыть проект", Tool::Open));
+                entries.push(item(t(UiKey::ShellNewProject), Tool::New));
+                entries.push(item(t(UiKey::ShellOpenProject), Tool::Open));
                 if self.project.is_some() {
-                    entries.push(item("Создать страницу…", Tool::NewPage));
+                    entries.push(item(t(UiKey::ShellCreatePageEllipsis), Tool::NewPage));
                 }
                 if !self.settings.recent.is_empty() {
                     entries.push(sep());
-                    entries.push(("Недавние проекты".to_string(), Message::Noop));
+                    entries.push((t(UiKey::ShellRecentProjects).to_string(), Message::Noop));
                     for (label, path) in Self::recent_menu_entries(&self.settings.recent) {
                         entries.push((label, Message::OpenRecent(path)));
                     }
                 }
                 if self.project.is_some() {
                     entries.push(sep());
-                    entries.push(item("Сохранить", Tool::Save));
-                    if self.page_recovery_needed { entries.push(("Восстановить страницу".into(), Message::RecoverDeletedPage)); }
-                    if self.page_conflict_needed { entries.push(("Сохранить копию черновика".into(),Message::RecoverConflictedPage)); }
-                    entries.push(item("Закрыть проект", Tool::CloseProject));
+                    entries.push(item(t(UiKey::ShellSave), Tool::Save));
+                    if self.page_recovery_needed { entries.push((t(UiKey::ShellRecoverPage).into(), Message::RecoverDeletedPage)); }
+                    if self.page_conflict_needed { entries.push((t(UiKey::ShellSaveDraftCopy).into(),Message::RecoverConflictedPage)); }
+                    entries.push(item(t(UiKey::ShellCloseProject), Tool::CloseProject));
                 }
                 entries.push(sep());
-                entries.push(item("Выход", Tool::Quit));
+                entries.push(item(t(UiKey::ShellExit), Tool::Quit));
             }
             Menu::View => {
                 if self.project.is_some() {
                     let tab = self.active_tab();
-                    entries.push((format!("{}Редактор", mark(tab == TabKind::Editor)), Message::MenuItem(Tool::Editor)));
-                    entries.push((format!("{}Доска (граф сюжета)", mark(tab == TabKind::Board)), Message::MenuItem(Tool::Graph)));
-                    entries.push((format!("{}Карта мира", mark(tab == TabKind::Map)), Message::MenuItem(Tool::MapView)));
+                    entries.push((f(UiKey::ShellMenuMarkedEditor,&[("p0",mark(tab == TabKind::Editor))]), Message::MenuItem(Tool::Editor)));
+                    entries.push((f(UiKey::ShellMenuMarkedBoard,&[("p0",mark(tab == TabKind::Board))]), Message::MenuItem(Tool::Graph)));
+                    entries.push((f(UiKey::ShellMenuMarkedMap,&[("p0",mark(tab == TabKind::Map))]), Message::MenuItem(Tool::MapView)));
                     entries.push(sep());
                 }
-                entries.push((format!("{}Светлая тема", mark(!is_dark())), Message::MenuItem(Tool::SetLight)));
-                entries.push((format!("{}Тёмная тема", mark(is_dark())), Message::MenuItem(Tool::SetDark)));
+                entries.push((f(UiKey::ShellMenuMarkedLight,&[("p0",mark(!is_dark()))]), Message::MenuItem(Tool::SetLight)));
+                entries.push((f(UiKey::ShellMenuMarkedDark,&[("p0",mark(is_dark()))]), Message::MenuItem(Tool::SetDark)));
+                entries.push((format!("{}…",crate::i18n::tr(self.settings.language,crate::i18n::Key::SettingsTitle)),Message::Setup(setup_ui::Action::Open{epoch:self.image_project_epoch})));
                 entries.push(sep());
-                entries.push(("Выравнивание панели инструментов".to_owned(), Message::Noop));
-                for (alignment,label) in [(settings::ToolbarAlignment::Left,"Слева"),(settings::ToolbarAlignment::Center,"По центру"),(settings::ToolbarAlignment::Right,"Справа")] {
+                entries.push((t(UiKey::ShellToolbarAlignment).to_owned(), Message::Noop));
+                for (alignment,label) in [(settings::ToolbarAlignment::Left,t(UiKey::ShellLeft)),(settings::ToolbarAlignment::Center,t(UiKey::ShellAlignCenter)),(settings::ToolbarAlignment::Right,t(UiKey::ShellRight))] {
                     entries.push((format!("{}{label}",mark(self.settings.toolbar_alignment==alignment)), Message::SetToolbarAlignment(alignment)));
                 }
             }
             Menu::Window => {
-                entries.push((format!("{}Панель страниц", mark(self.show_pages)), Message::MenuItem(Tool::TogglePages)));
-                entries.push((format!("{}Панель мира", mark(self.show_world)), Message::MenuItem(Tool::ToggleWorldPanel)));
+                entries.push((f(UiKey::ShellMenuMarkedPagesPanel,&[("p0",mark(self.show_pages))]), Message::MenuItem(Tool::TogglePages)));
+                entries.push((f(UiKey::ShellMenuMarkedWorldPanel,&[("p0",mark(self.show_world))]), Message::MenuItem(Tool::ToggleWorldPanel)));
                 entries.push(sep());
-                entries.push(("Отдельные окна".to_string(), Message::Noop));
-                entries.push(("Вынести «Страницы»".to_string(), Message::PopOutPane(PaneKind::Pages)));
-                entries.push(("Вынести «Мир»".to_string(), Message::PopOutPane(PaneKind::World)));
-                entries.push(("Объединить «Страницы» и «Мир» во вкладки".to_string(), Message::CreateDetachedTabGroup));
+                entries.push((t(UiKey::ShellDetachedWindows).to_string(), Message::Noop));
+                entries.push((t(UiKey::ShellDetachPages).to_string(), Message::PopOutPane(PaneKind::Pages)));
+                entries.push((t(UiKey::ShellDetachWorld).to_string(), Message::PopOutPane(PaneKind::World)));
+                entries.push((t(UiKey::ShellCombinePanelsTabs).to_string(), Message::CreateDetachedTabGroup));
                 entries.push(sep());
-                entries.push(("Панель инструментов".to_string(), Message::Noop));
-                entries.push((format!("{}Сверху", mark(self.settings.tools_position == "top")), Message::SetToolPosition("top".to_string())));
-                entries.push((format!("{}Снизу", mark(self.settings.tools_position == "bottom")), Message::SetToolPosition("bottom".to_string())));
+                entries.push((t(UiKey::ShellToolbar).to_string(), Message::Noop));
+                entries.push((f(UiKey::ShellMenuMarkedTop,&[("p0",mark(self.settings.tools_position == "top"))]), Message::SetToolPosition("top".to_string())));
+                entries.push((f(UiKey::ShellMenuMarkedBottom,&[("p0",mark(self.settings.tools_position == "bottom"))]), Message::SetToolPosition("bottom".to_string())));
             }
             Menu::Help => {
-                entries.push(item("О программе", Tool::About));
-                entries.push(item("Быстрые клавиши", Tool::Shortcuts));
+                entries.push(item(t(UiKey::ShellAbout), Tool::About));
+                entries.push(item(t(UiKey::ShellKeyboardShortcuts), Tool::Shortcuts));
             }
         }
         let (items, width, mut height) = Self::popup_column(entries);
         let mut items = items;
         if menu == Menu::View {
             items = items.push(container(hline()).padding([3, 6]));
-            items = items.push(container(text("Акцентный цвет").size(FONT_SMALL).color(pal_muted())).padding([4, 10]));
+            items = items.push(container(localized_text(t(UiKey::ShellAccentColor)).size(FONT_SMALL).color(pal_muted())).padding([4, 10]));
             let mut swatches = Row::new().spacing(6);
-            let presets = [("Оливковый", 0x4D5134), ("Синий", 0x3975B7), ("Бирюзовый", 0x168C86), ("Бордовый", 0xA33B52), ("Фиолетовый", 0x7955A5), ("Графитовый", 0x59636E)];
+            let presets = [(t(UiKey::ShellColorOlive), 0x4D5134), (t(UiKey::ShellColorBlue), 0x3975B7), (t(UiKey::ShellColorTeal), 0x168C86), (t(UiKey::ShellColorBurgundy), 0xA33B52), (t(UiKey::ShellColorPurple), 0x7955A5), (t(UiKey::ShellColorGraphite), 0x59636E)];
             // Светло-серый пресет только в светлой теме; тёмное меню неизменно.
             let presets = if is_dark() { presets.to_vec() } else {
-                [("Светло-серый", settings::LIGHT_DEFAULT_ACCENT)].into_iter().chain(presets).collect()
+                [(t(UiKey::ShellColorLightGray), settings::LIGHT_DEFAULT_ACCENT)].into_iter().chain(presets).collect()
             };
             for (name, value) in presets {
                 let selected = self.settings.active_accent() == value;
@@ -12579,7 +12838,7 @@ impl App {
             }
             swatches = swatches.push(self.motion_dropdown(popup_motion::Quick::Accent,self.color_window&&self.color_accent,tip(
                 compact_icon_button(include_bytes!("../assets/icons/text-color-palette.svg"), Message::AccentWindow, self.color_window && self.color_accent),
-                "Другой цвет…", tooltip::Position::Bottom,
+                t(UiKey::ShellOtherColor), tooltip::Position::Bottom,
             ).into(),||self.color_form(),240.,self.palette_action(PaletteAction::Close)));
             items = items.push(container(swatches).padding([4, 10]));
             height += 9.0 + 24.0 + 36.0;
@@ -12634,7 +12893,8 @@ impl App {
         if !self.open_tabs.contains(&space) { self.open_tabs.push(space); }
         self.cancel_graph_drag();
         self.graph_image_handles = self.collect_graph_image_handles(&cards);
-                self.graph_snapshot_images = self.collect_graph_snapshot_images(&cards);
+        self.graph_adaptive_displays=self.collect_adaptive_displays(&cards);
+        self.graph_snapshot_images = self.collect_graph_snapshot_images(&cards);
         self.graph_cards = cards;
         self.graph_edges = edges;
         self.variables = variables;
@@ -12648,19 +12908,19 @@ impl App {
     /// drag/drop; the optional initial space is in that very transaction.
     fn add_world_object_to_board(&mut self, object_id: i64, target: Option<(i64, i64)>) {
         if self.selected_object!=Some(object_id) || !matches!(self.world_context_board_target(), Ok(actual) if actual == target) {
-            self.status = "Объект или пространство изменились. Откройте меню заново.".into(); return;
+            self.set_notice_label(NoticeKind::General,UiKey::BoardTheObjectOrWorkspaceHasChangedReopenTheMenu); return;
         }
         let Some(cached) = self.objects.iter().find(|o|o.id==object_id && Some(o.category_id)==self.selected_category).cloned() else {
-            self.status = "Объект больше не находится в выбранной категории.".into(); return;
+            self.set_notice_label(NoticeKind::General,UiKey::BoardTheObjectIsNoLongerInTheSelectedCategory); return;
         };
         let Some(project) = &self.project else { return; };
         if !matches!(project.db.get_world_object(object_id),Ok(Some(actual)) if actual==cached) {
-            self.status = "Исходный объект изменился. Откройте его заново.".into(); return;
+            self.set_notice_label(NoticeKind::General,UiKey::BoardTheSourceObjectHasChangedReopenIt); return;
         }
         // Finish a pending card draft/drag before a reload can replace its
         // cache. A failed World save keeps its editor and inserts nothing.
         if self.graph_view && (self.board_preview.is_some() || self.port_from.is_some()) {
-            self.status = "Сначала завершите действие на доске.".into(); return;
+            self.set_notice_label(NoticeKind::General,UiKey::BoardFinishTheCurrentBoardActionFirst); return;
         }
         if !self.drag_release() || (self.quick_edit_open() && !self.persist_board_quick())
             || !self.finish_board_property_drafts() { return; }
@@ -12671,27 +12931,27 @@ impl App {
             row.clone()
         } else { cached };
         if !matches!(self.world_context_board_target(), Ok(actual) if actual == target) {
-            self.status = "Пространство изменилось. Откройте меню заново.".into(); return;
+            self.set_notice_label(NoticeKind::General,UiKey::BoardTheWorkspaceHasChangedReopenTheMenu); return;
         }
         let Some(project) = &self.project else { return; };
         let categories = match project.db.list_categories() {
-            Ok(categories)=>categories, Err(e)=>{self.status=format!("Не удалось прочитать категории: {e}");return;}
+            Ok(categories)=>categories, Err(e)=>{self.set_notice_args(NoticeKind::General,UiKey::BoardCouldNotReadCategoriesE,vec![("e",crate::i18n_core_error::core_error_arg(&e))]);return;}
         };
         let Some(category) = categories.iter().find(|c|c.id==object.category_id) else {
-            self.status="Категория объекта больше не существует.".into();return;
+            self.set_notice_label(NoticeKind::General,UiKey::BoardTheObjectSCategoryNoLongerExists);return;
         };
         let (kind, content, extra) = world_mirror_fields(&object, &category.name, None);
         match project.db.create_world_linked_card_at_end_verified(target, &object, &category.name, kind, &content, &extra) {
             Ok((space, board, card_id)) => {
                 if target.is_none() { self.refresh_pages(); }
                 if !self.reload_existing_world_board(space,board) {
-                    self.status="Связанная карточка сохранена, но не удалось обновить доску.".into();return;
+                    self.set_notice_label(NoticeKind::General,UiKey::BoardLinkedCardSavedButTheBoardCouldNotBe);return;
                 }
                 self.selected=Some(card_id);
                 self.board_multi.clear(); self.selected_edge=None;
-                self.status=format!("На доску добавлена связанная карточка: {}", object.name);
+                self.set_notice(NoticeKind::General,UiKey::BoardLinkedCardAddedToTheBoard,&[("p0",&object.name.to_string())]);
             }
-            Err(e)=>self.status=format!("Не удалось создать связанную карточку: {e}"),
+            Err(e)=>self.set_notice_args(NoticeKind::General,UiKey::BoardCouldNotCreateLinkedCardE,vec![("e",crate::i18n_core_error::core_error_arg(&e))]),
         }
     }
 
@@ -12727,9 +12987,9 @@ impl App {
                 self.ctx = None;
                 self.load_graph();
                 self.selected = Some(card_id);
-                self.status = "Карточка связана с объектом «Мира». Поля источника будут обновляться при сохранении объекта.".to_string();
+                self.set_notice_label(NoticeKind::General,UiKey::BoardTheCardIsLinkedToAWorldObjectSource);
             }
-            Err(error) => self.status = format!("Не удалось связать карточку: {error}"),
+            Err(error) => self.set_notice_args(NoticeKind::General,UiKey::BoardCouldNotLinkCardError,vec![("error",i18n_notice::Arg::literal(error))]),
         }
     }
 
@@ -12744,9 +13004,9 @@ impl App {
             Ok(()) => {
                 self.ctx = None;
                 self.load_graph();
-                self.status = "Связь с объектом «Мира» удалена. Текст карточки сохранён.".to_string();
+                self.set_notice_label(NoticeKind::General,UiKey::BoardLinkToWorldObjectRemovedCardTextPreserved);
             }
-            Err(error) => self.status = format!("Не удалось удалить связь: {error}"),
+            Err(error) => self.set_notice_args(NoticeKind::General,UiKey::BoardCouldNotDeleteConnectionError,vec![("error",crate::i18n_core_error::core_error_arg(&error))]),
         }
     }
 
@@ -12759,7 +13019,7 @@ impl App {
                 && p.db.list_board_cards(board_id).ok().is_some_and(|cards|cards.iter().any(|card|
                     card.id==card_id && card.linked_object_type=="world" && card.linked_object_id==Some(object_id))));
         if !valid {
-            self.status="Связь карточки изменилась. Откройте её меню заново.".into();
+            self.set_notice_label(NoticeKind::General,UiKey::StatusLinkedCardChanged);
             return;
         }
         self.reveal_linked_world_object(object_id);
@@ -12769,18 +13029,18 @@ impl App {
     /// Check the destination before attempting to save a different draft.
     fn reveal_linked_world_object(&mut self, id: i64) {
         if self.object_rename.is_some() {
-            self.status="Сначала сохраните или отмените переименование объекта.".into();
+            self.set_notice_label(NoticeKind::General,UiKey::ShellFinishObjectRenameFirst);
             return;
         }
         let Some(project)=&self.project else{return;};
         let object=match project.db.get_world_object(id) {
             Ok(Some(object))=>object,
-            Ok(None)=>{self.status="Связанный объект больше не существует в «Мире».".into();return;}
-            Err(error)=>{self.status=format!("Не удалось открыть объект: {error}");return;}
+            Ok(None)=>{self.set_notice_label(NoticeKind::General,UiKey::StatusLinkedWorldMissing);return;}
+            Err(error)=>{self.set_notice_args(NoticeKind::General,UiKey::WorldTreeOpenObjectFailed,vec![("error",crate::i18n_core_error::core_error_arg(&error))]);return;}
         };
         if self.selected_object==Some(id) && self.object_dirty_since.is_some() {
             if self.selected_category!=Some(object.category_id) {
-                self.status="Категория объекта изменилась. Черновик оставлен открытым.".into();
+                self.set_notice_label(NoticeKind::General,UiKey::StatusObjectCategoryChangedDraft);
                 return;
             }
             // Avoid select_category/refresh/select_object: any reset of form
@@ -12791,7 +13051,7 @@ impl App {
             if !matches_query(&object.name,&self.object_search) && !matches_query(&object.short_description,&self.object_search) {
                 self.object_search.clear();
             }
-            self.status=format!("Открыт черновик объекта Мира: {}",object.name);
+            self.set_notice(NoticeKind::General,UiKey::StatusWorldDraftOpened,&[("p0",&object.name.to_string())]);
             return;
         }
         if self.object_dirty_since.is_some() && !self.save_world_object_now(false) {return;}
@@ -12800,17 +13060,17 @@ impl App {
         let Some(project)=&self.project else{return;};
         let categories=match project.db.list_categories() {
             Ok(categories)=>categories,
-            Err(error)=>{self.status=format!("Не удалось открыть категории: {error}");return;}
+            Err(error)=>{self.set_notice_args(NoticeKind::General,UiKey::StatusWorldCategoriesOpenFailed,vec![("error",crate::i18n_core_error::core_error_arg(&error))]);return;}
         };
         let objects=match project.db.list_world_objects(object.category_id) {
             Ok(objects)=>objects,
-            Err(error)=>{self.status=format!("Не удалось открыть объекты: {error}");return;}
+            Err(error)=>{self.set_notice_args(NoticeKind::General,UiKey::StatusWorldObjectsOpenFailed,vec![("error",crate::i18n_core_error::core_error_arg(&error))]);return;}
         };
         let Some(row)=objects.iter().find(|row|row.id==id).cloned() else {
-            self.status="Связанный объект изменился. Откройте его заново.".into();return;
+            self.set_notice_label(NoticeKind::General,UiKey::StatusLinkedWorldChanged);return;
         };
         let Some(category)=categories.iter().find(|cat| cat.id==row.category_id) else {
-            self.status="Категория объекта больше не существует.".into();return;
+            self.set_notice_label(NoticeKind::General,UiKey::BoardTheObjectSCategoryNoLongerExists);return;
         };
         if self.selected_category!=Some(row.category_id) {
             self.clear_world_object_prompt();
@@ -12827,7 +13087,7 @@ impl App {
         if !matches_query(&row.name,&self.object_search) && !matches_query(&row.short_description,&self.object_search) {
             self.object_search.clear();
         }
-        self.status=format!("Открыт объект Мира: {}",row.name);
+        self.set_notice(NoticeKind::General,UiKey::StatusWorldObjectOpened,&[("p0",&row.name.to_string())]);
     }
 
     fn delete_board_card_from_context(&mut self, card_id: i64) {
@@ -12850,7 +13110,7 @@ impl App {
         })();
         match result {
             Ok(changed)=>{self.install_world_mirror_rows(&changed,force_source_image);true}
-            Err(e)=>{self.status=format!("Не удалось обновить связанные карточки: {e}");false}
+            Err(e)=>{self.set_notice(NoticeKind::General,UiKey::BoardCouldNotRefreshLinkedCardsE,&[("e",&e.to_string())]);false}
         }
     }
 
@@ -12869,6 +13129,9 @@ impl App {
             self.graph_image_handles=self.collect_graph_image_handles(&self.graph_cards);
             self.graph_snapshot_images=self.collect_graph_snapshot_images(&self.graph_cards);
         }
+        // An adaptive reference may be the only use of this World object,
+        // so live display refresh does not depend on primary mirror changes.
+        self.graph_adaptive_displays=self.collect_adaptive_displays(&self.graph_cards);
         if !changed.is_empty(){self.tree_refresh_world_mirror_titles(changed);}
     }
 
@@ -12935,12 +13198,12 @@ impl App {
 
     fn select_category(&mut self, id: i64) {
         if self.object_rename.is_some() {
-            self.status = "Сначала сохраните или отмените переименование объекта.".into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeFinishObjectRenameFirst);
             return;
         }
         if self.object_dirty_since.is_some() && !self.save_world_object_now(false) { return; }
         if !self.categories.iter().any(|category| category.id == id) {
-            self.status = "Категория больше не существует".into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeCategoryNoLongerExists);
             return;
         }
         if self.selected_category != Some(id) {
@@ -12962,21 +13225,21 @@ impl App {
     /// when a queued context menu targets a deleted or moved row.
     fn select_world_context_object(&mut self, id: i64) -> bool {
         if self.object_rename.is_some() {
-            self.status = "Сначала сохраните или отмените переименование объекта.".into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeFinishObjectRenameFirst);
             return false;
         }
         let Some(project) = &self.project else {
-            self.status = "Сначала откройте или создайте проект".into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeOpenOrCreateProjectFirst);
             return false;
         };
         let row = match project.db.get_world_object(id) {
             Ok(Some(row)) if self.selected_category == Some(row.category_id) => row,
             Ok(_) => {
-                self.status = "Объект больше не находится в выбранной категории.".into();
+                self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeObjectNotInCategory);
                 return false;
             }
             Err(error) => {
-                self.status = format!("Не удалось открыть объект: {error}");
+                self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeOpenObjectFailed,&[("error",&format!("{}",error))]);
                 return false;
             }
         };
@@ -12988,7 +13251,7 @@ impl App {
             }
             if self.selected_object.is_some_and(|previous|
                 !matches!(project.db.get_world_object(previous), Ok(Some(_)))) {
-                self.status = "Предыдущий редактируемый объект больше не доступен. Черновик оставлен открытым.".into();
+                self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreePreviousObjectUnavailableDraftOpen);
                 return false;
             }
             if !self.save_world_object_now(false) { return false; }
@@ -12998,7 +13261,7 @@ impl App {
         } else {
             self.load_objects(row.category_id);
             if !self.objects.iter().any(|o| o.id == id) {
-                self.status = "Объект больше не находится в выбранной категории.".into();
+                self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeObjectNotInCategory);
                 return false;
             }
         }
@@ -13015,7 +13278,7 @@ impl App {
     fn begin_object_rename(&mut self, id: i64) {
         if let Some(draft) = &self.object_rename {
             if draft.id == id { return; }
-            self.status = "Сначала сохраните или отмените переименование объекта.".into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeFinishObjectRenameFirst);
             return;
         }
         if !self.select_world_context_object(id) { return; }
@@ -13023,7 +13286,7 @@ impl App {
             // Keep the existing full-form draft; do not silently commit or
             // discard it merely to start a separate name edit.
             self.object_window = true;
-            self.status = "Сначала сохраните изменения открытого объекта.".into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeSaveOpenObjectFirst);
             return;
         }
         let Some(row)=self.objects.iter().find(|o|o.id==id) else{return;};
@@ -13045,21 +13308,21 @@ impl App {
                 if let Some(id)=self.selected_object.filter(|id|self.objects.iter().any(|o|o.id==*id)){self.select_object(id);}
                 else{self.selected_object=None;self.clear_object_fields();}
             }
-            self.status = "Переименование отменено".into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeRenameCancelled);
         }
     }
 
     fn commit_object_rename(&mut self, request: u64) {
         let Some(draft) = self.object_rename.as_ref().filter(|d| d.request == request) else { return; };
         if draft.project_epoch != self.image_project_epoch || self.selected_object != Some(draft.id) {
-            self.status = "Цель переименования изменилась. Отмените и откройте её заново.".into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeRenameTargetChanged);
             return;
         }
         let id = draft.id;
         let result = match &self.project {
             Some(project) => project.db.rename_world_object_verified_with(&draft.identity,&draft.category,&draft.value,|object,changed|{
                 if !changed{return Ok(Vec::new());}
-                collect_world_mirror_rows(&project.db,object,&draft.category.name,false).map_err(writer_world_core::Error::Validation)
+                collect_world_mirror_rows(&project.db,object,&draft.category.name,false).map_err(|e|writer_world_core::Error::Validation(e.into()))
             }),
             None => return,
         };
@@ -13078,16 +13341,16 @@ impl App {
                 if changed {
                     self.map_world_object_names.insert(id, object.name.clone());self.refresh_selected_map_world_object_label();
                     self.install_world_mirror_rows(&mirrors,false);
-                    self.status = format!("Переименовано: {}", object.name);
+                    self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeRenamedPositional,&[("p0",&format!("{}",object.name))]);
                 } else {
-                    self.status = "Название не изменилось".into();
+                    self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeNameUnchanged);
                 }
             }
             Err(error) => {
                 self.refresh_world();
-                self.status = format!("Не удалось переименовать: {error}");
+                self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeRenameFailed,&[("error",&format!("{}",error))]);
                 if let Some(draft)=self.object_rename.as_mut().filter(|d|d.request==request){
-                    draft.notice=Some(format!("{error} Черновик оставлен."));
+                    draft.notice=Some(wf(WKey::WorldTreeDraftRetainedError,&[("error",&format!("{}",error))]));
                 }
             }
         }
@@ -13124,13 +13387,13 @@ impl App {
         if self.object_dirty_since.is_some() && !self.save_world_object_now(false) {return;}
         let name = self.world_category_name.trim().to_string();
         if name.is_empty() {
-            self.status = "Введите название категории".to_string();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeEnterCategoryName);
             return;
         }
         let result = match &self.project {
             Some(project) => project.db.create_category(&name),
             None => {
-                self.status = "Сначала откройте или создайте проект".to_string();
+                self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeOpenOrCreateProjectFirst);
                 return;
             }
         };
@@ -13142,19 +13405,19 @@ impl App {
                 self.world_category_edit_id = None;
                 self.refresh_world();
                 self.select_category(id);
-                self.status = format!("Создана категория: {name}");
+                self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeCategoryCreated,&[("name",&format!("{}",name))]);
             }
-            Err(e) => self.status = format!("Не удалось создать категорию: {e}"),
+            Err(e) => self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeCreateCategoryFailed,&[("e",&format!("{}",e))]),
         }
     }
 
     fn begin_category_rename(&mut self, id: i64) {
         let Some(category) = self.categories.iter().find(|category| category.id == id).cloned() else {
-            self.status = "Категория больше не существует".to_string();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeCategoryNoLongerExists);
             return;
         };
         if category.is_default {
-            self.status = "Встроенные категории нельзя переименовывать".to_string();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeBuiltinCategoryCannotRename);
             return;
         }
         if self.object_dirty_since.is_some() && !self.save_world_object_now(false) { return; }
@@ -13169,7 +13432,7 @@ impl App {
     fn rename_world_category_from_prompt(&mut self) {
         if !self.validate_inline_name(){return;}
         let Some(id) = self.world_category_edit_id else {
-            self.status = "Не выбрана категория для переименования".to_string();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeNoCategoryForRename);
             return;
         };
         // Preserve the untouched spelling of imported names. The verified
@@ -13177,18 +13440,18 @@ impl App {
         let proposed=self.world_category_name.clone();
         if self.object_dirty_since.is_some() && !self.save_world_object_now(false) { return; }
         let Some(project) = &self.project else {
-            self.status = "Сначала откройте или создайте проект".to_string();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeOpenOrCreateProjectFirst);
             return;
         };
         let Some(identity)=self.inline_name.as_ref().and_then(|draft|match &draft.target{inline_forms::Target::Category(c)if c.id==id=>Some(c),_=>None}) else{return;};
         if proposed.trim().is_empty()&&proposed!=identity.name{
-            self.status="Введите название категории".into();self.name_form_notice(self.status.clone());return;
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeEnterCategoryName);self.name_form_notice(self.display_notice(&self.status));return;
         }
         let result=project.db.rename_category_verified_with(identity,&proposed,|category,changed|{
             let mut mirrors=Vec::new();
             if changed{
                 for object in project.db.list_world_objects(category.id)?{
-                    mirrors.extend(collect_world_mirror_rows(&project.db,&object,&category.name,false).map_err(writer_world_core::Error::Validation)?);
+                    mirrors.extend(collect_world_mirror_rows(&project.db,&object,&category.name,false).map_err(|e|writer_world_core::Error::Validation(e.into()))?);
                 }
             }
             Ok(mirrors)
@@ -13206,11 +13469,11 @@ impl App {
                 }
                 self.refresh_world();
                 if changed{self.select_category(id);self.install_world_mirror_rows(&mirrors,false);}
-                self.status=if changed{format!("Категория переименована: {name}")}else{"Название не изменилось".into()};
+                if changed{self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeCategoryRenamed,&[("name",&name)])}else{self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeNameUnchanged)};
             }
             Err(error) => {
-                self.refresh_world();self.status=format!("Не удалось переименовать категорию: {error}");
-                self.name_form_notice(format!("{error} Черновик оставлен."));
+                self.refresh_world();self.set_notice_args(crate::i18n_notice::Kind::General,WKey::WorldTreeRenameCategoryFailed,vec![("error",crate::i18n_core_error::core_error_arg(&error))]);
+                self.name_form_notice(crate::i18n_notice::Arg::catalog(WKey::WorldTreeDraftRetainedError,vec![("error",crate::i18n_core_error::core_error_arg(&error))]).render(self.settings.language));
             },
         }
     }
@@ -13219,16 +13482,16 @@ impl App {
     /// safe. Persisted dependencies are rechecked transactionally on accept;
     /// also protect an unsaved link in the currently edited manuscript/recipe.
     fn world_delete_preflight(&self,scope:&WorldDeleteScope)->Result<(),String> {
-        let project=self.project.as_ref().ok_or("Нет открытого проекта")?;
+        let project=self.project.as_ref().ok_or(wt(WKey::WorldTreeNoProjectOpen))?;
         project.db.check_world_delete(scope).map_err(|e|e.to_string())?;
         if self.object_dirty_since.is_some()&&self.selected_object.is_some_and(|id|scope.contains_object(id)){
-            return Err("Удаляемый объект содержит несохранённые изменения. Сначала сохраните или отмените его черновик, затем подтвердите удаление заново.".into());
+            return Err(wt(WKey::WorldTreeDeleteObjectUnsavedDraft).into());
         }
         if self.editor_dirty_since.is_some() {
             let targets=scope.manuscript_dependencies(self.editor.document());
             if !targets.is_empty(){
                 let links=targets.iter().map(|id|format!("#{id}")).collect::<Vec<_>>().join(", ");
-                return Err(format!("Несохранённая страница #{} содержит ссылки на объекты {links}. Удалите или замените ссылки и сохраните страницу.",project.page_id));
+                return Err(wf(WKey::WorldTreeUnsavedPageObjectLinks,&[("p0",&format!("{}",project.page_id)),("links",&format!("{}",links))]));
             }
         }
         if self.object_dirty_since.is_some() {
@@ -13236,10 +13499,10 @@ impl App {
                 let categories=project.db.list_categories().map_err(|e|e.to_string())?;
                 if categories.iter().any(|c|c.id==original.category_id && writer_world_core::recipe::recipe_category(&c.name)) {
                     let targets=scope.recipe_dependencies(&self.object_extra_json.text()).map_err(|e|
-                        format!("Не удалось проверить черновик рецепта «{}» (#{}) : {e}. Исправьте ингредиенты перед удалением.",original.name,original.id))?;
+                        wf(WKey::WorldTreeCheckRecipeDraftBeforeDeletionFailed,&[("p0",&format!("{}",original.name)),("p1",&format!("{}",original.id)),("e",&format!("{}",e))]))?;
                     if !targets.is_empty() {
                         let links=targets.iter().map(|id|format!("#{id}")).collect::<Vec<_>>().join(", ");
-                        return Err(format!("Черновик рецепта «{}» (#{}) использует ресурсы {links}. Удалите или замените ингредиенты и сохраните рецепт.",original.name,original.id));
+                        return Err(wf(WKey::WorldTreeRecipeDraftUsesResources,&[("p0",&format!("{}",original.name)),("p1",&format!("{}",original.id)),("links",&format!("{}",links))]));
                     }
                 }
             }
@@ -13254,11 +13517,11 @@ impl App {
         let path=project.db.path().to_path_buf();
         let scope=match project.db.world_delete_scope(id,category) {
             Ok(Some(scope))=>scope,
-            Ok(None)=>{self.world_delete_recovery("Элемент больше не существует.");return;}
-            Err(error)=>{self.world_delete_recovery(&format!("Не удалось проверить удаляемый элемент: {error}"));return;}
+            Ok(None)=>{self.world_delete_recovery(wt(WKey::WorldTreeItemNoLongerExistsPeriod));return;}
+            Err(error)=>{self.world_delete_recovery(&wf(WKey::WorldTreeCheckItemForDeletionFailed,&[("error",&format!("{}",error))]));return;}
         };
         if matches!(&scope,WorldDeleteScope::Category{is_default:true,..}) {
-            self.status="Встроенные категории нельзя удалять".into();return;
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeBuiltinCategoryCannotDelete);return;
         }
         // Opening the World popup normally refreshes its row. A commit
         // made afterwards must not silently become the confirmed target.
@@ -13273,9 +13536,9 @@ impl App {
                     &&visible==*objects
             }
         };
-        if !visible{self.world_delete_recovery("Объект, категория или её состав изменились. Удаление отменено.");return;}
+        if !visible{self.world_delete_recovery(wt(WKey::WorldTreeWorldDeleteTargetChanged));return;}
         let blocked_reason=self.world_delete_preflight(&scope).err();
-        if blocked_reason.is_some(){self.status="Удаление недоступно: проверьте причину в открытом окне.".into();}
+        if blocked_reason.is_some(){self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeDeletionUnavailableCheckDialog);}
         self.next_world_delete_request=self.next_world_delete_request.wrapping_add(1);
         self.pending_world_delete=Some(WorldDeleteDraft {
             request:self.next_world_delete_request,project_epoch:self.image_project_epoch,
@@ -13289,7 +13552,7 @@ impl App {
     // writing, choosing a new editing target, or discarding a dirty form.
     fn world_delete_recovery(&mut self,message:&str){
         let result=(||->Result<_,String>{
-            let db=&self.project.as_ref().ok_or("Проект закрыт")?.db;
+            let db=&self.project.as_ref().ok_or(wt(WKey::WorldTreeProjectClosed))?.db;
             let tx=db.connection().unchecked_transaction().map_err(|e|e.to_string())?;
             let categories=db.list_categories().map_err(|e|e.to_string())?;
             let selected=self.selected_category.filter(|id|categories.iter().any(|c|c.id==*id));
@@ -13311,9 +13574,9 @@ impl App {
                         }else{self.selected_object=None;self.object_window=false;self.clear_object_fields();}
                     }
                 }
-                self.status=format!("Не удалено. Мир обновлён, выберите заново. {message}");
+                self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeDeleteFailedWorldRefreshed,&[("message",&format!("{}",message))]);
             }
-            Err(error)=>self.status=format!("Не удалено. Откройте категорию заново. {message} Не удалось обновить Мир: {error}"),
+            Err(error)=>self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeDeleteFailedWorldRefreshError,&[("message",&format!("{}",message)),("error",&format!("{}",error))]),
         }
     }
 
@@ -13324,7 +13587,7 @@ impl App {
 
     fn cancel_world_delete(&mut self,request:u64) {
         if self.pending_world_delete.as_ref().is_some_and(|d|d.request==request) {
-            self.clear_world_delete();self.status="Удаление отменено".into();
+            self.clear_world_delete();self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeDeletionCancelled);
         }
     }
 
@@ -13334,7 +13597,7 @@ impl App {
         self.clear_world_delete();
         if draft.project_epoch != self.image_project_epoch
             || !self.project.as_ref().is_some_and(|p|p.db.path()==draft.path) {
-            self.status="Удаление отменено: проект изменился".into();return;
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeDeletionCancelledProjectChanged);return;
         }
         let (id,category)=match &draft.scope {
             WorldDeleteScope::Category{id,..}=>(*id,true),
@@ -13345,33 +13608,33 @@ impl App {
         // changes made from another window/project connection.
         match self.project.as_ref().unwrap().db.world_delete_scope(id,category) {
             Ok(Some(scope)) if scope==draft.scope=>{}
-            Ok(_)=>{self.world_delete_recovery("Удаление отменено: объект, категория или её состав изменились.");return;}
-            Err(error)=>{self.world_delete_recovery(&format!("Не удалось проверить удаляемый элемент: {error}"));return;}
+            Ok(_)=>{self.world_delete_recovery(wt(WKey::WorldTreeDeletionCancelledWorldChanged));return;}
+            Err(error)=>{self.world_delete_recovery(&wf(WKey::WorldTreeCheckItemForDeletionFailed,&[("error",&format!("{}",error))]));return;}
         }
         if let Err(reason)=self.world_delete_preflight(&draft.scope) {
             if self.project.as_ref().unwrap().db.world_delete_scope(id,category).ok().flatten().as_ref()!=Some(&draft.scope){
-                self.world_delete_recovery("Удаление отменено: объект, категория или её состав изменились.");
+                self.world_delete_recovery(wt(WKey::WorldTreeDeletionCancelledWorldChanged));
                 return;
             }
             draft.blocked_reason=Some(reason);
-            self.status="Удаление недоступно: проверьте причину в открытом окне.".into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeDeletionUnavailableCheckDialog);
             self.pending_world_delete=Some(draft);
             return;
         }
         if self.object_rename.is_some() {
-            self.status="Сначала сохраните или отмените переименование объекта.".into();return;
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeFinishObjectRenameFirst);return;
         }
         if self.object_dirty_since.is_some() {
             let exists=self.selected_object.is_some_and(|active|self.project.as_ref()
                 .is_some_and(|p|matches!(p.db.get_world_object(active),Ok(Some(_)))));
             if !exists {
-                self.status="Редактируемый объект больше не доступен. Черновик оставлен открытым.".into();return;
+                self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeEditedObjectUnavailableDraftOpen);return;
             }
             if !self.save_world_object_now(false) {return;}
         }
         let result=self.project.as_ref().unwrap().db.delete_world_confirmed(&draft.scope);
         if let Err(error)=result {
-            self.world_delete_recovery(&format!("Не удалось удалить: {error}"));return;
+            self.world_delete_recovery(&wf(WKey::WorldTreeDeleteErrorNamed,&[("error",&format!("{}",error))]));return;
         }
         match &draft.scope {
             WorldDeleteScope::Category{id,name,objects,..}=>{
@@ -13386,14 +13649,14 @@ impl App {
                 if self.selected_category.is_none() {
                     if let Some(next)=self.categories.first().map(|c|c.id) {self.select_category(next);}
                 }
-                self.status=format!("Категория «{name}» и её объекты удалены");
+                self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeWorldCategoryDeleted,&[("name",&format!("{}",name))]);
             }
             WorldDeleteScope::Object{entry,..}=>{
                 if self.selected_object==Some(entry.id) {
                     self.selected_object=None;self.object_window=false;self.clear_object_fields();
                 }
                 if let Some(category)=self.selected_category {self.load_objects(category);}
-                self.status="Объект удалён".into();
+                self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeObjectDeleted);
             }
         }
     }
@@ -13410,11 +13673,11 @@ impl App {
         if !self.validate_inline_name(){return;}
         if self.world_create_object_origin != self.selected_category.map(|id| (self.image_project_epoch, id)) {
             self.clear_world_object_prompt();
-            self.status = "Категория или проект изменились. Откройте создание объекта заново.".into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeCategoryOrProjectChangedCreate);
             return;
         }
         if self.object_rename.is_some() {
-            self.status = "Сначала сохраните или отмените переименование объекта.".into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeFinishObjectRenameFirst);
             return;
         }
         // Flush the actual draft before any row is inserted. Invalid JSON or
@@ -13422,17 +13685,17 @@ impl App {
         if self.object_dirty_since.is_some() && !self.save_world_object_now(false) { return; }
         let name = self.world_create_object_name.trim().to_string();
         if name.is_empty() {
-            self.status = "Введите название объекта".to_string();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeEnterObjectName);
             return;
         }
         let Some(category) = self.selected_category else {
-            self.status = "Сначала выберите категорию".to_string();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeSelectCategoryFirst);
             return;
         };
         let result = match &self.project {
             Some(project) => project.db.create_world_object(category, &name),
             None => {
-                self.status = "Сначала откройте или создайте проект".to_string();
+                self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeOpenOrCreateProjectFirst);
                 return;
             }
         };
@@ -13452,24 +13715,24 @@ impl App {
                         self.object_search.clear();
                     }
                     self.dialog_task = Some(text_input::focus(text_input::Id::new("world-object-short")));
-                    self.status = format!("Создан объект: {name}");
+                    self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeObjectCreated,&[("name",&format!("{}",name))]);
                 } else {
-                    self.status = format!("Объект создан, но не удалось открыть: {name}");
+                    self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeObjectCreatedOpenFailed,&[("name",&format!("{}",name))]);
                 }
             }
-            Err(e) => self.status = format!("Не удалось создать объект: {e}"),
+            Err(e) => self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeCreateObjectFailed,&[("e",&format!("{}",e))]),
         }
     }
 
     fn world_action(&mut self, action: WorldAction) {
         if self.object_rename.is_some() && !matches!(action, WorldAction::RenameObject) {
-            self.status = "Сначала сохраните или отмените переименование объекта.".into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeFinishObjectRenameFirst);
             return;
         }
         match action {
             WorldAction::NewCategory => {
                 if self.project.is_none() {
-                    self.status = "Сначала откройте или создайте проект".to_string();
+                    self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeOpenOrCreateProjectFirst);
                     return;
                 }
                 if self.object_dirty_since.is_some() && !self.save_world_object_now(false) {return;}
@@ -13482,11 +13745,11 @@ impl App {
             }
             WorldAction::NewObject => {
                 let Some(category) = self.selected_category else {
-                    self.status = "Сначала выберите категорию".to_string();
+                    self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeSelectCategoryFirst);
                     return;
                 };
                 if self.project.is_none() {
-                    self.status = "Сначала откройте или создайте проект".to_string();
+                    self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeOpenOrCreateProjectFirst);
                     return;
                 }
                 if self.object_dirty_since.is_some() && !self.save_world_object_now(false) { return; }
@@ -13503,19 +13766,19 @@ impl App {
                 if let Some(id) = self.selected_object {
                     self.begin_object_rename(id);
                 } else {
-                    self.status = "Сначала выберите объект".into();
+                    self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeSelectObjectFirst);
                 }
             }
             WorldAction::SaveObject => {
                 if self.selected_object.is_none() {
-                    self.status = "Сначала выберите объект".to_string();
+                    self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeSelectObjectFirst);
                 } else {
                     self.save_world_object_now(false);
                 }
             }
             WorldAction::PickImage => {
                 let Some(id) = self.selected_object else {
-                    self.status = "Сначала выберите объект".to_string();
+                    self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeSelectObjectFirst);
                     return;
                 };
                 let Some(path) = self.ask_image(Message::WorldAction(WorldAction::PickImage))
@@ -13526,15 +13789,15 @@ impl App {
                     return;
                 };
                 let Some(original)=self.object_form_original.as_ref().filter(|row|row.id==id) else {
-                    self.status="Цель изображения изменилась. Откройте объект заново.".into();return;
+                    self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeImageTargetChanged);return;
                 };
                 if !matches!(project.db.get_world_object(id),Ok(Some(row)) if row==*original) {
-                    self.status="Объект изменился. Изображение не заменено.".into();return;
+                    self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeObjectChangedImageNotReplaced);return;
                 }
                 let stored = match project.db.add_asset(&path) {
                     Ok(stored) => stored,
                     Err(e) => {
-                        self.status = format!("Не удалось скопировать картинку: {e}");
+                        self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeCopyImageFailed,&[("e",&format!("{}",e))]);
                         return;
                     }
                 };
@@ -13547,10 +13810,10 @@ impl App {
                             self.load_objects(category);
                         }
                         if self.sync_linked_board_objects(id,true) {
-                            self.status = "Картинка добавлена; связанные карточки доски обновлены".to_string();
-                        } else { self.status=format!("Картинка добавлена. {}",self.status); }
+                            self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeImageAddedMirrorsUpdated);
+                        } else { self.set_notice_args(crate::i18n_notice::Kind::General,WKey::WorldTreeImageAddedDetails,vec![("p0",self.current_notice_arg())]); }
                     }
-                    Err(e) => self.status = format!("Не удалось сохранить картинку: {e}"),
+                    Err(e) => self.set_notice(crate::i18n_notice::Kind::General,WKey::WorldTreeSaveImageFailed,&[("e",&format!("{}",e))]),
                 }
             }
             WorldAction::RequestDiscardObject(request) => {
@@ -13573,12 +13836,12 @@ impl App {
                     self.selected_object=None;
                     self.clear_object_fields();
                     self.refresh_world();
-                    self.status="Черновик отброшен. Откройте актуальный объект из списка.".into();
+                    self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeDiscardedDraftOpenCurrentObject);
                 }
             }
             WorldAction::DeleteObject => {
                 if let Some(id)=self.selected_object {self.propose_world_delete(id,false);}
-                else {self.status="Сначала выберите объект".into();}
+                else {self.set_notice_label(crate::i18n_notice::Kind::General,WKey::WorldTreeSelectObjectFirst);}
             }
         }
     }
@@ -13599,12 +13862,9 @@ impl App {
                 .height(Length::Fixed(image_height))
                 .content_fit(iced::ContentFit::Contain)
                 .into(),
-            None => container(text("нет фото").size(FONT_SMALL).color(pal_muted()))
-                .width(Length::Fixed(image_width)).height(Length::Fixed(image_height))
-                .center_x(Length::Fixed(image_width)).center_y(Length::Fixed(image_height))
-                .clip(true).into(),
+            None => world_cards::image_placeholder(image_width,image_height),
         };
-        let label = text(world_cards::name_line(&object.name, tile_width-8.0, FONT_SMALL))
+        let label = wtext(world_cards::name_line(&object.name, tile_width-8.0, FONT_SMALL))
             .size(FONT_SMALL).wrapping(iced::widget::text::Wrapping::None);
         let preview = container(preview).width(Length::Fill).center_x(Length::Fill);
         let content = if list_mode {column![preview,label]} else {column![label,preview]}.spacing(5);
@@ -13634,7 +13894,7 @@ impl App {
     // names need an extra hover hint; keep the full stored spelling in it.
     fn world_category_name_hint<'a>(child:Element<'a,Message>,full:&str,shown:&str)->Element<'a,Message>{
         if full==shown{return child;}
-        let boxed=||container(text(full.to_owned()).size(FONT_SMALL)
+        let boxed=||container(wtext(full.to_owned()).size(FONT_SMALL)
             .wrapping(iced::widget::text::Wrapping::WordOrGlyph))
             .max_width(360.).padding(7).style(popup_box_style);
         let body=Stack::new().push(boxed()).push(boxed());
@@ -13649,22 +13909,25 @@ impl App {
             if group.is_empty(){continue;}
             let production=index==1;
             if production{categories=categories.push(container(hline()).padding([5.,0.]));}
-            categories=categories.push(container(text(if production{"Предметы и производство"}else{"Мир"}).size(FONT_SMALL).color(pal_muted())
+            categories=categories.push(container(wtext(if production{wt(WKey::WorldTreeWorldItemsProduction)}else{wt(WKey::WorldTreeWorld)}).size(FONT_SMALL).color(pal_muted())
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)).padding([4.,4.]).width(Length::Fill));
             for category in group{
                 let selected = self.selected_category == Some(category.id);
                 // 160px column minus horizontal padding (20px) and the
                 // overlay scrollbar reserve (12px). Short rows keep their
                 // original natural height, long rows get the same one line.
-                let label=world_cards::name_line(&category.name,128.,FONT_UI);
-                let category_row = button(text(label.clone()).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None))
+                let display=world_form::category_display(category,&self.categories);
+                let label=if world_form::category_display_collision(category,&self.categories) {
+                    navigation::page_title(world_form::category_label(category),category.id,128.,true)
+                }else{world_cards::name_line(&display,128.,FONT_UI)};
+                let category_row = button(wtext(label.clone()).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None))
                     .width(Length::Fill)
                     .padding([4, 10])
                     .style(flat_button_style(selected))
                     .on_press(Message::CategorySelect(category.id));
                 categories = categories.push(Self::world_category_name_hint(
                     mouse_area(category_row).on_right_press(Message::CtxOpen(CtxMenu::Category(category.id))).into(),
-                    &category.name,&label));
+                    &display,&label));
 
             }
         }
@@ -13672,27 +13935,28 @@ impl App {
             .categories
             .iter()
             .find(|c| Some(c.id) == self.selected_category)
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| "Объекты".to_string());
+            .map(|c| world_form::category_display(c,&self.categories))
+            .unwrap_or_else(|| wt(WKey::WorldTreeObjects).to_string());
         let filtered: Vec<&WorldObject> = self
             .objects
             .iter()
             .filter(|o| matches_query(&o.name, &self.object_search) || matches_query(&o.short_description, &self.object_search))
             .collect();
         let top = row![
-            panel_identity("Мир"),
+            panel_identity(PaneKind::World),
             horizontal_space(),
-            text_btn("+ Категория", Message::WorldAction(WorldAction::NewCategory)),
+            text_btn(wt(WKey::WorldTreeAddCategory), Message::WorldAction(WorldAction::NewCategory)),
         ]
         .align_y(iced::alignment::Vertical::Center)
         .width(Length::Fill);
         // Use the actual object's column width, including in undocked windows
         // and horizontal pane splits. Manual compact mode is released by an actual
         // widening gesture; layout still uses the real viewport threshold.
+        let locale=crate::i18n_catalog::current_locale();
         let objects_column: Element<'_, Message> = iced::widget::responsive(move |size|
-            self.world_objects_column(&category_name, &filtered, size.width)).into();
+            crate::i18n_catalog::with_locale(locale,||self.world_objects_column(&category_name, &filtered, size.width))).into();
         let categories_column = column![
-            panel_heading("Категории"),
+            panel_heading(wt(WKey::WorldTreeCategories)),
             container(hline()).height(Length::Fixed(TOOL_GAP)).center_y(Length::Fixed(TOOL_GAP)),
             mouse_area(scrollable(categories).height(Length::Fill)).on_right_press(Message::CtxOpen(CtxMenu::WorldEmpty)),
         ]
@@ -13732,16 +13996,16 @@ impl App {
             // Distinguish an empty category from a result set hidden by search.
             // Keep the existing object toolbar and regular catalogue geometry.
             let heading = if self.selected_category.is_none() {
-                "Выберите категорию"
+                wt(WKey::WorldTreeChooseCategory)
             } else if self.objects.is_empty() {
-                "Нет объектов"
+                wt(WKey::WorldTreeNoObjects)
             } else {
-                "Ничего не найдено"
+                wt(WKey::WorldTreeNothingFound)
             };
-            let mut empty = column![text(heading).size(FONT_SMALL).color(pal_muted())
+            let mut empty = column![wtext(heading).size(FONT_SMALL).color(pal_muted())
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)].spacing(6);
             if self.world_search_open && !self.object_search.trim().is_empty() {
-                empty = empty.push(text_btn("Сбросить поиск", Message::ObjectSearchInput(String::new())));
+                empty = empty.push(text_btn(wt(WKey::WorldTreeResetSearch), Message::ObjectSearchInput(String::new())));
             }
             scrollable(container(empty).width(Length::Fill).padding([4, 2]))
                 .width(Length::Fill).height(Length::Fill).into()
@@ -13765,7 +14029,7 @@ impl App {
             scrollable(catalogue).width(Length::Fill).height(Length::Fill).into()
         };
         let category_header=world_cards::name_line(category_name,width,FONT_SMALL);
-        let category_header_widget=container(text(category_header.clone()).size(FONT_SMALL).color(pal_muted())
+        let category_header_widget=container(wtext(category_header.clone()).size(FONT_SMALL).color(pal_muted())
                 .wrapping(iced::widget::text::Wrapping::None)).width(Length::Fill).clip(true);
         let object_bar = column![
             Self::world_category_name_hint(category_header_widget.into(),category_name,&category_header),
@@ -13773,24 +14037,24 @@ impl App {
             row![
                 world_toolbar_button(
                     ICON_SEARCH,
-                    if self.world_search_open { "Скрыть поиск по объектам" } else { "Показать поиск по объектам" },
+                    if self.world_search_open { wt(WKey::WorldTreeHideObjectSearch) } else { wt(WKey::WorldTreeShowObjectSearch) },
                     Message::ToggleWorldSearch,
                     self.world_search_open,
                 ),
                 world_toolbar_button(
                     ICON_VIEW_GRID,
-                    "Список объектов",
+                    wt(WKey::WorldTreeObjectList),
                     Message::SetWorldView(true),
                     gallery_mode,
                 ),
                 world_toolbar_button(
                     ICON_VIEW_LIST,
-                    "Карточки объектов",
+                    wt(WKey::WorldTreeWorldObjectCards),
                     Message::SetWorldView(false),
                     !gallery_mode,
                 ),
                 horizontal_space(),
-                add_plus_button("Создать объект мира", Message::WorldAction(WorldAction::NewObject)),
+                add_plus_button(wt(WKey::WorldTreeCreateWorldObject), Message::WorldAction(WorldAction::NewObject)),
             ]
             .spacing(TOOL_GAP)
             .width(Length::Fill),
@@ -13799,7 +14063,7 @@ impl App {
         let mut objects_column = column![object_bar].spacing(8);
         if self.world_search_open {
             objects_column = objects_column.push(
-                text_input("Имя или описание", &self.object_search).id(text_input::Id::new("world-search")).padding([6.5, 8.0]).style(input_style)
+                text_input(wt(WKey::WorldTreeWorldObjectSearchHint), &self.object_search).font(world_form::form_font()).id(text_input::Id::new("world-search")).padding([6.5, 8.0]).style(input_style)
                     .on_input(Message::ObjectSearchInput)
                     .width(Length::Fill),
             );
@@ -13845,14 +14109,15 @@ impl App {
     }
 
     fn title_for_window(&self, id: iced::window::Id) -> String {
+        let _locale=i18n_catalog::enter(self.settings.language);
         self.detached_windows.get(&id).map(|window| {
             if window.panes.len() > 1 {
-                "Writer World — Группа панелей".to_string()
+                t(UiKey::ShellWindowPanelGroup).to_string()
             } else {
                 match window.active {
-                    PaneKind::Pages => "Writer World — Страницы".to_string(),
-                    PaneKind::World => "Writer World — Мир".to_string(),
-                    PaneKind::Editor => "Writer World — Редактор".to_string(),
+                    PaneKind::Pages => t(UiKey::ShellWindowPages).to_string(),
+                    PaneKind::World => t(UiKey::ShellWindowWorld).to_string(),
+                    PaneKind::Editor => t(UiKey::ShellWindowEditor).to_string(),
                 }
             }
         }).unwrap_or_else(|| match &self.project {
@@ -13946,7 +14211,7 @@ impl App {
         } else { Subscription::none() };
         let pet_active=self.settings.tamagotchi&&!self.pet_blocked();
         let pet_cursor=if pet_active{event::listen_with(pet::cursor_event)}else{Subscription::none()};
-        let pet_tick=if pet_active&&self.pet_motion.moving(){iced::time::every(Duration::from_millis(33)).map(Message::PetTick)}else{Subscription::none()};
+        let pet_tick=if pet_active{self.pet_motion.tick_interval().map(|interval|iced::time::every(interval).map(Message::PetTick)).unwrap_or_else(Subscription::none)}else{Subscription::none()};
         Subscription::batch([keys, window, autosave, close_requested, closed, tree_animation, tree_cancel,popup_animation, world_motion,pet_cursor,pet_tick])
     }
 
@@ -13958,8 +14223,8 @@ impl App {
             return Column::new().into();
         };
         let body = column![
-            panel_heading("Подпись связи"),
-            world_clipped_control(text_input("Текст на связи", &edit.label)
+            panel_heading(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardConnectionLabel)),
+            world_clipped_control(text_input(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardTextOnConnection), &edit.label).font(board_cards::label_style(&edit.label,false,false).0)
                 .padding([6.5, 8.0])
                 .style(input_style)
                 .on_input(Message::EdgeLabelInput)
@@ -13967,8 +14232,8 @@ impl App {
                 .width(Length::Fill).into()),
             row![
                 horizontal_space(),
-                text_btn("Отмена", Message::EdgeLabelCancel),
-                text_btn("Сохранить", Message::EdgeLabelSave),
+                text_btn(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardCancel), Message::EdgeLabelCancel),
+                text_btn(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardSave), Message::EdgeLabelSave),
             ]
             .spacing(4),
         ]
@@ -13993,14 +14258,14 @@ impl App {
         let scope=edit.typed.scope(edit);
         let scoped=move |action|if typed{Message::BoardCardEditScoped{scope,action:Box::new(action)}}else{action};
         let mut body = column![
-            panel_heading("Карточка"),
-            world_clipped_control(world_form::board_keyboard_field(text_input("Название карточки", &edit.title)
+            panel_heading(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardCard)),
+            world_clipped_control(world_form::board_keyboard_field(text_input(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardCardTitle), &edit.title).font(board_cards::label_style(&edit.title,false,false).0)
                 .padding([6.5, 8.0])
                 .style(input_style)
                 .on_input(move |value|if typed{Message::BoardDialogueEdit{scope,action:board_dialogue_edit::Action::Title(value)}}else{Message::CardEditTitle(value)})
                 .width(Length::Fill).into())),
-            text(if edit.original.card_type=="page"{"Текст документа"}else if edit.original.card_type=="dialogue"{"Описание диалога"}else{"Описание"}).size(FONT_SMALL),
-            world_form::board_keyboard_field(text_editor(&edit.content)
+            crate::i18n_catalog::localized_text(if edit.original.card_type=="page"{crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardDocumentText)}else if edit.original.card_type=="dialogue"{crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardDialogueDescription)}else{crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardDescription)}).size(FONT_SMALL),
+            world_form::board_keyboard_field(text_editor(&edit.content).font(board_cards::label_style("",false,false).0)
                 .height(Length::Fixed(76.0))
                 .on_action(move |action|if typed{Message::BoardDialogueEdit{scope,action:board_dialogue_edit::Action::Content(action)}}else{Message::CardEditAction(action)}).into()),
         ]
@@ -14008,17 +14273,18 @@ impl App {
         if edit.original.card_type=="dialogue" {body=body.push(self.board_dialogue_panel(edit));}
         if edit.original.card_type=="scene" {body=body.push(self.board_scene_panel(edit));}
         if edit.original.card_type=="page" && edit.typed.fields.is_none() {
-            body=body.push(text("Неизвестный формат документа. Исходные данные защищены от перезаписи.").size(FONT_SMALL).color(pal_muted()));
+            body=body.push(crate::i18n_catalog::localized_text(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardUnknownDocumentFormatTheOriginalDataIsProtectedFrom)).size(FONT_SMALL).color(pal_muted()));
         }
         for (index, (key, label, value)) in edit.fields.iter().enumerate() {
-            let placeholder=if key=="ingredients"{"Дерево: 2; Камень: 1"}else{label.as_str()};
+            let label=display_story_field(key,label);
+            let placeholder=if key=="ingredients"{crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardWood2Stone1)}else{label};
             body = body.push(
                 row![
-                    text(label.clone()).size(FONT_SMALL).width(Length::Fixed(130.0)),
+                    crate::i18n_catalog::localized_text(label).size(FONT_SMALL).width(Length::Fixed(130.0)),
                     // The surrounding scroller only clips its complete
                     // viewport. A narrow input can otherwise paint over its
                     // label when the native input scrolls horizontally.
-                    world_clipped_control(world_form::board_keyboard_field(text_input(placeholder, value)
+                    world_clipped_control(world_form::board_keyboard_field(text_input(placeholder, value).font(board_cards::label_style(value,false,false).0)
                         .padding([6.5, 8.0])
                         .style(input_style)
                         .on_input(move |v| scoped(Message::CardFieldInput { index, value: v }))
@@ -14029,18 +14295,18 @@ impl App {
             );
         }
         if let Some(lines) = &edit.choice_lines {
-            body = body.push(text("Варианты ответа · каждый с новой строки").size(FONT_SMALL))
-                .push(world_form::board_keyboard_field(text_editor(lines).height(Length::Fixed(76.0)).on_action(Message::BoardChoiceLines).into()));
+            body = body.push(crate::i18n_catalog::localized_text(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardAnswerOptionsOnePerLine)).size(FONT_SMALL))
+                .push(world_form::board_keyboard_field(text_editor(lines).font(board_cards::label_style("",false,false).0).height(Length::Fixed(76.0)).on_action(Message::BoardChoiceLines).into()));
         }
         for (index, (label, value)) in edit.custom.iter().enumerate() {
             body = body.push(
                 row![
-                    world_clipped_control(world_form::board_keyboard_field(text_input("Поле", label)
+                    world_clipped_control(world_form::board_keyboard_field(text_input(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardField), label).font(board_cards::label_style(label,false,false).0)
                         .padding([6.5, 8.0])
                         .style(input_style)
                         .on_input(move |v| scoped(Message::CustomFieldLabel { index, value: v }))
                         .width(Length::Fixed(130.0)).into())),
-                    world_clipped_control(world_form::board_keyboard_field(text_input("Значение", value)
+                    world_clipped_control(world_form::board_keyboard_field(text_input(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardValue), value).font(board_cards::label_style(value,false,false).0)
                         .padding([6.5, 8.0])
                         .style(input_style)
                         .on_input(move |v| scoped(Message::CustomFieldValue { index, value: v }))
@@ -14051,26 +14317,27 @@ impl App {
                 .align_y(iced::alignment::Vertical::Center),
             );
         }
-        let mut actions = row![text_btn("+ Поле", scoped(Message::CustomFieldAdd)),horizontal_space()].spacing(4);
+        if let Some(adaptive)=self.adaptive_fields_panel(edit){body=body.push(adaptive);}
+        let mut actions = row![self.adaptive_add_button(edit),horizontal_space()].spacing(4);
         if edit.save_failed {
-            actions = actions.push(text_btn("Отбросить черновик",scoped(Message::CardEditDiscard)));
+            actions = actions.push(text_btn(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardDiscardDraft),scoped(Message::CardEditDiscard)));
         }
-        let actions = actions.push(text_btn("Закрыть", scoped(Message::CardEditCancel)))
-            .push(text_btn("Сохранить", scoped(Message::CardEditSave)).style(ui_btn_style(true)));
+        let actions = actions.push(text_btn(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardClose), scoped(Message::CardEditCancel)))
+            .push(text_btn(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardSave), scoped(Message::CardEditSave)).style(ui_btn_style(true)));
         let details_height = (self.window_h * 0.27).clamp(112.0, 265.0);
         // Preserve the established typed scene/dialogue scroll layout.
         // Ordinary custom forms derive their gutter from actual content
         // layout; the ordinary Scrollable alone decides whether to draw a rail.
         let typed_gutter=matches!(edit.original.card_type.as_str(),"dialogue"|"scene");
-        let content:Element<'_,Message>=if !typed_gutter&&!edit.custom.is_empty(){
+        let content:Element<'_,Message>=if !typed_gutter&&(!edit.custom.is_empty()||edit.adaptive.has_rows()){
             board_property_scroll_gutter(body.into(),details_height)
         }else{body.into()};
-        let mut scroll=scrollable(content).height(Length::Fixed(details_height));
+        let mut scroll=scrollable(content).id(board_adaptive_ui::scroll_id(edit)).height(Length::Fixed(details_height));
         if typed_gutter{scroll=scroll.spacing(6.);}
         let mut details = column![scroll].spacing(6);
         if matches!(edit.original.card_type.as_str(), "condition" | "instruction") {
             let origin = board_ux::VarsOrigin { epoch: edit.epoch, space: edit.space, card: edit.id, board: edit.original.board_id };
-            details = details.push(button(text("Переменные истории…").size(FONT_UI)).height(Length::Fixed(TOOL_BTN)).padding([4,10]).style(ui_btn_style(false)).on_press(Message::CardVarsOpen(origin)));
+            details = details.push(button(crate::i18n_catalog::localized_text(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardStoryVariables2)).size(FONT_UI)).height(Length::Fixed(TOOL_BTN)).padding([4,10]).style(ui_btn_style(false)).on_press(Message::CardVarsOpen(origin)));
         }
         container(details.push(actions))
             .padding(10)
@@ -14084,9 +14351,9 @@ impl App {
     }
 
     /// Отчёт проверки: вступление, список результатов с признаками и кнопка «Закрыть».
-    fn flow_report_panel(&self, report: &[(Level, String)]) -> Element<'_, Message> {
+    fn flow_report_panel(&self, report: &FlowReport) -> Element<'_, Message> {
         let mut list = Column::new().spacing(6);
-        for (level, message) in report {
+        for (index,(level,_)) in report.iter().enumerate() {
             let (mark, color) = match level {
                 Level::Success => ("✓", Color::from_rgb8(0x6F, 0xC2, 0x8A)),
                 Level::Warning => ("⚠", Color::from_rgb8(0xE0, 0xB0, 0x5A)),
@@ -14094,22 +14361,22 @@ impl App {
             };
             list = list.push(
                 row![
-                    text(mark).size(FONT_UI).color(color).font(iced::Font::with_name("Segoe UI Symbol")),
-                    text(message.clone()).size(FONT_UI).width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                    crate::i18n_catalog::localized_text(mark).size(FONT_UI).color(color).font(iced::Font::with_name("Segoe UI Symbol")),
+                    crate::i18n_catalog::localized_text(report.displayed(index,self.settings.language)).size(FONT_UI).width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                 ]
                 .spacing(10)
                 .align_y(iced::alignment::Vertical::Top),
             );
         }
         let body = column![
-            panel_heading("Результат проверки"),
-            text("Проверка ищет недостающие ветки и изолированные узлы. Она не исполняет игровой скрипт.")
+            panel_heading(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardCheckResults)),
+            crate::i18n_catalog::localized_text(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardTheCheckFindsMissingBranchesAndIsolatedNodesIt))
                 .size(FONT_SMALL)
                 .color(pal_muted()),
             container(scrollable(board_property_scroll_gutter(list.into(),300.0)).height(Length::Fixed(300.0))).padding([4, 0]),
             row![
                 horizontal_space(),
-                text_btn("Закрыть", Message::FlowReportClose),
+                text_btn(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardClose), Message::FlowReportClose),
             ],
         ]
         .spacing(10);
@@ -14190,29 +14457,33 @@ impl App {
         };
         let group_history: Vec<Element<'_, Message>> = vec![
             if self.editor_history_available(false) { tool_button_message("", Tool::Undo,history_action(false)) }
-            else { disabled_editor_tool(Tool::Undo, if self.ink.has_pending() { "Сначала завершите сохранение пометок" } else { "Нет действий для отмены" }) },
+            else { disabled_editor_tool(Tool::Undo, if self.ink.has_pending() { t(UiKey::ShellFinishInkSavingFirst) } else { t(UiKey::ShellNothingToUndo) }) },
             if self.editor_history_available(true) { tool_button_message("", Tool::Redo,history_action(true)) }
-            else { disabled_editor_tool(Tool::Redo, if self.ink.has_pending() { "Сначала завершите сохранение пометок" } else { "Нет действий для повтора" }) },
+            else { disabled_editor_tool(Tool::Redo, if self.ink.has_pending() { t(UiKey::ShellFinishInkSavingFirst) } else { t(UiKey::ShellNothingToRedo) }) },
         ];
+        let style_choices=localized_choices(style_options(),&[UiKey::ShellPlainText,UiKey::ShellHeading1,UiKey::ShellHeading2,UiKey::ShellHeading3,UiKey::ShellHeading4]);
+        let style_selected=selected_localized_choice(&style_choices,format.heading.filter(|_|!in_cell).map(style_name));
         let group_style: Vec<Element<'_, Message>> = vec![
             paragraph_combo(
-                pick_list(style_options(), format.heading.filter(|_|!in_cell).map(style_name), move |name| {
+                pick_list(style_choices, style_selected, move |choice:LocalizedChoice| {
+                    let name=choice.canonical;
                     style_scope.clone().map_or_else(|| Message::StylePicked(name.clone()), |origin| Message::ScopedParagraph(origin, ParagraphPick::Style(name.clone())))
-                }).placeholder(if !in_cell&&format.heading.is_none(){"Разные"}else{"Стиль абзаца"})
+                }).placeholder(if !in_cell&&format.heading.is_none(){t(UiKey::ShellMixed)}else{t(UiKey::ShellParagraphStyle)})
+                    .font(localized_pick_font()).text_shaping(localized_pick_shaping())
                     .width(Length::Fixed(toolbar_slots(4))).style(move |theme, status| paragraph_combo_style(theme, status, in_cell)).menu_style(combo_menu_style).text_size(FONT_UI).padding([5.5, 8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) }),
-                "Стиль абзаца", in_cell,
+                t(UiKey::ShellParagraphStyle), in_cell,
             ),
-            self.motion_dropdown(popup_motion::Quick::Font,self.font_grid_open,font_button(format.font_family.unwrap_or_else(||"Разные".into()),self.font_grid_open),||self.font_grid(),488.,font_close),
+            self.motion_dropdown(popup_motion::Quick::Font,self.font_grid_open,font_button(format.font_family.unwrap_or_else(||t(UiKey::ShellMixed).into()),self.font_grid_open),||self.font_grid(),488.,font_close),
             tooltip_body(
                 toolbar_dropdown::animate_pick(pick_list(size_options(), format.font_size_pt.map(|size|size.to_string()), move |value|size_scope.clone().map_or_else(||Message::SizePicked(value.clone()),|o|Message::ScopedCharacter(o,CharacterPick::Size(value.clone())))).placeholder("—")
                     .width(Length::Fixed(toolbar_slots(2))).style(|theme,status|{let mut style=combo_style(theme,status);style.placeholder_color=pal_text();style}).menu_style(combo_menu_style).text_size(FONT_UI).padding([5.5, 8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) })),
-                if mixed_size{"Размер шрифта в пунктах · Разные"}else{"Размер шрифта в пунктах"}, tooltip::Position::Bottom,
+                if mixed_size{t(UiKey::ShellFontSizeMixedPoints)}else{t(UiKey::ShellFontSizePoints)}, tooltip::Position::Bottom,
             ).into(),
         ];
         let mixed_color=format.color.is_none();
         let cursor_color=format.color.as_ref().and_then(|color|color.as_deref());
         let swatch=if mixed_color{pal_bg()}else{cursor_color.map(parse_color).unwrap_or(MANUSCRIPT_TEXT)};
-        let color_hint=format!("Цвет текста: {}",if mixed_color{"разные цвета"}else{cursor_color.unwrap_or("автоматический")});
+        let color_hint=f(UiKey::ShellTextColorNamed,&[("p0",if mixed_color{t(UiKey::ShellVariousColors)}else{cursor_color.unwrap_or(t(UiKey::ShellAutomatic))})]);
         // Draw the mixed-color dash as a 7×2 rectangle, not a Unicode
         // glyph; it must stay legible in the original 13px chip even
         // when the platform font lacks a minus character.
@@ -14240,35 +14511,43 @@ impl App {
                 color_hint, tooltip::Position::Bottom,
             ).into(),||self.color_form(),240.,self.palette_action(PaletteAction::Close)),
         ];
+        let align_choices=localized_choices(align_options(),&[UiKey::ShellLeft,UiKey::ShellAlignCenter,UiKey::ShellRight,UiKey::ShellJustify]);
+        let align_selected=selected_localized_choice(&align_choices,format.align.filter(|_|!in_cell).map(align_name));
+        let list_choices=localized_choices(list_options(),&[UiKey::ShellListNone,UiKey::ShellBullets,UiKey::ShellDigits,UiKey::ShellLetters,UiKey::ShellRomanCompact]);
+        let list_selected=selected_localized_choice(&list_choices,format.list.filter(|_|!in_cell).map(list_name));
         let group_paragraph: Vec<Element<'_, Message>> = vec![
             paragraph_combo(
-                pick_list(align_options(), format.align.filter(|_|!in_cell).map(align_name), move |name| {
+                pick_list(align_choices,align_selected, move |choice:LocalizedChoice| {
+                    let name=choice.canonical;
                     align_scope.clone().map_or_else(|| Message::AlignPicked(name.clone()), |origin| Message::ScopedParagraph(origin, ParagraphPick::Align(name.clone())))
-                }).placeholder(if !in_cell&&format.align.is_none(){"Разные"}else{"Выравнивание"})
+                }).placeholder(if !in_cell&&format.align.is_none(){t(UiKey::ShellMixed)}else{t(UiKey::ShellAlignment)})
+                    .font(localized_pick_font()).text_shaping(localized_pick_shaping())
                     .width(Length::Fixed(toolbar_slots(4)-32.)).style(move |theme, status| paragraph_combo_style(theme, status, in_cell)).menu_style(combo_menu_style).text_size(FONT_UI).padding([5.5, 8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) }),
-                "Выравнивание абзаца", in_cell,
+                t(UiKey::ShellParagraphAlignment), in_cell,
             ),
             paragraph_combo(
-                pick_list(list_options(), format.list.filter(|_|!in_cell).map(list_name), move |name| {
+                pick_list(list_choices,list_selected, move |choice:LocalizedChoice| {
+                    let name=choice.canonical;
                     list_scope.clone().map_or_else(|| Message::ListPicked(name.clone()), |origin| Message::ScopedParagraph(origin, ParagraphPick::List(name.clone())))
-                 }).placeholder(if !in_cell&&format.list.is_none(){"Разн."}else{"Списки"})
+                 }).placeholder(if !in_cell&&format.list.is_none(){t(UiKey::ShellMixedShort)}else{t(UiKey::ShellLists)})
+                    .font(localized_pick_font()).text_shaping(localized_pick_shaping())
                     .width(Length::Fixed(toolbar_slots(2))).style(move |theme, status| paragraph_combo_style(theme, status, in_cell)).menu_style(combo_menu_style).text_size(FONT_UI).padding([5.5, 8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) }),
-                if !in_cell&&format.list.is_none(){"Тип списка · Разные"}else{"Тип списка"}, in_cell,
+                if !in_cell&&format.list.is_none(){t(UiKey::ShellMixedListType)}else{t(UiKey::ShellListType)}, in_cell,
             ),
         ];
         let group_insert: Vec<Element<'_, Message>> = vec![
-            if in_cell { disabled_editor_tool(Tool::Quote, CELL_PARAGRAPH_HINT) }
+            if in_cell { disabled_editor_tool(Tool::Quote, t(UiKey::ShellParagraphFormattingOutsideTable)) }
             else {
                 let active = self.editor.is_quote();
                 let action = quote_scope.map_or(Message::Tool(Tool::Quote), |origin| Message::ScopedParagraph(origin, ParagraphPick::Quote));
                 tip(compact_icon_button(ICON_QUOTE, action, active),
-                    if active { "Снять оформление цитаты" } else { tool_hint(Tool::Quote) }, tooltip::Position::Bottom).into()
+                    if active { t(UiKey::ShellRemoveQuoteFormat) } else { tool_hint(Tool::Quote) }, tooltip::Position::Bottom).into()
             },
-            tool_button("Ссылка", Tool::InsertLink).into(),
+            tool_button(t(UiKey::ShellLink), Tool::InsertLink).into(),
         ];
         let group_media: Vec<Element<'_, Message>> = vec![
             tool_button("", Tool::Image).into(),
-            if in_cell { disabled_editor_tool(Tool::Table, "Для вставки таблицы поставьте курсор вне ячейки") }
+            if in_cell { disabled_editor_tool(Tool::Table, t(UiKey::ShellTableOutsideCell)) }
             else { tool_button("", Tool::Table) },
             self.ink_pencil_button(),
         ];
@@ -14313,19 +14592,19 @@ impl App {
         match self.active_tab() {
             TabKind::Editor => {
                 let c = manuscript_stats::counts(&self.editor);
-                format!("Слов: {} · Символов: {} · Знаков препинания: {}", c.words, c.chars, c.punctuation)
+                f(UiKey::ShellDocumentTextStats,&[("p0",&c.words.to_string()),("p1",&c.chars.to_string()),("p2",&c.punctuation.to_string())])
             }
-            TabKind::Board => format!("Доска · карточек: {} · связей: {}", self.graph_cards.len(), self.graph_edges.len()),
-            TabKind::Map => format!("Карта · меток: {}", self.map.markers.len()),
+            TabKind::Board => f(UiKey::ShellStatusBoardCounts,&[("p0",&self.graph_cards.len().to_string()),("p1",&self.graph_edges.len().to_string())]),
+            TabKind::Map => f(UiKey::ShellStatusMapCount,&[("p0",&self.map.markers.len().to_string())]),
         }
     }
 
     fn footer_notice(&self) -> &str {
         // The old board-load summary is superseded by live counters. Preserve
         // all actionable messages (including cross-surface errors/recovery).
-        let map_selection_hint = self.status == "Метка выбрана: действия доступны на панели карты"
-            || self.status == "Обзор карты" || self.status.starts_with("Выбрано меток: ");
-        if (self.status.starts_with("Доска · карточек: ") && self.status.contains(" · связей: "))
+        let map_selection_hint = self.notice_is(NoticeKind::MapSelection,|status|status == "Метка выбрана: действия доступны на панели карты"
+            || status == "Обзор карты" || status.starts_with("Выбрано меток: "));
+        if self.notice_is(NoticeKind::BoardCounts,|status|status.starts_with("Доска · карточек: ") && status.contains(" · связей: "))
             || (self.active_tab() != TabKind::Map && map_selection_hint)
             || self.world_drop_status_outside_scope() {
             ""
@@ -14336,26 +14615,27 @@ impl App {
 
     fn json_export_notice(&self) -> Option<&str> {
         let notice = self.footer_notice();
-        notice.starts_with("Экспорт не выполнен:").then_some(notice)
+        self.notice_is(NoticeKind::JsonExportError,|status|status.starts_with("Экспорт не выполнен:")).then_some(notice).filter(|notice|!notice.is_empty())
     }
 
     fn export_error_notice(&self) -> Option<&str> {
         let notice = self.footer_notice();
-        self.json_export_notice().or_else(|| (notice.starts_with("Экспорт Ren’Py не выполнен:")
-            || notice.starts_with("Экспорт Ren’Py отменён:")).then_some(notice))
+        self.json_export_notice().or_else(|| (self.notice_is(NoticeKind::VnExportError,|status|status.starts_with("Экспорт Ren’Py не выполнен:"))
+            || self.notice_is(NoticeKind::VnExportCanceled,|status|status.starts_with("Экспорт Ren’Py отменён:"))).then_some(notice).filter(|notice|!notice.is_empty()))
     }
 
     fn actionable_error_notice_view(&self, notice: &str, dismiss:Message) -> Element<'_, Message> {
         // Normal diagnostic text fits within a few lines. Bound pathological
         // messages (e.g. OS errors) in the panel, keep the full tooltip.
-        let mut visible: String = notice.chars().take(640)
+        let shown_notice=self.display_notice(notice);
+        let mut visible: String = shown_notice.chars().take(640)
             .map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
-        if notice.chars().nth(640).is_some() { visible.push('…'); }
+        if shown_notice.chars().nth(640).is_some() { visible.push('…'); }
         let danger = if is_dark() { hex(0xF5A5A5) } else { hex(0xA33B3B) };
-        let details = tip(text(visible).size(FONT_UI).color(pal_text())
+        let details = tip(localized_text(visible).size(FONT_UI).color(pal_text())
             .width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-            notice, tooltip::Position::Top);
-        let dismiss = text_btn("Закрыть", dismiss);
+            &shown_notice, tooltip::Position::Top);
+        let dismiss = text_btn(t(UiKey::ShellClose), dismiss);
         container(row![container(details).width(Length::Fill), dismiss]
             .spacing(10).align_y(iced::alignment::Vertical::Center))
             .width(Length::Fill).padding([8, 10])
@@ -14366,10 +14646,17 @@ impl App {
             }).into()
     }
 
+    fn set_settings_notice(&mut self){
+        if let Some(detail)=self.settings.pending_error_detail(){self.set_notice(NoticeKind::SettingsError,UiKey::ShellSettingsSaveError,&[("error",&detail)]);}
+        else{self.set_notice_label(NoticeKind::General,UiKey::ShellSettingsSaved);}
+    }
+    fn settings_error_display(&self)->Option<String>{
+        self.settings.pending_error_detail().map(|detail|f(UiKey::ShellSettingsSaveError,&[("error",&detail)]))
+    }
     fn settings_warning_banner(&self)->Option<Element<'_,Message>>{
-        let error=self.settings.pending_error()?;
+        let error=self.settings_error_display()?;
         let danger=if is_dark(){hex(0xF5A5A5)}else{hex(0xA33B3B)};
-        let line=tip(text("Настройки не сохранены. Повторим автоматически.").size(FONT_SMALL).color(danger),error,tooltip::Position::Top);
+        let line=tip(localized_text(t(UiKey::ShellSettingsAutoRetry)).size(FONT_SMALL).color(danger),error,tooltip::Position::Top);
         Some(container(line).padding([4,8]).width(Length::Fill).into())
     }
 
@@ -14383,7 +14670,8 @@ impl App {
         }))).or_else(||self.board_world_drop_notice().map(|(scope,notice)|(notice,Message::DismissWorldDropNotice{
             scope,request:self.board_ux.world_drop_notice_request,status:notice.to_owned(),
         })));
-        let notice = if actionable.is_some() || (self.settings.pending_error().is_some()&&self.footer_notice().starts_with("Настройки не сохранены:")) { "" } else { self.footer_notice() };
+        let notice = if actionable.is_some() || (self.settings.pending_error().is_some()&&self.notice_is(NoticeKind::SettingsError,|s|s.starts_with("Настройки не сохранены:"))) { "" } else { self.footer_notice() };
+        let shown_notice=self.display_notice(notice);
         let details: Element<'_, Message> = if notice.is_empty() {
             container(horizontal_space()).width(Length::Fill).height(Length::Fixed(TOOL_BTN)).into()
         } else {
@@ -14396,32 +14684,32 @@ impl App {
                     -board_cards::label_width(&statistics,FONT_UI,false)-board_cards::label_width("· ",FONT_UI,false)-20.
             });
             let visible=if let Some((visible,_))=&manuscript_success{visible.clone()}else{
-                let mut visible: String = notice.chars().take(160)
+                let mut visible: String = shown_notice.chars().take(160)
                     .map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
-                if notice.chars().nth(160).is_some() { visible.push('…'); }
+                if shown_notice.chars().nth(160).is_some() { visible.push('…'); }
                 visible
             };
-            let label=text(format!("· {visible}")).size(FONT_UI).color(pal_muted())
+            let label=localized_text(format!("· {visible}")).size(FONT_UI).color(pal_muted())
                 .height(Length::Fixed(TOOL_BTN)).align_y(iced::alignment::Vertical::Center)
                 .wrapping(iced::widget::text::Wrapping::None);
             let hint:Element<'_,Message>=if let Some((_,hint))=manuscript_success{
                 manuscript_export_ui::success_tooltip(label,hint)
-            }else{tip(label,notice,tooltip::Position::Top).into()};
+            }else{tip(label,&shown_notice,tooltip::Position::Top).into()};
             container(hint).width(Length::Fill).height(Length::Fixed(TOOL_BTN)).clip(true).into()
         };
         let [out, reset, inward] = match self.active_tab() {
             TabKind::Editor => zoom_controls(page_zoom_percent(),
                 [Message::PageZoom(-10), Message::PageZoom(0), Message::PageZoom(10)],
-                "Масштаб листа: Ctrl + колесо. Нажатие вернёт 100%", tooltip::Position::Top),
+                t(UiKey::ShellPageZoomResetHint), tooltip::Position::Top),
             TabKind::Board => zoom_controls_enabled((self.board_zoom * 100.).round() as i32,
                 [Message::Tool(Tool::BoardZoomOut), Message::Tool(Tool::BoardZoomReset), Message::Tool(Tool::BoardZoomIn)],
-                "Масштаб доски. Нажатие вернёт 100%", tooltip::Position::Top, self.board_preview.is_none()),
+                t(UiKey::ShellBoardZoomResetHint), tooltip::Position::Top, self.board_preview.is_none()),
             TabKind::Map => zoom_controls((self.map_zoom * 100.).round() as i32,
                 [Message::Tool(Tool::MapZoomOut), Message::Tool(Tool::MapZoomReset), Message::Tool(Tool::MapZoomIn)],
-                "Масштаб карты. Нажатие вернёт 100%", tooltip::Position::Top),
+                t(UiKey::ShellMapZoomResetHint), tooltip::Position::Top),
         };
         let status = row![
-            text(statistics).size(FONT_UI).color(pal_muted()).wrapping(iced::widget::text::Wrapping::None),
+            localized_text(statistics).size(FONT_UI).color(pal_muted()).wrapping(iced::widget::text::Wrapping::None),
             details,
         ].width(Length::Fill).height(Length::Fixed(TOOL_BTN)).spacing(TOOL_GAP).align_y(iced::alignment::Vertical::Center);
         let status=status.push(out).push(reset).push(inward);
@@ -14450,6 +14738,7 @@ impl App {
 
     fn sidebar_with_scope(&self, header: bool, detached: Option<DetachedPanelScope>) -> Element<'_, Message> {
         let current = self.active_file();
+        let locale=crate::i18n_catalog::current_locale();
         let mut list = Column::new();
         // A connected tree must stay in one column; only flat search can wrap.
         let columns = if self.search.trim().is_empty() {
@@ -14492,7 +14781,7 @@ impl App {
                     }
                     ancestors.into()
                 });
-                let root=ancestors.last().map(|a|a.title.as_str()).unwrap_or("Корень проекта");
+                let root=ancestors.last().map(|a|a.title.as_str()).unwrap_or(wt(WKey::WorldTreeProjectRoot));
                 *search_roots.entry((row.title.as_str(),root.to_owned())).or_default()+=1;
             }
         }
@@ -14530,10 +14819,11 @@ impl App {
             let label:Element<'_,Message>=if searching{
                 let path=paths.get(&id).cloned().unwrap_or_default();
                 let repeated=search_titles.get(title.as_str()).copied().unwrap_or_default()>1;
-                let root=search_ancestors[&row.parent_id].last().map(|a|a.title.as_str()).unwrap_or("Корень проекта").to_owned();
+                let root=search_ancestors[&row.parent_id].last().map(|a|a.title.as_str()).unwrap_or(wt(WKey::WorldTreeProjectRoot)).to_owned();
                 let root_unique=search_roots.get(&(title.as_str(),root.clone())).copied().unwrap_or_default()==1;
                 let qualifier=format!(" · #{id}");
                 iced::widget::responsive(move |size|{
+                    let _locale=crate::i18n_catalog::enter(locale);
                     let available=size.width.max(0.);
                     let (context,root_visible)=navigation::search_path(&path,&root,available,repeated);
                     // Keep the readable root as the primary distinction. If
@@ -14541,8 +14831,8 @@ impl App {
                     // retain stable ID as fallback for hidden distinctions.
                     let qualify=repeated&&context!=path&&!context.ends_with(&qualifier)&&!(root_visible&&root_unique);
                     column![
-                        text(navigation::page_title(&title,id,available,qualify)).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None),
-                        text(context).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::None),
+                        wtext(navigation::page_title(&title,id,available,qualify)).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None),
+                        wtext(context).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::None),
                     ].spacing(1).into()
                 }).into()
             }else{
@@ -14551,8 +14841,9 @@ impl App {
                 // page rows as well as the taller branch stubs and folders.
                 let label_height=if row.is_folder||matches!(row.kind,RowKind::Map|RowKind::Space)||branch_below{TREE_ROW_H}else{ICON_PX};
                 container(iced::widget::responsive(move |size|{
+                    let _locale=crate::i18n_catalog::enter(locale);
                     let shown=navigation::page_title(&title,id,size.width.max(0.),duplicate);
-                    let label=text(shown.clone()).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None);
+                    let label=wtext(shown.clone()).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None);
                     let label:Element<'_,Message>=if shown!=title{tip(label,title.clone(),tooltip::Position::Right).into()}else{label.into()};
                     container(label).center_y(Length::Fill).into()
                 })).height(Length::Fixed(label_height)).into()
@@ -14594,7 +14885,7 @@ impl App {
                 entry = entry.push(tree_ui::workspace_row(row![
                     guides,
                     button(row![tree_ui::node_icon(toolbar_icon(ICON_CHAPTER, false), branch),
-                        text(title).size(FONT_SMALL).wrapping(iced::widget::text::Wrapping::None)]
+                        wtext(title).size(FONT_SMALL).wrapping(iced::widget::text::Wrapping::None)]
                         .spacing(TREE_ICON_GAP).align_y(iced::alignment::Vertical::Center))
                         .width(Length::Fill)
                         .height(Length::Fixed(TREE_ROW_H))
@@ -14617,7 +14908,7 @@ impl App {
                         tree_workspace::ChildId::Card(id)=>self.graph_view && self.active_space==Some(row.id) && self.selected==Some(*id),
                     };
                     let bytes=if row.kind==RowKind::Map{ICON_MARKER_BROWSER}else{ICON_SPACE};
-                    let click=button(row![icon(bytes),text(title).size(FONT_SMALL).wrapping(iced::widget::text::Wrapping::None)]
+                    let click=button(row![icon(bytes),wtext(title).size(FONT_SMALL).wrapping(iced::widget::text::Wrapping::None)]
                         .spacing(TREE_ICON_GAP).align_y(iced::alignment::Vertical::Center))
                         .width(Length::Fill).height(Length::Fixed(TREE_ROW_H)).padding([0,TREE_ROW_PAD]).clip(true)
                         .style(flat_button_style(selected)).on_press(Message::TreeWorkspaceChild(self.image_project_epoch,row.id,child.id));
@@ -14662,7 +14953,7 @@ impl App {
         if header {
             content = content.push(
                 row![
-                    panel_identity("Страницы"),
+                    panel_identity(PaneKind::Pages),
                     horizontal_space(),
                     self.pages_header_buttons(),
                 ]
@@ -14681,13 +14972,13 @@ impl App {
             content = content.push(self.page_search_field());
         }
         if rows.is_empty() && !self.search.trim().is_empty() {
-            list = list.push(text("Ничего не найдено").size(FONT_UI)).push(
-                text_btn("Сбросить поиск", Message::SearchInput(String::new())));
+            list = list.push(wtext(wt(WKey::WorldTreeNothingFound)).size(FONT_UI)).push(
+                text_btn(wt(WKey::WorldTreeResetSearch), Message::SearchInput(String::new())));
         }
         let scroller=if let Some(scope)=detached {
             // Explicit root drop target; never infer a destination from a
             // different window or a stale hover over a clipped row.
-            list=list.push(mouse_area(container(text("Перетащить в корень").size(FONT_SMALL).color(pal_muted()))
+            list=list.push(mouse_area(container(wtext(wt(WKey::WorldTreeDragToRoot)).size(FONT_SMALL).color(pal_muted()))
                 .height(Length::Fixed(TREE_ROW_H)).width(Length::Fill).center_y(Length::Fixed(TREE_ROW_H)).padding([0,TREE_ROW_PAD]))
                 .on_release(Message::DetachedRowDropHit(None)));
             let active=self.detached_page_drag.as_ref().filter(|g|g.scope==scope).map(|g|(g.request,g.origin));
@@ -14715,8 +15006,8 @@ impl App {
     /// Кнопки заголовка панели «Страницы»: поиск и новая страница.
     fn pages_header_buttons(&self) -> Element<'_, Message> {
         row![
-            outlined_icon_button(ICON_SEARCH, "Поиск страниц", Message::TogglePageSearch, self.page_search_open, PANEL_BTN, PANEL_BTN),
-            add_plus_button("Создать файл или папку", Message::PagesPlus),
+            outlined_icon_button(ICON_SEARCH, wt(WKey::WorldTreePageSearch), Message::TogglePageSearch, self.page_search_open, PANEL_BTN, PANEL_BTN),
+            add_plus_button(wt(WKey::WorldTreeCreateFileOrFolder), Message::PagesPlus),
         ]
         .spacing(TOOL_GAP)
         .into()
@@ -14756,7 +15047,7 @@ impl App {
         let canvas: Element<'_, Message> =
             Element::new(ViewportPageCanvas {
                 revision: self.editor.document_revision(),
-                program: PageCanvas { doc: self.font_preview.as_ref().filter(|_| self.font_grid_open).map_or(self.editor.document(), |p| &p.0), layout: self.font_preview.as_ref().filter(|_| self.font_grid_open).map_or(&self.layout, |p| &p.1), caret, selection: self.editor.selection_range(), image_handles: &self.image_handles, ctrl: self.modifiers.control(), dragging: self.drag_link.is_some(), hover: self.link_hover.as_ref().map(|h| h.0.as_str()), ink: Some(&self.ink) },
+                program: PageCanvas { locale: self.settings.language, doc: self.font_preview.as_ref().filter(|_| self.font_grid_open).map_or(self.editor.document(), |p| &p.0), layout: self.font_preview.as_ref().filter(|_| self.font_grid_open).map_or(&self.layout, |p| &p.1), caret, selection: self.editor.selection_range(), image_handles: &self.image_handles, ctrl: self.modifiers.control(), dragging: self.drag_link.is_some(), hover: self.link_hover.as_ref().map(|h| h.0.as_str()), ink: Some(&self.ink) },
                 width: if wide { Length::Fixed(zoomed_width) } else { Length::Fill },
                 height: Length::Fixed(canvas_height),
             });
@@ -14817,7 +15108,7 @@ impl App {
     }
 
     fn pet_blocked(&self)->bool{
-        self.shutdown!=ShutdownState::Running||self.main_window_id.is_none()
+        self.shutdown!=ShutdownState::Running||self.main_window_id.is_none()||self.setup_draft.is_some()
         ||self.menu_open.is_some()||self.ctx.is_some()||self.tab_overflow.is_some()
         ||self.quick_kind().is_some()||self.popup_motion.active()||self.vn_export.open()||self.manuscript_export.open()
         ||self.project_creation.is_some()||self.board_cable_menu.is_some()||self.link_hover.is_some()
@@ -14830,11 +15121,13 @@ impl App {
             .into_iter().any(|kind|self.float_kind_open(kind))
     }
     fn main_view(&self)->Element<'_,Message>{
+        let _locale=i18n_catalog::enter(self.settings.language);
         self.retire_float_metrics();
         let base=self.main_view_inner();
-        pet::decorate(base,if self.settings.tamagotchi&&!self.pet_blocked(){self.pet_motion.bounds()}else{None})
+        pet::decorate(base,if self.settings.tamagotchi&&!self.pet_blocked(){self.pet_motion.bounds()}else{None},self.pet_motion.pose())
     }
     fn main_view_inner(&self) -> Element<'_, Message> {
+        if self.setup_draft.is_some(){return setup_ui::view(self);}
         // Как в Python: без проекта остаются строка меню и стартовый экран; панели и инструменты скрыты.
         if self.project.is_none() {
             return self.with_menu_popup(self.with_floats(column![self.menu_bar(), self.welcome_view()].into()));
@@ -14848,15 +15141,15 @@ impl App {
             let grid = pane_grid::PaneGrid::new(&self.panes, |_pane, kind, _is_maximized| {
                 // Заголовок панели — зона перетаскивания; кнопки справа (controls) не мешают перетаскиванию.
                 let (title, controls, content): (&'static str, Option<Element<'_, Message>>, Element<'_, Message>) = match kind {
-                    PaneKind::Pages => ("Страницы", Some(self.pages_header_buttons()), self.sidebar_inner(false)),
-                    PaneKind::Editor => ("Редактор", None, self.editor_column()),
-                    PaneKind::World => ("Мир", Some(text_btn("+ Категория", Message::WorldAction(WorldAction::NewCategory)).into()), self.world_panel_inner(false)),
+                    PaneKind::Pages => (t(UiKey::ShellPages), Some(self.pages_header_buttons()), self.sidebar_inner(false)),
+                    PaneKind::Editor => (t(UiKey::ShellEditor), None, self.editor_column()),
+                    PaneKind::World => (t(UiKey::ShellWorld), Some(text_btn(t(UiKey::ShellAddCategory), Message::WorldAction(WorldAction::NewCategory)).into()), self.world_panel_inner(false)),
                 };
                 // Iced TitleBar places its title at y=0, independently of
                 // the height of its controls. Center only titles that share
                 // the existing 28px control row; preserve the Editor header.
                 let title_element:Element<'_,Message>=match kind {
-                    PaneKind::Pages|PaneKind::World=>container(panel_identity(title)).center_y(Length::Fixed(PANEL_BTN)).into(),
+                    PaneKind::Pages|PaneKind::World=>container(panel_identity(*kind)).center_y(Length::Fixed(PANEL_BTN)).into(),
                     PaneKind::Editor=>panel_title(title).into(),
                 };
                 let mut title_bar = pane_grid::TitleBar::new(title_element)
@@ -14931,7 +15224,8 @@ impl App {
             FloatKind::TreeDelete=>self.pending_tree_delete.as_ref().map(|d|key(0,d.request,d.id))
                 .or_else(||self.pending_world_delete.as_ref().map(|d|key(1,d.request,0)))
                 .or_else(||self.pending_board_delete.as_ref().map(|d|key(2,d.request,space()))),
-            FloatKind::BoardCard=>self.board_ux.field_picker.as_ref().map(|d|key(1,d.request,space()))
+            FloatKind::BoardCard=>self.board_ux.adaptive_confirm.as_ref().map(|d|key(2,d.request,space()))
+                .or_else(||self.board_ux.field_picker.as_ref().map(|d|key(1,d.request,space())))
                 .or_else(||self.card_edit.as_ref().map(|d|key(0,self.board_ux.card_edit_request,d.id))),
             FloatKind::BoardEdge=>self.edge_edit.as_ref().map(|d|key(0,0,d.id)),
             FloatKind::BoardDialogue=>self.dialogue_import_open.then(||key(0,0,space())),
@@ -14961,7 +15255,7 @@ impl App {
             FloatKind::Format => self.format_window && !self.float_kind_open(FloatKind::Object),
             FloatKind::Creation => self.creation_draft.is_some(),
             FloatKind::TreeDelete => self.pending_tree_delete.is_some() || self.pending_world_delete.is_some() || self.pending_board_delete.is_some(),
-            FloatKind::BoardCard => self.graph_view && (self.card_edit.is_some() || self.board_ux.field_picker.is_some()) && !self.vars_open,
+            FloatKind::BoardCard => self.graph_view && (self.card_edit.is_some() || self.board_ux.field_picker.is_some() || self.board_ux.adaptive_confirm.is_some()) && !self.vars_open,
             FloatKind::BoardEdge => self.graph_view && self.edge_edit.is_some(),
             FloatKind::BoardDialogue => self.graph_view && self.dialogue_import_open,
             FloatKind::BoardVars => self.graph_view && self.vars_open,
@@ -14972,29 +15266,29 @@ impl App {
     fn creation_window<'a>(&'a self, draft: &'a CreationDraft) -> Element<'a, Message> {
         let request = draft.request;
         let heading = match draft.kind {
-            CreationKind::Project => "Новый проект",
-            CreationKind::Page => "Создать страницу",
-            CreationKind::Folder => "Создать папку",
+            CreationKind::Project => t(UiKey::ShellNewProject),
+            CreationKind::Page => t(UiKey::ShellCreatePage),
+            CreationKind::Folder => t(UiKey::ShellCreateFolder),
         };
         let mut form = column![hline()].spacing(10);
         if draft.kind != CreationKind::Project {
-            let placeholder = if draft.kind == CreationKind::Folder { "Название папки" } else { "Название страницы" };
-            form = form.push(text(placeholder).size(FONT_SMALL).color(pal_muted()));
+            let placeholder = if draft.kind == CreationKind::Folder { t(UiKey::ShellFolderName) } else { t(UiKey::ShellPageName) };
+            form = form.push(localized_text(placeholder).size(FONT_SMALL).color(pal_muted()));
             form = form.push(text_input(placeholder, &draft.title)
                 .id(text_input::Id::new("creation-title")).padding([6.5, 8.0]).style(input_style)
                 .on_input(move |value| Message::CreationTitle(request, value)).on_submit(Message::CreationAccept(request)));
         }
         if draft.kind != CreationKind::Folder {
-            form = form.push(text(if draft.kind == CreationKind::Project { "Формат листов по умолчанию" } else { "Формат этой страницы" }).size(FONT_SMALL).color(pal_muted()));
-            for (index, format) in PAGE_FORMATS.iter().enumerate() {
-                form = form.push(button(text(format.0).size(FONT_UI)).width(Length::Fill)
+            form = form.push(localized_text(if draft.kind == CreationKind::Project { t(UiKey::ShellDefaultPaperFormat) } else { t(UiKey::ShellCurrentPageFormat) }).size(FONT_SMALL).color(pal_muted()));
+            for (index, _) in PAGE_FORMATS.iter().enumerate() {
+                form = form.push(button(localized_text(page_format_label(index)).size(FONT_UI)).width(Length::Fill)
                     .padding([5, 10]).style(ui_btn_style(index == draft.format)).on_press(Message::CreationFormat(request,index)));
             }
         }
-        let accept = button(text(if draft.kind == CreationKind::Project { "Далее…" } else { "Создать" }).size(FONT_UI))
+        let accept = button(localized_text(if draft.kind == CreationKind::Project { t(UiKey::ShellNextEllipsis) } else { t(UiKey::ShellCreate) }).size(FONT_UI))
             .height(Length::Fixed(TOOL_BTN)).padding([4,10]).style(ui_btn_style(true))
             .on_press_maybe((draft.kind == CreationKind::Project || !draft.title.trim().is_empty()).then_some(Message::CreationAccept(request)));
-        form = form.push(row![horizontal_space(), text_btn("Отмена", Message::CreationCancel(request)), accept].spacing(6));
+        form = form.push(row![horizontal_space(), text_btn(t(UiKey::ShellCancel), Message::CreationCancel(request)), accept].spacing(6));
         self.float_window(FloatKind::Creation, heading, 330.0, self.creation_window_pos,
             Message::CreationCancel(request), form.into())
     }
@@ -15004,25 +15298,25 @@ impl App {
             let cancel=Message::TreeDeleteCancel(draft.request);
             let form=column![
                 hline(),
-                text(draft.title.as_str()).size(FONT_UI).wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill),
-                text("Текст, изображения и пометки будут скрыты, но не удалены. Чтобы снова их увидеть, выберите «Сделать страницей», когда в папке нет вложенных элементов.").size(FONT_UI)
+                wtext(draft.title.as_str()).size(FONT_UI).wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill),
+                wtext(wt(WKey::WorldTreeConvertFolderRetainedContent)).size(FONT_UI)
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill),
-                row![horizontal_space(),text_btn("Отмена",cancel.clone()).style(ui_btn_style(true)),
-                    text_btn("Сделать папкой",Message::TreeTypeAccept(draft.request))].spacing(6),
+                row![horizontal_space(),text_btn(wt(WKey::WorldTreeCancel),cancel.clone()).style(ui_btn_style(true)),
+                    text_btn(wt(WKey::WorldTreeConvertToFolder),Message::TreeTypeAccept(draft.request))].spacing(6),
             ].spacing(8);
-            return self.float_window(FloatKind::TreeDelete,"Сделать папкой?",DELETE_DIALOG_W,self.tree_delete_pos,cancel,form.into());
+            return self.float_window(FloatKind::TreeDelete,wt(WKey::WorldTreeConfirmConvertToFolder),DELETE_DIALOG_W,self.tree_delete_pos,cancel,form.into());
         }
         let heading = match draft.kind {
-            RowKind::Folder => "Удалить папку?",
-            RowKind::Space => "Удалить пространство?",
-            RowKind::Map => "Удалить карту?",
-            RowKind::Page => "Удалить страницу?",
+            RowKind::Folder => wt(WKey::WorldTreeConfirmDeleteFolder),
+            RowKind::Space => wt(WKey::WorldTreeConfirmDeleteWorkspace),
+            RowKind::Map => wt(WKey::WorldTreeConfirmDeleteMap),
+            RowKind::Page => wt(WKey::WorldTreeConfirmDeletePage),
         };
         let count = draft.scope.len().saturating_sub(1);
-        let label = if draft.title.trim().is_empty() { "Без названия" } else { draft.title.as_str() };
+        let label = if draft.title.trim().is_empty() { wt(WKey::WorldTreeUntitledObject) } else { draft.title.as_str() };
         let details = column![
-            text(label).size(FONT_UI).wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill),
-            text(format!("{} · #{}",draft.breadcrumb,draft.id)).size(FONT_SMALL).color(pal_muted())
+            wtext(label).size(FONT_UI).wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill),
+            wtext(format!("{} · #{}",draft.breadcrumb,draft.id)).size(FONT_SMALL).color(pal_muted())
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill),
         ].spacing(3);
         let mut form = column![
@@ -15030,61 +15324,61 @@ impl App {
             scrollable(details).height(Length::Fixed(80.0)).width(Length::Fill),
         ].spacing(8);
         if count > 0 {
-            form = form.push(text(format!("Будут удалены все вложенные элементы ({count}).")).size(FONT_UI));
+            form = form.push(wtext(wf(WKey::WorldTreeDeleteNestedCount,&[("count",&count.to_string())])).size(FONT_UI));
         }
-        form = form.push(text("Это действие нельзя отменить.").size(FONT_SMALL).color(pal_muted()));
+        form = form.push(wtext(wt(WKey::WorldTreeActionCannotBeUndone)).size(FONT_SMALL).color(pal_muted()));
         let cancel = Message::TreeDeleteCancel(draft.request);
         form = form.push(row![
             horizontal_space(),
-            text_btn("Отмена", cancel.clone()).style(ui_btn_style(true)),
-            text_btn("Удалить", Message::TreeDeleteAccept(draft.request)),
+            text_btn(wt(WKey::WorldTreeCancel), cancel.clone()).style(ui_btn_style(true)),
+            text_btn(wt(WKey::WorldTreeDelete), Message::TreeDeleteAccept(draft.request)),
         ].spacing(6));
         self.float_window(FloatKind::TreeDelete,heading,DELETE_DIALOG_W,self.tree_delete_pos,cancel,form.into())
     }
 
     fn world_delete_window<'a>(&'a self,draft:&'a WorldDeleteDraft)->Element<'a,Message> {
         let (heading,title,path,count)=match &draft.scope {
-            WorldDeleteScope::Category{id,name,objects,..}=>("Удалить категорию?",name.as_str(),format!("Мир · #{id}"),Some(objects.len())),
-            WorldDeleteScope::Object{entry,category_name}=>("Удалить объект?",entry.name.as_str(),format!("{category_name} · #{}",entry.id),None),
+            WorldDeleteScope::Category{id,name,objects,..}=>(wt(WKey::WorldTreeConfirmDeleteCategory),name.as_str(),wf(WKey::WorldTreeWorldObjectId,&[("id",&id.to_string())]),Some(objects.len())),
+            WorldDeleteScope::Object{entry,category_name}=>(wt(WKey::WorldTreeConfirmDeleteObject),entry.name.as_str(),format!("{} · #{}",self.categories.iter().find(|c|c.id==entry.category_id&&c.name==*category_name).map(world_form::category_label).unwrap_or(category_name),entry.id),None),
         };
-        let label=if title.trim().is_empty(){"Без названия"}else{title};
+        let label=if title.trim().is_empty(){wt(WKey::WorldTreeUntitledObject)}else{title};
         let mut details=column![
-            text(label).size(FONT_UI).wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill),
-            text(path).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill),
+            wtext(label).size(FONT_UI).wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill),
+            wtext(path).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill),
         ].spacing(3);
         if let Some(reason)=&draft.blocked_reason {
-            details=details.push(text(reason.as_str()).size(FONT_UI).wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill));
+            details=details.push(wtext(reason.as_str()).size(FONT_UI).wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill));
             let cancel=Message::WorldDeleteCancel(draft.request);
             let form=column![hline(),scrollable(details).height(Length::Fixed(180.0)).width(Length::Fill),
-                row![horizontal_space(),text_btn("Закрыть",cancel.clone()).style(ui_btn_style(true))].spacing(6)].spacing(8);
-            return self.float_window(FloatKind::TreeDelete,"Удаление недоступно",DELETE_DIALOG_W,self.tree_delete_pos,cancel,form.into());
+                row![horizontal_space(),text_btn(wt(WKey::WorldTreeClose),cancel.clone()).style(ui_btn_style(true))].spacing(6)].spacing(8);
+            return self.float_window(FloatKind::TreeDelete,wt(WKey::WorldTreeDeletionUnavailable),DELETE_DIALOG_W,self.tree_delete_pos,cancel,form.into());
         }
         let mut form=column![hline(),scrollable(details).height(Length::Fixed(80.0)).width(Length::Fill)].spacing(8);
         if let Some(count)=count {
-            form=form.push(text(format!("Будут удалены все объекты категории ({count}).")).size(FONT_UI));
+            form=form.push(wtext(wf(WKey::WorldTreeDeleteCategoryObjectCount,&[("count",&count.to_string())])).size(FONT_UI));
         }
-        form=form.push(text("Это действие нельзя отменить.").size(FONT_SMALL).color(pal_muted()));
+        form=form.push(wtext(wt(WKey::WorldTreeActionCannotBeUndone)).size(FONT_SMALL).color(pal_muted()));
         let cancel=Message::WorldDeleteCancel(draft.request);
-        form=form.push(row![horizontal_space(),text_btn("Отмена",cancel.clone()).style(ui_btn_style(true)),
-            text_btn("Удалить",Message::WorldDeleteAccept(draft.request))].spacing(6));
+        form=form.push(row![horizontal_space(),text_btn(wt(WKey::WorldTreeCancel),cancel.clone()).style(ui_btn_style(true)),
+            text_btn(wt(WKey::WorldTreeDelete),Message::WorldDeleteAccept(draft.request))].spacing(6));
         self.float_window(FloatKind::TreeDelete,heading,DELETE_DIALOG_W,self.tree_delete_pos,cancel,form.into())
     }
 
     fn board_delete_window<'a>(&'a self, draft: &'a BoardDeleteDraft) -> Element<'a, Message> {
         let scope = &draft.scope;
-        let heading = if scope.cards.len() == 1 { "Удалить карточку?" } else { "Удалить карточки?" };
-        let mut details = column![text(format!("Доска: {}", scope.space_title)).size(FONT_SMALL).color(pal_muted())].spacing(3);
+        let heading = if scope.cards.len() == 1 { crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardDeleteCard) } else { crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardDeleteCards) };
+        let mut details = column![crate::i18n_catalog::localized_text(crate::i18n_catalog::f(crate::i18n_catalog::UiKey::BoardBoard,&[("p0",&(scope.space_title).to_string())])).size(FONT_SMALL).color(pal_muted())].spacing(3);
         for card in &scope.cards {
-            let title = if card.title.trim().is_empty() { "Без названия" } else { card.title.as_str() };
-            details = details.push(text(title).size(FONT_UI).wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill));
+            let title = if card.title.trim().is_empty() { crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardUntitled) } else { card.title.as_str() };
+            details = details.push(crate::i18n_catalog::localized_text(title).size(FONT_UI).wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill));
         }
         let cancel = Message::BoardDeleteCancel(draft.request);
         let form = column![
             hline(), scrollable(details).height(Length::Fixed(80.0)).width(Length::Fill),
-            text(format!("Карточек: {} · связанных стрелок: {}", scope.cards.len(), scope.connections.len())).size(FONT_UI),
-            text("Это действие нельзя отменить.").size(FONT_SMALL).color(pal_muted()),
-            row![horizontal_space(), text_btn("Отмена", cancel.clone()).style(ui_btn_style(true)),
-                text_btn("Удалить", Message::BoardDeleteAccept(draft.request))].spacing(6),
+            crate::i18n_catalog::localized_text(crate::i18n_catalog::f(crate::i18n_catalog::UiKey::BoardCardsConnectedArrows,&[("p0",&(scope.cards.len()).to_string()),("p1",&(scope.connections.len()).to_string())])).size(FONT_UI),
+            crate::i18n_catalog::localized_text(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardThisActionCannotBeUndone)).size(FONT_SMALL).color(pal_muted()),
+            row![horizontal_space(), text_btn(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardCancel), cancel.clone()).style(ui_btn_style(true)),
+                text_btn(crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardDelete), Message::BoardDeleteAccept(draft.request))].spacing(6),
         ].spacing(8);
         self.float_window(FloatKind::TreeDelete, heading, DELETE_DIALOG_W, self.tree_delete_pos, cancel, form.into())
     }
@@ -15117,45 +15411,45 @@ impl App {
             if let Some(draft) = &self.object_rename {
                 let request = draft.request;
                 let mut form=column![
-                    world_clipped_control(text_input("Название объекта", &draft.value)
+                    world_clipped_control(text_input(wt(WKey::WorldTreeObjectName), &draft.value).font(world_form::form_font())
                         .id(text_input::Id::new("rename-world-object")).padding([6.5, 8.0]).style(input_style)
                         .on_input(move |value| Message::ObjectRenameInput { request, value })
                         .on_submit(Message::ObjectRenameSave(request)).into()),
                 ].spacing(6);
-                if let Some(notice)=&draft.notice{form=form.push(text(notice).size(FONT_SMALL).color(pal_text()).width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph));}
-                let form=form.push(row![text_btn("Сохранить",Message::ObjectRenameSave(request)),text_btn("Отмена",Message::ObjectRenameCancel(request))].spacing(6));
-                layers.push(self.float_window(FloatKind::Object, "Переименовать объект", 380.0,
+                if let Some(notice)=&draft.notice{form=form.push(wtext(notice.as_str()).size(FONT_SMALL).color(pal_text()).width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph));}
+                let form=form.push(row![text_btn(wt(WKey::WorldTreeSave),Message::ObjectRenameSave(request)),text_btn(wt(WKey::WorldTreeCancel),Message::ObjectRenameCancel(request))].spacing(6));
+                layers.push(self.float_window(FloatKind::Object, wt(WKey::ShellRenameObject), 380.0,
                     self.object_window_pos, Message::ObjectRenameCancel(request), form.into()));
             } else {
                 let body = self.object_editor();
                 let name: String = self.object_name.trim().chars().take(100).map(|c| if c.is_control() { ' ' } else { c }).collect();
-                let title = format!("Объект · {}", if name.is_empty() { "Без названия".to_owned() } else { clip_chars(&name, 29) });
+                let title = wf(WKey::ShellObjectWithName,&[("p0",&if name.is_empty() { wt(WKey::WorldTreeUntitledObject).to_owned() } else { clip_chars(&name,29) })]);
                 let scope=world_form::Scope::capture(self);
                 layers.push(self.float_window(FloatKind::Object, title, world_form::WIDTH, self.object_window_pos, scope.wrap(Message::ObjectWindowClose), body));
             }
         }
         if self.float_kind_open(FloatKind::Table) {
-            layers.push(self.float_window(FloatKind::Table, "Новая таблица", 260.0, self.table_window_pos, Message::TableWindowClose, self.table_form()));
+            layers.push(self.float_window(FloatKind::Table, t(UiKey::ShellNewTable), 260.0, self.table_window_pos, Message::TableWindowClose, self.table_form()));
         }
         if self.float_kind_open(FloatKind::Link) {
             let request=self.link_float_origin.as_ref().map_or(0,|(id,_)|*id);
             let form = column![
-                text("Страница проекта").size(FONT_SMALL),
+                localized_text(t(UiKey::ShellProjectPage)).size(FONT_SMALL),
                 self.page_link_picker(),
-                text("или адрес").size(FONT_SMALL),
-                world_form::local_clipboard_field(text_input("Адрес ссылки", &self.link_input).padding([6.5, 8.0]).style(input_style)
+                localized_text(t(UiKey::ShellOrAddress)).size(FONT_SMALL),
+                world_form::local_clipboard_field(text_input(t(UiKey::ShellLinkAddress), &self.link_input).padding([6.5, 8.0]).style(input_style)
                     .on_input(move |value|Message::LinkFloatInput(request,value)).on_submit_maybe(self.external_link_submit()).into()),
                 self.external_link_button(),
             ].spacing(6);
-            layers.push(self.float_window(FloatKind::Link, "Гиперссылка", 320.0, self.link_window_pos, Message::LinkFloatClose(request), form.into()));
+            layers.push(self.float_window(FloatKind::Link, t(UiKey::ShellHyperlink), 320.0, self.link_window_pos, Message::LinkFloatClose(request), form.into()));
         }
         if self.float_kind_open(FloatKind::Format) {
             let mut list = Column::new().spacing(4);
-            for (index, format) in PAGE_FORMATS.iter().enumerate() {
-                list = list.push(button(text(format.0).size(FONT_UI)).width(Length::Fill).padding([5, 10])
+            for (index, _) in PAGE_FORMATS.iter().enumerate() {
+                list = list.push(button(localized_text(page_format_label(index)).size(FONT_UI)).width(Length::Fill).padding([5, 10])
                     .style(ui_btn_style(index == self.page_format())).on_press(Message::PageFormat(index)));
             }
-            layers.push(self.float_window(FloatKind::Format, "Формат листа", 260.0, self.format_window_pos, Message::FormatWindow(false), list.into()));
+            layers.push(self.float_window(FloatKind::Format, t(UiKey::ShellPaperFormat), 260.0, self.format_window_pos, Message::FormatWindow(false), list.into()));
         }
         // Перетаскиваемое название и карточка ссылки под указателем.
         let note = |body: Column<'a, Message>, pos: (f32, f32)| -> Element<'a, Message> {
@@ -15258,51 +15552,51 @@ impl App {
 
     fn shortcuts_window(&self)->Element<'_,Message>{
         if let Some(request)=self.settings_exit_prompt {
-            let error=self.settings.pending_error();
+            let error=self.settings_error_display();
             let pending=error.is_some();
-            let warning=error.unwrap_or_else(||"Настройки сохранены. Теперь можно выйти.".into());
+            let warning=error.unwrap_or_else(||t(UiKey::ShellSettingsSavedExit).into());
             let cancel=Message::SettingsExit(request,SettingsExitChoice::Cancel);
             let mut body=column![
-                text(warning).size(FONT_UI).width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-                text(if pending{"Можно повторить сохранение или выйти, потеряв только несохранённые настройки."}else if self.project.is_some(){"Перед выходом проверим сохранение проекта."}else{"Подтвердите выход или отмените его."})
+                localized_text(warning).size(FONT_UI).width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                localized_text(if pending{t(UiKey::ShellSettingsRetryOrExitHint)}else if self.project.is_some(){t(UiKey::ShellCheckProjectSavedBeforeExit)}else{t(UiKey::ShellConfirmOrCancelExit)})
                     .size(FONT_SMALL).color(pal_muted()).width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                 hline(),
             ].spacing(10);
             if pending{
-                body=body.push(text_btn("Выйти без настроек",Message::SettingsExit(request,SettingsExitChoice::WithoutSettings)).style(ui_btn_style(false)));
+                body=body.push(text_btn(t(UiKey::ShellQuitWithoutSettings),Message::SettingsExit(request,SettingsExitChoice::WithoutSettings)).style(ui_btn_style(false)));
             }
-            body=body.push(row![text_btn("Отмена",cancel.clone()),horizontal_space(),
-                text_btn(if pending{"Повторить и выйти"}else{"Выйти"},Message::SettingsExit(request,SettingsExitChoice::Retry)).style(ui_btn_style(true))].spacing(6));
-            return self.float_window(FloatKind::Shortcuts,if pending{"Настройки не сохранены"}else{"Настройки сохранены"},450.,self.shortcuts_pos,cancel,body.into());
+            body=body.push(row![text_btn(t(UiKey::ShellCancel),cancel.clone()),horizontal_space(),
+                text_btn(if pending{t(UiKey::ShellRetryAndQuit)}else{t(UiKey::ShellQuit)},Message::SettingsExit(request,SettingsExitChoice::Retry)).style(ui_btn_style(true))].spacing(6));
+            return self.float_window(FloatKind::Shortcuts,if pending{t(UiKey::ShellSettingsNotSaved)}else{t(UiKey::ShellSettingsSaved)},450.,self.shortcuts_pos,cancel,body.into());
         }
         if self.help_about {
             let logo=Image::new(pet::art())
                 .width(Length::Fixed(84.)).height(Length::Fixed(84.)).content_fit(iced::ContentFit::Contain);
-            let name=column![text("WorldWriter").size(23),text(format!("Версия {}",include_str!("../../BUILD_VERSION.txt").trim())).size(FONT_UI).color(pal_muted())].spacing(3);
+            let name=column![text("WorldWriter").size(23),localized_text(f(UiKey::ShellVersion,&[("p0",include_str!("../../BUILD_VERSION.txt").trim())])).size(FONT_UI).color(pal_muted())].spacing(3);
             let mut body=column![
                 row![logo,name].spacing(14).align_y(iced::Alignment::Center),
                 hline(),
-                text("Создатели: Skotji и Мэйдочка").size(FONT_UI),
-                text("Редактор историй, миров и сценариев.").size(FONT_UI),
-                text("Рукописи, карточки и сюжетные доски в одном проекте.").size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                localized_text(t(UiKey::ShellCreators)).size(FONT_UI),
+                localized_text(t(UiKey::ShellAboutTagline)).size(FONT_UI),
+                localized_text(t(UiKey::ShellAboutFeatureTagline)).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                 hline(),
             ].spacing(10);
-            if let Some(error)=self.settings.pending_error(){
-                body=body.push(text(error).size(FONT_SMALL).color(if is_dark(){hex(0xF5A5A5)}else{hex(0xA33B3B)})
+            if let Some(error)=self.settings_error_display(){
+                body=body.push(localized_text(error).size(FONT_SMALL).color(if is_dark(){hex(0xF5A5A5)}else{hex(0xA33B3B)})
                     .width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
             }
-            body=body.push(row![tip(text_btn(if self.settings.tamagotchi{"Тамагочи: вкл."}else{"Тамагочи: выкл."},Message::ToggleTamagotchi)
-                    .style(ui_btn_style(self.settings.tamagotchi)),"Мэйдочка следует за курсором в основном окне",tooltip::Position::Top),
-                    horizontal_space(),text_btn("Закрыть",Message::ShortcutsClose).style(ui_btn_style(true))].spacing(6));
-            return self.float_window(FloatKind::Shortcuts,"О программе",380.,self.shortcuts_pos,Message::ShortcutsClose,body.into());
+            body=body.push(row![tip(text_btn(if self.settings.tamagotchi{t(UiKey::ShellMascotOn)}else{t(UiKey::ShellMascotOff)},Message::ToggleTamagotchi)
+                    .style(ui_btn_style(self.settings.tamagotchi)),t(UiKey::ShellMascotFollowsCursor),tooltip::Position::Top),
+                    horizontal_space(),text_btn(t(UiKey::ShellClose),Message::ShortcutsClose).style(ui_btn_style(true))].spacing(6));
+            return self.float_window(FloatKind::Shortcuts,t(UiKey::ShellAbout),380.,self.shortcuts_pos,Message::ShortcutsClose,body.into());
         }
         let mut rows=Column::new().spacing(8).push(hline());
-        for (key,description) in [("Ctrl+O","Открыть проект"),("Ctrl+N","Новая страница"),("Ctrl+Shift+N","Новый проект"),
-            ("Ctrl+F","Поиск страниц"),("Ctrl+S","Сохранить"),("Ctrl+Z","Отменить"),("Ctrl+Y","Повторить")] {
-            rows=rows.push(row![container(text(key).size(FONT_UI)).width(Length::Fixed(152.)),text(description).size(FONT_UI).width(Length::Fill)].spacing(10));
+        for (key,description) in [("Ctrl+O",t(UiKey::ShellOpenProject)),("Ctrl+N",t(UiKey::ShellNewPage)),("Ctrl+Shift+N",t(UiKey::ShellNewProject)),
+            ("Ctrl+F",t(UiKey::ShellSearchPages)),("Ctrl+S",t(UiKey::ShellSave)),("Ctrl+Z",t(UiKey::ShellUndo)),("Ctrl+Y",t(UiKey::ShellRedo))] {
+            rows=rows.push(row![container(text(key).size(FONT_UI)).width(Length::Fixed(152.)),localized_text(description).size(FONT_UI).width(Length::Fill)].spacing(10));
         }
-        rows=rows.push(hline()).push(row![horizontal_space(),text_btn("Закрыть",Message::ShortcutsClose)].spacing(6));
-        self.float_window(FloatKind::Shortcuts,"Быстрые клавиши",380.,self.shortcuts_pos,Message::ShortcutsClose,rows.into())
+        rows=rows.push(hline()).push(row![horizontal_space(),text_btn(t(UiKey::ShellClose),Message::ShortcutsClose)].spacing(6));
+        self.float_window(FloatKind::Shortcuts,t(UiKey::ShellKeyboardShortcuts),380.,self.shortcuts_pos,Message::ShortcutsClose,rows.into())
     }
 
     fn float_window<'a>(&'a self, kind: FloatKind, title: impl Into<String>, width: f32, pos: Option<(f32, f32)>, close: Message, body: Element<'a, Message>) -> Element<'a, Message> {
@@ -15312,7 +15606,7 @@ impl App {
         let title = if matches!(kind, FloatKind::Object) {
             board_cards::clipped_label(&title, (width - 20.0 - ICON_PX - 6.0 - 8.0).max(0.0), 15.0, false)
         } else { title };
-        let title_widget: Element<'_, Message> = container(text(title).size(15).color(pal_text()).wrapping(iced::widget::text::Wrapping::None))
+        let title_widget: Element<'_, Message> = container(localized_text(title).size(15).color(pal_text()).wrapping(iced::widget::text::Wrapping::None))
             .width(Length::Fill).clip(true).into();
         let title_widget = if matches!(kind, FloatKind::Object) { world_clipped_control(title_widget) } else { title_widget };
         let header = row![
@@ -15342,26 +15636,26 @@ impl App {
             let scope=world_form::Scope::capture(self);
             if let Some((request,confirm))=self.object_discard.filter(|_|self.object_dirty_since.is_some()) {
                 let recovery=if confirm {
-                    row![text("Отбросить несохранённые изменения?").size(FONT_SMALL),horizontal_space(),
-                        text_btn("Нет",scope.wrap(Message::WorldAction(WorldAction::CancelDiscardObject(request)))),
-                        text_btn("Да, отбросить",scope.wrap(Message::WorldAction(WorldAction::ConfirmDiscardObject(request))))]
+                    row![wtext(wt(WKey::ShellDiscardUnsavedConfirm)).size(FONT_SMALL),horizontal_space(),
+                        text_btn(wt(WKey::ShellNo),scope.wrap(Message::WorldAction(WorldAction::CancelDiscardObject(request)))),
+                        text_btn(wt(WKey::ShellYesDiscard),scope.wrap(Message::WorldAction(WorldAction::ConfirmDiscardObject(request))))]
                 } else {
-                    row![text("Не удалось сохранить черновик").size(FONT_SMALL).color(pal_muted()),horizontal_space(),
-                        text_btn("Отбросить черновик…",scope.wrap(Message::WorldAction(WorldAction::RequestDiscardObject(request))))]
+                    row![wtext(wt(WKey::ShellSaveDraftFailed)).size(FONT_SMALL).color(pal_muted()),horizontal_space(),
+                        text_btn(wt(WKey::ShellDiscardDraft),scope.wrap(Message::WorldAction(WorldAction::RequestDiscardObject(request))))]
                 };
                 content=content.push(recovery.spacing(6).align_y(iced::Alignment::Center));
             }
             content=content.push(hline()).push(row![
-                text(if self.object_dirty_since.is_some(){"Изменения не сохранены"}else{"Автосохранение включено"}).size(FONT_SMALL).color(pal_muted()),
+                wtext(if self.object_dirty_since.is_some(){wt(WKey::ShellChangesNotSaved)}else{wt(WKey::ShellAutosaveEnabled)}).size(FONT_SMALL).color(pal_muted()),
                 horizontal_space(),
-                text_btn("Закрыть",scope.wrap(Message::ObjectWindowClose)),
-                text_btn("Сохранить объект",scope.wrap(Message::WorldAction(WorldAction::SaveObject))).style(ui_btn_style(true)),
+                text_btn(wt(WKey::WorldTreeClose),scope.wrap(Message::ObjectWindowClose)),
+                text_btn(wt(WKey::ShellSaveObject),scope.wrap(Message::WorldAction(WorldAction::SaveObject))).style(ui_btn_style(true)),
             ].spacing(6).align_y(iced::Alignment::Center));
         }
         let window=container(content)
             .width(Length::Fixed(width)).padding(10).style(popup_box_style);
         float_bounds::place(iced::widget::opaque(window),kind,pos,self.float_opening(kind),&self.float_metrics,
-            kind==FloatKind::BoardCard&&self.board_ux.field_picker.is_some())
+            kind==FloatKind::BoardCard&&(self.board_ux.field_picker.is_some()||self.board_ux.adaptive_confirm.is_some()))
     }
 
     /// Цвет ссылки на объект «Мира» по его категории.
@@ -15400,7 +15694,7 @@ impl App {
                 return (row.title.clone(), row.headings.iter().map(|(_, title)| title.as_str()).collect::<Vec<_>>().join("\n"));
             }
         }
-        ("Ссылка".to_string(), url.to_string())
+        (t(UiKey::ShellLink).to_string(), url.to_string())
     }
 
     /// Цветовой круг (тон и насыщенность) и ползунок яркости.
@@ -15441,7 +15735,7 @@ impl App {
             }
             palette = palette.push(line);
         }
-        column![
+        let mut content=column![
             palette,
             Stack::with_children(vec![
                 iced::widget::image(color_wheel_texture(v))
@@ -15449,13 +15743,18 @@ impl App {
                 Canvas::new(ColorWheel { hsv, ink:false,palette_request:self.palette_origin.as_ref().map(|(id,_)|*id),ink_scope:None })
                     .width(Length::Fixed(COLOR_WHEEL_SIZE as f32)).height(Length::Fixed(COLOR_WHEEL_SIZE as f32)).into(),
             ]),
-            text("Яркость").size(FONT_SMALL),
+            localized_text(t(UiKey::ShellBrightness)).size(FONT_SMALL),
             iced::widget::slider(0.0..=1.0, v, |v|self.palette_action(PaletteAction::Value(v))).step(0.01_f32),
             row![sample, text(code.clone()).size(FONT_UI)].spacing(8),
-            row![text_btn("Применить", self.palette_action(PaletteAction::Set(Some(code)))), text_btn(if self.map_studio.brush_palette_open { "По умолчанию" } else { "Авто" }, self.palette_action(PaletteAction::Set(None)))].spacing(6),
-        ]
-        .spacing(8)
-        .into()
+            row![text_btn(t(UiKey::ShellApply), self.palette_action(PaletteAction::Set(Some(code)))), text_btn(if self.map_studio.brush_palette_open { t(UiKey::ShellDefault) } else { t(UiKey::ShellAuto) }, self.palette_action(PaletteAction::Set(None)))].spacing(6),
+        ].spacing(8);
+        if self.map_studio.brush_palette_open{
+            let width=self.map_studio.brush_width();
+            content=content.push(row![localized_text(t(UiKey::DrawPencilThickness)).size(FONT_SMALL),
+                iced::widget::slider(1.0..=32.0,width,|w|self.palette_action(PaletteAction::MapWidth(w))).step(0.5_f32).width(Length::Fill),
+                text(format!("{width:.1}")).size(FONT_SMALL)].spacing(8).align_y(iced::Alignment::Center));
+        }
+        content.into()
     }
 
     /// Выбор размера: наведение на сетку, щелчок вставляет; «+/−» для больших таблиц.
@@ -15479,25 +15778,27 @@ impl App {
         }
         column![
             grid,
-            row![text(format!("Строк: {rows}")).size(FONT_UI).width(Length::Fill),
-                outlined_icon_button(ICON_MINUS, "Уменьшить число строк", Message::TableSize(rows.saturating_sub(1), cols), false, TOOL_BTN, TOOL_BTN),
-                outlined_icon_button(ICON_PLUS, "Увеличить число строк", Message::TableSize(rows + 1, cols), false, TOOL_BTN, TOOL_BTN)].spacing(TOOL_GAP).align_y(iced::Alignment::Center),
-            row![text(format!("Столбцов: {cols}")).size(FONT_UI).width(Length::Fill),
-                outlined_icon_button(ICON_MINUS, "Уменьшить число столбцов", Message::TableSize(rows, cols.saturating_sub(1)), false, TOOL_BTN, TOOL_BTN),
-                outlined_icon_button(ICON_PLUS, "Увеличить число столбцов", Message::TableSize(rows, cols + 1), false, TOOL_BTN, TOOL_BTN)].spacing(TOOL_GAP).align_y(iced::Alignment::Center),
-            text_btn("Вставить", Message::TableFloatInsert(request,rows,cols)),
+            row![localized_text(f(UiKey::ShellRowCount,&[("rows",&rows.to_string())])).size(FONT_UI).width(Length::Fill),
+                outlined_icon_button(ICON_MINUS, t(UiKey::ShellDecreaseRowCount), Message::TableSize(rows.saturating_sub(1), cols), false, TOOL_BTN, TOOL_BTN),
+                outlined_icon_button(ICON_PLUS, t(UiKey::ShellIncreaseRowCount), Message::TableSize(rows + 1, cols), false, TOOL_BTN, TOOL_BTN)].spacing(TOOL_GAP).align_y(iced::Alignment::Center),
+            row![localized_text(f(UiKey::ShellColumnCount,&[("cols",&cols.to_string())])).size(FONT_UI).width(Length::Fill),
+                outlined_icon_button(ICON_MINUS, t(UiKey::ShellDecreaseColumnCount), Message::TableSize(rows, cols.saturating_sub(1)), false, TOOL_BTN, TOOL_BTN),
+                outlined_icon_button(ICON_PLUS, t(UiKey::ShellIncreaseColumnCount), Message::TableSize(rows, cols + 1), false, TOOL_BTN, TOOL_BTN)].spacing(TOOL_GAP).align_y(iced::Alignment::Center),
+            text_btn(t(UiKey::ShellPaste), Message::TableFloatInsert(request,rows,cols)),
         ]
         .spacing(6)
         .into()
     }
 
     fn view_for_window(&self, id: iced::window::Id) -> Element<'_, Message> {
+        let _locale=i18n_catalog::enter(self.settings.language);
         let Some(window) = self.detached_windows.get(&id) else {
             return self.main_view();
         };
+        if self.setup_draft.is_some(){return setup_ui::detached_notice(self);}
         let active = window.active;
         let panel: Element<'_, Message> = if self.project.is_none() {
-            container(text("Откройте или создайте проект в основном окне").size(FONT_UI).color(pal_muted()))
+            container(localized_text(t(UiKey::ShellOpenOrCreateProjectMain)).size(FONT_UI).color(pal_muted()))
                 .center_x(Length::Fill).center_y(Length::Fill).into()
         } else {
             let scope=self.detached_panel_scope(id,active);
@@ -15519,23 +15820,23 @@ impl App {
         let mut tabs = Row::new().spacing(4).padding([6, 8]);
         for kind in &window.panes {
             let (label, selected) = match kind {
-                PaneKind::Pages => ("Страницы", active == PaneKind::Pages),
-                PaneKind::World => ("Мир", active == PaneKind::World),
-                PaneKind::Editor => ("Редактор", active == PaneKind::Editor),
+                PaneKind::Pages => (t(UiKey::ShellPages), active == PaneKind::Pages),
+                PaneKind::World => (t(UiKey::ShellWorld), active == PaneKind::World),
+                PaneKind::Editor => (t(UiKey::ShellEditor), active == PaneKind::Editor),
             };
             tabs = tabs.push(
-                button(text(label).size(FONT_UI))
+                button(localized_text(label).size(FONT_UI))
                     .padding([6, 12])
                     .style(flat_button_style(selected))
                     .on_press(Message::SelectDetachedTab(id, *kind))
             );
         }
-        let return_label = if window.panes.len() > 1 { "Вернуть все панели" } else { "Вернуть в основное окно" };
+        let return_label = if window.panes.len() > 1 { t(UiKey::ShellReturnAllPanels) } else { t(UiKey::ShellReturnToMainWindow) };
         column![
             row![tabs, horizontal_space(), text_btn(return_label, Message::ReturnDetachedGroup(id))],
-            container(text(match active {
-                PaneKind::Pages => "Перенос страниц внутри этого окна; для ссылок верните панель в основное окно.",
-                _ => "Для перетаскивания объектов между панелями верните панель в основное окно.",
+            container(localized_text(match active {
+                PaneKind::Pages => t(UiKey::ShellPageDragScope),
+                _ => t(UiKey::ShellDragObjectsDockPanel),
             }).size(FONT_SMALL).color(pal_muted())).padding([0,8]),
             container(panel).width(Length::Fill).height(Length::Fill).padding(6),
         ].width(Length::Fill).height(Length::Fill).into()
@@ -15666,6 +15967,7 @@ fn heading_blocks(doc: &Document) -> Vec<(usize, u8, String)> {
 }
 
 struct PageCanvas<'a> {
+    locale: i18n::Locale,
     doc: &'a Document,
     layout: &'a DocumentLayout,
     caret: Option<CaretRect>,
@@ -16014,6 +16316,7 @@ impl<'a> canvas::Program<Message> for PageCanvas<'a> {
 
 impl PageCanvas<'_> {
     fn draw_visible(&self, renderer: &Renderer, _theme: &Theme, bounds: Rectangle, visible: Rectangle) -> Vec<canvas::Geometry> {
+        let _locale=i18n_catalog::enter(self.locale);
         let mut frame = clipped_frame(renderer, bounds);
         // The manuscript workspace has its own cool light gray; other UI surfaces retain pal_bg().
         frame.fill_rectangle(Point::ORIGIN, bounds.size(),
@@ -16041,7 +16344,9 @@ impl PageCanvas<'_> {
             if let Some(PlacedItem::Lines { lines, .. }) = self.layout.pages.first().and_then(|page| page.items.first()) {
                 if let Some(line) = lines.first() {
                     frame.fill_text(canvas::Text {
-                        content: "Начните писать здесь...".to_string(),
+                        content: t(UiKey::ShellStartWritingHere).to_string(),
+                        font:if self.locale==i18n::Locale::Ru {canvas::Text::default().font}else{localized_pick_font()},
+                        shaping:if self.locale==i18n::Locale::Ru {canvas::Text::default().shaping}else{localized_pick_shaping()},
                         position: Point::new(left + line.x * s, PAGE_TOP_GAP + line.y * s),
                         color: pal_muted(),
                         size: iced::Pixels(12.0 * 4.0 / 3.0 * s),
@@ -16131,7 +16436,9 @@ impl PageCanvas<'_> {
                                         } else {
                                             frame.fill_rectangle(Point::new(x, y), Size::new(image_width * s, image_height * s), Color::from_rgb8(0xF0, 0xF3, 0xF7));
                                             frame.fill_text(canvas::Text {
-                                                content: "Изображение недоступно".to_string(),
+                                                content: t(UiKey::ShellImageUnavailable).to_string(),
+                                                font:if self.locale==i18n::Locale::Ru {canvas::Text::default().font}else{localized_pick_font()},
+                                                shaping:if self.locale==i18n::Locale::Ru {canvas::Text::default().shaping}else{localized_pick_shaping()},
                                                 position: Point::new(x + 4.0 * s, y + 4.0 * s),
                                                 color: Color::from_rgb8(0x8A, 0x42, 0x42),
                                                 size: iced::Pixels(10.0 * s),
@@ -16211,7 +16518,9 @@ impl PageCanvas<'_> {
                                                     } else {
                                                         frame.fill_rectangle(Point::new(x, y), Size::new(image_width * s, image_height * s), Color::from_rgb8(0xF0, 0xF3, 0xF7));
                                                         frame.fill_text(canvas::Text {
-                                                            content: "Изображение недоступно".to_string(),
+                                                            content: t(UiKey::ShellImageUnavailable).to_string(),
+                                                font:if self.locale==i18n::Locale::Ru {canvas::Text::default().font}else{localized_pick_font()},
+                                                shaping:if self.locale==i18n::Locale::Ru {canvas::Text::default().shaping}else{localized_pick_shaping()},
                                                             position: Point::new(x + 4.0 * s, y + 4.0 * s),
                                                             color: Color::from_rgb8(0x8A, 0x42, 0x42),
                                                             size: iced::Pixels(10.0 * s),
@@ -16290,6 +16599,7 @@ fn graph_grid_origin(offset: f32, step: f32) -> f32 {
 static EMPTY_BOARD_SNAPSHOT_IMAGES: std::sync::LazyLock<HashMap<String,(ImageHandle,(u32,u32))>>=std::sync::LazyLock::new(HashMap::new);
 #[derive(Clone, Copy)]
 struct GraphCanvas<'a> {
+    locale:crate::i18n::Locale,
     cards: &'a [BoardCard],
     edges: &'a [BoardConnection],
     selected: Option<i64>,
@@ -16300,6 +16610,7 @@ struct GraphCanvas<'a> {
     native_surface:Option<GraphSurface>,
     image_handles: &'a HashMap<i64, (ImageHandle, (u32, u32))>,
     snapshot_images: &'a HashMap<String,(ImageHandle,(u32,u32))>,
+    adaptive_displays:&'a board_adaptive_canvas::Displays,
     dragged_world_kind: Option<&'a str>,
     /// Карточка, от выхода которой тянется новая связь, и текущая точка указателя (модель).
     port_from: Option<i64>,
@@ -16320,6 +16631,8 @@ fn world_mirror_fields(object: &WorldObject, category: &str, old: Option<&str>) 
     let mut extra=serde_json::from_str::<Value>(&object.extra_json).unwrap_or_else(|_|json!({}));
     if !extra.is_object() { extra=json!({}); }
     extra.as_object_mut().unwrap().remove(writer_world_core::board_fields::LINKED_IMAGE_PREVIEW_KEY);
+    // Adaptive fields belong to this board card only, never a source mirror.
+    extra.as_object_mut().unwrap().remove(writer_world_core::board_adaptive::KEY);
     if let Some(old)=old.and_then(|raw|serde_json::from_str::<Value>(raw).ok()) { preserve_board_local_fields(&mut extra,&old); }
     extra["short_description"]=Value::String(object.short_description.clone());
     extra["description"]=Value::String(object.description.clone());
@@ -16334,7 +16647,7 @@ fn world_mirror_card(current:&BoardCard,object:&WorldObject,category:&str,force_
     let old=card_field_values(&current.extra_json);
     // Strict last explicit writer: World image replacement refreshes the
     // canonical preview without deleting a previous board-local snapshot.
-    if matches!(kind,"character"|"location") && (force_source_image || old.get("image_path").and_then(Value::as_str).unwrap_or("")!=object.image_path.as_str()){
+    if matches!(kind,"character"|"location"|"item"|"organization") && (force_source_image || old.get("image_path").and_then(Value::as_str).unwrap_or("")!=object.image_path.as_str()){
         let mut value:Value=serde_json::from_str(&extra).expect("mirror fields serialized as JSON object");
         value[writer_world_core::board_fields::LINKED_IMAGE_PREVIEW_KEY]=json!("world");
         extra=value.to_string();
@@ -16589,15 +16902,58 @@ fn arrow_head(control: Point, tip: Point, z: f32) -> canvas::Path {
     })
 }
 
-fn arrow_head_before_port(control: Point, endpoint: Point, zoom: f32) -> canvas::Path {
-    let (dx,dy)=(endpoint.x-control.x,endpoint.y-control.y);
-    let len=dx.hypot(dy).max(0.001);
-    let (dx,dy)=(dx/len,dy/len);
-    let tip=Point::new(endpoint.x-dx*5.2,endpoint.y-dy*5.2);
-    arrow_head(Point::new(tip.x-dx,tip.y-dy),tip,zoom.max(0.67))
+// A single geometry source for paint and hit-testing. Most edges retain
+// exactly their existing cubic; a lower-hub end adds a short side approach
+// around the context panel, never a hidden stroke underneath it.
+#[derive(Clone,Copy,Debug,PartialEq)]
+struct BoardCubic { from:Point,c1:Point,c2:Point,to:Point }
+impl BoardCubic {
+    fn scaled(self,z:f32)->Self {
+        let scale=|p:Point|Point::new(p.x*z,p.y*z);
+        Self{from:scale(self.from),c1:scale(self.c1),c2:scale(self.c2),to:scale(self.to)}
+    }
+    fn reversed(self)->Self {Self{from:self.to,c1:self.c2,c2:self.c1,to:self.from}}
+}
+#[derive(Clone,Copy)]
+struct BoardRoute {
+    start:Option<BoardCubic>, main:BoardCubic, end:Option<BoardCubic>,
+}
+impl BoardRoute {
+    fn segments(self)->impl Iterator<Item=BoardCubic> {
+        [self.start,Some(self.main),self.end].into_iter().flatten()
+    }
+    fn last(self)->BoardCubic {self.end.unwrap_or(self.main)}
+    fn scaled(self,z:f32)->Self{Self{start:self.start.map(|s|s.scaled(z)),main:self.main.scaled(z),end:self.end.map(|s|s.scaled(z))}}
+}
+fn hub_bottom_approach(card:&BoardCard,anchor:&str,at:Point,other:Point)->Option<(BoardCubic,&'static str)> {
+    if card.card_type!="hub"||normalize_graph_anchor(anchor)!="bottom"{return None;}
+    let right=other.x>=at.x;
+    let side=if right{"right"}else{"left"};
+    let x=if right{card.x as f32+card_size(card).width+18.}else{card.x as f32-18.};
+    let y=at.y+board_cards::HUB_PANEL_GAP*0.52;
+    // Keep every control point in the gap: convex-hull geometry guarantees
+    // the whole segment remains above the rectangular context preview.
+    let exit=Point::new(x,y);
+    Some((BoardCubic{from:at,c1:Point::new(at.x,y),c2:Point::new(at.x+(x-at.x)*0.45,y),to:exit},side))
+}
+fn board_route(source:&BoardCard,target:Option<&BoardCard>,from:Point,to:Point,sa:&str,ta:&str,reach:f32)->BoardRoute{
+    let start=hub_bottom_approach(source,sa,from,to);
+    let end=target.and_then(|card|hub_bottom_approach(card,ta,to,from));
+    let a=start.map_or(from,|(s,_)|s.to);let b=end.map_or(to,|(s,_)|s.to);
+    let (c1,c2)=edge_curve_for_anchors(a,b,start.map_or(sa,|(_,side)|side),end.map_or(ta,|(_,side)|side),reach);
+    BoardRoute{start:start.map(|(s,_)|s),main:BoardCubic{from:a,c1,c2,to:b},end:end.map(|(s,_)|s.reversed())}
+}
+fn route_arrow_head(route:BoardRoute,z:f32)->canvas::Path {
+    let last=route.last();
+    let mut scale=z.max(0.67);
+    // The true endpoint remains the arrow tip, not an offset independent
+    // of the painted curve. Lower-hub arrows must fit the actual gap.
+    if route.end.is_some(){scale=scale.min(board_cards::HUB_PANEL_GAP*z/12.);}
+    arrow_head(last.c2,last.to,scale)
 }
 
 fn node_contains(card: &BoardCard, p: Point) -> bool {
+    if board_adaptive_canvas::contains(card,p){return true;}
     if let Some(contains)=board_cards::special_contains(card,p){return contains;}
     let x = card.x as f32;
     let y = card.y as f32;
@@ -16642,7 +16998,7 @@ fn board_curve_hull(from: Point, c1: Point, c2: Point, to: Point) -> Option<Rect
 fn board_curve_visible(from: Point, c1: Point, c2: Point, to: Point,
     zoom: f32, width: f32, visible: &Rectangle) -> bool
 {
-    // arrow_head_before_port: 5.2px gap and a 10×4.5 arrow at max(z,.67).
+    // A 10×4.5 arrow at max(z,.67), attached to the actual curve tip.
     // The full hull includes collinear backtracking and crossing edges even
     // when both cards are offscreen. Two extra pixels cover stroke AA.
     let margin=5.2 + 14.5*zoom.max(0.67) + width*0.5 + 2.;
@@ -16675,7 +17031,7 @@ impl BoardLabelOcclusion {
     fn new(cards: &[BoardCard], zoom: f32) -> Self {
         let mut index=Self{rects:Vec::with_capacity(cards.len()),cells:HashMap::new(),overflow:Vec::new()};
         for card in cards {
-            let size=card_size(card);
+            let size=board_adaptive_canvas::footprint(card);
             let rect=Rectangle::new(Point::new(card.x as f32*zoom,card.y as f32*zoom),Size::new(size.width*zoom,size.height*zoom));
             let i=index.rects.len();index.rects.push(rect);
             if let Some((x0,x1,y0,y1))=Self::grid_cells(rect) {
@@ -16706,16 +17062,19 @@ impl BoardLabelOcclusion {
 
 impl<'a> GraphCanvas<'a> {
     fn card_at_with_title(&self,m:Point,z:f32)->Option<&BoardCard>{
+        let _locale=crate::i18n_catalog::enter(self.locale);
         if let Some(card)=self.cards.iter().rev().find(|c|node_contains(c,m)){return Some(card);}
         let point=Point::new(m.x*z,m.y*z);
         self.cards.iter().rev().find(|card| board_cards::visual_card_bounds(card,z).contains(point) && board_cards::external_title(card,z).is_some_and(|label|
-            label.rect.contains(point)&&!self.cards.iter().any(|other|{let s=card_size(other); other.id!=card.id&&label.rect.intersects(&Rectangle::new(Point::new(other.x as f32*z,other.y as f32*z),Size::new(s.width*z,s.height*z)))})))
+            label.rect.contains(point)&&!self.cards.iter().any(|other|{let s=board_adaptive_canvas::footprint(other); other.id!=card.id&&label.rect.intersects(&Rectangle::new(Point::new(other.x as f32*z,other.y as f32*z),Size::new(s.width*z,s.height*z)))})))
     }
     fn compatible_world_drop_card(&self,point:Point)->Option<i64>{
         let kind=self.dragged_world_kind?;
         let card=self.cards.iter().rev().find(|c|node_contains(c,point))?;
-        board_cards::hit_world_field(card,point)
-            .filter(|target|target.accepts(&card.card_type,kind)).map(|_|card.id)
+        if let Some(target)=board_cards::hit_world_field(card,point){
+            return target.accepts(&card.card_type,kind).then_some(card.id);
+        }
+        board_adaptive_canvas::drop_target(card,point).map(|_|card.id)
     }
     fn inline_at(&self,m:Point,z:f32)->Option<(i64,board_cards::CardControl)> {
         if self.link_mode || self.port_from.is_some() || z<0.44 {return None;}
@@ -16743,21 +17102,32 @@ impl<'a> GraphCanvas<'a> {
             Some((distance(origin),item))
         }).min_by(|a,b|a.0.total_cmp(&b.0));
         nearest.and_then(|(d,item)| {
-            let conventional=board_port_at(self.cards,m,z).and_then(|(id,side)|by_id.get(&id).map(|c|distance(graph_anchor_point(c,side))));
+            let conventional=self.source_hit_port(m,z).and_then(|(id,side)|by_id.get(&id).map(|c|distance(graph_anchor_point(c,side))));
             (!conventional.is_some_and(|p|p+0.01<d)).then_some(item)
         })
     }
 
-    fn source_port_offered(&self,id:i64,side:&str)->bool {
-        self.cards.iter().find(|c|c.id==id).is_some_and(|c|
-            c.card_type!="ending" && (c.card_type!="condition" ||
-                matches!(side,"left"|"right")&&board_workspace::connection_kind(c,self.edges,Some(side))!="next"))
+    fn source_port_offered_for(&self,card:&BoardCard,side:&str)->bool {
+        card.card_type!="ending"&&(card.card_type!="condition"||
+            matches!(side,"left"|"right")&&board_workspace::connection_kind(card,self.edges,Some(side))!="next")
     }
 
-    fn terminal_port(&self, id: i64, side: &str) -> bool {
-        self.cards.iter().any(|c|c.id == id && c.card_type == "ending") &&
-            self.edges.iter().any(|e| (e.target_card_id == id && normalize_graph_anchor(&e.target_anchor)==side) ||
-                (e.source_card_id == id && normalize_graph_anchor(&e.source_anchor)==side))
+    fn source_port_offered(&self,id:i64,side:&str)->bool {
+        self.cards.iter().find(|c|c.id==id).is_some_and(|c|self.source_port_offered_for(c,side))
+    }
+
+    fn terminal_port_for(&self,card:&BoardCard,side:&str)->bool {
+        card.card_type=="ending"&&self.edges.iter().any(|e|
+            (e.target_card_id==card.id&&normalize_graph_anchor(&e.target_anchor)==side)||
+            (e.source_card_id==card.id&&normalize_graph_anchor(&e.source_anchor)==side))
+    }
+
+    fn source_hit_port(&self,m:Point,z:f32)->Option<(i64,&'static str)> {
+        board_workspace::board_port_at_where(self.cards,m,z,|card,side|self.link_mode||self.source_port_offered_for(card,side)||self.terminal_port_for(card,side))
+    }
+
+    fn terminal_port(&self,id:i64,side:&str)->bool {
+        self.cards.iter().find(|c|c.id==id).is_some_and(|card|self.terminal_port_for(card,side))
     }
 
     /// Ближайшая связь к точке `m` (в координатах модели), если она проходит рядом.
@@ -16771,19 +17141,17 @@ impl<'a> GraphCanvas<'a> {
             let (Some(a), Some(b)) = (by_id.get(&edge.source_card_id), by_id.get(&edge.target_card_id)) else { continue };
             let from=board_edge_origin(a,edge,z,outgoing.get(&a.id).map(Vec::as_slice).unwrap_or(&[]),&by_id);
             let to = graph_anchor_point(b, &edge.target_anchor);
-            let (c1, c2) = edge_curve_for_anchors(from, to, board_edge_source_anchor(a,edge), &edge.target_anchor, 40.0);
-            if let Some(hull)=board_curve_hull(from,c1,c2,to) {
-                // Be conservative about floating-point interpolation at extreme model coordinates.
-                let roundoff=[from,c1,c2,to].iter().fold(0.01_f32,|v,p|v.max(p.x.abs().max(p.y.abs())*f32::EPSILON*8.));
-                if !hull.expand(tolerance+roundoff).contains(m) { continue; }
-            }
-            let mut previous = from;
-            for step in 1..=32 {
-                let p = bezier_point(from, c1, c2, to, step as f32 / 32.0);
-                let d = point_segment_distance(m, previous, p);
-                previous = p;
-                if d <= tolerance && best.map_or(true, |(bd, _)| d < bd) {
-                    best = Some((d, edge.id));
+            let route=board_route(a,Some(b),from,to,board_edge_source_anchor(a,edge),&edge.target_anchor,40.);
+            for BoardCubic{from,c1,c2,to} in route.segments(){
+                if let Some(hull)=board_curve_hull(from,c1,c2,to) {
+                    let roundoff=[from,c1,c2,to].iter().fold(0.01_f32,|v,p|v.max(p.x.abs().max(p.y.abs())*f32::EPSILON*8.));
+                    if !hull.expand(tolerance+roundoff).contains(m) { continue; }
+                }
+                let mut previous=from;
+                for step in 1..=32{
+                    let p=bezier_point(from,c1,c2,to,step as f32/32.);
+                    let d=point_segment_distance(m,previous,p);previous=p;
+                    if d<=tolerance&&best.is_none_or(|(bd,_)|d<bd){best=Some((d,edge.id));}
                 }
             }
         }
@@ -16838,6 +17206,20 @@ fn draw_board_edge(frame: &mut Frame, from: Point, c1: Point, c2: Point, to: Poi
     }
 }
 
+fn draw_board_route(frame:&mut Frame,route:BoardRoute,color:Color,width:f32){
+    if route.start.is_none()&&route.end.is_none(){
+        let BoardCubic{from,c1,c2,to}=route.main;
+        draw_board_edge(frame,from,c1,c2,to,color,width);
+    }else{
+        let path=canvas::Path::new(|b|{
+            let first=route.start.unwrap_or(route.main);
+            b.move_to(first.from);
+            for s in route.segments(){b.bezier_curve_to(s.c1,s.c2,s.to);}
+        });
+        frame.stroke(&path,canvas::Stroke::default().with_color(color).with_width(width));
+    }
+}
+
 #[derive(Default)]
 struct GraphCanvasState {
     native_gesture:Option<GraphNativeGesture>,
@@ -16877,6 +17259,7 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> (event::Status, Option<Message>) {
+        let _locale=crate::i18n_catalog::enter(self.locale);
         if self.pending_target_anchor.is_some() { return (event::Status::Ignored,None); }
         let z = self.zoom;
         match event {
@@ -16903,7 +17286,7 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                     }
                     // Средняя кнопка мыши перемещает всё полотно, не меняя координаты узлов.
                     // Выход справа (круг на правом крае) тянет новую связь.
-                    if let Some((id, anchor)) = board_port_at(self.cards, m, z) {
+                    if let Some((id, anchor)) = self.source_hit_port(m,z) {
                         if self.link_mode {
                             return (event::Status::Captured, Some(self.gesture_message(state,Message::GraphPress { id, dx: 0.0, dy: 0.0,pointer:Some(m) })));
                         }
@@ -16993,6 +17376,7 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                             board_cards::CardControl::EditOption(label)=>return (event::Status::Captured,Some(Message::BoardEditOption(id,label))),
                             board_cards::CardControl::SceneText=>BoardInlineAction::OpenSceneText,
                             board_cards::CardControl::NoteText=>return (event::Status::Captured,Some(Message::BoardNoteEdit(id))),
+                            board_cards::CardControl::RenameTitle=>return (event::Status::Captured,self.native_surface.map(|surface|Message::BoardVisualRename{surface,id})),
                             board_cards::CardControl::EndingTest=>BoardInlineAction::RehearseEnding,
                             board_cards::CardControl::Follow(edge)=>BoardInlineAction::FollowChoiceEdge(edge),
                             board_cards::CardControl::ChoiceCable(_)=>return (event::Status::Captured,None),
@@ -17017,6 +17401,7 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
     }
 
     fn mouse_interaction(&self, _: &GraphCanvasState, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
+        let _locale=crate::i18n_catalog::enter(self.locale);
         let Some(p) = cursor.position_in(bounds) else { return mouse::Interaction::default() };
         let m = graph_screen_to_model(p, self.zoom, self.offset);
         if self.dragged_world_kind.is_some(){
@@ -17035,7 +17420,7 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
         if let Some((_,action))=self.inline_at(m,self.zoom) {
             return if matches!(action,board_cards::CardControl::ChoiceCable(_)) {mouse::Interaction::Crosshair} else {mouse::Interaction::Pointer};
         }
-        if let Some((id,side)) = board_port_at(self.cards,m,self.zoom) {
+        if let Some((id,side)) = self.source_hit_port(m,self.zoom) {
             if self.terminal_port(id,side) { return mouse::Interaction::Pointer; }
             if self.source_port_offered(id,side) { return mouse::Interaction::Crosshair; }
         }
@@ -17064,6 +17449,7 @@ impl GraphCanvas<'_> {
 
     fn draw_board(&self, renderer: &Renderer, bounds: Rectangle, cursor: mouse::Cursor,
         clip: Rectangle, optimize: bool) -> Vec<canvas::Geometry> {
+        let _locale=crate::i18n_catalog::enter(self.locale);
         let z = self.zoom;
         self.viewport.set(Some(bounds.size()));
         let mut frame = clipped_frame(renderer, bounds);
@@ -17099,26 +17485,25 @@ impl GraphCanvas<'_> {
             if let (Some(a), Some(b)) = (by_id.get(&edge.source_card_id), by_id.get(&edge.target_card_id)) {
                 let from_model=board_edge_origin(a,edge,z,outgoing.get(&a.id).map(Vec::as_slice).unwrap_or(&[]),&by_id);
                 let to_model = graph_anchor_point(b, &edge.target_anchor);
-                let from = Point::new(from_model.x * z, from_model.y * z);
-                let to = Point::new(to_model.x * z, to_model.y * z);
-                let (c1, c2) = edge_curve_for_anchors(from, to, board_edge_source_anchor(a,edge), &edge.target_anchor, 40.0 * z);
+                let route=board_route(a,Some(b),from_model,to_model,board_edge_source_anchor(a,edge),&edge.target_anchor,40.).scaled(z);
+                let BoardCubic{from,c1,c2,to}=route.main;
                 let chosen = self.selected_edge == Some(edge.id);
                 let touches = chosen || self.multi.contains(&a.id) || self.multi.contains(&b.id);
                 let base_color = board_cards::board_tone(0x818181,0x91A0B7);
                 let edge_color = if touches { board_cards::board_accent() } else { base_color };
-                let width = if chosen { (3.0*z).max(1.8) } else if touches { (2.3*z).max(1.5) } else { (1.55*z).max(1.15) };
-                if !optimize || board_curve_visible(from,c1,c2,to,z,width,&edge_visible) {
-                    draw_board_edge(&mut frame,from,c1,c2,to,edge_color,width);
-                    frame.fill(&arrow_head_before_port(c2,to,z),edge_color);
+                let width=if chosen{(3.0*z).max(1.8)}else if touches{(2.3*z).max(1.5)}else{(1.6*z).max(1.5)};
+                if !optimize||route.segments().any(|s|board_curve_visible(s.from,s.c1,s.c2,s.to,z,width,&edge_visible)){
+                    draw_board_route(&mut frame,route,edge_color,width);
+                    frame.fill(&route_arrow_head(route,z),edge_color);
                 }
                 // Подпись связи: своя или по типу (Да / Нет / Вариант), на плашке посреди кривой.
                 let label = if !edge.label.trim().is_empty() {
                     edge.label.trim()
                 } else {
                     match edge.connection_type.as_str() {
-                        "true" => "ДА",
-                        "false" => "НЕТ",
-                        "choice" => "ВАРИАНТ",
+                        "true" => crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardYes),
+                        "false" => crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardNo),
+                        "choice" => crate::i18n_catalog::t(crate::i18n_catalog::UiKey::BoardOption),
                         _ => "",
                     }
                 };
@@ -17135,10 +17520,20 @@ impl GraphCanvas<'_> {
                             half = half.min((gap - 3.*z).max(0.));
                         }
                     }
-                    let capacity = ((2.*half/z-14.)/6.5).floor() as usize;
-                    if capacity < 4 { continue; }
-                    let label = clip_chars(&label,capacity);
-                    let pill_w = (label.chars().count() as f32 * 6.5 + 14.0) * z;
+                    let (label,pill_w)=if self.locale==crate::i18n::Locale::Ru&&!board_cards::contains_cjk(label){
+                        // Preserve the accepted Russian/legacy pill geometry.
+                        let capacity=((2.*half/z-14.)/6.5).floor() as usize;
+                        if capacity<4{continue;}
+                        let label=clip_chars(label,capacity);
+                        let width=(label.chars().count() as f32*6.5+14.)*z;
+                        (label,width)
+                    }else{
+                        let available=(2.*half-14.*z).max(0.);
+                        let label=board_cards::clipped_label(label,available,11.*z,true);
+                        if label.is_empty(){continue;}
+                        let width=board_cards::label_width(&label,11.*z,true)+14.*z;
+                        (label,width)
+                    };
                     let pill = Point::new(mid.x - pill_w * 0.5, mid.y - 9.0 * z);
                     // TinySkia composites Canvas text above shapes, even above a card
                     // painted later. Do not send an occluded pill or its label at all.
@@ -17161,13 +17556,13 @@ impl GraphCanvas<'_> {
                     // Do not guess ink bounds from the approximate pill width.
                     // Canvas text can overhang the pill (wide glyphs/newlines);
                     // retain its exact existing renderer clipping and z-order.
+                    let(font,shaping)=board_cards::label_style(&label,true,false);
                     frame.fill_text(canvas::Text {
                         content: label,
                         position: Point::new(pill.x + 7.0 * z, pill.y + 3.0 * z),
                         color: board_cards::board_ink(),
                         size: iced::Pixels(11.0 * z),
-                        font: iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT },
-                        ..canvas::Text::default()
+                        font,shaping,..canvas::Text::default()
                     });
                 }
             }
@@ -17190,27 +17585,39 @@ impl GraphCanvas<'_> {
                     .unwrap_or_else(||graph_anchor_point(a,sa))
             } else {graph_anchor_point(a,sa)};
             let to = attached.map_or(pointer, |(b, anchor)| graph_anchor_point(b, anchor));
-            let from = Point::new(from.x*z, from.y*z);
-            let to = Point::new(to.x*z, to.y*z);
-            let reach = if attached.is_some() || self.pending_target_anchor.is_some() {40.*z}
-                else {(40.*z).min((to.x-from.x).hypot(to.y-from.y)*0.34)};
-            let (c1,c2) = edge_curve_for_anchors(from, to, sa, ta, reach);
+            let reach=if attached.is_some()||self.pending_target_anchor.is_some(){40.}
+                else{40_f32.min((to.x-from.x).hypot(to.y-from.y)*0.34)};
+            let route=board_route(a,attached.map(|(b,_)|b),from,to,sa,ta,reach).scaled(z);
+            let to=route.last().to;
             let rejected = hit.as_ref().is_some_and(|h|h.error.is_some());
             let stroke = if rejected {rejected_color} else if snap.is_some() {target_color} else {board_cards::board_ink()};
             let halo = board_cards::board_tone(0xFBFBFB,0x1C212A);
-            draw_board_edge(&mut frame,from,c1,c2,to,halo,4.6);
-            draw_board_edge(&mut frame,from,c1,c2,to,stroke,2.4);
+            draw_board_route(&mut frame,route,halo,4.6);
+            draw_board_route(&mut frame,route,stroke,2.4);
             if rejected {
                 rejection_mark=Some((to,halo));
-            } else if snap.is_some() || self.pending_target_anchor.is_some() {
-                frame.fill(&arrow_head_before_port(c2,to,z),stroke);
-            } else {
-                frame.fill(&arrow_head(c2,to,z.max(0.67)),stroke);
+            }else{
+                frame.fill(&route_arrow_head(route,z),stroke);
             }
         }
 
         let pointer = cursor.position_in(bounds).map(|p|graph_screen_to_model(p,z,self.offset));
         let drag_hover_card=pointer.and_then(|m|self.compatible_world_drop_card(m));
+        let hover_controls=self.dragged_world_kind.is_none()&&self.port_from.is_none()&&!self.drag_active&&!self.pan_active&&self.band.is_none();
+        let hover_action=if hover_controls&&!self.link_mode{pointer.and_then(|m|self.inline_at(m,z))}else{None};
+        let hover_choice=pointer.and_then(|m|hover_action.as_ref().and_then(|(id,ctrl)|{
+            let c=by_id.get(id)?;
+            let edges=outgoing.get(id).map(Vec::as_slice).unwrap_or(&[]);
+            let point=match ctrl{
+                board_cards::CardControl::ChoiceCable(label)=>board_cards::choice_wire_origin(c,edges,&by_id,Some(label),None),
+                board_cards::CardControl::Follow(edge)=>board_cards::choice_wire_origin(c,edges,&by_id,None,Some(*edge)),
+                _=>None,
+            }?;
+            ((point.x-m.x).hypot(point.y-m.y)*z<=11.).then_some((*id,point))
+        }));
+        let hover_port=if hover_action.is_none()&&hover_controls{
+            pointer.and_then(|p|self.source_hit_port(p,z))
+        }else{None};
         let visible = Rectangle::new(Point::new(view_x,view_y), bounds.size());
         let new_layer = || {
             let mut layer = clipped_frame(renderer, bounds);
@@ -17221,7 +17628,7 @@ impl GraphCanvas<'_> {
         let mut card_batch = board_cards::CardPaintBatch::default();
         for (index,card) in self.cards.iter().enumerate() {
             // Include external type labels as well as strokes and sockets.
-            let cover = board_cards::visual_card_bounds(card,z).expand(16.);
+            let cover = board_adaptive_canvas::visual_bounds(card,z).expand(16.);
             let Some(cover) = cover.intersection(&visible) else { continue; };
             if card_batch.start_card(cover) {
                 layers.push(frame.into_geometry());
@@ -17240,25 +17647,23 @@ impl GraphCanvas<'_> {
             let surface = board_cards::draw_card_with_images(&mut frame,card,z,outline,outline_w,
                 outgoing.get(&card.id).map(Vec::as_slice).unwrap_or(&[]),&by_id,self.image_handles.get(&card.id),
                 if self.dragged_world_kind.is_none()||drag_hover_card==Some(card.id){pointer}else{None},
-                if self.port_from==Some(card.id) {self.choice_label} else {None},self.snapshot_images,self.dragged_world_kind);
+                if self.port_from==Some(card.id) {self.choice_label} else {None},self.snapshot_images,self.dragged_world_kind,hover_choice.filter(|(id,_)|*id==card.id).map(|(_,point)|point));
+            board_adaptive_canvas::draw(&mut frame,card,z,surface,outline,outline_w,self.adaptive_displays,
+                if drag_hover_card==Some(card.id){pointer}else{None},self.dragged_world_kind);
             let terminal = card.card_type == "ending";
-            let armed = self.port_from == Some(card.id);
-            let near = self.dragged_world_kind.is_none() && pointer.is_some_and(|p|board_workspace::near_card(card,p,z));
-            let nearest = pointer.map(|p|board_workspace::nearest_card_side(card,p));
-            if !near && !armed && !is_target && !(card.card_type=="condition"&&z>=0.58) {continue;}
-            for side in ["top","bottom","left","right"] {
-                if !near && !armed && !is_target && !matches!(side,"left"|"right"){continue;}
+            // The very same nearest eligible target as the click path,
+            // never all four sockets just because a pointer is near a body.
+            let port=if let Some(h)=snap.filter(|h|h.id==card.id){Some((h.anchor,true))}
+                else{hover_port.filter(|(id,_)|*id==card.id).map(|(_,anchor)|(anchor,false))};
+            if let Some((side,captured))=port {
                 let p=graph_anchor_point(card,side);
-                let hovered=near && nearest==Some(side);
-                let captured=snap.is_some_and(|h|h.id==card.id && h.anchor==side);
-                let source=armed && self.port_anchor==Some(side);
-                let radius = if captured {7.5} else if source || hovered {6.} else {(3.8*z).clamp(2.6,5.1)};
+                let radius=if captured{7.5}else{6.};
                 let point = Point::new(p.x*z,p.y*z);
-                let line = if captured { target_color } else if source || hovered { board_cards::board_accent() } else { board_cards::board_soft_ink() };
+                let line=if captured{target_color}else{board_cards::board_accent()};
                 if captured {
                     frame.stroke(&canvas::Path::circle(point,11.),canvas::Stroke::default().with_color(line).with_width(1.6));
                 }
-                let fill = if captured || source || (hovered && !terminal) { line } else {surface};
+                let fill=if captured||!terminal{line}else{surface};
                 if terminal {
                     board_cards::terminal_port(&mut frame,point,radius,line,fill);
                 } else {
@@ -17393,10 +17798,22 @@ fn is_valid_map_hex_color(value: &str) -> bool {
 }
 
 /// Подпись подсказки связи с именем связанного объекта Мира.
+fn map_canvas_font(locale:i18n::Locale)->iced::Font{
+    #[cfg(target_os="windows")]
+    let name=match locale{i18n::Locale::ZhHans=>Some("Microsoft YaHei UI"),i18n::Locale::Ja=>Some("Yu Gothic UI"),_=>None};
+    #[cfg(not(target_os="windows"))]
+    let name=match locale{i18n::Locale::ZhHans=>Some("Noto Sans CJK SC"),i18n::Locale::Ja=>Some("Noto Sans CJK JP"),_=>None};
+    name.map(iced::Font::with_name).unwrap_or_default()
+}
+fn map_canvas_shaping(locale:i18n::Locale,value:&str)->iced::widget::text::Shaping{
+    if matches!(locale,i18n::Locale::ZhHans|i18n::Locale::Ja)||value.chars().any(|c|matches!(c,'\u{3040}'..='\u{30ff}'|'\u{3400}'..='\u{9fff}'|'\u{f900}'..='\u{faff}'|'\u{20000}'..='\u{2ffff}')){
+        iced::widget::text::Shaping::Advanced
+    }else{iced::widget::text::Shaping::Basic}
+}
 fn map_connection_hover_label(label: &str, color: Option<&str>, linked_id: Option<i64>, names: &HashMap<i64, String>) -> String {
     let color = color.filter(|value| is_valid_map_hex_color(value)).unwrap_or("#4C91C7");
     let linked = match linked_id {
-        Some(id) => format!(" · Объект Мира: {}", names.get(&id).map(String::as_str).unwrap_or("объект не найден")),
+        Some(id) => i18n_catalog::f(i18n_catalog::UiKey::MapHoverWorldObject,&[("p0",names.get(&id).map(String::as_str).unwrap_or(i18n_catalog::t(i18n_catalog::UiKey::MapHoverObjectMissing)))]),
         None => String::new(),
     };
     format!("{label} · {color}{linked}")
@@ -17405,6 +17822,7 @@ fn map_connection_hover_label(label: &str, color: Option<&str>, linked_id: Optio
 /// Холст карты: фон, рисунки, связи и метки, масштаб.
 #[derive(Clone,Copy)]
 struct MapCanvas<'a> {
+    locale:i18n::Locale,
     drawing_scope:Option<map_workspace::MapInkScope>,
     map: &'a MapData,
     selected: Option<&'a str>,
@@ -17423,6 +17841,7 @@ struct MapCanvas<'a> {
     drawing_preview: &'a [(f64, f64)],
     eraser_preview: Option<&'a map_ink::EraserPreview>,
     drawing_preview_color: &'a str,
+    drawing_preview_width:f32,
     image_handles: &'a HashMap<String, ImageHandle>,
     world_object_names: &'a HashMap<i64, String>,
 }
@@ -17498,6 +17917,7 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> (event::Status, Option<Message>) {
+        let _locale=i18n_catalog::enter(self.locale);
         let z = self.zoom;
         self.viewport.set(Some(bounds.size()));
         if !self.drawing_mode || (state.drawing_seen && self.drawing_preview.is_empty())
@@ -17703,6 +18123,7 @@ struct MapMarkerCaption { bounds: Rectangle, text: String }
 
 impl MapCanvas<'_> {
     fn marker_captions(&self, layout: &MapMarkerLayout, hovered: Option<&str>, viewport: Size) -> Vec<Option<MapMarkerCaption>> {
+        let _locale=i18n_catalog::enter(self.locale);
         let scale=self.zoom.clamp(0.6,1.6);
         let height=20.*scale;
         let font=11.*scale;
@@ -17781,6 +18202,7 @@ impl MapCanvas<'_> {
 
     fn draw_map(&self,renderer:&Renderer,bounds:Rectangle,cursor:mouse::Cursor,
         clip:Rectangle,optimize:bool)->Vec<canvas::Geometry>{
+        let _locale=i18n_catalog::enter(self.locale);
         let z = self.zoom;
         self.viewport.set(Some(bounds.size()));
         // A separate stacked canvas owns the opaque background. In Iced WGPU, images
@@ -17823,9 +18245,9 @@ impl MapCanvas<'_> {
                 .map(|(x, y)| Point::new(*x as f32 * z, *y as f32 * z)).collect();
             let stroke_color = parse_color(self.drawing_preview_color);
             if preview_points.len() == 1 {
-                frame.fill(&canvas::Path::circle(preview_points[0], 1.8 * z), stroke_color);
+                frame.fill(&canvas::Path::circle(preview_points[0], self.drawing_preview_width*0.45*z), stroke_color);
             } else {
-                draw_map_ink_line(&mut frame,&preview_points,stroke_color,4.0*z);
+                draw_map_ink_line(&mut frame,&preview_points,stroke_color,self.drawing_preview_width*z);
             }
         }
 
@@ -17875,12 +18297,14 @@ impl MapCanvas<'_> {
                 let linked = connection.get("world_object_id").and_then(Value::as_i64);
                 let tooltip = if hovered {
                     map_connection_hover_label(
-                        if label.is_empty() { "Маршрут" } else { label },
+                        if label.is_empty() { i18n_catalog::t(i18n_catalog::UiKey::MapHoverRoute) } else { label },
                         connection.get("color").and_then(Value::as_str), linked, self.world_object_names,
                     )
                 } else { label.to_string() };
                 let scale = z.clamp(0.65, 1.25);
-                let width = (tooltip.chars().count() as f32 * 6.5 + 12.0).min(255.0) * scale;
+                let width = if map_canvas_shaping(self.locale,&tooltip)==iced::widget::text::Shaping::Advanced {
+                    (board_cards::label_width(&tooltip,10.0*scale,false)+12.0*scale).min(255.0*scale)
+                }else{(tooltip.chars().count() as f32 * 6.5 + 12.0).min(255.0) * scale};
                 let height = 19.0 * scale;
                 // Parallel, near-vertical routes have nearly the same label row.
                 // Keep their text apart, not just their geometry and hit boxes.
@@ -17898,7 +18322,7 @@ impl MapCanvas<'_> {
                     frame.fill_rectangle(label_pos, Size::new(width, 19.0 * scale), if is_dark() { Color::from_rgb8(0x2A, 0x30, 0x37) } else { Color::WHITE });
                     frame.stroke(&canvas::Path::rectangle(label_pos, Size::new(width, 19.0 * scale)), canvas::Stroke::default().with_color(edge_color).with_width(scale));
                 }
-                frame.fill_text(canvas::Text { content: tooltip, position: Point::new(label_pos.x + 5.0 * scale, label_pos.y + 3.0 * scale), color: edge_color, size: iced::Pixels(10.0 * scale), ..canvas::Text::default() });
+                frame.fill_text(canvas::Text { font:map_canvas_font(self.locale),shaping:map_canvas_shaping(self.locale,&tooltip),content: tooltip, position: Point::new(label_pos.x + 5.0 * scale, label_pos.y + 3.0 * scale), color: edge_color, size: iced::Pixels(10.0 * scale), ..canvas::Text::default() });
             }
         }
 
@@ -17951,8 +18375,8 @@ impl MapCanvas<'_> {
                 frame.stroke(&circle,canvas::Stroke::default().with_color(if selected{pal_text()}else{Color::WHITE}).with_width(if selected{3.}else{1.5}));
             }
             if marker.image_path.is_empty() || !self.image_handles.contains_key(&marker.image_path) {
-                let glyph = match marker.kind.as_str() { "character" => "П", "event" => "С", "item" => "В", "organization" => "О", _ => "М" };
-                frame.fill_text(canvas::Text { content: glyph.to_string(), position: Point::new(center.x - 3.5 * ui_scale, center.y - 6.5 * ui_scale), color: if marker.color.is_empty() && !matches!(marker.kind.as_str(), "character" | "event" | "item" | "organization") { if is_dark() { Color::WHITE } else { on_accent() } } else { Color::WHITE }, size: iced::Pixels(9.0 * ui_scale), ..canvas::Text::default() });
+                let glyph = i18n_catalog::t(match marker.kind.as_str() { "character" => i18n_catalog::UiKey::MapGlyphCharacter, "event" => i18n_catalog::UiKey::MapGlyphEvent, "item" => i18n_catalog::UiKey::MapGlyphItem, "organization" => i18n_catalog::UiKey::MapGlyphOrganization, _ => i18n_catalog::UiKey::MapGlyphPlace });
+                frame.fill_text(canvas::Text { font:map_canvas_font(self.locale),shaping:map_canvas_shaping(self.locale,glyph),content: glyph.to_string(), position: Point::new(center.x - 3.5 * ui_scale, center.y - 6.5 * ui_scale), color: if marker.color.is_empty() && !matches!(marker.kind.as_str(), "character" | "event" | "item" | "organization") { if is_dark() { Color::WHITE } else { on_accent() } } else { Color::WHITE }, size: iced::Pixels(9.0 * ui_scale), ..canvas::Text::default() });
             }
             // Названия меток и связей включаются общей настройкой, как в Python.
             if shape_visible && (self.link_from == Some(marker.id.as_str()) || (self.linking && hovered_marker_id == Some(marker.id.as_str()))) {
@@ -17978,6 +18402,8 @@ impl MapCanvas<'_> {
                     frame.stroke(&canvas::Path::rectangle(label_pos, Size::new(label_width, 20.0 * ui_scale)), canvas::Stroke::default().with_color(if selected { pal_accent_outline() } else { pal_border() }).with_width(1.0 * ui_scale));
                 }
                 frame.fill_text(canvas::Text {
+                    font:map_canvas_font(self.locale),
+                    shaping:map_canvas_shaping(self.locale,&text),
                     content: text,
                     position: Point::new(label_pos.x + 5.0 * ui_scale, label_pos.y + 3.0 * ui_scale),
                     color: pal_text(),
@@ -18131,7 +18557,7 @@ fn main() -> iced::Result {
             default_text_size: iced::Pixels(FONT_UI),
             ..Default::default()
         })
-        .run_with(App::new)
+        .run_with(App::new_for_launch)
 }
 
 #[cfg(test)]
@@ -18907,7 +19333,7 @@ mod map_cluster_tests {
             ..MapData::default()
         };
         let canvas = MapCanvas{
-            drawing_scope:None,
+            locale:i18n::Locale::Ru,drawing_scope:None,
             map: &map,
             selected: None,
             multi: &HashSet::new(),
@@ -18922,7 +19348,7 @@ mod map_cluster_tests {
             viewport: &std::cell::Cell::new(None),
             drawing_mode: false, erasing:false,
             drawing_preview: &[],eraser_preview:None,
-            drawing_preview_color: writer_world_core::map_model::DRAWING_COLOR,
+            drawing_preview_color: writer_world_core::map_model::DRAWING_COLOR,drawing_preview_width:writer_world_core::map_model::DRAWING_WIDTH as f32,
             image_handles: &HashMap::new(),
             world_object_names: &HashMap::new(),
         };
@@ -19611,7 +20037,7 @@ mod page_viewport_tests {
     }
 
     fn canvas_for<'a>(doc: &'a Document, layout: &'a DocumentLayout, images: &'a HashMap<String, ImageHandle>, selection: Option<(Position,Position)>, caret: Option<CaretRect>) -> PageCanvas<'a> {
-        PageCanvas { doc, layout, caret, selection, image_handles: images, dragging: false, ctrl: false, hover: None, ink: None }
+        PageCanvas { locale: i18n::Locale::Ru, doc, layout, caret, selection, image_handles: images, dragging: false, ctrl: false, hover: None, ink: None }
     }
 
     fn pixels_from(renderer: Renderer, size: Size<u32>) -> Vec<u8> {
@@ -19972,7 +20398,7 @@ mod beta8_stage3_tests {
             let y=PAGE_TOP_GAP+page as f32*stride+(line.y+5.)*scale;
             let size=Size::new(width,2000.);
             let renderer=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
-            let mut canvas=ViewportPageCanvas{revision:app.editor.document_revision(),program:PageCanvas{doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,dragging:false,ctrl:false,hover:None,ink:None},width:Length::Fixed(size.width),height:Length::Fixed(size.height)};
+            let mut canvas=ViewportPageCanvas{revision:app.editor.document_revision(),program:PageCanvas{ locale: i18n::Locale::Ru,doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,dragging:false,ctrl:false,hover:None,ink:None},width:Length::Fixed(size.width),height:Length::Fixed(size.height)};
             let mut tree=Tree::new(&canvas as &dyn Widget<Message,Theme,Renderer>);
             let node=canvas.layout(&mut tree,&renderer,&layout::Limits::new(size,size));
             let mut clipboard=iced::advanced::clipboard::Null;
@@ -20067,7 +20493,7 @@ mod beta8_stage3_tests {
             let at=Point::new(left+x*scale,PAGE_TOP_GAP+page as f32*stride+y*scale);
             let size=Size::new(width,2000.);
             let renderer=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
-            let mut canvas=ViewportPageCanvas{revision:app.editor.document_revision(),program:PageCanvas{doc:app.editor.document(),layout:&app.layout,caret:None,selection:app.editor.selection_range(),image_handles:&app.image_handles,dragging:false,ctrl:false,hover:None,ink:None},width:Length::Fixed(size.width),height:Length::Fixed(size.height)};
+            let mut canvas=ViewportPageCanvas{revision:app.editor.document_revision(),program:PageCanvas{ locale: i18n::Locale::Ru,doc:app.editor.document(),layout:&app.layout,caret:None,selection:app.editor.selection_range(),image_handles:&app.image_handles,dragging:false,ctrl:false,hover:None,ink:None},width:Length::Fixed(size.width),height:Length::Fixed(size.height)};
             let mut tree=Tree::new(&canvas as &dyn Widget<Message,Theme,Renderer>);let node=canvas.layout(&mut tree,&renderer,&layout::Limits::new(size,size));
             let mut clipboard=iced::advanced::clipboard::Null;let mut msgs=Vec::new();let mut sh=iced::advanced::Shell::new(&mut msgs);
             let status=canvas.on_event(&mut tree,Event::Mouse(mouse::Event::ButtonPressed(button)),iced::advanced::Layout::new(&node),mouse::Cursor::Available(at),&renderer,&mut clipboard,&mut sh,&Rectangle::with_size(size));
@@ -20211,7 +20637,7 @@ mod beta8_stage3_tests {
             let y=PAGE_TOP_GAP+page as f32*stride+(line.y+5.)*scale;
             let size=Size::new(width,2000.);
             let renderer=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
-            let mut canvas=ViewportPageCanvas{revision:app.editor.document_revision(),program:PageCanvas{doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,dragging:false,ctrl:false,hover:None,ink:None},width:Length::Fixed(size.width),height:Length::Fixed(size.height)};
+            let mut canvas=ViewportPageCanvas{revision:app.editor.document_revision(),program:PageCanvas{ locale: i18n::Locale::Ru,doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,dragging:false,ctrl:false,hover:None,ink:None},width:Length::Fixed(size.width),height:Length::Fixed(size.height)};
             let mut tree=Tree::new(&canvas as &dyn Widget<Message,Theme,Renderer>);
             let node=canvas.layout(&mut tree,&renderer,&layout::Limits::new(size,size));
             let mut clipboard=iced::advanced::clipboard::Null;
@@ -20359,7 +20785,7 @@ mod beta8_stage3_tests {
             let stride=app.layout.config.page_height*scale+SCREEN_GAP;
             let at=Point::new(left+(line.x+10.)*scale,PAGE_TOP_GAP+page as f32*stride+(line.y+5.)*scale);
             let s=Size::new(width,2000.);let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
-            let mut canvas=ViewportPageCanvas{revision:app.editor.document_revision(),program:PageCanvas{doc:app.editor.document(),layout:&app.layout,caret:None,selection:app.editor.selection_range(),image_handles:&app.image_handles,dragging:false,ctrl:false,hover:None,ink:None},width:Length::Fixed(s.width),height:Length::Fixed(s.height)};
+            let mut canvas=ViewportPageCanvas{revision:app.editor.document_revision(),program:PageCanvas{ locale: i18n::Locale::Ru,doc:app.editor.document(),layout:&app.layout,caret:None,selection:app.editor.selection_range(),image_handles:&app.image_handles,dragging:false,ctrl:false,hover:None,ink:None},width:Length::Fixed(s.width),height:Length::Fixed(s.height)};
             let mut tree=Tree::new(&canvas as &dyn Widget<Message,Theme,Renderer>);let n=canvas.layout(&mut tree,&r,&layout::Limits::new(s,s));
             let mut msgs=Vec::new();let mut sh=iced::advanced::Shell::new(&mut msgs);let mut cb=iced::advanced::clipboard::Null;
             let status=canvas.on_event(&mut tree,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),iced::advanced::Layout::new(&n),mouse::Cursor::Available(at),&r,&mut cb,&mut sh,&Rectangle::with_size(s));
@@ -21464,7 +21890,7 @@ mod beta8_stage4_tests {
             update(&mut app,Message::MapConnectionColorPreset{color:"#FF0102".into(),scope:scope.clone()});unchanged(&app,&model,&original);
             update(&mut app,Message::MapConnectionColorReset(scope));unchanged(&app,&model,&original);
             let scope=app.map_endpoint_scope();
-            update(&mut app,Message::MapConnectionWorldObject{value:"Без привязки".into(),scope});unchanged(&app,&model,&original);
+            update(&mut app,Message::MapConnectionWorldObject{value:None,scope});unchanged(&app,&model,&original);
             update(&mut app,Message::MapConnectionDelete);app.apply_map_removal();
             unchanged(&app,&model,&original);assert_eq!(app.map_connection_selected.as_deref(),Some(route.as_str()));cancel(&mut app);
             update(&mut app,Message::Tool(Tool::MapLink));
@@ -21574,12 +22000,12 @@ mod beta8_stage4_tests {
     }
     fn group_event(app:&mut App,state:&mut MapCanvasState,ev:mouse::Event,at:Point)->Option<Message>{
         let canvas=MapCanvas{
-            drawing_scope:None,
+            locale:i18n::Locale::Ru,drawing_scope:None,
             map:&app.map,selected:app.map_selected.as_deref(),multi:&app.map_multi,
             zoom:app.map_zoom,offset:app.map_offset,show_labels:app.map_labels_visible,
             name_preview:None,placing:false,linking:false,link_from:None,selected_route:None,
             viewport:&app.map_studio.viewport,drawing_mode:false,erasing:false,drawing_preview:&[],
-            eraser_preview:None,drawing_preview_color:writer_world_core::map_model::DRAWING_COLOR,
+            eraser_preview:None,drawing_preview_color:writer_world_core::map_model::DRAWING_COLOR,drawing_preview_width:writer_world_core::map_model::DRAWING_WIDTH as f32,
             image_handles:&app.map_image_handles,world_object_names:&app.map_world_object_names,
         };
         let(_,msg)=canvas::Program::update(&canvas,state,canvas::Event::Mouse(ev),GROUP_BOUNDS,mouse::Cursor::Available(at));
@@ -21989,7 +22415,7 @@ mod beta8_stage5_board_tests {
 
     fn program<'a>(cards:&'a[BoardCard],edges:&'a[BoardConnection],viewport:&'a std::cell::Cell<Option<Size>>,
         images:&'a HashMap<i64,(ImageHandle,(u32,u32))>,multi:&'a HashSet<i64>,zoom:f32,offset:(f32,f32)) ->GraphCanvas<'a>{
-        GraphCanvas {cards,edges,selected:Some(3),zoom,viewport,offset,pan_active:false,native_surface:None,image_handles:images,snapshot_images:std::sync::LazyLock::force(&EMPTY_BOARD_SNAPSHOT_IMAGES),dragged_world_kind:None,
+        GraphCanvas {locale:crate::i18n_catalog::current_locale(),cards,edges,selected:Some(3),zoom,viewport,offset,pan_active:false,native_surface:None,image_handles:images,snapshot_images:std::sync::LazyLock::force(&EMPTY_BOARD_SNAPSHOT_IMAGES),adaptive_displays:&board_adaptive_canvas::EMPTY_DISPLAYS,dragged_world_kind:None,
             port_from:None,port_pointer:None,port_anchor:None,choice_label:None,pending_target_anchor:None,
             drag_active:false,link_mode:false,selected_edge:Some(1),multi,band:None}
     }
@@ -22898,7 +23324,7 @@ mod beta9_page_link_picker_tests {
         let count = options.len();
         let mut picker = app.page_link_picker();
         let mut tree = Tree::new(picker.as_widget());
-        let renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(12.)));
+        let mut renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(12.)));
         let node = picker.as_widget().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, Size::new(296., 60.)));
         let field = iced::advanced::Layout::new(&node);
         let cursor = mouse::Cursor::Available(field.bounds().center());
@@ -22914,6 +23340,34 @@ mod beta9_page_link_picker_tests {
         let menu = overlay.layout(&renderer, screen.size());
         let layout = iced::advanced::Layout::new(&menu);
         let bounds = layout.bounds();
+        if board_cards::contains_cjk(&options[index].label){
+            // Actual native overlay uses the chosen font/shaping; assert
+            // glyph IDs and entire row visibility, not only model strings.
+            use iced::advanced::{renderer as render_style,Renderer as _};
+            use iced::advanced::graphics::text::Paragraph;
+            use iced::advanced::text::{Paragraph as _,Text as MeasuredText,LineHeight,Wrapping};
+            let theme=app.theme();let palette=theme.extended_palette();
+            renderer.with_layer(bounds,|r|overlay.draw(r,&theme,&render_style::Style{text_color:palette.background.base.text},layout,mouse::Cursor::Unavailable));
+            let Renderer::Secondary(ref mut skia)=renderer else{panic!("expected TinySkia")};
+            let mut found=false;
+            for layer in skia.layers(){for list in &layer.text{for entry in list.as_slice(){
+                if let iced_tiny_skia::graphics::text::Text::Cached{content,font,shaping,size,clip_bounds,bounds:tb,..}=entry{
+                    if content!=&options[index].label{continue;}
+                    assert_eq!((*font,*shaping),app.page_picker_style());
+                    assert_eq!(*shaping,iced::widget::text::Shaping::Advanced);
+                    let paragraph=Paragraph::with_text(MeasuredText{content,bounds:Size::INFINITY,size:*size,line_height:LineHeight::Relative(1.2),font:*font,
+                        horizontal_alignment:iced::alignment::Horizontal::Left,vertical_alignment:iced::alignment::Vertical::Top,
+                        shaping:*shaping,wrapping:Wrapping::None});
+                    let glyphs=paragraph.buffer().layout_runs().flat_map(|run|run.glyphs.iter()).collect::<Vec<_>>();
+                    assert!(!glyphs.is_empty()&&glyphs.iter().all(|g|g.glyph_id!=0),"missing actual picker glyph: {content}");
+                    let available=clip_bounds.x+clip_bounds.width-tb.x;
+                    assert!(paragraph.min_width()<=available+1.,"clipped actual picker row: {content}");
+                    eprintln!("PICKER actual {:?} {shaping:?}: {}/{} pixels, {} nonmissing glyphs, {content}",i18n_catalog::current_locale(),paragraph.min_width(),available,glyphs.len());
+                    found=true;
+                }
+            }}}
+            assert!(found,"CJK picker row wasn't painted");
+        }
         let row_height = bounds.height / count as f32;
         assert!(row_height > 0.);
         let point = Point::new(bounds.center_x(), bounds.y + (index as f32 + 0.5) * row_height);
@@ -23133,20 +23587,31 @@ mod beta9_page_link_picker_tests {
         let labels: HashMap<_, _> = options.iter().map(|o| (o.id, o.label.as_str())).collect();
         assert_eq!(labels[&source], "Источник");
         assert_eq!(labels[&unique], unique_title);
-        assert_eq!(labels[&b], format!("Вторая папка / {title}"));
-        assert!(labels[&a].contains(&format!("[#{a}] Первая папка / {title}")));
-        assert!(labels[&c].contains(&format!("[#{c}] Первая папка / {title}")));
+        for (id,parent,full) in [(a,"Первая папка",format!("[#{a}] Первая папка / {title}")),
+            (b,"Вторая папка",format!("Вторая папка / {title}")),
+            (c,"Первая папка",format!("[#{c}] Первая папка / {title}"))]{
+            let width=app.page_picker_width(&full);
+            eprintln!("PICKER exact full id={id}: {width:.2}/286.00; rendered option: {}",labels[&id]);
+            if width<=286.{assert_eq!(labels[&id],full,"fitting full label must be unchanged");}
+            else{
+                assert!(labels[&id].contains(parent)&&labels[&id].contains("世界")&&labels[&id].contains(&format!("#{id}")),
+                    "compacted CJK label must retain parent, distinguishing suffix and ID: {} (full width {width:.2})",labels[&id]);
+            }
+        }
         for id in [a,b,c] {
-            let width=board_cards::label_width(labels[&id],FONT_UI,false);
+            let width=app.page_picker_width(labels[&id]);
             eprintln!("SHORT FINAL id={id} native label width {width:.2}/286.00: {}",labels[&id]);
             assert!(width<=286.);
         }
         assert_eq!(labels.values().collect::<HashSet<_>>().len(), options.len());
         let original = app.editor.document().to_html();
         for (target,text) in [(a,title),(c,title),(unique,unique_title),(b,title)] {
+            // Same authored CJK in the actual RU and EN menu, both use
+            // Advanced fallback; the model selection remains exact.
+            app.settings.language=if target==c{i18n::Locale::En}else{i18n::Locale::Ru};
             send(&mut app, Message::Tool(Tool::InsertLink));
             assert!(app.link_open);
-            let msg = pick(&app, target);
+            let msg=i18n_catalog::with_locale(app.settings.language,||pick(&app,target));
             send(&mut app, msg);
             assert!(!app.link_open);
             let expected = vec![(text.to_string(), format!("writerworld-page://{target}"))];
@@ -24342,19 +24807,19 @@ mod beta9_toolbar_alignment_tests {
         let mut element=app.map_tools();
         let mut tree=Tree::new(element.as_widget());
         let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(Size::ZERO,size));
-        let (children,guide)=aligned_controls(&node,align,7);
-        // All seven fixed map buttons, no standalone eraser. The guide is
+        let (children,guide)=aligned_controls(&node,align,6);
+        // Six fixed map buttons; Clear belongs to the drawing strip. The guide is
         // separate from the tool group and follows its opposing edge.
         let mut bounds:Vec<_>=children.iter().map(|child|child.bounds()).collect();
         if align==settings::ToolbarAlignment::Center{
-            assert!(near((bounds[0].x+bounds[6].x+bounds[6].width)/2.,EDITOR_MIN_W/2.));
+            assert!(near((bounds[0].x+bounds[5].x+bounds[5].width)/2.,EDITOR_MIN_W/2.));
         }
         bounds.push(guide.bounds());
-        for i in 0..8 {
+        for i in 0..7 {
             dimensions(bounds[i],if i==5 {48.} else {TOOL_BTN});
-            if i>0&&i!=7 {gap(bounds[i-1],bounds[i]);}
+            if i>0&&i!=6 {gap(bounds[i-1],bounds[i]);}
             assert!(bounds[i].x>=0.&&bounds[i].x+bounds[i].width<=EDITOR_MIN_W);
-            if i==7 {
+            if i==6 {
                 if align==settings::ToolbarAlignment::Right{assert!(near(bounds[i].x,0.));}
                 else{assert!(near(bounds[i].x+bounds[i].width,EDITOR_MIN_W));}
             }
@@ -24366,8 +24831,7 @@ mod beta9_toolbar_alignment_tests {
                 (3,Message::ToggleMapLabels) |
                 (4,Message::MapFitAll) |
                 (5,Message::MapBrushPalette) |
-                (6,Message::MapRemovalPropose{removal:MapRemoval::Drawings,..}) |
-                (7,Message::MapFoldInspector)));
+                (6,Message::MapFoldInspector)));
         }
         }
     }
@@ -24414,36 +24878,47 @@ mod beta9_toolbar_alignment_tests {
                     let controls=|app:&App,tree:&mut Tree|{
                         let (fit,_)=toolbar_dropdown::tests::locate(app,tree,size,false,square,|m|matches!(m,Message::MapFitAll));
                         let (brush,brush_msg)=toolbar_dropdown::tests::locate(app,tree,size,false,narrow,|m|matches!(m.map_ink_intent(),Message::MapBrushPalette));
-                        let (clear,clear_msg)=toolbar_dropdown::tests::locate(app,tree,size,false,square,|m|matches!(m,Message::MapRemovalPropose{removal:MapRemoval::Drawings,..}));
-                        assert!(near(fit.y,brush.y)&&near(brush.y,clear.y));
-                        gap(fit,brush);gap(brush,clear);
-                        assert!(fit.x>=0.&&clear.x+clear.width<=size.width);
-                        (brush,clear,brush_msg,clear_msg)
+                        assert!(near(fit.y,brush.y));gap(fit,brush);
+                        assert!(fit.x>=0.&&brush.x+brush.width<=size.width);
+                        (brush,brush_msg)
                     };
-                    let (brush,clear,start,_)=controls(&app,&mut tree);
+                    let (brush,start)=controls(&app,&mut tree);
+                    // Mandatory raster even without an evidence output folder.
+                    let _=toolbar_dropdown::tests::raster(&app,&mut tree,size,1.);
                     toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,&format!("map-toolbar-{align:?}-dark{dark}-normal"));
                     send(&mut app,start);assert!(app.map_drawing_mode&&!app.color_window);
-                    let (active_brush,active_clear,_,clear_msg)=controls(&app,&mut tree);
-                    // Drawing mode may offset the row for an existing mode
-                    // hint, but the pair must remain adjacent and complete.
-                    assert!(near(active_brush.width,brush.width)&&near(active_clear.width,clear.width));
-                    let (finish,_)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,|b|b.width>=150.&&near(b.height,TOOL_BTN),
+                    let (active_brush,_)=controls(&app,&mut tree);assert!(near(active_brush.width,brush.width));
+                    let get_tool=|app:&App,tree:&mut Tree,eraser:bool|toolbar_dropdown::tests::locate(app,tree,size,true,square,
+                        |m|matches!(m.map_ink_intent(),Message::MapScopedAction{action,..}if matches!(action.as_ref(),Message::MapAdjacentTool(value)if *value==eraser)));
+                    let clear_control=|app:&App,tree:&mut Tree|toolbar_dropdown::tests::locate(app,tree,size,true,square,
+                        |m|matches!(m.map_ink_intent(),Message::MapRemovalPropose{removal:MapRemoval::Drawings,..}));
+                    let finish_control=|app:&App,tree:&mut Tree|toolbar_dropdown::tests::locate(app,tree,size,true,|b|b.width>=150.&&near(b.height,TOOL_BTN),
                         |m|matches!(m.map_ink_intent(),Message::MapScopedAction{action,..}if matches!(action.as_ref(),Message::Tool(Tool::MapSelect))));
-                    let (tool,_)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,square,
-                        |m|matches!(m.map_ink_intent(),Message::MapScopedAction{action,..}if matches!(action.as_ref(),Message::MapAdjacentTool(_))));
-                    assert!(tool.y+tool.height<=finish.y+0.1&&finish.x>=0.&&finish.x+finish.width<=size.width);
+                    let (pencil,_)=get_tool(&app,&mut tree,false);let(eraser,_)=get_tool(&app,&mut tree,true);
+                    let(clear,clear_msg)=clear_control(&app,&mut tree);let(finish,_)=finish_control(&app,&mut tree);
+                    let mut swatches=Vec::new();for rgb in [0x202020,0xE53935,0xF9A825,0x2E7D32,0x3975B7]{
+                        let (r,_)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,|b|near(b.width,24.)&&near(b.height,24.),
+                            |m|matches!(m.map_ink_intent(),Message::MapQuickColor(value)if *value==rgb));swatches.push(r);
+                    }
+                    let (ring,_)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,square,|m|matches!(m.map_ink_intent(),Message::MapPaletteRing));
+                    gap(pencil,eraser);gap(eraser,clear);assert!(pencil.y+TOOL_BTN<=swatches[0].y&&ring.y+TOOL_BTN<=finish.y);
+                    assert!(swatches.windows(2).all(|p|near(p[0].center_y(),p[1].center_y())&&near(p[0].x+p[0].width+TOOL_GAP,p[1].x)));
+                    assert!(ring.x>swatches[4].x+swatches[4].width&&near(ring.center_y(),swatches[4].center_y()));
+                    assert!(finish.x>=0.&&finish.x+finish.width<=size.width);
+                    let _=toolbar_dropdown::tests::raster(&app,&mut tree,size,1.);
                     toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,&format!("map-toolbar-{align:?}-dark{dark}-drawing"));
-                    // The new final delete button opens a guarded prompt; it
-                    // never erases any stroke simply by changing tool order.
-                    send(&mut app,clear_msg);assert!(matches!(app.map_studio.confirm,Some(MapRemoval::Drawings)));assert_eq!(raw(&app),before);
+                    send(&mut app,clear_msg.clone());assert!(matches!(app.map_studio.confirm,Some(MapRemoval::Drawings)));assert_eq!(raw(&app),before);
                     let (_,cancel)=toolbar_dropdown::tests::locate(&app,&mut tree,size,false,button,|m|matches!(m,Message::MapRemovalCancel(_)));
-                    send(&mut app,cancel);assert!(app.map_studio.confirm.is_none());assert_eq!(raw(&app),before);
-                    let (_,_,_,clear_msg)=controls(&app,&mut tree);send(&mut app,clear_msg);
+                    send(&mut app,cancel);assert!(app.map_studio.confirm.is_none());assert_eq!(raw(&app),before);assert!(app.map_drawing_mode);
+                    // Stale paint from before opening/cancelling cannot clear now.
+                    send(&mut app,clear_msg);assert!(app.map_studio.confirm.is_none());assert_eq!(raw(&app),before);
+                    let (_,clear_msg)=clear_control(&app,&mut tree);send(&mut app,clear_msg);
                     let (_,confirm)=toolbar_dropdown::tests::locate(&app,&mut tree,size,false,button,|m|matches!(m,Message::MapRemovalAccept(_)));
                     send(&mut app,confirm);let mut cleared=before.clone();cleared["drawings"]=json!([]);
-                    assert_eq!(raw(&app),cleared);assert_eq!(app.map.markers,original.markers);assert_eq!(app.map.connections,original.connections);
+                    assert_eq!(raw(&app),cleared);assert_eq!(app.map.markers,original.markers);assert_eq!(app.map.connections,original.connections);assert!(app.map_drawing_mode);
                     app.on_key(Key::Character("z".into()),Modifiers::CTRL,None);
                     assert_eq!(raw(&app),before);assert_eq!(app.map,original);
+                    let (_,finish)=finish_control(&app,&mut tree);send(&mut app,finish);assert!(!app.map_drawing_mode);
                 }
             }
             // Reopen the same persisted map and manuscript after all six
@@ -24497,7 +24972,7 @@ mod beta9_toolbar_alignment_tests {
             let renderer=software(); let size=Size::new(EDITOR_MIN_W,320.);
             let mut element=app.map_tools();let mut tree=Tree::new(element.as_widget());
             let node=element.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(Size::ZERO,size));
-            let (controls,_)=aligned_controls(&node,app.settings.toolbar_alignment,7);
+            let (controls,_)=aligned_controls(&node,app.settings.toolbar_alignment,6);
             let bounds=controls[index].bounds();
             dimensions(bounds,if index==5 {48.} else {TOOL_BTN});
             let (msg,extra)=click(&mut element,&mut tree,&node,&renderer,Rectangle::with_size(size),bounds);
@@ -24534,13 +25009,13 @@ mod beta9_toolbar_alignment_tests {
                 (mouse::Event::ButtonReleased(mouse::Button::Left),Point::new(end_x,end_y)),
             ] {
                 let (status,msg)=canvas::Program::update(&MapCanvas{
-                    drawing_scope:None,
+                    locale:i18n::Locale::Ru,drawing_scope:None,
                     map:&app.map, selected:None, multi:&app.map_multi,
                     zoom:app.map_zoom, offset:app.map_offset, show_labels:app.map_labels_visible,
                     name_preview:None, placing:app.map_studio.placing, linking:app.map_link_mode,
                     link_from:app.map_link_from.as_deref(), selected_route:None, viewport:&app.map_studio.viewport,
                     drawing_mode:app.map_drawing_mode,erasing:app.map_studio.erasing,drawing_preview:&app.map_drawing_points,eraser_preview:app.map_studio.eraser_preview.as_ref(),
-                    drawing_preview_color:app.map_studio.stroke_color(), image_handles:&app.map_image_handles,
+                    drawing_preview_color:app.map_studio.stroke_color(),drawing_preview_width:app.map_studio.stroke_width(), image_handles:&app.map_image_handles,
                     world_object_names:&app.map_world_object_names,
                 }, &mut state, canvas::Event::Mouse(event), bounds, mouse::Cursor::Available(at));
                 assert_eq!(status,event::Status::Captured);
@@ -24749,9 +25224,9 @@ mod beta9_toolbar_alignment_tests {
             let model=graph_screen_to_model(anchor,old,app.graph_offset);
             let message={
                 let canvas=GraphCanvas{
-                    cards:&app.graph_cards,edges:&app.graph_edges,selected:app.selected,
+                    locale:app.settings.language,cards:&app.graph_cards,edges:&app.graph_edges,selected:app.selected,
                     zoom:app.board_zoom,viewport:&app.board_viewport,offset:app.graph_offset,
-                    pan_active:false,native_surface:None,image_handles:&app.graph_image_handles,snapshot_images:&app.graph_snapshot_images,dragged_world_kind:None,port_from:None,port_pointer:None,
+                    pan_active:false,native_surface:None,image_handles:&app.graph_image_handles,snapshot_images:&app.graph_snapshot_images,adaptive_displays:&app.graph_adaptive_displays,dragged_world_kind:None,port_from:None,port_pointer:None,
                     port_anchor:None,choice_label:None,pending_target_anchor:None,drag_active:false,
                     link_mode:false,selected_edge:app.selected_edge,multi:&app.board_multi,band:None,
                 };
@@ -24983,10 +25458,10 @@ mod beta9_verified_board_drag_tests {
     }
 
     fn graph(app: &App) -> GraphCanvas<'_> {
-        GraphCanvas { viewport: &app.board_viewport, cards: &app.graph_cards, edges: &app.graph_edges,
+        GraphCanvas { locale:app.settings.language,viewport: &app.board_viewport, cards: &app.graph_cards, edges: &app.graph_edges,
             selected: app.selected, zoom: app.board_zoom, offset: app.graph_offset,
             pan_active: app.graph_pan_last.is_some(), native_surface:None, drag_active: app.drag.is_some() || app.port_from.is_some() || app.board_band.is_some(),
-            image_handles: &app.graph_image_handles,snapshot_images:&app.graph_snapshot_images,dragged_world_kind:None, port_from: app.port_from.or(app.link_from).or(app.board_cable_menu.map(|m| m.from)),
+            image_handles: &app.graph_image_handles,snapshot_images:&app.graph_snapshot_images,adaptive_displays:&app.graph_adaptive_displays,dragged_world_kind:None, port_from: app.port_from.or(app.link_from).or(app.board_cable_menu.map(|m| m.from)),
             port_pointer: app.port_pointer.or(app.board_cable_menu.map(|m| (m.drop.x, m.drop.y))),
             port_anchor: app.board_port_anchor.or(app.board_cable_menu.map(|m| m.source_anchor)),
             choice_label: app.choice_cable_label.as_deref(),
@@ -25003,16 +25478,35 @@ mod beta9_verified_board_drag_tests {
     fn body(app: &App, id: i64) -> Point {
         let row = card(app, id);
         let old=Point::new(row.x as f32+24.,row.y as f32+24.);
-        let at=if row.card_type=="ending" {
+        let preferred=if row.card_type=="ending" {
             // A3 reserves 26 model px above the painted rectangular body
             // for its flag; its clear canvas is not a drag handle.
             assert!(!node_contains(row,old));
             Point::new(row.x as f32+24.,row.y as f32+44.)
         }else{old};
-        assert!(node_contains(row,at));
-        assert_eq!(app.graph_cards.iter().rev().find(|c|node_contains(c,at)).map(|c|c.id),Some(id));
-        assert!(graph(app).inline_at(at,app.board_zoom).is_none());
-        assert!(board_port_at(&app.graph_cards,at,app.board_zoom).is_none());
+        let canvas=graph(app);
+        let valid=|at:Point|{
+            let p=graph_model_to_screen(at,app.board_zoom,app.graph_offset);
+            node_contains(row,at)
+                && CANVAS.contains(p)
+                && app.graph_cards.iter().rev().find(|c|node_contains(c,at)).is_some_and(|c|c.id==id)
+                && canvas.card_at_with_title(at,app.board_zoom).is_some_and(|c|c.id==id)
+                && canvas.inline_at(at,app.board_zoom).is_none()
+                && board_port_at(&app.graph_cards,at,app.board_zoom).is_none()
+                && canvas.source_hit_port(at,app.board_zoom).is_none()
+        };
+        // The new real ending-title control occupies the historic fixed
+        // point (24,44). Use a painted, non-control body point at the actual
+        // zoom rather than bypassing mouse hit testing or disabling a control.
+        let size=card_size(row);
+        let at=if valid(preferred){preferred}else{
+            (6..(size.height as usize).saturating_sub(5)).step_by(8)
+                .flat_map(|y|(6..(size.width as usize).saturating_sub(5)).step_by(8)
+                    .map(move |x|Point::new(row.x as f32+x as f32,row.y as f32+y as f32)))
+                .find(|at|valid(*at))
+                .unwrap_or_else(||panic!("no visible non-control body drag target for card {id}, kind {}, zoom {}",row.card_type,app.board_zoom))
+        };
+        assert!(valid(at));
         graph_model_to_screen(at, app.board_zoom, app.graph_offset)
     }
     fn down() -> canvas::Event { canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) }
@@ -27763,16 +28257,23 @@ mod beta_081_tree_delete_tests {
             let before=app.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get::<_,i64>(0)).unwrap();
             let(_,m)=toolbar_dropdown::tests::locate(&app,&mut tree,SIZE,false,|r|r.y<150.&&r.width>20.&&r.width<45.&&r.height>20.&&r.height<45.,|m|matches!(m,Message::BoardPlayOpen));apply(&mut app,&mut tree,font,m);
             let entry=capture(&app,&mut tree,font,Some(&format!("{tag}-entry")));
+            let Some(BoardPreview::Choose{request,selected,..})=app.board_preview.as_ref()else{panic!("expected scene picker")};let(old_request,old_id)=(*request,*selected);
+            assert!(click_label(&mut app,&mut tree,font,|s|s=="Отмена",|m|matches!(m,Message::BoardPlayCancel{request}if *request==old_request)).is_some());assert!(app.board_preview.is_none());
+            let(_,m)=toolbar_dropdown::tests::locate(&app,&mut tree,SIZE,false,|r|r.y<150.&&r.width>20.&&r.width<45.&&r.height>20.&&r.height<45.,|m|matches!(m,Message::BoardPlayOpen));apply(&mut app,&mut tree,font,m);
+            apply(&mut app,&mut tree,font,Message::BoardPlayStart{request:old_request,id:old_id});apply(&mut app,&mut tree,font,Message::BoardPlayPick{request:old_request,id:other});apply(&mut app,&mut tree,font,Message::BoardPlayCancel{request:old_request});
+            assert!(matches!(app.board_preview.as_ref(),Some(BoardPreview::Choose{request,selected,..})if *request!=old_request&&*selected==old_id));
             let roots=entry.iter().filter(|(s,_)|s.starts_with("Очень длинное")).collect::<Vec<_>>();eprintln!("{tag}: root display {roots:?}");
             assert_eq!(roots.len(),2);assert!(roots.iter().all(|(_,r)|r.height>=50.),"all three wrapped root lines visible");
             let shorts=entry.iter().filter(|(s,_)|s.starts_with("Вход ")).map(|(_,r)|*r).collect::<Vec<_>>();
             assert!(shorts.len()>3);assert!(shorts.iter().all(|r|(r.height-16.9).abs()<0.1));
-            assert!(shorts.windows(2).all(|p|(p[1].y-p[0].y-40.).abs()<0.1),"short rows keep original 28px + 12px gap");
+            assert!(shorts.windows(2).all(|p|(p[1].y-p[0].y-34.).abs()<0.1),"compact 28px rows + 6px gap");
             if font==FONT_UI&&!dark{
                 wheel(&mut app,&mut tree,font,-400.);
                 capture(&app,&mut tree,font,Some(&format!("{tag}-entry-scrolled")));
-                let selected=click_label(&mut app,&mut tree,font,|s|s.starts_with("Вход 13"),|m|matches!(m,Message::BoardPlayStart(i)if *i==last_short)).expect("actual last root selected after scrolling");
+                let selected=click_label(&mut app,&mut tree,font,|s|s.starts_with("Вход 13"),|m|matches!(m,Message::BoardPlayPick{id,..}if *id==last_short)).expect("actual last root selected after scrolling");
                 eprintln!("{tag}: scrolled last root exact id {last_short} at {selected:?}");
+            assert!(matches!(app.board_preview.as_ref(),Some(BoardPreview::Choose{selected,..})if *selected==last_short));
+            assert!(click_label(&mut app,&mut tree,font,|s|s=="Начать",|m|matches!(m,Message::BoardPlayStart{id,..}if *id==last_short)).is_some());
                 assert!(matches!(app.board_preview.as_ref(),Some(BoardPreview::Reading{session,..})if session.frame().card_id==last_short));
                 let short=capture(&app,&mut tree,font,Some(&format!("{tag}-short-last")));
                 assert!(short.iter().any(|(s,_)|s.starts_with("ШАГ 01")));
@@ -27781,13 +28282,17 @@ mod beta_081_tree_delete_tests {
                 let top=capture(&app,&mut tree,font,Some(&format!("{tag}-entry-reopen")));
                 assert!(top.iter().any(|(s,_)|s.ends_with("Альфа · №1")));
             }
-            let second=click_label(&mut app,&mut tree,font,|s|s.ends_with("Бета · №2"),|m|matches!(m,Message::BoardPlayStart(i)if *i==other)).expect("second exact root clicked");
+            let second=click_label(&mut app,&mut tree,font,|s|s.ends_with("Бета · №2"),|m|matches!(m,Message::BoardPlayPick{id,..}if *id==other)).expect("second exact root clicked");
             assert!(second.height>32.);
+            assert!(matches!(app.board_preview.as_ref(),Some(BoardPreview::Choose{selected,..})if *selected==other));
+            assert!(click_label(&mut app,&mut tree,font,|s|s=="Начать",|m|matches!(m,Message::BoardPlayStart{id,..}if *id==other)).is_some());
             assert!(matches!(app.board_preview.as_ref(),Some(BoardPreview::Reading{session,..})if session.frame().card_id==other));
             capture(&app,&mut tree,font,Some(&format!("{tag}-short")));
             assert!(click_label(&mut app,&mut tree,font,|s|s=="Выйти",|m|matches!(m,Message::BoardPlayExit)).is_some());
             let(_,m)=toolbar_dropdown::tests::locate(&app,&mut tree,SIZE,false,|r|r.y<150.&&r.width>20.&&r.width<45.&&r.height>20.&&r.height<45.,|m|matches!(m,Message::BoardPlayOpen));apply(&mut app,&mut tree,font,m);
-            let r=click_label(&mut app,&mut tree,font,|s|s.ends_with("Альфа · №1"),|m|matches!(m,Message::BoardPlayStart(i)if *i==root)).expect("root clicked");eprintln!("{tag}: root visible rect {r:?}");
+            let r=click_label(&mut app,&mut tree,font,|s|s.ends_with("Альфа · №1"),|m|matches!(m,Message::BoardPlayPick{id,..}if *id==root)).expect("root clicked");eprintln!("{tag}: root visible rect {r:?}");
+            assert!(matches!(app.board_preview.as_ref(),Some(BoardPreview::Choose{selected,..})if *selected==root));
+            assert!(click_label(&mut app,&mut tree,font,|s|s=="Начать",|m|matches!(m,Message::BoardPlayStart{id,..}if *id==root)).is_some());
             let reading=capture(&app,&mut tree,font,Some(&format!("{tag}-reading-top")));
             let has_back=reading.iter().any(|(s,_)|s=="Назад");let has_restart=reading.iter().any(|(s,_)|s=="Сначала");eprintln!("{tag}: initial dense page back={has_back}, restart={has_restart}");
             assert!(matches!(app.board_preview.as_ref(),Some(BoardPreview::Reading{session,..})if session.frame().card_id==root));
@@ -29683,7 +30188,7 @@ mod beta_081_tree_delete_tests {
                 overlay.on_event(Event::Mouse(mouse::Event::CursorMoved{position:at}),ml,cursor,&r,&mut cb,&mut shell);
                 assert_eq!(overlay.on_event(down,ml,cursor,&r,&mut cb,&mut shell),event::Status::Captured);
                 drop(overlay);drop(shell);
-                messages.into_iter().find(|m|matches!(m,Message::MapConnectionWorldObject{value,..}if value==&old_option)).expect("actual captured old option")
+                messages.into_iter().find(|m|matches!(m,Message::MapConnectionWorldObject{value,..}if value==&Some(other))).expect("actual captured old option")
             };
             open_rename(&mut app,&mut tree,other,"Документ QA",false);append(&mut app,&mut tree,"Документ QA");assert_eq!(app.object_rename.as_ref().unwrap().value,"Документ QA!");
             save(&mut app,&mut tree,false);assert_eq!(db.get_project_setting_raw(&map_key).unwrap(),exact);

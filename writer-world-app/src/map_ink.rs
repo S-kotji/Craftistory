@@ -1,5 +1,6 @@
 //! Partial-stroke erasing and reversible gestures for the separate map drawing layer.
 use super::*;
+use crate::i18n_catalog::{UiKey,t,f};
 const MAX_POINTS:usize=8192;
 const GESTURES:usize=24;
 const HISTORY_POINTS:usize=250_000;
@@ -262,7 +263,7 @@ impl App {
         self.ctx=None;self.cancel_map_tool();
         self.map_studio.erasing=true;
         self.map_drawing_mode=true;
-        self.status="Ластик: проведите по участку штриха и отпустите кнопку. Ctrl+Z — отмена; Ctrl+Y — повтор.".into();
+        self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawMapEraserStatus);
     }
     pub(super) fn map_adjacent_tool(&mut self,eraser:bool){
         // The palette and the exposed strip have distinct routes. The old
@@ -273,13 +274,12 @@ impl App {
         self.cancel_map_tool();
         self.map_studio.erasing=eraser;
         self.map_drawing_mode=true;
-        self.status=if eraser{"Ластик: проведите по участку штриха и отпустите кнопку. Ctrl+Z — отмена; Ctrl+Y — повтор."}
-            else{"Карандаш: Esc — закончить."}.into();
+        self.set_notice_label(i18n_notice::Kind::General,if eraser{UiKey::DrawMapEraserStatus}else{UiKey::DrawMapPencilEscape});
     }
     pub(super) fn cancel_map_eraser_on_transform(&mut self){
         if self.map_studio.erasing && !self.map_drawing_points.is_empty() {
             self.cancel_map_drawing_gesture();
-            self.status="Масштаб или положение карты изменились. Жест ластика отменён.".into();
+            self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawMapEraserTransformed);
         }
     }
     pub(super) fn start_map_eraser_preview(&mut self){
@@ -293,13 +293,13 @@ impl App {
         if self.map_drawing_points.len()>=MAX_POINTS{
             // Never silently stop erasing while the cursor is still moving.
             self.cancel_map_drawing_gesture();
-            self.status="Слишком длинный жест ластика отменён. Сотрите участок несколькими движениями.".into();
+            self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawMapEraserLong);
             return false;
         }
         self.map_drawing_points.push(point);
         if self.map_studio.eraser_preview.as_ref().is_some_and(|p|p.source_len!=self.map.drawings.len()||p.zoom!=self.map_zoom){
             self.cancel_map_drawing_gesture();
-            self.status="Карта изменилась. Жест ластика отменён.".into();return false;
+            self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawMapEraserMapChanged);return false;
         }
         if let Some(preview)=&mut self.map_studio.eraser_preview{
             preview.update(&self.map.drawings,&self.map_drawing_points,self.map_zoom);
@@ -321,8 +321,8 @@ impl App {
     }
     fn commit_map_ink_change(&mut self,change:&Change,undo:bool)->bool{
         if !self.map_mutation_allowed(){return false;}
-        if self.map_drag.is_some()||self.map_studio.needs_file{return self.map_save_failed("Исходная карта недоступна");}
-        let Some(next)=change.planned(&self.map.drawings,undo)else{return self.map_save_failed("История рисунка устарела. Откройте карту снова.");};
+        if self.map_drag.is_some()||self.map_studio.needs_file{return self.map_save_failed(i18n_notice::Arg::catalog(UiKey::DrawMapSourceUnavailable,vec![]));}
+        let Some(next)=change.planned(&self.map.drawings,undo)else{return self.map_save_failed(i18n_notice::Arg::catalog(UiKey::DrawMapHistoryStale,vec![]));};
         let Some(project)=&self.project else{return false;};
         let result=self.map.save_drawings_verified_snapshot(&project.db,self.active_map_file,&next);
         match result {
@@ -338,7 +338,7 @@ impl App {
                 }
                 change.apply_local(&mut self.map.drawings,undo);self.map_studio.save_error=None;self.invalidate_map_removal();true
             }
-            Err(error)=>self.map_save_failed(error)
+            Err(error)=>self.map_save_failed(crate::i18n_core_error::core_error_arg(&error))
         }
     }
     pub(super) fn finish_map_eraser(&mut self)->bool{
@@ -351,22 +351,22 @@ impl App {
         // transaction independently verifies the entire old drawing array.
         let (edits,unsupported)=match preview {
             Some(p) if p.source_len==self.map.drawings.len()&&p.zoom==self.map_zoom=>(p.edits.into_values().collect(),p.unsupported),
-            Some(_)=>{self.status="Карта изменилась. Жест ластика отменён.".into();return false;},
+            Some(_)=>{self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawMapEraserMapChanged);return false;},
             // Legacy reducer-only calls with no preview keep the authoritative
             // one-shot path; normal mouse gestures always build the index.
             None=>clipped_records(&self.map.drawings,&points,self.map_zoom),
         };
         if edits.is_empty(){
-            if unsupported>0{self.status=format!("Неподдерживаемые старые штрихи не изменены: {unsupported}.");}
+            if unsupported>0{self.set_notice(i18n_notice::Kind::General,UiKey::DrawMapUnsupportedStrokes,&[("unsupported",&unsupported.to_string())]);}
             return true;
         }
         let count=edits.len();
         let change=Change::Replaced(edits);
-        if !self.commit_map_ink_change(&change,false){self.status.push_str(". Штрихи не изменены; повторите жест.");return false;}
+        if !self.commit_map_ink_change(&change,false){self.status.push_str(t(UiKey::DrawMapFailedSuffix));return false;}
         let target=self.current_map_target();
         self.map_studio.ink_history.normal(target,change);
-        self.status=format!("Изменено штрихов: {count}. Ctrl+Z — отмена.");
-        if unsupported>0{self.status.push_str(&format!(" Неподдерживаемые старые штрихи не изменены: {unsupported}."));}
+        self.set_notice(i18n_notice::Kind::General,UiKey::DrawMapChangedCount,&[("count",&count.to_string())]);
+        if unsupported>0{self.status.push_str(&f(UiKey::DrawMapUnsupportedSuffix,&[("unsupported",&unsupported.to_string())]));}
         true
     }
     /// Clear the entire drawing layer as one verified, reversible operation.
@@ -377,7 +377,7 @@ impl App {
         self.cancel_map_drawing_gesture();
         let target=self.current_map_target();
         self.map_studio.ink_history.normal(target,change);
-        self.status="Штрихи удалены. Ctrl+Z — отмена; Ctrl+Y — повтор.".into();
+        self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawMapCleared);
         true
     }
     pub(super) fn map_ink_history_step(&mut self,redo:bool,legacy:bool){
@@ -391,12 +391,12 @@ impl App {
                 fallback=true;
                 self.map.drawings.last().map(|value|Change::Added(vec![(self.map.drawings.len()-1,value.clone())]))
             }else{None});
-        let Some(change)=change else{self.status=if redo{"Нет изменений рисунка для повтора"}else{"Нет изменений рисунка для отмены"}.into();return;};
+        let Some(change)=change else{self.set_notice_label(i18n_notice::Kind::General,if redo{UiKey::DrawMapNothingRedo}else{UiKey::DrawMapNothingUndo});return;};
         let success=self.commit_map_ink_change(&change,!redo);
         if success{
             if redo{push(&mut self.map_studio.ink_history.undo,change);}
             else{push(&mut self.map_studio.ink_history.redo,change);}
-            self.status=if redo{"Изменение рисунка повторено"}else{"Изменение рисунка отменено"}.into();
+            self.set_notice_label(i18n_notice::Kind::General,if redo{UiKey::DrawMapRedone}else{UiKey::DrawMapUndone});
         }else if !fallback{
             if redo{self.map_studio.ink_history.redo.push(change);}
             else{self.map_studio.ink_history.undo.push(change);}

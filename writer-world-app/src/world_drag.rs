@@ -1,6 +1,7 @@
 //! Pointer-driven World references. Source press is resolved from the actual
 //! card hitbox, not the last hover event. Only the active canvas can commit.
 use super::*;
+use crate::i18n_catalog::{UiKey,t,f};
 use iced::advanced::{layout, overlay, renderer, widget::{self, tree, Tree}, Clipboard, Layout, Shell, Widget};
 
 #[derive(Debug, Clone, Copy)]
@@ -158,7 +159,7 @@ impl Widget<Message,Theme,Renderer> for PointerWidget<'_> {
 // (both verified storage insertions use that extent). Existing cards and
 // manual moves keep their exact dimensions and free-stacking behavior.
 fn drop_card_parts(card:&BoardCard,zoom:f32)->[Option<Rectangle>;2] {
-    let size=card_size(card);
+    let size=board_adaptive_canvas::footprint(card);
     let body=Rectangle::new(Point::new(card.x as f32*zoom,card.y as f32*zoom),
         Size::new(size.width*zoom,size.height*zoom));
     [Some(body),board_cards::external_title(card,zoom).map(|t|t.rect)]
@@ -304,30 +305,30 @@ impl App {
         self.board_ux.document_drop_request=self.board_ux.document_drop_request.wrapping_add(1).max(1);
         self.board_ux.document_drop_error_scope=None;
         if !self.board_drop_binding_current(scope){
-            self.status="Не удалось импортировать документ: Пространство изменилось. Откройте его заново.".into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::WorldTreeDocumentImportWorkspaceChanged);
             self.board_ux.document_drop_error_scope=Some(scope);return;
         }
         if self.graph_cards.iter().any(|c|node_contains(c,Point::new(x as f32,y as f32))){
-            self.status="Перетащите документ на свободное место доски.".into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::WorldTreeDocumentDropOnFreeSpace);
             self.board_ux.document_drop_error_scope=Some(scope);return;
         }
         let result=read_board_text(&path).map_err(|e|(e,false)).and_then(|(title,text)|{
-            let project=self.project.as_ref().ok_or_else(||("Проект закрыт".to_string(),false))?;
+            let project=self.project.as_ref().ok_or_else(||(crate::i18n_notice::Arg::catalog(UiKey::WorldTreeProjectClosed,vec![]),false))?;
             let (x,y)=blank_drop_position(&self.graph_cards,"page",(x,y),self.board_zoom,self.board_viewport.get().map(|size|(size,self.graph_offset)))
-                .ok_or_else(||("Нет свободного места для карточки. Уменьшите масштаб или освободите место.".to_string(),false))?;
+                .ok_or_else(||(crate::i18n_notice::Arg::catalog(UiKey::WorldTreeNoBoardSpaceForCard,vec![]),false))?;
             project.db.create_page_card_from_text_snapshot_verified(scope.space,scope.board,&title,&text,x,y,&self.graph_cards)
-                .map_err(|e|{let stale=matches!(&e,writer_world_core::Error::Validation(message) if message==writer_world_core::storage::BOARD_DROP_CHANGED);(e.to_string(),stale)})
+                .map_err(|e|{let stale=matches!(&e,writer_world_core::Error::Validation(message) if message==writer_world_core::storage::BOARD_DROP_CHANGED);(crate::i18n_core_error::core_error_arg(&e),stale)})
         });
         match result {
             Ok(id)=>{
                 if self.refresh_board_scope(scope.epoch,Some(scope.space),scope.board).is_ok(){
                     self.selected=Some(id);self.board_multi.clear();self.selected_edge=None;
-                    self.status="Текст импортирован в карточку «Страница».".into();
-                }else{self.status="Документ импортирован в исходную доску. Пространство изменилось; откройте его заново.".into();}
+                    self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::WorldTreeTextImportedPageCard);
+                }else{self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::WorldTreeDocumentImportedOriginalBoard);}
             }
             Err((e,stale))=>{
                 if stale{self.refresh_stale_blank_drop(scope);}
-                self.status=format!("Не удалось импортировать документ: {e}");
+                self.set_notice_args(crate::i18n_notice::Kind::General,UiKey::WorldTreeDocumentImportFailed,vec![("e",e)]);
                 self.board_ux.document_drop_error_scope=Some(scope);
             },
         }
@@ -363,7 +364,15 @@ impl App {
         self.board_ux.world_drop_notice_request=self.board_ux.world_drop_notice_request.wrapping_add(1).max(1);
     }
     fn world_drop_failure(&mut self,scope:Option<FileScope>,text:impl Into<String>) {
-        self.status=text.into();
+        self.set_notice_arg(crate::i18n_notice::Kind::General,crate::i18n_notice::Arg::literal(text.into()));
+        self.record_world_drop_notice(scope);
+    }
+    fn record_world_drop_notice(&mut self,scope:Option<FileScope>) {
+        self.board_ux.world_drop_error=scope.filter(|s|self.board_file_drop_scope()==Some(*s))
+            .map(|s|(s,self.status.clone()));
+    }
+    fn world_drop_failure_key(&mut self,scope:Option<FileScope>,key:UiKey,args:&[(&'static str,&str)]) {
+        self.set_notice(crate::i18n_notice::Kind::General,key,args);
         self.board_ux.world_drop_error=scope.filter(|s|self.board_file_drop_scope()==Some(*s))
             .map(|s|(s,self.status.clone()));
     }
@@ -373,7 +382,7 @@ impl App {
         let notice_scope=self.board_file_drop_scope();
         if painted_revision!=self.world_rows_revision{
             self.begin_world_drop_notice_attempt();
-            self.world_drop_failure(notice_scope,"Объект или категория изменились. Повторите перетаскивание.");return;
+            self.world_drop_failure_key(notice_scope,UiKey::WorldTreeObjectOrCategoryChangedDrag,&[]);return;
         }
         self.world_drag=None;
         self.clear_docked_tree_drag();
@@ -391,7 +400,7 @@ impl App {
             Some((object,category))
         })();
         let Some((object,category))=source else{
-            self.refresh_world();self.world_drop_failure(notice_scope,"Объект или категория изменились. Повторите перетаскивание.");return;
+            self.refresh_world();self.world_drop_failure_key(notice_scope,UiKey::WorldTreeObjectOrCategoryChangedDrag,&[]);return;
         };
         let Some(project)=&self.project else{return};
         let kind=world_category_card_type(&category.name).to_owned();
@@ -405,7 +414,7 @@ impl App {
                 if self.board_preview.is_some() || self.drag.is_some() || self.port_from.is_some(){return;}
                 let Some(scope)=self.board_file_drop_scope() else{return};
                 if !self.board_drop_binding_current(scope){
-                    self.world_drop_failure(Some(scope),"Доска изменилась. Откройте её заново.");return;
+                    self.world_drop_failure_key(Some(scope),UiKey::WorldTreeBoardChangedReopen,&[]);return;
                 }
                 Origin::Board{space:scope.space,board:scope.board}
             }
@@ -434,7 +443,7 @@ impl App {
         if !source_current {
             let scope=match &g.view{Origin::Board{space,board}=>Some(FileScope{epoch:g.epoch,space:*space,board:*board}),_=>None};
             self.refresh_world();
-            self.world_drop_failure(scope,"Объект или категория изменились. Повторите перетаскивание.");return;
+            self.world_drop_failure_key(scope,UiKey::WorldTreeObjectOrCategoryChangedDrag,&[]);return;
         }
         if matches!(&g.view,Origin::Map(_)) && !self.rename_selected_map_connection(){return;}
         let Some(project)=&self.project else{return};
@@ -448,7 +457,7 @@ impl App {
                 if self.layout.visual_cell_at(self.editor.document(),&measurer(),page,x,y).is_some(){return;}
                 let Some(caret)=self.layout.visual_position_at(self.editor.document(),&measurer(),page,x,y) else{return};
                 if self.editor.inside_link(caret.position){
-                    self.status="Нельзя вставить ссылку внутрь другой ссылки".into();return;
+                    self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::WorldTreeNestedLinkForbidden);return;
                 }
                 self.editor.set_visual_cursor(caret,false);
                 let url=format!("writerworld-world://{}",object.id);
@@ -456,53 +465,68 @@ impl App {
                 self.editor.insert_link(&url,&object.name);
                 if let Some(color)=color {self.editor.color_last_link(object.name.chars().count(),color);}
                 self.goal_x=None;self.link_hover=None;
-                self.status=format!("Вставлена ссылка: {}",object.name);
+                self.set_notice(crate::i18n_notice::Kind::General,UiKey::WorldTreeWorldLinkInserted,&[("p0",&format!("{}",object.name))]);
             }
             (Origin::Board{space,board},DropPoint::Board{x,y})=>{
                 if self.board_preview.is_some() || self.drag.is_some() || self.port_from.is_some(){return;}
                 let scope=FileScope{epoch:g.epoch,space,board};
-                if !self.board_drop_binding_current(scope){self.world_drop_failure(Some(scope),"Доска изменилась. Откройте её заново.");return;}
+                if !self.board_drop_binding_current(scope){self.world_drop_failure_key(Some(scope),UiKey::WorldTreeBoardChangedReopen,&[]);return;}
                 let point=Point::new(x as f32,y as f32);
                 if let Some(expected)=self.graph_cards.iter().rev().find(|c|node_contains(c,point)).cloned(){
                     let Some(target)=board_cards::hit_world_field(&expected,point) else{
-                        self.world_drop_failure(Some(scope),"Перетащите объект в поле карточки или на свободное место.");return;
+                        if let Some(target)=board_adaptive_canvas::drop_target(&expected,point){
+                            if let Err(error)=self.attach_adaptive_drop(scope,expected,object,category,target){
+                                self.set_notice_arg(crate::i18n_notice::Kind::General,error);
+                                self.board_ux.world_drop_error=(self.board_file_drop_scope()==Some(scope))
+                                    .then(||(scope,self.status.clone()));
+                            }
+                        }else{
+                            self.world_drop_failure_key(Some(scope),UiKey::WorldTreeWorldDropHint,&[]);
+                        }
+                        return;
                     };
                     if !target.accepts(&expected.card_type,kind) {
-                        self.world_drop_failure(Some(scope),format!("Этот объект не подходит для поля «{}».",target.label()));return;
+                        self.set_notice_args(crate::i18n_notice::Kind::General,UiKey::WorldTreeObjectIncompatibleWithField,
+                            vec![("p0",crate::i18n_notice::Arg::catalog(board_cards::field_target_key(target),vec![]))]);
+                        self.board_ux.world_drop_error=(self.board_file_drop_scope()==Some(scope))
+                            .then(||(scope,self.status.clone()));return;
                     }
                     let fields=match writer_world_core::board_fields::BoardFields::read(&expected.extra_json) {
-                        Ok(fields)=>fields,Err(e)=>{self.world_drop_failure(Some(scope),format!("Не удалось заполнить поле: {e}"));return;}
+                        Ok(fields)=>fields,Err(e)=>{self.set_notice_args(crate::i18n_notice::Kind::General,UiKey::WorldTreeFillFieldFailed,vec![("e",crate::i18n_core_error::validation_arg(&e.0))]);self.record_world_drop_notice(Some(scope));return;}
                     };
-                    let choice=board_field_ui::Choice{object,category:category.name.clone(),kind};
-                    if fields.target_is_occupied(target) {
+                    let choice=board_field_ui::Choice{object,category:category.name.clone(),display_category:world_form::category_label(&category).to_owned(),kind};
+                    let occupied=fields.target_is_occupied(target)||(matches!(target,writer_world_core::board_fields::BoardFieldTarget::ItemImage|writer_world_core::board_fields::BoardFieldTarget::OrganizationEmblem)
+                        &&expected.linked_object_type=="world"&&expected.linked_object_id.is_some()
+                        &&self.graph_image_handles.get(&expected.id).is_some_and(|im|im.1.0>0&&im.1.1>0));
+                    if occupied {
                         let previous=self.status.clone();
                         self.begin_board_field_picker(expected,target,Some(choice));
                         // The open picker owns its own feedback; only a
                         // failure to open belongs in the board drop notice.
                         if self.board_ux.field_picker.is_none()&&self.status!=previous {
-                            self.world_drop_failure(Some(scope),self.status.clone());
+                            self.record_world_drop_notice(Some(scope));
                         }
                     }else if self.copy_board_field(space,&expected,target,choice,false).is_err(){
-                        self.world_drop_failure(Some(scope),self.status.clone());
+                        self.record_world_drop_notice(Some(scope));
                     }
                     return;
                 }
                 let (kind,content,extra)=world_mirror_fields(&object,&category.name,None);
                 let Some((x,y))=blank_drop_position(&self.graph_cards,kind,(x,y),self.board_zoom,self.board_viewport.get().map(|size|(size,self.graph_offset)))else{
-                    self.world_drop_failure(Some(scope),"Нет свободного места для карточки. Уменьшите масштаб или освободите место.");return;
+                    self.world_drop_failure_key(Some(scope),UiKey::WorldTreeNoBoardSpaceForCard,&[]);return;
                 };
                 match project.db.create_world_linked_card_snapshot_verified(space,board,&object,&category.name,kind,x,y,&content,&extra,&self.graph_cards){
                     Ok(id)=>{
                         if self.refresh_board_scope(scope.epoch,Some(space),board).is_ok(){
                             self.selected=Some(id);self.board_multi.clear();self.selected_edge=None;
-                            self.status=format!("На доску добавлена связанная карточка: {}",object.name);
-                        }else{self.status="Связанная карточка добавлена в исходную доску. Пространство изменилось; откройте его заново.".into();}
+                            self.set_notice(crate::i18n_notice::Kind::General,UiKey::WorldTreeWorldLinkedCardAdded,&[("p0",&format!("{}",object.name))]);
+                        }else{self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::WorldTreeLinkedCardAddedOriginalBoard);}
                     }
                     Err(error)=>{
                         if matches!(&error,writer_world_core::Error::Validation(message) if message==writer_world_core::storage::BOARD_DROP_CHANGED){
                             self.refresh_stale_blank_drop(scope);
                         }
-                        self.world_drop_failure(Some(scope),format!("Не удалось создать связанную карточку: {error}"));
+                        self.set_notice_args(crate::i18n_notice::Kind::General,UiKey::WorldTreeCreateLinkedCardFailed,vec![("error",crate::i18n_core_error::core_error_arg(&error))]);self.record_world_drop_notice(Some(scope));
                     },
                 }
             }
@@ -510,39 +534,40 @@ impl App {
                 if self.current_map_target().as_ref()!=Some(&target) || self.map_drag.is_some()
                     || self.map_studio.renaming.is_some() || !self.map_drawing_points.is_empty(){return;}
                 if !writer_world_core::map_model::MARKER_KINDS.iter().any(|(_,k)|*k==kind) {
-                    self.status="Для этой категории нет типа метки карты. Используйте доску или редактор.".into();return;
+                    self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::WorldTreeCategoryNoMapMarker);return;
                 }
                 if !self.map_mutation_allowed(){return;}
                 let before=self.map.markers.len();
                 let Some(id)=self.map.add_world_marker(&object.name,kind,x,y,object.id) else{return};
                 if !self.save_map(){self.map.markers.truncate(before);return;}
                 self.refresh_map_world_object_names();self.map_context_select(id);
-                self.status=format!("На карту добавлена связанная метка: {}",object.name);
+                self.set_notice(crate::i18n_notice::Kind::General,UiKey::WorldTreeWorldLinkedMarkerAdded,&[("p0",&format!("{}",object.name))]);
             }
             _=>{}
         }
     }
 }
 
-fn read_board_text(path:&std::path::Path)->Result<(String,String),String>{
+fn read_board_text(path:&std::path::Path)->Result<(String,String),crate::i18n_notice::Arg>{
+    use crate::i18n_notice::Arg;
     use std::{fs,io::Read};
     use writer_world_core::board_fields::{decode_page_text,MAX_TEXT_BYTES};
     let ext=path.extension().and_then(|s|s.to_str()).unwrap_or_default();
-    if !ext.eq_ignore_ascii_case("txt")&&!ext.eq_ignore_ascii_case("md"){return Err("Поддерживаются текстовые файлы .txt и .md".into());}
+    if !ext.eq_ignore_ascii_case("txt")&&!ext.eq_ignore_ascii_case("md"){return Err(Arg::catalog(UiKey::WorldTreeTextFileTypesSupported,vec![]));}
     let max=MAX_TEXT_BYTES+3;
-    let metadata=fs::symlink_metadata(path).map_err(|e|e.to_string())?;
-    if !metadata.file_type().is_file(){return Err("Файл не является обычным текстовым документом".into());}
-    if metadata.len()>max as u64{return Err("Размер документа превышает 256 КиБ".into());}
-    let file=fs::File::open(path).map_err(|e|e.to_string())?;
-    let metadata=file.metadata().map_err(|e|e.to_string())?;
-    if !metadata.is_file(){return Err("Некорректный текстовый документ".into());}
-    if metadata.len()>max as u64{return Err("Размер документа превышает 256 КиБ".into());}
+    let metadata=fs::symlink_metadata(path).map_err(|e|Arg::literal(e.to_string()))?;
+    if !metadata.file_type().is_file(){return Err(Arg::catalog(UiKey::WorldTreeFileNotTextDocument,vec![]));}
+    if metadata.len()>max as u64{return Err(Arg::catalog(UiKey::WorldTreeDocumentTooLarge,vec![]));}
+    let file=fs::File::open(path).map_err(|e|Arg::literal(e.to_string()))?;
+    let metadata=file.metadata().map_err(|e|Arg::literal(e.to_string()))?;
+    if !metadata.is_file(){return Err(Arg::catalog(UiKey::WorldTreeInvalidTextDocument,vec![]));}
+    if metadata.len()>max as u64{return Err(Arg::catalog(UiKey::WorldTreeDocumentTooLarge,vec![]));}
     let mut bytes=Vec::with_capacity(metadata.len() as usize);
-    file.take(max as u64+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+    file.take(max as u64+1).read_to_end(&mut bytes).map_err(|e|Arg::literal(e.to_string()))?;
     if bytes.strip_prefix(&[0xEF,0xBB,0xBF]).unwrap_or(&bytes).len()>MAX_TEXT_BYTES {
-        return Err("Размер документа превышает 256 КиБ".into());
+        return Err(Arg::catalog(UiKey::WorldTreeDocumentTooLarge,vec![]));
     }
-    let text=decode_page_text(&bytes).map_err(|e|e.to_string())?;
+    let text=decode_page_text(&bytes).map_err(|e|crate::i18n_core_error::validation_arg(&e.0))?;
     let title=path.file_stem().and_then(|s|s.to_str()).map(str::trim).filter(|s|!s.is_empty()).unwrap_or("Страница").chars().take(240).collect();
     Ok((title,text))
 }
@@ -861,15 +886,18 @@ mod tests {
         let card=&initial[0];
         let size=card_size(card);
         let zoom=app.board_zoom;
-        // A linked character occupies a real rectangle. The right-hand body
-        // area is not its portrait field and cannot become a second card.
+        // A linked character's right-hand body is an explicit append
+        // affordance, not its portrait field and never a second card.
         let local=Point::new(size.width*0.8,size.height*0.75);
         let model=Point::new(x as f32+local.x,y as f32+local.y);
         assert!(node_contains(card,model));
         assert_eq!(board_cards::hit_world_field(card,model),None);
         let body=Point::new(first.x+local.x*zoom,first.y+local.y*zoom);
         assert!(drag(&mut app,&mut tree,name,*id,body).is_some());
-        assert_eq!(db.list_board_cards(board).unwrap(),initial);
+        let with_adaptive=db.list_board_cards(board).unwrap();assert_eq!(with_adaptive.len(),1);
+        let fields=writer_world_core::board_adaptive::AdaptiveFields::read(&with_adaptive[0].extra_json).unwrap();
+        assert_eq!(fields.world_references().collect::<Vec<_>>(),vec![(1,*id)]);
+        let mut unchanged=with_adaptive[0].clone();unchanged.extra_json=initial[0].extra_json.clone();assert_eq!(unchanged,initial[0]);
         // The second drop is deliberately beyond the actual drawn right edge,
         // not an old fixed coordinate that happens to overlap enlarged cards.
         let blank=Point::new(first.x+size.width*zoom+45.,first.y+20.);
@@ -925,6 +953,18 @@ mod tests {
             assert!(labels.iter().any(|(s,b)|s==&notice&&b.x>=0.&&b.x+b.width<=size.width&&b.y>=0.&&b.y+b.height<=size.height),
                 "complete message must be shown as readable document import error, not truncated to footer: {:?}",labels.iter().filter(|(s,_)|s.contains("Не удалось импортировать")).collect::<Vec<_>>());
             assert!(labels.iter().any(|(s,_)|s=="Закрыть"),"a visible dismiss button is required without permanent clutter");
+            let original_locale=app.settings.language;
+            for locale in crate::i18n::Locale::ALL{
+                app.settings.language=locale;
+                let projected=app.display_notice(&notice);
+                assert_eq!(app.board_document_drop_notice(),Some((scope,notice.as_str())));
+                assert_eq!(app.status,notice,"locale must not replace the canonical dismissal identity");
+                let painted=render_at_size(&app,&mut tree,size,None);
+                assert!(painted.iter().any(|(s,_)|s==&projected),"missing projected document error {locale:?}");
+                if locale!=crate::i18n::Locale::Ru{assert_ne!(projected,notice);}
+            }
+            app.settings.language=original_locale;
+
             let click=|app:&mut App,tree:&mut Tree,point:Point,predicate:&dyn Fn(&Message)->bool|{
                 let mut selected=None;
                 for e in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{
@@ -2173,6 +2213,167 @@ mod tests {
         wanted
     }
     #[test]
+    fn actual_adaptive_form_empty_multiline_reorder_save_and_stale_scope(){
+        use writer_world_core::board_adaptive::{AdaptiveFields,AdaptiveValue};
+        use crate::board_adaptive_ui::Action as A;
+        let(dir,path,_page,space,_map,_objects)=fixture();
+        crate::settings::with_test_file(dir.path().join("adaptive-form-settings.json"),||{
+            let db=ProjectDatabase::open(&path).unwrap();let mut app=open(&path);
+            let size=Size::new(1500.,800.);let win=app.main_window_id.unwrap();
+            send(&mut app,Message::WindowResized(win,size.width,size.height));send(&mut app,Message::Tool(Tool::SetDark));
+            send(&mut app,Message::TreeSelect(space));let board=app.board_file_drop_scope().unwrap().board;
+            let id=db.create_board_card(board,"Герой","character",80.,70.).unwrap();
+            let raw=r#"{"custom_fields":[{"label":"Старое","value":false,"keep":7}],"opaque":{"keep":true}}"#;
+            db.update_board_card(id,&BoardCardPatch{extra_json:Some(raw.into()),..Default::default()}).unwrap();
+            let neighbor=db.create_board_card(board,"Сосед","note",530.,80.).unwrap();
+            app.load_graph();app.board_zoom=1.;app.graph_offset=(0.,0.);let mut tree=Tree::empty();
+            let probe=Point::new(size.width*0.47,size.height*0.43);
+            let msgs=dispatch_event_at_size(&mut app,&mut tree,size,probe,Event::Window(iced::window::Event::FileDropped(dir.path().join("unused.txt"))));
+            let(x,y)=msgs.iter().find_map(|m|match m{Message::BoardTextFileDropped{x,y,..}=>Some((*x,*y)),_=>None}).unwrap();
+            let origin=Point::new(probe.x-x as f32,probe.y-y as f32);
+            let right=Point::new(origin.x+300.,origin.y+140.);
+            let click=|app:&mut App,tree:&mut Tree,point:Point,pred:&dyn Fn(&Message)->bool|{
+                let mut found=None;
+                for event in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{
+                    for m in dispatch_event_at_size(app,tree,size,point,Event::Mouse(event)){if pred(&m){found=Some(m.clone());}send(app,m);}
+                }
+                found.unwrap_or_else(||panic!("actual control missing at {point:?}"))
+            };
+            let locate=|app:&App,tree:&mut Tree,name:&str|render_at_size(app,tree,size,None).into_iter().rev().find(|(t,r)|t==name&&r.x>=0.&&r.y>=0.&&r.x+r.width<=size.width&&r.y+r.height<=size.height)
+                .unwrap_or_else(||panic!("actual label {name:?} missing")).1.center();
+            let open_form=|app:&mut App,tree:&mut Tree|{
+                let ms=dispatch_event_at_size(app,tree,size,right,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)));
+                assert!(ms.iter().any(|m|matches!(m,Message::BoardContextAt{menu:CtxMenu::BoardCard(i),..}if *i==id)),"{ms:?}");for m in ms{send(app,m);}
+                send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                let at=locate(app,tree,"Текст и свойства");click(app,tree,at,&|m|matches!(m,Message::BoardContextEdit{id:i,rename:false,..}if *i==id));
+            };
+            let scroll_end=|app:&mut App,tree:&mut Tree|{
+                let v=card_form_viewport(app,tree,size);
+                for m in dispatch_event_at_size(app,tree,size,Point::new(v.x+v.width-6.,v.center().y),Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Lines{x:0.,y:-100.}})){send(app,m);}
+                v
+            };
+            open_form(&mut app,&mut tree);
+            let add=locate(&app,&mut tree,"+ Поле");
+            let stale_add=click(&mut app,&mut tree,add,&|m|matches!(m,Message::AdaptiveCardEdit{action:A::Add,..}));
+            let viewport=scroll_end(&mut app,&mut tree);
+            let labels=render_at_size(&app,&mut tree,size,Some("adaptive-empty-field"));
+            let field=labels.iter().find(|(t,b)|t=="Название (необязательно)"&&card_form_row_visible(viewport,*b)).expect("visible optional label field").1;
+            // Focus the actual multiline text editor below its optional label.
+            let at=Point::new(field.x+30.,field.y+43.);
+            click(&mut app,&mut tree,at,&|m|matches!(m,Message::AdaptiveCardEdit{action:A::Text(1,_),..}));
+            for (key,physical,text) in [(Key::Character("Т".into()),keyboard::key::Code::KeyN,Some("Т".into())),
+                (Key::Named(Named::Enter),keyboard::key::Code::Enter,None),
+                (Key::Character("Я".into()),keyboard::key::Code::KeyZ,Some("Я".into()))]{
+                let messages=dispatch_event_at_size(&mut app,&mut tree,size,at,Event::Keyboard(keyboard::Event::KeyPressed{key:key.clone(),modified_key:key,
+                    physical_key:keyboard::key::Physical::Code(physical),location:keyboard::Location::Standard,modifiers:Modifiers::empty(),text}));
+                assert!(messages.iter().any(|m|matches!(m,Message::AdaptiveCardEdit{action:A::Text(1,_),..})),"{messages:?}");for m in messages{send(&mut app,m);}
+            }
+            assert_eq!(app.card_edit.as_ref().unwrap().adaptive.fields.as_ref().unwrap().get(1).unwrap().value,AdaptiveValue::Text{text:"Т\nЯ".into()});
+            let add=locate(&app,&mut tree,"+ Поле");click(&mut app,&mut tree,add,&|m|matches!(m,Message::AdaptiveCardEdit{action:A::Add,..}));
+            send(&mut app,stale_add);assert_eq!(app.card_edit.as_ref().unwrap().adaptive.fields.as_ref().unwrap().slots.len(),2);
+            scroll_end(&mut app,&mut tree);
+            let up=locate(&app,&mut tree,"Вверх");let stale_up=click(&mut app,&mut tree,up,&|m|matches!(m,Message::AdaptiveCardEdit{action:A::Up(2),..}));
+            render_at_size(&app,&mut tree,size,Some("adaptive-form-reordered"));
+            let save=locate(&app,&mut tree,"Сохранить");click(&mut app,&mut tree,save,&|m|matches!(m,Message::CardEditSave));
+            let rows=db.list_board_cards(board).unwrap();let saved=rows.iter().find(|c|c.id==id).unwrap().clone();
+            let f=AdaptiveFields::read(&saved.extra_json).unwrap();assert_eq!(f.slots.iter().map(|r|r.slot_id).collect::<Vec<_>>(),vec![2,1]);
+            assert_eq!(f.get(2).unwrap().value,AdaptiveValue::Empty);assert_eq!(f.get(1).unwrap().value,AdaptiveValue::Text{text:"Т\nЯ".into()});
+            let mut mapped:Value=serde_json::from_str(&saved.extra_json).unwrap();mapped.as_object_mut().unwrap().remove(writer_world_core::board_adaptive::KEY);assert_eq!(mapped,serde_json::from_str::<Value>(raw).unwrap());
+            assert_eq!(rows.iter().find(|c|c.id==neighbor).unwrap().extra_json,"{}");
+            open_form(&mut app,&mut tree);send(&mut app,stale_up);
+            assert_eq!(app.card_edit.as_ref().unwrap().adaptive.fields.as_ref().unwrap(),&f);
+            let close=locate(&app,&mut tree,"Закрыть");click(&mut app,&mut tree,close,&|m|matches!(m,Message::CardEditCancel));
+            assert_eq!(db.list_board_cards(board).unwrap(),rows);
+            drop(app);let mut app=open(&path);send(&mut app,Message::TreeSelect(space));assert_eq!(db.list_board_cards(board).unwrap(),rows);
+            assert_eq!(AdaptiveFields::read(&app.graph_cards.iter().find(|c|c.id==id).unwrap().extra_json).unwrap(),f);
+        });
+    }
+
+    #[test]
+    fn actual_adaptive_world_append_slot_confirm_live_update_and_geometry(){
+        use writer_world_core::board_adaptive::{AdaptiveFields,AdaptiveValue};
+        let(dir,path,_page,space,_map,objects)=fixture();
+        crate::settings::with_test_file(dir.path().join("adaptive-drop-settings.json"),||{
+            for (tag,size,dark) in [("min-dark",Size::new(1500.,800.),true),("wide-light",SIZE,false)]{
+                let db=ProjectDatabase::open(&path).unwrap();let mut app=open(&path);let win=app.main_window_id.unwrap();
+                send(&mut app,Message::WindowResized(win,size.width,size.height));send(&mut app,Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));
+                send(&mut app,Message::TreeSelect(space));let board=app.board_file_drop_scope().unwrap().board;
+                for c in db.list_board_cards(board).unwrap(){db.delete_board_card(c.id).unwrap();}
+                let id=db.create_board_card(board,"Герой QA","character",75.,65.).unwrap();
+                let original=db.list_board_cards(board).unwrap()[0].clone();
+                let org=&objects[3];let replacement=&objects[2];
+                let art=dir.path().join(format!("{tag}.png"));image::RgbaImage::from_pixel(17,11,image::Rgba([55,110,160,255])).save(&art).unwrap();
+                let asset=db.add_asset(&art).unwrap();
+                db.update_world_object(replacement.1,&WorldObjectPatch{name:Some(replacement.2.clone()),image_path:Some(asset.clone()),..Default::default()}).unwrap();
+                app.load_graph();app.board_zoom=1.;app.graph_offset=(0.,0.);let mut tree=Tree::empty();render_at_size(&app,&mut tree,size,None);
+                let probe=Point::new(size.width*0.47,size.height*0.41);
+                let msgs=dispatch_event_at_size(&mut app,&mut tree,size,probe,Event::Window(iced::window::Event::FileDropped(dir.path().join("unused.txt"))));
+                let(x,y)=msgs.iter().find_map(|m|match m{Message::BoardTextFileDropped{x,y,..}=>Some((*x,*y)),_=>None}).unwrap();
+                let origin=Point::new(probe.x-x as f32,probe.y-y as f32);
+                let body=Point::new(original.x as f32+card_size(&original).width*0.8,original.y as f32+card_size(&original).height*0.4);
+                assert_eq!(board_cards::hit_world_field(&original,body),None);
+                assert_eq!(board_adaptive_canvas::drop_target(&original,body),Some(board_adaptive_canvas::DropTarget::Append));
+                select(&mut app,org.0,false);let r=actual_world_drag_press_at_size(&mut app,&mut tree,size,&org.2,org.1);
+                actual_world_drag_release_at_size(&mut app,&mut tree,size,Point::new(origin.x+body.x,origin.y+body.y),r);
+                let linked=db.list_board_cards(board).unwrap();assert_eq!(linked.len(),1);
+                let f=AdaptiveFields::read(&linked[0].extra_json).unwrap();assert_eq!(f.world_references().collect::<Vec<_>>(),vec![(1,org.1)]);
+                let mut only_extra=linked[0].clone();only_extra.extra_json=original.extra_json.clone();assert_eq!(only_extra,original);
+                for side in ["top","bottom","left","right"]{assert_eq!(graph_anchor_point(&linked[0],side),graph_anchor_point(&original,side));}
+                let slot=board_adaptive_canvas::slot_bounds(&linked[0],1).unwrap();
+                assert!(slot.y>original.y as f32+card_size(&original).height);
+                assert!(node_contains(&linked[0],slot.center()));
+                assert!(!node_contains(&linked[0],Point::new(slot.center().x,original.y as f32+card_size(&original).height+4.)));
+                assert!(board_adaptive_canvas::visual_bounds(&linked[0],1.).contains(slot.center()));
+                let labels=render_at_size(&app,&mut tree,size,Some(&format!("adaptive-{tag}-world-append")));
+                assert!(labels.iter().any(|(t,b)|t==&org.2&&b.x>=origin.x+slot.x&&b.x<origin.x+slot.x+slot.width&&b.y>=origin.y+slot.y&&b.y<origin.y+slot.y+slot.height),"actual adaptive world label {labels:?}");
+                select(&mut app,replacement.0,false);
+                let at=Point::new(origin.x+slot.center().x,origin.y+slot.center().y);
+                let button=|app:&mut App,tree:&mut Tree,label:&str,accept:bool|{
+                    let at=render_at_size(app,tree,size,None).into_iter().rev().find(|(t,_)|t==label).expect("actual confirm button").1.center();
+                    let mut found=false;
+                    for e in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{
+                        for m in dispatch_event_at_size(app,tree,size,at,Event::Mouse(e)){found|=matches!(m,Message::AdaptiveDropConfirm{accept:a,..}if a==accept);send(app,m);}
+                    }assert!(found);
+                };
+                let r=actual_world_drag_press_at_size(&mut app,&mut tree,size,&replacement.2,replacement.1);
+                actual_world_drag_release_at_size(&mut app,&mut tree,size,at,r);
+                let p=app.board_ux.adaptive_confirm.as_ref().expect("occupied drop asks first");let (request,scope)=(p.request,p.scope);
+                send(&mut app,Message::AdaptiveDropConfirm{request,scope:FileScope{epoch:scope.epoch.wrapping_add(1),..scope},accept:true});
+                assert_eq!(db.list_board_cards(board).unwrap(),linked);
+                button(&mut app,&mut tree,"Отмена",false);assert!(app.board_ux.adaptive_confirm.is_none());assert_eq!(db.list_board_cards(board).unwrap(),linked);
+                let r=actual_world_drag_press_at_size(&mut app,&mut tree,size,&replacement.2,replacement.1);
+                actual_world_drag_release_at_size(&mut app,&mut tree,size,at,r);
+                assert_ne!(app.board_ux.adaptive_confirm.as_ref().unwrap().request,request);
+                send(&mut app,Message::AdaptiveDropConfirm{request,scope,accept:true});assert_eq!(db.list_board_cards(board).unwrap(),linked);
+                button(&mut app,&mut tree,"Заменить",true);
+                let replaced=db.list_board_cards(board).unwrap();assert_eq!(AdaptiveFields::read(&replaced[0].extra_json).unwrap().get(1).unwrap().value,AdaptiveValue::World{world_object_id:replacement.1});
+                assert!(app.graph_adaptive_displays[&replacement.1].image.is_some());
+                // Actual World form save path must refresh even with no primary
+                // atlas mirror of the referenced object on any board.
+                send(&mut app,Message::ObjectSelect(replacement.1));let renamed=format!("Предмет {tag}");
+                send(&mut app,Message::ObjectNameInput(renamed.clone()));send(&mut app,Message::WorldAction(WorldAction::SaveObject));
+                if app.object_window{send(&mut app,Message::ObjectWindowClose);}
+                assert_eq!(app.graph_adaptive_displays[&replacement.1].name,renamed);
+                assert_eq!(db.list_board_cards(board).unwrap(),replaced);
+                let labels=render_at_size(&app,&mut tree,size,Some(&format!("adaptive-{tag}-live-rename")));
+                assert!(labels.iter().any(|(t,b)|t==&renamed&&b.x>=origin.x+slot.x&&b.x<origin.x+slot.x+slot.width&&b.y>=origin.y+slot.y&&b.y<origin.y+slot.y+slot.height));
+                app.fit_board();assert!(app.board_card_fully_visible(id));
+                // Append another row with text and verify no primary geometry
+                // or port drift when fitting, arranging or reopening.
+                let f=AdaptiveFields::read(&replaced[0].extra_json).unwrap();let mut f=f.clone();f.add_text(String::new(),"Дополнение".into()).unwrap();
+                let saved=db.save_board_adaptive_verified(space,&replaced[0],&f).unwrap();app.load_graph();app.fit_board();assert!(app.board_card_fully_visible(id));
+                let neighbor=db.create_board_card(board,"Сосед QA","note",saved.x,saved.y+card_size(&saved).height as f64+5.).unwrap();app.load_graph();
+                let layout=app.board_layout_message(false);send(&mut app,layout);
+                let arranged=db.list_board_cards(board).unwrap();let a=arranged.iter().find(|c|c.id==id).unwrap();let b=arranged.iter().find(|c|c.id==neighbor).unwrap();
+                let ra=Rectangle::new(Point::new(a.x as f32,a.y as f32),board_adaptive_canvas::footprint(a));let rb=Rectangle::new(Point::new(b.x as f32,b.y as f32),board_adaptive_canvas::footprint(b));
+                assert!(!ra.intersects(&rb),"adaptive footprint must participate in auto arrangement");
+                assert_eq!(a.extra_json,saved.extra_json);assert_eq!((a.width,a.height),(original.width,original.height));
+                render_at_size(&app,&mut tree,size,Some(&format!("adaptive-{tag}-arranged")));
+            }
+        });
+    }
+
+    #[test]
     fn actual_world_drop_refusals_show_complete_actionable_status_at_min_and_wide(){
         use writer_world_core::board_fields::{BoardFields,BoardFieldTarget};
         let mut violations=vec![];
@@ -2565,12 +2766,52 @@ mod tests {
             // native file drop belongs to the now-visible board B.
             send(&mut app,Message::Tab(TabKind::Editor));send(&mut app,Message::TreeSelect(space));
             assert_eq!(app.graph_cards,original_b);
-            let fresh=file_drop(&mut app,&mut tree);send(&mut app,fresh);
+            let current_scope=app.board_file_drop_scope().unwrap();assert_eq!(current_scope.board,board_b);
+            // Entry-fit now centers the reopened board. The former fixed
+            // screen point may strike the centered scene, not blank canvas.
+            // Probe the real painted board without sending any drop message,
+            // then send exactly one drop to a visible, non-overlapping slot.
+            // If fit zoom leaves no room, use the normal zoom-out action.
+            let mut fresh=None;
+            for _ in 0..12 {
+                render(&app,&mut tree,None);
+                let probe=file_drop(&mut app,&mut tree);
+                let (x,y)=match probe{Message::BoardTextFileDropped{scope:s,x,y,..}=>{
+                    assert_eq!(s,current_scope);(x,y)
+                },_=>unreachable!()};
+                let local=graph_model_to_screen(Point::new(x as f32,y as f32),app.board_zoom,app.graph_offset);
+                let origin=Point::new(point.x-local.x,point.y-local.y);
+                let view=app.board_viewport.get().expect("painted board viewport");
+                'candidate: for y_fraction in [0.20_f32,0.40,0.60,0.80] {
+                    for x_fraction in [0.16_f32,0.36,0.56,0.76] {
+                        let at=Point::new(origin.x+view.width*x_fraction,origin.y+view.height*y_fraction);
+                        let events=dispatch_event(&mut app,&mut tree,at,Event::Window(iced::window::Event::FileDropped(valid.clone())));
+                        let Some(message)=events.into_iter().find(|m|matches!(m,Message::BoardTextFileDropped{scope:s,..}if *s==current_scope))else{continue;};
+                        let (x,y)=match &message{Message::BoardTextFileDropped{x,y,..}=>(*x,*y),_=>unreachable!()};
+                        if app.graph_cards.iter().any(|c|node_contains(c,Point::new(x as f32,y as f32))){continue;}
+                        let Some(position)=blank_drop_position(&app.graph_cards,"page",(x,y),app.board_zoom,Some((view,app.graph_offset)))else{continue;};
+                        let prototype=BoardCard{card_type:"page".into(),width:360.,height:230.,x:position.0,y:position.1,..Default::default()};
+                        if !drop_card_parts(&prototype,app.board_zoom).into_iter().flatten().all(|r|{
+                            let left=r.x+app.graph_offset.0;let top=r.y+app.graph_offset.1;
+                            left>=0.&&top>=0.&&left+r.width<=view.width&&top+r.height<=view.height
+                        }){continue;}
+                        fresh=Some(message);break 'candidate;
+                    }
+                }
+                if fresh.is_some(){break;}
+                let zoom=app.board_zoom;send(&mut app,Message::Tool(Tool::BoardZoomOut));
+                assert!(app.board_zoom<zoom,"reopened board has no visible blank import slot");
+            }
+            let fresh=fresh.expect("actual fresh file drop on visible blank board B");
+            eprintln!("painted reopened blank drop: {fresh:?}");
+            send(&mut app,fresh);
             assert_eq!(app.status,"Текст импортирован в карточку «Страница».");
             let final_b=db.list_board_cards(board_b).unwrap();assert_eq!(final_b.len(),2);assert_eq!(final_b[0],original_b[0]);
             assert_eq!(final_b[1].content,text);assert_eq!(writer_world_core::board_fields::BoardFields::read(&final_b[1].extra_json).unwrap().page_text.as_deref(),Some(text));
             assert_eq!(db.list_board_cards(board_a).unwrap(),original_a);
+            assert_eq!(db.page_kind_snapshot(page).unwrap().unwrap(),saved_page);
             assert_eq!(std::fs::read(&valid).unwrap(),bytes);
+            assert!(app.board_card_fully_visible(final_b[1].id));
             capture(&app,&mut tree,"document-drop-reopened-current");
         });
     }
@@ -2662,6 +2903,9 @@ mod tests {
             assert_eq!(app.graph_cards.last().unwrap().id,note);
             assert!(drag(&mut app,&mut tree,&other.2,other.1,dest).is_some());
             let after=db.list_board_cards(board).unwrap();assert_eq!(after.len(),2);assert_eq!(after[0],replaced[0]);
+            // Topmost non-specialized card receives a visible adaptive field;
+            // the hidden condition and original World object remain unchanged.
+            assert_eq!(writer_world_core::board_adaptive::AdaptiveFields::read(&after[1].extra_json).unwrap().world_references().collect::<Vec<_>>(),vec![(1,other.1)]);
         });
     }
 
@@ -3320,7 +3564,7 @@ mod tests {
     fn actual_linked_atlas_image_picker_requires_replacement_confirmation(){
         use crate::board_field_ui::Action;
         use writer_world_core::board_fields::{BoardFields,BoardFieldTarget,LINKED_IMAGE_PREVIEW_KEY};
-        for (index,target,tag) in [(0,BoardFieldTarget::Portrait,"portrait"),(1,BoardFieldTarget::LocationImage,"location")] {
+        for (index,target,tag) in [(0,BoardFieldTarget::Portrait,"portrait"),(1,BoardFieldTarget::LocationImage,"location"),(2,BoardFieldTarget::ItemImage,"item"),(3,BoardFieldTarget::OrganizationEmblem,"organization")] {
             let(dir,path,page,space,_map,objects)=fixture();
             crate::settings::with_test_file(dir.path().join("linked-image-picker-settings.json"),||{
                 let db=ProjectDatabase::open(&path).unwrap();
@@ -3363,6 +3607,7 @@ mod tests {
                 let model=match target{
                     BoardFieldTarget::Portrait=>Point::new(card.x as f32+35.,card.y as f32+50.),
                     BoardFieldTarget::LocationImage=>Point::new(card.x as f32+card_size(card).width*0.5,card.y as f32+20.),
+                    BoardFieldTarget::ItemImage|BoardFieldTarget::OrganizationEmblem=>Point::new(card.x as f32+30.,card.y as f32+30.),
                     _=>unreachable!(),
                 };
                 assert_eq!(board_cards::hit_world_field(card,model),Some(target));
@@ -3936,4 +4181,121 @@ mod tests {
         });
     }
 
+
+    #[test]
+    fn actual_world_five_locale_aliases_photo_action_and_linked_drop_keep_storage_identity(){
+        use crate::i18n::{Locale};
+        use crate::i18n_catalog::{UiKey,tr,with_locale};
+        let(dir,path,page,_space,_map,objects)=fixture();
+        let settings_path=dir.path().join("world-five-locales.json");
+        std::fs::write(&settings_path,serde_json::to_vec(&json!({"setup_completed":true,"language":"ru","dark":false,"pages_visible":true,"world_visible":true})).unwrap()).unwrap();
+        crate::settings::with_test_file(settings_path.clone(),||{
+            let db=ProjectDatabase::open(&path).unwrap();
+            let custom_id=db.create_category("Characters").unwrap();
+            let custom_object=db.create_world_object(custom_id,"自主名 Ñ").unwrap();
+            let (char_cat,source_id,_,_)=&objects[0];
+            db.update_world_object(*source_id,&WorldObjectPatch{name:Some("Ли 世界 Ñ".into()),extra_json:Some(r#"{"appearance":"原文 Ñ","custom":{"keep":true}}"#.into()),..Default::default()}).unwrap();
+            let source=db.get_world_object(*source_id).unwrap().unwrap();
+            let custom=db.get_world_object(custom_object).unwrap().unwrap();
+            let categories=db.list_categories().unwrap();
+            let chapter=db.get_page(page).unwrap().unwrap();
+            let boards:Vec<_>=Locale::ALL.into_iter().map(|locale|(locale,db.create_space_file_verified(None).unwrap())).collect();
+            let mut app=open(&path);let size=Size::new(1500.,800.);let win=app.main_window_id.unwrap();
+            send(&mut app,Message::WindowResized(win,size.width,size.height));send(&mut app,Message::SetWorldView(false));
+            let hit=|app:&mut App,tree:&mut Tree,point:Point,predicate:&dyn Fn(&Message)->bool|{
+                let mut seen=false;
+                for e in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{
+                    for m in dispatch_event_at_size(app,tree,size,point,Event::Mouse(e)){seen|=predicate(&m);send(app,m);}
+                }
+                send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                assert!(seen,"actual click missing at {point:?}");
+            };
+            for (locale,file) in boards {
+                app.settings.language=locale;
+                let mut tree=Tree::empty();
+                send(&mut app,Message::TreeSelect(file));app.board_zoom=1.;app.graph_offset=(0.,0.);
+                let scope=app.board_file_drop_scope().unwrap();
+                // Every category row is clicked at its actual painted label.
+                // This includes a real English display alias collision.
+                for (raw,key) in [
+                    ("Персонажи",UiKey::WorldTreeBuiltinCharacters),
+                    ("Локации",UiKey::WorldTreeBuiltinLocations),
+                    ("Предметы",UiKey::WorldTreeBuiltinItems),
+                    ("Организации",UiKey::WorldTreeBuiltinOrganizations),
+                    ("Крафты",UiKey::WorldTreeBuiltinCrafts),
+                ] {
+                    let category=categories.iter().find(|c|c.is_default&&c.name==raw).unwrap();
+                    assert_eq!(with_locale(locale,||world_form::category_label(category).to_owned()),tr(locale,key));
+                    let expected=with_locale(locale,||{
+                        if world_form::category_display_collision(category,&categories){
+                            navigation::page_title(world_form::category_label(category),category.id,128.,true)
+                        }else{world_cards::name_line(world_form::category_label(category),128.,FONT_UI)}
+                    });
+                    let world_left=size.width-app.pane_width(PaneKind::World).unwrap_or(480.);
+                    let labels=render_at_size(&app,&mut tree,size,None);
+                    let bounds=labels.iter().find(|(t,b)|t==&expected&&b.x>=world_left-3.&&b.x+b.width<=world_left+165.&&b.y>=0.&&b.y+b.height<=size.height)
+                        .unwrap_or_else(||panic!("actual category {locale:?}/{expected}: {labels:?}")).1;
+                    assert!(bounds.height<=22.,"one line category at min size: {bounds:?}");
+                    hit(&mut app,&mut tree,bounds.center(),&|m|matches!(m,Message::CategorySelect(id)if *id==category.id));
+                    assert_eq!(app.selected_category,Some(category.id));
+                    assert_eq!(app.settings.last_category,category.name);
+                }
+                // User-authored custom name remains literal, even if it is
+                // the same as the translated built-in label.
+                let custom_category=categories.iter().find(|c|c.id==custom_id).unwrap();
+                assert_eq!(with_locale(locale,||world_form::category_label(custom_category).to_owned()),"Characters");
+                let custom_label=with_locale(locale,||if world_form::category_display_collision(custom_category,&categories){
+                    navigation::page_title("Characters",custom_id,128.,true)
+                }else{world_cards::name_line("Characters",128.,FONT_UI)});
+                if locale==Locale::En {assert!(custom_label.ends_with(&format!("#{custom_id}")));}
+                let world_left=size.width-app.pane_width(PaneKind::World).unwrap_or(480.);
+                let bounds=render_at_size(&app,&mut tree,size,None).into_iter().find(|(t,b)|t==&custom_label&&b.x>=world_left-3.&&b.x+b.width<=world_left+165.).unwrap().1;
+                hit(&mut app,&mut tree,bounds.center(),&|m|matches!(m,Message::CategorySelect(id)if *id==custom_id));
+                assert_eq!(app.objects,vec![custom.clone()]);assert_eq!(app.settings.last_category,"Characters");
+                let category=categories.iter().find(|c|c.id==*char_cat).unwrap();
+                let display=with_locale(locale,||if world_form::category_display_collision(category,&categories){
+                    navigation::page_title(world_form::category_label(category),category.id,128.,true)
+                }else{world_cards::name_line(world_form::category_label(category),128.,FONT_UI)});
+                let bounds=render_at_size(&app,&mut tree,size,None).into_iter().find(|(t,b)|t==&display&&b.x>=world_left-3.&&b.x+b.width<=world_left+165.).unwrap().1;
+                hit(&mut app,&mut tree,bounds.center(),&|m|matches!(m,Message::CategorySelect(id)if *id==*char_cat));
+                assert_eq!(app.objects,vec![source.clone()]);
+                // Native object open, complete photo label, actual emitted
+                // PickImage action (do not launch a system file dialog).
+                let from=render_at_size(&app,&mut tree,size,None).into_iter().find(|(t,b)|t==&source.name&&b.x>world_left+150.).unwrap().1.center();
+                hit(&mut app,&mut tree,from,&|m|matches!(m,Message::ObjectSelect(id)if *id==*source_id));
+                assert_eq!(app.selected_object,Some(*source_id));assert!(app.object_window);
+                let photo=tr(locale,UiKey::WorldTreeChangePhoto);
+                let labels=render_at_size(&app,&mut tree,size,Some(&format!("world-locale-{}-form",locale.code())));
+                let text=labels.iter().find(|(s,_)|s==photo).expect("complete localized photo label").1;
+                assert!(labels.iter().any(|(s,_)|s==tr(locale,UiKey::WorldTreeWorldFieldAppearance)));
+                let glyphs=actual_control_glyphs(&app,&mut tree,size,&[photo]);
+                assert!(glyphs.iter().any(|(_,ids)|!ids.is_empty()&&ids.iter().all(|id|*id!=0)),"photo glyphs {locale:?}: {glyphs:?}");
+                let (button,_)=toolbar_dropdown::tests::locate(&app,&mut tree,size,false,
+                    |r|(r.width-118.).abs()<0.5&&(r.height-(TOOL_BTN+10.)).abs()<0.5,
+                    |m|matches!(m,Message::WorldFormScoped{message,..} if matches!(message.as_ref(),Message::WorldAction(WorldAction::PickImage))));
+                assert!(text.x>=button.x-0.1&&text.x+text.width<=button.x+button.width+0.1&&text.y>=button.y-0.1&&text.y+text.height<=button.y+button.height+0.1,"photo complete label must fit button {locale:?}: {text:?} {button:?}");
+                let close=tr(locale,UiKey::WorldTreeClose);
+                let close_at=render_at_size(&app,&mut tree,size,None).into_iter().rev().find(|(s,_)|s==close).unwrap().1.center();
+                hit(&mut app,&mut tree,close_at,&|m|matches!(m,Message::WorldFormScoped{message,..}if matches!(message.as_ref(),Message::ObjectWindowClose)));
+                assert!(!app.object_window);
+                // Actual native drag of authored multilingual title to blank
+                // board; mirror still stores canonical source/category IDs and
+                // exact title/JSON, independent of display locale.
+                let _=render_at_size(&app,&mut tree,size,None);
+                let request=actual_world_drag_press_at_size(&mut app,&mut tree,size,&source.name,*source_id);
+                let _=actual_world_drag_release_at_size(&mut app,&mut tree,size,Point::new(340.,425.),request);
+                let cards=db.list_board_cards(scope.board).unwrap();assert_eq!(cards.len(),1,"{locale:?} drag: {}",app.status);
+                let card=&cards[0];assert_eq!(card.linked_object_id,Some(*source_id));assert_eq!(card.card_type,"character");assert_eq!(card.title,source.name);
+                assert_eq!(app.status,format!("На доску добавлена связанная карточка: {}",source.name));
+                assert_eq!(app.display_notice(&app.status),crate::i18n_catalog::format(locale,UiKey::WorldTreeWorldLinkedCardAdded,&[("p0",source.name.as_str())]).unwrap());
+                let (_,content,extra)=world_mirror_fields(&source,&category.name,None);assert_eq!(card.content,content);assert_eq!(card.extra_json,extra);
+                assert_eq!(db.get_world_object(*source_id).unwrap().unwrap(),source);assert_eq!(db.get_world_object(custom_object).unwrap().unwrap(),custom);
+                assert_eq!(db.list_categories().unwrap(),categories);assert_eq!(db.get_page(page).unwrap().unwrap(),chapter);
+                let saved:Value=serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();assert_eq!(saved["last_category"],category.name);
+                render_at_size(&app,&mut tree,size,Some(&format!("world-locale-{}-drop",locale.code())));
+                eprintln!("{}: 5 default IDs, custom alias, full photo glyphs, native linked drop persisted exact",locale.code());
+            }
+            assert_eq!(db.connection().query_row("PRAGMA integrity_check",[],|row|row.get::<_,String>(0)).unwrap(),"ok");
+        });
+    }
 }

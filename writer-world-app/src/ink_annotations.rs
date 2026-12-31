@@ -1,5 +1,6 @@
 //! Manuscript annotations are a separate persisted vector layer; no text edits.
 use super::*;
+use crate::i18n_catalog::{UiKey,t,f,localized_text};
 use iced::widget::column;
 use std::collections::BTreeMap;
 
@@ -13,7 +14,8 @@ pub(super) enum Pen { Pencil, Marker, Pen, Brush, Eraser }
 impl Pen {
     fn width(self) -> f32 { match self { Self::Pencil=>1.5,Self::Marker=>14.,Self::Pen=>3.,Self::Brush=>7.,Self::Eraser=>18. } }
     fn opacity(self) -> f32 { if self==Self::Marker {0.30} else if self==Self::Pencil {0.82} else {1.0} }
-    fn label(self) -> &'static str { match self { Self::Pencil=>"Карандаш",Self::Marker=>"Маркер",Self::Pen=>"Фломастер",Self::Brush=>"Кисть",Self::Eraser=>"Ластик" } }
+    fn label_key(self)->UiKey {match self{Self::Pencil=>UiKey::DrawPencil,Self::Marker=>UiKey::DrawHighlighter,Self::Pen=>UiKey::DrawFeltTip,Self::Brush=>UiKey::DrawBrush,Self::Eraser=>UiKey::DrawEraser}}
+    fn label(self) -> &'static str {t(self.label_key())}
     fn icon(self)->&'static [u8]{
         match self{
             Self::Pencil=>include_bytes!("../assets/icons/map-pencil.svg"),
@@ -33,8 +35,23 @@ type Layer = BTreeMap<usize, Vec<Stroke>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum History { Normal, Undo, Redo }
+/// A normal stroke edits just one physical sheet. A clear command is one
+/// history entry spanning the current manuscript chapter, including any
+/// offscreen sheets. Keep exact previous raw bytes on whole-layer history.
+#[derive(Debug,Clone)]
+enum Snapshot {
+    Sheet(usize,Vec<Stroke>),
+    Whole{layer:Layer,raw:Option<String>},
+}
+impl Snapshot {
+    fn points(&self)->usize {match self{
+        Self::Sheet(_,strokes)=>strokes.iter().map(|s|s.points.len()).sum(),
+        Self::Whole{layer,..}=>layer.values().flatten().map(|s|s.points.len()).sum(),
+    }}
+    fn raw_bytes(&self)->usize {match self{Self::Whole{raw:Some(raw),..}=>raw.len(),_=>0}}
+}
 #[derive(Debug)]
-struct Pending { sheet:usize, strokes:Vec<Stroke>, history:History }
+struct Pending { snapshot:Snapshot, history:History }
 #[derive(Debug)]
 struct Draft { point:At, points:Vec<(f32,f32)>, pen:Pen, rgb:u32,width:f32, document_instance:u64, document_revision:u64, limit_reached:bool,
     eraser_preview:Option<ErasePreview>, edge_reached:bool }
@@ -109,8 +126,8 @@ pub(super) struct State {
     encoded_sheets:Option<BTreeMap<usize,Vec<u8>>>,
     draft:Option<Draft>,
     pending:Option<Pending>,
-    undo:Vec<(usize,Vec<Stroke>)>,
-    redo:Vec<(usize,Vec<Stroke>)>,
+    undo:Vec<Snapshot>,
+    redo:Vec<Snapshot>,
     load_failed:bool,
 }
 impl Default for State {
@@ -121,7 +138,7 @@ impl Default for State {
 #[derive(Debug,Clone)]
 pub(super) enum Action {
     Scoped{scope:Scope,gesture:Option<u64>,action:Box<Action>},
-    Toggle, FinishDrawing, PanelToggle, PanelClose, Tool(Pen), AdjacentTool{pen:Pen,document_instance:u64}, Color(u32), ColorAccent, ColorInput(String), ColorApply, HueSat(f32,f32), Brightness(f32), Width(f32),
+    Toggle, FinishDrawing, PanelToggle, PanelClose, Tool(Pen), AdjacentTool{pen:Pen,document_instance:u64}, QuickColor(u32), PaletteRing, Clear, Color(u32), ColorAccent, ColorInput(String), ColorApply, HueSat(f32,f32), Brightness(f32), Width(f32),
     Begin(At), Move(At), Edge(At), Finish(Option<At>), Cancel, Undo, Redo, Retry, Discard,
 }
 
@@ -173,7 +190,7 @@ fn compose_encoded(cache:&BTreeMap<usize,Vec<u8>>,replacement:Option<(usize,Opti
 fn encode(layer:&Layer)->String {compose_encoded(&encode_sheets(layer),None)}
 
 fn decode(raw:&str)->Result<Layer,String> {
-    let fail=||"Неверный формат рукописных пометок. Данные не изменены.".to_owned();
+    let fail=||t(UiKey::DrawInvalidInkFormat).to_owned();
     if raw.len()>MAX_INK_BYTES{return Err(fail());}
     let data:Value=serde_json::from_str(raw).map_err(|_|fail())?;
     if data["version"].as_u64()!=Some(1){return Err(fail());}
@@ -249,8 +266,12 @@ impl State {
     // user hid the settings panel before starting the stroke.
     pub(super) fn panel_visible(&self)->bool { self.panel_open || self.has_pending() }
     fn strokes(&self,sheet:usize)->&[Stroke] {
-        self.pending.as_ref().filter(|p|p.sheet==sheet).map(|p|p.strokes.as_slice())
-            .or_else(||self.layer.get(&sheet).map(Vec::as_slice)).unwrap_or(&[])
+        if let Some(pending)=self.pending.as_ref(){match &pending.snapshot{
+            Snapshot::Sheet(index,strokes) if *index==sheet=>return strokes,
+            Snapshot::Whole{layer,..}=>return layer.get(&sheet).map(Vec::as_slice).unwrap_or(&[]),
+            _=>{},
+        }}
+        self.layer.get(&sheet).map(Vec::as_slice).unwrap_or(&[])
     }
     fn update_eraser_preview(&mut self) {
         let Some(draft)=self.draft.as_mut()else{return;};
@@ -568,10 +589,44 @@ fn hit(stroke:&Stroke,points:&[(f32,f32)],width:f32,w:f32,h:f32)->bool {
 }
 
 // Keep each gesture reversible as a whole; cap stored snapshots by count/points.
-fn push_ink_history(stack:&mut Vec<(usize,Vec<Stroke>)>,sheet:usize,strokes:Vec<Stroke>){
-    stack.push((sheet,strokes));
-    while stack.len()>24 || (stack.len()>1 && stack.iter().flat_map(|(_,v)|v)
-        .map(|s|s.points.len()).sum::<usize>()>250_000){stack.remove(0);}
+fn push_ink_history(stack:&mut Vec<Snapshot>,snapshot:Snapshot){
+    stack.push(snapshot);
+    // Preserve the most recent operation even when a whole chapter exceeds
+    // the usual history budget; otherwise Clear would not be undoable.
+    while stack.len()>24 || (stack.len()>1 && (stack.iter().map(Snapshot::points).sum::<usize>()>250_000
+        || stack.iter().map(Snapshot::raw_bytes).sum::<usize>()>32*1024*1024)){stack.remove(0);}
+}
+
+/// Five common colors with a dedicated wheel button. The wheel icon is
+/// generated once rather than competing with the full brightness cache.
+fn quick_color_ring()->ImageHandle {
+    static HANDLE:std::sync::OnceLock<ImageHandle>=std::sync::OnceLock::new();
+    HANDLE.get_or_init(||{
+        const N:u32=28;let radius=N as f32*0.5;
+        let mut pixels=Vec::with_capacity((N*N*4)as usize);
+        for y in 0..N{for x in 0..N{
+            let(dx,dy)=(x as f32+0.5-radius,y as f32+0.5-radius);
+            let distance=dx.hypot(dy);
+            let alpha=((radius+0.1-distance).clamp(0.,1.)*(distance-7.).clamp(0.,1.)*255.).round() as u8;
+            let hue=(dy.atan2(dx)/std::f32::consts::TAU).rem_euclid(1.);
+            let c=hsv_color(hue,1.,1.);
+            pixels.extend([(c.r*255.).round()as u8,(c.g*255.).round()as u8,(c.b*255.).round()as u8,alpha]);
+        }}
+        ImageHandle::from_rgba(N,N,pixels)
+    }).clone()
+}
+pub(super) fn quick_ink_colors<'a>(selected:u32,enabled:bool,color:impl Fn(u32)->Message,ring:Message)->Element<'a,Message>{
+    let colors:[(u32,&str);5]=[(0x202020,t(UiKey::DrawBlack)),(0xE53935,t(UiKey::DrawRed)),(0xF9A825,t(UiKey::DrawYellow)),(0x2E7D32,t(UiKey::DrawGreen)),(0x3975B7,t(UiKey::DrawBlue))];
+    let mut row=Row::new().spacing(TOOL_GAP).align_y(iced::Alignment::Center);
+    for (rgb,name) in colors{
+        row=row.push(tip(button(localized_text("")).width(Length::Fixed(24.)).height(Length::Fixed(24.)).padding(0)
+            .style(move|_,status|button::Style{background:Some(Background::Color(hex(rgb))),
+                border:Border{color:if rgb==selected||matches!(status,button::Status::Hovered){pal_text()}else{pal_border()},width:if rgb==selected{2.}else{1.},radius:12.0.into()},..Default::default()})
+            .on_press_maybe(enabled.then(||color(rgb))),name,tooltip::Position::Bottom));
+    }
+    row.push(tip(button(container(iced::widget::image(quick_color_ring()).width(Length::Fixed(22.)).height(Length::Fixed(22.))).center(Length::Fill))
+        .width(Length::Fixed(TOOL_BTN)).height(Length::Fixed(TOOL_BTN)).padding(2).style(ui_btn_style(false)).on_press_maybe(enabled.then_some(ring)),
+        t(UiKey::DrawDetailedSettings),tooltip::Position::Bottom)).into()
 }
 
 impl App {
@@ -581,7 +636,7 @@ impl App {
     }
     fn cancel_overlong_eraser(&mut self)->bool {
         if self.ink.draft.as_ref().is_some_and(|d|d.pen==Pen::Eraser&&d.limit_reached) {
-            self.ink.cancel();self.status="Стирание отменено: слишком длинный жест. Начните новый.".into();true
+            self.ink.cancel();self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawEraserTooLong);true
         }else{false}
     }
     pub(super) fn refresh_ink(&mut self) {
@@ -607,13 +662,13 @@ impl App {
                 Ok(Some(raw))=>{
                     match decode(&raw) {
                         Ok(layer)=>{self.ink.layer=layer;}
-                        Err(error)=>{self.ink.load_failed=true;self.status=error;}
+                        Err(_)=>{self.ink.load_failed=true;self.set_notice_label(NoticeKind::General,UiKey::DrawInvalidInkFormat);}
                     }
                     // Remember exact observed bytes even if unreadable;
                     // editing remains disabled, deletion still needs consent.
                     self.ink.raw=Some(raw);
                 },
-                Err(error)=>{self.ink.load_failed=true;self.status=format!("Не удалось прочитать рукописные пометки: {error}");}
+                Err(error)=>{self.ink.load_failed=true;self.set_notice_args(NoticeKind::General,UiKey::DrawInkReadFailed,vec![("error",crate::i18n_core_error::core_error_arg(&error))]);}
             }
         }
     }
@@ -627,12 +682,12 @@ impl App {
     // Only re-read the saved layer after a rejected deletion. No attempt to
     // finish, discard or overwrite an in-progress stroke or failed save.
     pub(super) fn refresh_tree_delete_ink(&mut self)->Result<(),String>{
-        let project=self.project.as_ref().ok_or("Проект закрыт")?;
+        let project=self.project.as_ref().ok_or(t(UiKey::DrawProjectClosed))?;
         let id=project.page_id;
         let raw=project.db.get_page_ink_raw(id).map_err(|e|e.to_string())?;
         if self.tree_delete_ink_matches(id,raw.as_deref()){return Ok(());}
         if self.ink.has_pending()||self.ink.draft.is_some(){
-            return Err("Черновик пометок оставлен; завершите или отмените штрих.".into());
+            return Err(t(UiKey::DrawInkDraftKept).into());
         }
         let decoded=raw.as_deref().map(decode).transpose();
         self.ink.identity=Some((self.image_project_epoch,id));
@@ -651,45 +706,62 @@ impl App {
         let Some(pending)=self.ink.pending.as_ref() else{return true;};
         let Some(project)=self.project.as_ref() else{return false;};
         if self.ink.identity!=Some((self.image_project_epoch,project.page_id)){return false;}
-        // Avoid adding work to opening and first paint: prepare canonical sheet
-        // fragments only when the first completed gesture actually needs saving.
+        // A single-sheet commit retains the existing cached encoding fast
+        // path. Whole-layer clear/undo uses one verified compare-and-swap,
+        // never a sequence of independent writes per sheet.
         if self.ink.encoded_sheets.is_none(){self.ink.encoded_sheets=Some(encode_sheets(&self.ink.layer));}
         let cache=self.ink.encoded_sheets.as_mut().expect("ink encoding cache");
-        let replacement=(!pending.strokes.is_empty()).then(||encode_sheet(pending.sheet,&pending.strokes));
-        let encoded=compose_encoded(cache,Some((pending.sheet,replacement.as_deref())));
+        let replacement=match &pending.snapshot{
+            Snapshot::Sheet(sheet,strokes) if !strokes.is_empty()=>Some(encode_sheet(*sheet,strokes)),
+            _=>None,
+        };
+        let encoded=match &pending.snapshot{
+            Snapshot::Sheet(sheet,_)=>compose_encoded(cache,Some((*sheet,replacement.as_deref()))),
+            Snapshot::Whole{layer,raw}=>raw.clone().unwrap_or_else(||compose_encoded(&encode_sheets(layer),None)),
+        };
         if encoded.len()>MAX_INK_BYTES {
-            self.status="Слой пометок слишком велик. Не сохранён; можно отменить изменение.".into();
+            self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawLayerTooLarge);
             return false;
         }
         match project.db.save_page_ink_verified(project.page_id,self.ink.raw.as_deref(),&encoded) {
             Ok(())=>{
                 let pending=self.ink.pending.take().expect("pending");
-                let previous=self.ink.layer.remove(&pending.sheet).unwrap_or_default();
-                if !pending.strokes.is_empty(){self.ink.layer.insert(pending.sheet,pending.strokes);}
-                if let Some(replacement)=replacement{cache.insert(pending.sheet,replacement);}
-                else{cache.remove(&pending.sheet);}
+                let previous=match pending.snapshot{
+                    Snapshot::Sheet(sheet,strokes)=>{
+                        let previous=self.ink.layer.remove(&sheet).unwrap_or_default();
+                        if !strokes.is_empty(){self.ink.layer.insert(sheet,strokes);}
+                        if let Some(replacement)=replacement{cache.insert(sheet,replacement);}
+                        else{cache.remove(&sheet);}
+                        Snapshot::Sheet(sheet,previous)
+                    }
+                    Snapshot::Whole{layer,..}=>{
+                        let previous=std::mem::replace(&mut self.ink.layer,layer);
+                        *cache=encode_sheets(&self.ink.layer);
+                        Snapshot::Whole{layer:previous,raw:self.ink.raw.take()}
+                    }
+                };
                 match pending.history {
                     History::Normal=>{
                         self.ink.redo.clear();
-                        push_ink_history(&mut self.ink.undo,pending.sheet,previous);
+                        push_ink_history(&mut self.ink.undo,previous);
                     }
                     History::Undo=>{
                         self.ink.undo.pop();
-                        push_ink_history(&mut self.ink.redo,pending.sheet,previous);
+                        push_ink_history(&mut self.ink.redo,previous);
                     }
                     History::Redo=>{
                         self.ink.redo.pop();
-                        push_ink_history(&mut self.ink.undo,pending.sheet,previous);
+                        push_ink_history(&mut self.ink.undo,previous);
                     }
                 }
                 self.ink.raw=Some(encoded);
                 // Each verified history/ink commit paints a new undo/redo
                 // target; old native history clicks cannot consume it.
                 self.ink.bump_scope();
-                self.status="Пометки сохранены".into();true
+                self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawInkSaved);true
             }
             Err(error)=>{
-                self.status=format!("Пометки не сохранены. Повторите или отмените: {error}");false
+                self.set_notice_args(NoticeKind::General,UiKey::DrawSaveInkFailed,vec![("error",crate::i18n_core_error::core_error_arg(&error))]);false
             }
         }
     }
@@ -712,7 +784,8 @@ impl App {
             match action.as_ref(){
                 Action::PanelToggle=>true,
                 Action::Undo|Action::Redo=>self.ink.mode()&&self.ink.can_step_history(matches!(action.as_ref(),Action::Redo)),
-                Action::FinishDrawing|Action::AdjacentTool{..}=>self.ink.mode()&&!self.ink.panel_visible(),
+                Action::FinishDrawing|Action::AdjacentTool{..}|Action::QuickColor(_)|Action::PaletteRing=>self.ink.mode()&&!self.ink.panel_visible(),
+                Action::Clear=>self.ink.mode()&&!self.ink.panel_visible()&&self.ink.layer.values().any(|strokes|!strokes.is_empty()),
                 Action::PanelClose|Action::Tool(_)|Action::Color(_)|Action::ColorAccent|Action::ColorInput(_)|Action::ColorApply|Action::HueSat(..)|Action::Brightness(_)|Action::Width(_)=>self.ink.mode()&&self.ink.panel_visible(),
                 _=>false,
             }
@@ -739,7 +812,7 @@ impl App {
             Action::Retry=>{self.ink_commit_pending();return;}
             Action::Discard=>{
                 self.ink.pending=None;self.ink.identity=None;
-                self.refresh_ink();self.status="Несохранённое изменение пометок отменено".into();return;
+                self.refresh_ink();self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawInkDiscarded);return;
             }
             _=>{}
         }
@@ -756,14 +829,14 @@ impl App {
                     // Select drawing on the first click, never open a menu
                     // in the way. A second click opens its color/tool picker.
                     self.close_ink_panel();
-                    self.status="Инструменты над «Закончить рисование». Esc — выход.".into();
+                    self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawInkToolsAboveFinish);
                 } else {self.ink.panel_open=!self.ink.panel_open;self.ink.bump_scope();}
                 self.ink.cancel();
             }
             Action::FinishDrawing=>{
                 if self.ink.enabled {
                     self.ink_action(Action::Toggle);
-                    self.status="Рисование завершено. Можно продолжить ввод текста.".into();
+                    self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawInkFinished);
                 }
             }
             Action::PanelClose=>{self.close_ink_panel();self.ink.cancel();}
@@ -775,9 +848,18 @@ impl App {
             }
             Action::Tool(pen)=>{
                 self.ink.pen=pen;self.ink.width=pen.width();self.ink.cancel();self.ink.bump_scope();
-                self.status=if pen==Pen::Eraser {
-                    "Ластик: проведите по пометкам, чтобы стереть участок; отпустите кнопку. Ctrl+Z — отмена; Ctrl+Y — повтор.".into()
-                }else{format!("{}: рисуйте на листе. Esc — выход.",pen.label())};
+                if pen==Pen::Eraser{self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawInkEraserStatus);}else{self.set_notice_args(i18n_notice::Kind::General,UiKey::DrawInkPenStatus,vec![("p0",i18n_notice::Arg::catalog(pen.label_key(),vec![]))]);}
+            }
+            Action::QuickColor(rgb) if self.ink.mode()&&!self.ink.panel_visible()=>{
+                self.ink.cancel();self.ink.set_rgb(rgb);self.ink.bump_scope();
+            }
+            Action::PaletteRing if self.ink.mode()&&!self.ink.panel_visible()=>{
+                self.ink.cancel();self.ink.panel_open=true;self.ink.bump_scope();
+            }
+            Action::Clear if self.ink.mode()&&!self.ink.panel_visible()&&self.ink.layer.values().any(|strokes|!strokes.is_empty())=>{
+                self.ink.cancel();
+                self.ink.pending=Some(Pending{snapshot:Snapshot::Whole{layer:Layer::new(),raw:None},history:History::Normal});
+                if self.ink_commit_pending(){self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawInkChapterCleared);}
             }
             Action::Color(rgb)=>self.ink.set_rgb(rgb),
             Action::ColorAccent=>self.ink.reset_color_to_accent(),
@@ -791,7 +873,7 @@ impl App {
                 if input.len()==6 {
                     if let Ok(rgb)=u32::from_str_radix(input,16){self.ink.set_rgb(rgb);return;}
                 }
-                self.status="Цвет пометок: шесть шестнадцатеричных цифр, например #3975b7".into();
+                self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawInkInvalidHex);
             }
             Action::HueSat(h,s) if h.is_finite()&&s.is_finite()=>{
                 let (_,_,v)=self.ink.color_hsv();
@@ -814,7 +896,7 @@ impl App {
                 if self.ink.draft.as_ref().is_some_and(|d|d.pen==Pen::Eraser&&!d.edge_reached&&d.point.sheet!=point.sheet){self.ink.cancel();return;}
                 self.ink.push_point(point);
                 if self.cancel_overlong_eraser(){return;}
-                if self.ink.draft.as_ref().is_some_and(|d|d.limit_reached){self.status="Достигнут предел длины штриха. Начните новый штрих.".into();}
+                if self.ink.draft.as_ref().is_some_and(|d|d.limit_reached){self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawInkStrokeLimit);}
             },
             Action::Edge(point)=>{
                 if self.ink.draft.as_ref().is_some_and(|d|d.pen==Pen::Eraser&&!d.edge_reached){
@@ -833,25 +915,25 @@ impl App {
                 let before=self.ink.layer.get(&sheet).map(Vec::as_slice).unwrap_or(&[]);
                 let strokes=if draft.pen==Pen::Eraser {
                     let Some(preview)=draft.eraser_preview else{return;};
-                    if !preview.oversized.is_empty(){self.status="Слишком много точек после стирания. Штрихи не изменены.".into();return;}
-                    if preview.replacements.is_empty(){if draft.limit_reached{self.status="Достигнут предел длины штриха. Начните новый штрих.".into();}return;}
+                    if !preview.oversized.is_empty(){self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawInkEraseTooManyPoints);return;}
+                    if preview.replacements.is_empty(){if draft.limit_reached{self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawInkStrokeLimit);}return;}
                     let strokes=preview.strokes(before).cloned().collect::<Vec<_>>();
-                    if strokes.as_slice()==before {if draft.limit_reached{self.status="Достигнут предел длины штриха. Начните новый штрих.".into();}return;}
+                    if strokes.as_slice()==before {if draft.limit_reached{self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawInkStrokeLimit);}return;}
                     strokes
                 }else{
                     let mut strokes=before.to_vec();
                     strokes.push(Stroke{rgb:draft.rgb,width:draft.width,opacity:draft.pen.opacity(),points:draft.points});
                     strokes
                 };
-                self.ink.pending=Some(Pending{sheet,strokes,history:History::Normal});
-                if self.ink_commit_pending()&&draft.limit_reached{self.status="Достигнут предел длины штриха. Начните новый штрих.".into();}
+                self.ink.pending=Some(Pending{snapshot:Snapshot::Sheet(sheet,strokes),history:History::Normal});
+                if self.ink_commit_pending()&&draft.limit_reached{self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawInkStrokeLimit);}
             }
             Action::Undo|Action::Redo=>{
                 self.ink.cancel();
                 let redo=matches!(action,Action::Redo);
                 let stack=if redo{&self.ink.redo}else{&self.ink.undo};
-                if let Some((sheet,strokes))=stack.last().cloned(){
-                    self.ink.pending=Some(Pending{sheet,strokes,history:if redo{History::Redo}else{History::Undo}});
+                if let Some(snapshot)=stack.last().cloned(){
+                    self.ink.pending=Some(Pending{snapshot,history:if redo{History::Redo}else{History::Undo}});
                     self.ink_commit_pending();
                 }
             }
@@ -869,7 +951,7 @@ impl App {
         let ink_icon=self.ink.pen.icon();
         let pencil=self.motion_dropdown(popup_motion::Quick::Ink,self.ink.panel_visible(),tip(button(row![
             toolbar_icon(ink_icon,active),
-            container(text("")).width(Length::Fixed(13.)).height(Length::Fixed(13.))
+            container(localized_text("")).width(Length::Fixed(13.)).height(Length::Fixed(13.))
                 .style(move |_| container::Style {
                     background:Some(Background::Color(hex(rgb))),
                     border:Border{color:pal_muted(),width:1.,radius:2.0.into()}, ..Default::default()
@@ -877,11 +959,11 @@ impl App {
         ].spacing(5).align_y(iced::Alignment::Center))
             .width(Length::Fixed(48.)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
             .style(ui_btn_style(active)).on_press(self.ink.control(Action::PanelToggle)),
-            if erasing {"Ластик активен — нажмите, чтобы вернуться к карандашу".to_owned()}
-            else {format!("{} · #{rgb:06x}{}",if active {"Цвет и инструменты рисования"}else{"Рисование поверх текста"},if self.ink.rgb.is_none() {" (акцент темы)"}else{""})},tooltip::Position::Bottom).into(),
+            if erasing {t(UiKey::DrawEraserReturnPencil).to_owned()}
+            else {f(UiKey::DrawEditorTooltipTemplate,&[("p0",if active {t(UiKey::DrawEditorToolsTooltip)}else{t(UiKey::DrawEditorOverTextTooltip)}),("rgb",&format!("{rgb:06x}")),("p1",if self.ink.rgb.is_none(){t(UiKey::DrawAccentSuffix)}else{""})])},tooltip::Position::Bottom).into(),
             ||self.ink_panel(),PANEL_W,self.ink.control(Action::PanelClose));
         if active && !self.ink.panel_visible() {
-            let finish=button(row![toolbar_icon(ICON_SELECT,true),text("Закончить рисование").size(FONT_UI).wrapping(iced::widget::text::Wrapping::None)].spacing(4).align_y(iced::Alignment::Center))
+            let finish=button(row![toolbar_icon(ICON_SELECT,true),localized_text(t(UiKey::DrawFinish)).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None)].spacing(4).align_y(iced::Alignment::Center))
                 .width(Length::Fixed(DRAW_FINISH_W)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
                 .style(ui_btn_style(true)).on_press_maybe((!self.ink.has_pending()).then_some(self.ink.control(Action::FinishDrawing)));
             let mut quick=Row::new().spacing(TOOL_GAP).align_y(iced::Alignment::Center);
@@ -892,9 +974,12 @@ impl App {
                     .on_press_maybe((!self.ink.has_pending()&&!self.ink.load_failed).then_some(self.ink.control(Action::AdjacentTool{pen,document_instance:self.editor.document_instance()}))),
                     pen.label(),tooltip::Position::Bottom));
             }
-            // Fixed group only, in the existing anchored nonmodal overlay.
-            // The color/thickness picker remains available via the pencil.
-            let strip=container(column![quick,finish].spacing(TOOL_GAP)
+            quick=quick.push(tip(button(container(toolbar_icon(include_bytes!("../assets/icons/map-clear-drawings.svg"),false)).center(Length::Fill))
+                .width(Length::Fixed(TOOL_BTN)).height(Length::Fixed(TOOL_BTN)).padding(4).style(ui_btn_style(false))
+                .on_press_maybe(self.ink.layer.values().any(|strokes|!strokes.is_empty()).then_some(self.ink.control(Action::Clear))),
+                t(UiKey::DrawClearChapter),tooltip::Position::Bottom));
+            let colors=quick_ink_colors(self.ink.effective_rgb(),true,|rgb|self.ink.control(Action::QuickColor(rgb)),self.ink.control(Action::PaletteRing));
+            let strip=container(column![quick,colors,finish].spacing(TOOL_GAP)
                 .align_x(iced::Alignment::Center)).padding(4).style(popup_box_style);
             toolbar_dropdown::adjacent_action(pencil,strip.into())
         } else {pencil}
@@ -902,9 +987,9 @@ impl App {
 
     pub(super) fn ink_panel(&self)->Element<'_,Message>{
         if self.ink.has_pending(){
-            return column![text("Пометки не сохранены").color(pal_muted()).size(FONT_UI),
-                row![text_btn("Повторить",Message::Ink(Action::Retry)),
-                    text_btn("Отменить последнее изменение",Message::Ink(Action::Discard))].spacing(TOOL_GAP)].spacing(8).into();
+            return column![localized_text(t(UiKey::DrawPendingTitle)).color(pal_muted()).size(FONT_UI),
+                row![text_btn(t(UiKey::DrawRetry),Message::Ink(Action::Retry)),
+                    text_btn(t(UiKey::DrawDiscardLastChange),Message::Ink(Action::Discard))].spacing(TOOL_GAP)].spacing(8).into();
         }
         let mut pens=Row::new().spacing(TOOL_GAP).align_y(iced::Alignment::Center);
         for pen in [Pen::Pencil,Pen::Marker,Pen::Pen,Pen::Brush,Pen::Eraser] {
@@ -913,13 +998,13 @@ impl App {
         let mut colors=Row::new().spacing(TOOL_GAP).align_y(iced::alignment::Vertical::Center);
         let accent=pal_accent_rgb();let automatic=self.ink.rgb.is_none();
         let swatch=|rgb:u32,selected:bool,message:Message|{
-            button(text("")).width(Length::Fixed(22.)).height(Length::Fixed(22.))
+            button(localized_text("")).width(Length::Fixed(22.)).height(Length::Fixed(22.))
                 .style(move|_,_|button::Style{background:Some(Background::Color(hex(rgb))),
                     border:Border{color:if selected {pal_text()}else{pal_border()},width:if selected {2.}else{1.},radius:11.0.into()},..Default::default()})
                 .on_press(message)
         };
-        colors=colors.push(tip(swatch(accent,automatic,self.ink.control(Action::ColorAccent)),"Акцент темы (по умолчанию)",tooltip::Position::Bottom));
-        for (rgb,name) in [(0x202020,"Чёрный"),(0xE53935,"Красный"),(0xF9A825,"Жёлтый"),(0x2E7D32,"Зелёный"),(0x3975B7,"Синий"),(0x5E35B1,"Фиолетовый")] {
+        colors=colors.push(tip(swatch(accent,automatic,self.ink.control(Action::ColorAccent)),t(UiKey::DrawThemeAccent),tooltip::Position::Bottom));
+        for (rgb,name) in [(0x202020,t(UiKey::DrawBlack)),(0xE53935,t(UiKey::DrawRed)),(0xF9A825,t(UiKey::DrawYellow)),(0x2E7D32,t(UiKey::DrawGreen)),(0x3975B7,t(UiKey::DrawBlue)),(0x5E35B1,t(UiKey::DrawPurple))] {
             colors=colors.push(tip(swatch(rgb,self.ink.rgb==Some(rgb),self.ink.control(Action::Color(rgb))),name,tooltip::Position::Bottom));
         }
         let hsv=self.ink.color_hsv();
@@ -930,22 +1015,22 @@ impl App {
                 .width(Length::Fixed(INK_COLOR_WHEEL_SIZE)).height(Length::Fixed(INK_COLOR_WHEEL_SIZE)).into(),
         ]);
         let rgb=self.ink.effective_rgb();
-        let sample=container(text("")).width(Length::Fixed(22.)).height(Length::Fixed(22.))
+        let sample=container(localized_text("")).width(Length::Fixed(22.)).height(Length::Fixed(22.))
             .style(move|_|container::Style{background:Some(Background::Color(hex(rgb))),border:Border{color:pal_border(),width:1.,radius:11.0.into()},..Default::default()});
         let color_details=column![
             row![sample,text_input("#RRGGBB",&self.ink.displayed_color_input()).size(FONT_UI).width(Length::Fixed(82.))
                 .on_input(|s|self.ink.control(Action::ColorInput(s))).on_submit(self.ink.control(Action::ColorApply))]
                 .spacing(4).align_y(iced::Alignment::Center),
-            text_btn("ОК",self.ink.control(Action::ColorApply)),
-            text("Яркость").size(FONT_SMALL),
+            text_btn(t(UiKey::DrawOk),self.ink.control(Action::ColorApply)),
+            localized_text(t(UiKey::DrawBrightness)).size(FONT_SMALL),
             iced::widget::slider(0.0..=1.0,hsv.2,|v|self.ink.control(Action::Brightness(v))).step(0.01_f32).width(Length::Fill),
         ].spacing(4).width(Length::Fill);
         column![
             pens,
             row![wheel,color_details].spacing(8).align_y(iced::Alignment::Center),
             colors,
-            row![text("Толщина").size(FONT_SMALL),iced::widget::slider(1.0..=32.0,self.ink.width,|v|self.ink.control(Action::Width(v))).step(0.5_f32).width(Length::Fill),
-                text(format!("{:.1}",self.ink.width)).size(FONT_SMALL)].spacing(8).align_y(iced::alignment::Vertical::Center),
+            row![localized_text(t(UiKey::DrawThickness)).size(FONT_SMALL),iced::widget::slider(1.0..=32.0,self.ink.width,|v|self.ink.control(Action::Width(v))).step(0.5_f32).width(Length::Fill),
+                localized_text(format!("{:.1}",self.ink.width)).size(FONT_SMALL)].spacing(8).align_y(iced::alignment::Vertical::Center),
         ].spacing(8).into()
     }
 
@@ -1095,6 +1180,73 @@ mod actual_ink_tests {
         let(mut app,_)=App::new();app.open_path(path.clone());app.refresh_ink();
         assert_eq!(app.project.as_ref().unwrap().page_id,a);
         (dir,path,a,b,app)
+    }
+
+    #[test]
+    fn actual_drawing_strip_quick_color_clear_is_single_reversible_chapter_transaction(){
+        use crate::toolbar_dropdown::tests::{locate,raster,frame,actual_history_key};
+        let td=tempfile::tempdir().unwrap();settings::with_test_file(td.path().join("strip-settings.json"),||{
+            let path=td.path().join("strip.nw");let db=ProjectDatabase::open(&path).unwrap();
+            let a=db.create_page("Текущая глава",PageKind::Page,None).unwrap();let b=db.create_page("Другая глава",PageKind::Page,None).unwrap();
+            for id in [a,b]{db.update_page(id,&PagePatch{content:Some("<p><a href='https://example.test/'>Не менять текст</a></p>".into()),..Default::default()}).unwrap();}
+            let stroke=Stroke{rgb:0x3975b7,width:3.,opacity:0.82,points:vec![(0.2,0.2),(0.3,0.4)]};
+            let layer=Layer::from([(0,vec![stroke.clone()]),(7,vec![stroke.clone()])]);
+            // Deliberately noncanonical formatting: whole-layer Undo restores
+            // exact observed bytes, including an offscreen sheet.
+            let raw=serde_json::to_string_pretty(&serde_json::from_str::<Value>(&encode(&layer)).unwrap()).unwrap();
+            let other=encode(&Layer::from([(0,vec![stroke])]));
+            db.save_page_ink_verified(a,None,&raw).unwrap();db.save_page_ink_verified(b,None,&other).unwrap();
+            let a_row=db.get_page(a).unwrap().unwrap();let b_row=db.get_page(b).unwrap().unwrap();
+            let (mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));app.open_path(path.clone());
+            app.show_pages=true;app.show_world=true;let _=app.update(Message::SetToolPosition("top".into()));
+            let size=Size::new(1500.,800.);let _=app.update(Message::WindowResized(win,size.width,size.height));let mut tree=Tree::empty();
+            let square=|r:Rectangle|(r.width-TOOL_BTN).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2;
+            let trigger=|app:&App,tree:&mut Tree|locate(app,tree,size,false,|r|(r.width-48.).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2,|m|matches!(m.ink_intent(),Some(Action::PanelToggle))).1;
+            let clear=|app:&App,tree:&mut Tree|locate(app,tree,size,true,square,|m|matches!(m.ink_intent(),Some(Action::Clear)));
+            let finish=|app:&App,tree:&mut Tree|locate(app,tree,size,true,|r|(r.width-DRAW_FINISH_W).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2,|m|matches!(m.ink_intent(),Some(Action::FinishDrawing)));
+            let deliver=|app:&mut App,m|{let _=app.update(m);};
+            let m=trigger(&app,&mut tree);deliver(&mut app,m);assert!(app.ink.drawing());
+            let mut last_clear=None;
+            for dark in [false,true]{
+                deliver(&mut app,Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));
+                let mut tools=Vec::new();for pen in [Pen::Pencil,Pen::Marker,Pen::Pen,Pen::Brush,Pen::Eraser]{let(r,_)=locate(&app,&mut tree,size,true,square,|m|matches!(m.ink_intent(),Some(Action::AdjacentTool{pen:p,..})if *p==pen));tools.push(r);}
+                let (r,clear_msg)=clear(&app,&mut tree);tools.push(r);
+                assert!(tools.windows(2).all(|p|(p[1].x-p[0].x-p[0].width-TOOL_GAP).abs()<0.2&&(p[1].y-p[0].y).abs()<0.2));
+                let mut quick=Vec::new();let mut blue=None;for rgb in [0x202020,0xE53935,0xF9A825,0x2E7D32,0x3975B7]{
+                    let(r,m)=locate(&app,&mut tree,size,true,|r|(r.width-24.).abs()<0.2&&(r.height-24.).abs()<0.2,|m|matches!(m.ink_intent(),Some(Action::QuickColor(v))if *v==rgb));quick.push(r);if rgb==0x3975B7{blue=Some(m);}
+                }
+                let (ring,rmsg)=locate(&app,&mut tree,size,true,square,|m|matches!(m.ink_intent(),Some(Action::PaletteRing)));
+                let (end,_)=finish(&app,&mut tree);
+                assert!(tools[5].y+TOOL_BTN<=quick[0].y&&ring.y+TOOL_BTN<=end.y&&ring.x>quick[4].x+quick[4].width);
+                let _=raster(&app,&mut tree,size,1.);frame(&app,&mut tree,size,1.,&format!("editor-quick-strip-{dark}"));
+                deliver(&mut app,blue.unwrap());assert_eq!(app.ink.effective_rgb(),0x3975b7);
+                deliver(&mut app,rmsg);assert!(!app.ink.panel_visible(),"stale ring from before swatch must not retarget");
+                let(_,m)=locate(&app,&mut tree,size,true,square,|m|matches!(m.ink_intent(),Some(Action::PaletteRing)));deliver(&mut app,m);
+                deliver(&mut app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));assert!(app.ink.panel_visible());
+                let(_,m)=locate(&app,&mut tree,size,true,|r|r.width>50.&&r.height>8.&&r.height<30.,|m|matches!(m.ink_intent(),Some(Action::Width(_))));
+                let Some(Action::Width(width))=m.ink_intent()else{panic!()};let expected=*width;deliver(&mut app,m);assert_eq!(app.ink.width,expected);
+                deliver(&mut app,Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None));assert!(!app.ink.panel_visible());
+                deliver(&mut app,clear_msg);assert_eq!(db.get_page_ink_raw(a).unwrap().as_deref(),Some(raw.as_str()));
+                let (_,m)=clear(&app,&mut tree);last_clear=Some(m.clone());
+                let writes=|app:&App|app.project.as_ref().unwrap().db.connection().query_row("SELECT total_changes()",[],|r|r.get::<_,i64>(0)).unwrap();
+                let before=writes(&app);deliver(&mut app,m);assert_eq!(writes(&app),before+1);assert!(app.ink.layer.is_empty());
+                let empty=db.get_page_ink_raw(a).unwrap().unwrap();assert_eq!(decode(&empty).unwrap(),Layer::new());
+                assert_eq!(db.get_page_ink_raw(b).unwrap().as_deref(),Some(other.as_str()));
+                actual_history_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyZ,"я",Modifiers::CTRL);assert_eq!(app.ink.layer,layer);assert_eq!(db.get_page_ink_raw(a).unwrap().as_deref(),Some(raw.as_str()));
+                actual_history_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyY,"н",Modifiers::CTRL);assert!(app.ink.layer.is_empty());assert_eq!(db.get_page_ink_raw(a).unwrap().as_deref(),Some(empty.as_str()));
+                actual_history_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyZ,"я",Modifiers::CTRL);assert_eq!(db.get_page_ink_raw(a).unwrap().as_deref(),Some(raw.as_str()));
+            }
+            // A stale clear painted in A must not clear B after navigation.
+            let (_,m)=finish(&app,&mut tree);deliver(&mut app,m);deliver(&mut app,Message::TreeSelect(b));let m=trigger(&app,&mut tree);deliver(&mut app,m);
+            deliver(&mut app,last_clear.unwrap());assert_eq!(db.get_page_ink_raw(b).unwrap().as_deref(),Some(other.as_str()));
+            // External mutation after a real clear widget was captured must
+            // fail rather than erase new remote strokes. Explicit discard reloads.
+            let (_,stale)=clear(&app,&mut tree);let remote=encode(&layer);db.save_page_ink_verified(b,Some(&other),&remote).unwrap();deliver(&mut app,stale);
+            assert!(app.ink.has_pending());assert_eq!(db.get_page_ink_raw(b).unwrap().as_deref(),Some(remote.as_str()));
+            deliver(&mut app,Message::Ink(Action::Discard));assert!(!app.ink.has_pending());assert_eq!(app.ink.layer,layer);
+            let reopened=ProjectDatabase::open(path).unwrap();assert_eq!(reopened.get_page(a).unwrap().unwrap(),a_row);assert_eq!(reopened.get_page(b).unwrap().unwrap(),b_row);
+            assert_eq!(reopened.get_page_ink_raw(a).unwrap().as_deref(),Some(raw.as_str()));assert_eq!(reopened.get_page_ink_raw(b).unwrap().as_deref(),Some(remote.as_str()));
+        });
     }
 
     #[test]
@@ -1318,7 +1470,7 @@ mod actual_ink_tests {
         send(&mut app,Action::Tool(Pen::Eraser));send(&mut app,Action::Width(18.));
         let draw=|app:&App,cursor:mouse::Cursor,capture:Option<&str>| {
             let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
-            let program=PageCanvas{doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,
+            let program=PageCanvas{ locale: crate::i18n::Locale::Ru,doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,
                 dragging:false,ctrl:false,hover:None,ink:Some(&app.ink)};
             for geometry in program.draw_visible(&r,&Theme::Light,bounds,visible){r.draw_geometry(geometry);}
             let geometries=overlay(&app.ink,&r,bounds,&app.layout,visible,cursor);
@@ -1336,7 +1488,7 @@ mod actual_ink_tests {
             let point=|x:f32,y:f32|Point::new(left+w*x,PAGE_TOP_GAP+h*y);
             let mut grab=false;
             let event=|app:&mut App,grab:&mut bool,event,pos| {
-                let prog=PageCanvas{doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,
+                let prog=PageCanvas{ locale: crate::i18n::Locale::Ru,doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,
                     dragging:false,ctrl:false,hover:None,ink:Some(&app.ink)};
                 let(status,msg)=canvas::Program::update(&prog,grab,event,bounds,mouse::Cursor::Available(pos));
                 assert_eq!(status,event::Status::Captured);if let Some(msg)=msg{let _=app.update(msg);}
@@ -1406,7 +1558,7 @@ mod actual_ink_tests {
         let raw=app.ink.raw.clone().unwrap();let original=app.ink.layer.clone();send(&mut app,Action::Tool(Pen::Eraser));
         let bounds=Rectangle::with_size(Size::new(1100.,2800.));let(s,left)=page_geometry(bounds.width,app.layout.config.page_width);let(w,h)=(s*app.layout.config.page_width,s*app.layout.config.page_height);
         let pos=|x:f32|Point::new(left+w*x,PAGE_TOP_GAP+h*0.15);let mut grab=false;
-        let evt=|app:&mut App,grab:&mut bool,e,p|{let program=PageCanvas{doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,dragging:false,ctrl:false,hover:None,ink:Some(&app.ink)};
+        let evt=|app:&mut App,grab:&mut bool,e,p|{let program=PageCanvas{ locale: crate::i18n::Locale::Ru,doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,dragging:false,ctrl:false,hover:None,ink:Some(&app.ink)};
             let(status,msg)=canvas::Program::update(&program,grab,e,bounds,mouse::Cursor::Available(p));assert_eq!(status,event::Status::Captured);if let Some(msg)=msg{let _=app.update(msg);}};
         evt(&mut app,&mut grab,canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),pos(0.1));
         let edge=pos(-0.02);evt(&mut app,&mut grab,canvas::Event::Mouse(mouse::Event::CursorMoved{position:edge}),edge);
@@ -1438,7 +1590,7 @@ mod actual_ink_tests {
         let p=Point::new(left+0.2*app.layout.config.page_width*s,PAGE_TOP_GAP+0.2*app.layout.config.page_height*s);
         let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
         let messages={
-            let program=PageCanvas{doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,
+            let program=PageCanvas{ locale: crate::i18n::Locale::Ru,doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,
                 dragging:false,ctrl:false,hover:None,ink:Some(&app.ink)};
             let mut widget=ViewportPageCanvas{program,width:Length::Fill,height:Length::Fill,revision:0};
             let mut tree=Tree::new(&widget as &dyn Widget<Message,Theme,Renderer>);
@@ -1478,7 +1630,7 @@ mod actual_ink_tests {
             (canvas::Event::Mouse(mouse::Event::CursorMoved{position:q}),q),
             (canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),q)]
         {
-            let program=PageCanvas{doc:app.editor.document(),layout:&app.layout,caret:None,selection,image_handles:&app.image_handles,
+            let program=PageCanvas{ locale: crate::i18n::Locale::Ru,doc:app.editor.document(),layout:&app.layout,caret:None,selection,image_handles:&app.image_handles,
                 dragging:false,ctrl:false,hover:None,ink:Some(&app.ink)};
             let (status,msg)=canvas::Program::update(&program,&mut state,event,bounds,mouse::Cursor::Available(pos));
             assert_eq!(status,event::Status::Captured);
@@ -1528,7 +1680,7 @@ mod actual_ink_tests {
             (canvas::Event::Mouse(mouse::Event::CursorMoved{position:at_point(0.31,0.31)}),at_point(0.31,0.31)),
             (canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),at_point(0.31,0.31))]
         {
-            let program=PageCanvas{doc:reopened.editor.document(),layout:&reopened.layout,caret:None,selection:None,image_handles:&reopened.image_handles,
+            let program=PageCanvas{ locale: crate::i18n::Locale::Ru,doc:reopened.editor.document(),layout:&reopened.layout,caret:None,selection:None,image_handles:&reopened.image_handles,
                 dragging:false,ctrl:false,hover:None,ink:Some(&reopened.ink)};
             let (status,msg)=canvas::Program::update(&program,&mut state,event,bounds,mouse::Cursor::Available(pos));
             assert_eq!(status,event::Status::Captured);
@@ -1822,7 +1974,7 @@ mod actual_ink_tests {
                 (canvas::Event::Mouse(mouse::Event::CursorMoved{position:q}),q),
                 (canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),q)
             ] {
-                let program=PageCanvas{doc:restarted.editor.document(),layout:&restarted.layout,caret:None,selection:None,image_handles:&restarted.image_handles,
+                let program=PageCanvas{ locale: crate::i18n::Locale::Ru,doc:restarted.editor.document(),layout:&restarted.layout,caret:None,selection:None,image_handles:&restarted.image_handles,
                     dragging:false,ctrl:false,hover:None,ink:Some(&restarted.ink)};
                 let(status,msg)=canvas::Program::update(&program,&mut grab,event,bounds,mouse::Cursor::Available(pos));
                 assert_eq!(status,event::Status::Captured);
@@ -1883,7 +2035,7 @@ mod actual_ink_tests {
         use iced::advanced::Widget;
         let (_dir,_path,_a,_b,mut app)=fixture();send(&mut app,Action::Toggle);
         let size=Size::new(900.,800.);let viewport=Rectangle::with_size(size);
-        let program=PageCanvas{doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,
+        let program=PageCanvas{ locale: crate::i18n::Locale::Ru,doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,
             dragging:false,ctrl:false,hover:None,ink:Some(&app.ink)};
         let (scale,left)=page_geometry(size.width,app.layout.config.page_width);
         let at=Point::new(left+0.2*app.layout.config.page_width*scale,PAGE_TOP_GAP+0.2*app.layout.config.page_height*scale);
@@ -1915,7 +2067,7 @@ mod actual_ink_tests {
     fn raster(app:&App,ink:Option<&State>,bounds:Rectangle,screen:Rectangle,dpi:f32)->tiny_skia::Pixmap{
         let element:Element<'_,Message>=Element::new(ViewportPageCanvas{
             revision:app.editor.document_revision(),
-            program:PageCanvas{doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,
+            program:PageCanvas{ locale: crate::i18n::Locale::Ru,doc:app.editor.document(),layout:&app.layout,caret:None,selection:None,image_handles:&app.image_handles,
                 dragging:false,ctrl:false,hover:None,ink},
             width:Length::Fixed(bounds.width),height:Length::Fixed(bounds.height)});
         let tree=Tree::new(element.as_widget());

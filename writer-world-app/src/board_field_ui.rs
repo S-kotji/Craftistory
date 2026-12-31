@@ -1,6 +1,7 @@
 //! Scoped World-field picker. The displayed object and card are verified
 //! transactionally before copying; snapshots are not live World references.
 use super::*;
+use crate::i18n_catalog::{t,f,UiKey,localized_text};
 use iced::widget::column;
 use writer_world_core::board_fields::{BoardFields, BoardFieldTarget};
 
@@ -15,6 +16,7 @@ pub(super) enum Action {
 pub(super) struct Choice {
     pub object: WorldObject,
     pub category: String,
+    pub display_category:String,
     pub kind: &'static str,
 }
 pub(super) struct Picker {
@@ -35,13 +37,13 @@ pub(super) struct Picker {
     confirm: Option<Choice>,
 }
 fn choices_for_field(db:&ProjectDatabase,expected:&BoardCard,target:BoardFieldTarget)->Result<Vec<Choice>,String>{
-    let cats=db.list_categories().map_err(|e|format!("Не удалось открыть «Мир»: {e}"))?;
+    let cats=db.list_categories().map_err(|e|f(UiKey::BoardCouldNotOpenWorldE,&[("e",&(e).to_string())]))?;
     let mut options=Vec::new();
     for category in cats {
         let kind=world_category_card_type(&category.name);
         if !target.accepts(&expected.card_type,kind){continue;}
-        let objects=db.list_world_objects(category.id).map_err(|e|format!("Не удалось прочитать категорию: {e}"))?;
-        for object in objects {options.push(Choice{object,category:category.name.clone(),kind});}
+        let objects=db.list_world_objects(category.id).map_err(|e|f(UiKey::BoardCouldNotReadCategoryE,&[("e",&(e).to_string())]))?;
+        for object in objects {options.push(Choice{object,category:category.name.clone(),display_category:world_form::category_label(&category).to_owned(),kind});}
     }
     Ok(options)
 }
@@ -50,7 +52,7 @@ fn choices_for_field(db:&ProjectDatabase,expected:&BoardCard,target:BoardFieldTa
 // a query cannot change how the same object is identified.
 fn choice_label(choice:&Choice)->String{
     let name=board_cards::clipped_label(&choice.object.name,290.,FONT_UI,false);
-    let category=board_cards::clipped_label(&choice.category,120.,FONT_UI,false);
+    let category=board_cards::clipped_label(&choice.display_category,120.,FONT_UI,false);
     format!("{name} · {category}")
 }
 fn choice_identity(choice:&Choice)->String{
@@ -83,7 +85,7 @@ impl App {
         let Some(space)=self.active_space else{return};
         let Some(project)=&self.project else{return};
         let fields=match BoardFields::read(&expected.extra_json) {
-            Ok(f)=>f,Err(e)=>{self.status=format!("Нельзя изменить поле: {e}");return;}
+            Ok(f)=>f,Err(e)=>{self.set_notice(crate::i18n_notice::Kind::General,UiKey::BoardCannotEditFieldE,&[("e",&(e).to_string())]);return;}
         };
         let occupied=fields.target_is_occupied(target);
         let image_allowed=target.accepts_image(&expected.card_type);
@@ -91,8 +93,12 @@ impl App {
         // not an independently copied BoardFields snapshot. The same
         // displayed image still needs explicit replacement confirmation.
         let visible_linked_image=expected.linked_object_type=="world"&&expected.linked_object_id.is_some()
-            && matches!(target,BoardFieldTarget::Portrait|BoardFieldTarget::LocationImage)
+            && matches!(target,BoardFieldTarget::Portrait|BoardFieldTarget::LocationImage|BoardFieldTarget::ItemImage|BoardFieldTarget::OrganizationEmblem)
             && self.graph_image_handles.get(&expected.id).is_some_and(|im|im.1.0>0&&im.1.1>0);
+        // A newly typed item/emblem slot may display the linked source image
+        // before any independent snapshot exists. Copying another World
+        // object would replace that visible art, so require confirmation.
+        let occupied=occupied||(visible_linked_image&&matches!(target,BoardFieldTarget::ItemImage|BoardFieldTarget::OrganizationEmblem));
         let image_occupied=fields.target_has_image(target)||visible_linked_image;
         let options=match choices_for_field(&project.db,&expected,target){
             Ok(options)=>options,Err(error)=>{self.status=error;return;}
@@ -110,7 +116,7 @@ impl App {
         let Some(mut picker)=self.board_ux.field_picker.take() else{return};
         if picker.request!=request {self.board_ux.field_picker=Some(picker);return;}
         if !picker.current(self) {
-            self.status="Карточка изменилась. Откройте поле ещё раз.".into();return;
+            self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardTheCardHasChangedReopenTheField);return;
         }
         // A stale target must never be rebound to a different saved card. Keep
         // the actionable error visible, but allow only explicit close.
@@ -129,8 +135,8 @@ impl App {
                 picker.image_pending=Some(pick);
                 picker.image_confirm=None;picker.confirm=None;picker.notice=None;
                 let dialog=rfd::AsyncFileDialog::new()
-                    .set_title("Изображение карточки")
-                    .add_filter("Изображения",&["png","jpg","jpeg","bmp","gif","webp"])
+                    .set_title(t(UiKey::BoardCardImage))
+                    .add_filter(t(UiKey::BoardImages),&["png","jpg","jpeg","bmp","gif","webp"])
                     .pick_file();
                 self.dialog_task=Some(Task::perform(dialog,move |file|Message::BoardFieldPicker{request,action:Action::ImagePicked{
                     pick,path:file.map(|f|f.path().to_path_buf())
@@ -146,9 +152,9 @@ impl App {
                     // A rejected picker must not send the user back to an
                     // obsolete canvas. Refresh only the exact active board,
                     // read-only, before a fresh deliberate field click.
-                    self.status=match self.refresh_board_scope(picker.epoch,Some(picker.space),picker.expected.board_id){
-                        Ok(())=>"Доска обновлена. Откройте поле ещё раз.".into(),
-                        Err(error)=>format!("Не удалось обновить доску: {error}"),
+                    match self.refresh_board_scope(picker.epoch,Some(picker.space),picker.expected.board_id){
+                        Ok(())=>self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardTheBoardWasRefreshedReopenTheField),
+                        Err(error)=>self.set_notice(crate::i18n_notice::Kind::General,UiKey::BoardCouldNotRefreshBoardError,&[("error",&error)]),
                     };
                 }
                 self.float_drag=None;return;
@@ -184,7 +190,7 @@ impl App {
             match project.db.set_board_field_image_verified(picker.space,&picker.expected,picker.target,&path,picker.image_occupied){
                 Ok(card)=>{
                     self.load_graph();self.selected=Some(card.id);self.board_multi.clear();self.selected_edge=None;
-                    self.status="Изображение карточки сохранено.".into();
+                    self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardCardImageSaved);
                     self.float_drag=None;
                 }
                 Err(error)=>{
@@ -195,8 +201,8 @@ impl App {
                     if !self.field_picker_saved_target_matches(&picker){
                         self.recover_board_field_picker(picker,error.to_string());
                     }else{
-                        self.status=format!("Изображение не изменено: {error}");
-                        picker.notice=Some(self.status.clone());
+                        self.set_notice(crate::i18n_notice::Kind::General,UiKey::BoardImageUnchangedError,&[("error",&(error).to_string())]);
+                        picker.notice=Some(self.display_notice(&self.status));
                         self.board_ux.field_picker=Some(picker);
                     }
                 }
@@ -222,7 +228,7 @@ impl App {
         self.board_ux.field_picker_request=self.board_ux.field_picker_request.wrapping_add(1).max(1);
         picker.request=self.board_ux.field_picker_request;
         picker.confirm=None;picker.image_confirm=None;picker.image_pending=None;
-        let reason=if reason=="Объект изменился. Повторите перетаскивание." {"Объект изменился.".to_owned()}else{reason};
+        let reason=if reason=="Объект изменился. Повторите перетаскивание." {t(UiKey::BoardTheObjectHasChanged).to_owned()}else{reason};
         // The destination is still the exact originally displayed saved
         // card, or retry is disabled. A new copy always verifies in storage
         // again; refreshing source choices does not relax that check.
@@ -234,42 +240,42 @@ impl App {
         let advice=match refreshed{
             Some(Ok(options))=>{
                 picker.options=options;picker.query.clear();
-                "Список обновлён. Выберите объект ещё раз.".to_owned()
+                t(UiKey::BoardTheListWasRefreshedSelectTheObjectAgain).to_owned()
             }
             Some(Err(error))=>{
                 picker.retry_disabled=true;picker.options.clear();
-                format!("{error}. Закройте окно и откройте поле снова.")
+                f(UiKey::BoardErrorCloseTheWindowAndReopenTheField,&[("error",&(error).to_string())])
             }
             None=>{
                 picker.retry_disabled=true;picker.options.clear();
-                "Карточка недоступна или изменилась. Закройте окно, чтобы обновить текущую доску.".to_owned()
+                t(UiKey::BoardTheCardIsUnavailableOrHasChangedCloseThe).to_owned()
             }
         };
         picker.notice=Some(if target_unavailable{
             // The generic storage reason also asks to reopen the card.
             // Replace that duplicate instruction with the one safe action.
-            format!("Поле не изменено. {advice}")
-        }else{format!("Поле не изменено: {reason} {advice}")});
+            f(UiKey::BoardFieldUnchangedAdvice,&[("advice",&(advice).to_string())])
+        }else{f(UiKey::BoardFieldUnchangedReasonAdvice,&[("reason",&(reason).to_string()),("advice",&(advice).to_string())])});
         self.status=picker.notice.clone().unwrap();
         self.board_ux.field_picker=Some(picker);
     }
     pub(super) fn copy_board_field(&mut self,space:i64,expected:&BoardCard,target:BoardFieldTarget,choice:Choice,replace:bool)->Result<(),String>{
-        let Some(project)=&self.project else{return Err("Проект закрыт.".into())};
+        let Some(project)=&self.project else{return Err(t(UiKey::BoardProjectIsClosed2).into())};
         match project.db.copy_world_to_board_field_verified(space,expected,&choice.object,&choice.category,choice.kind,target,replace){
             Ok(card)=>{
                 self.load_graph();self.selected=Some(card.id);self.board_multi.clear();self.selected_edge=None;
-                self.status=format!("Данные скопированы: {}",choice.object.name);Ok(())
+                self.set_notice(crate::i18n_notice::Kind::General,UiKey::BoardDataCopied,&[("p0",&(choice.object.name).to_string())]);Ok(())
             }
-            Err(error)=>{let reason=error.to_string();self.status=format!("Не удалось заполнить поле: {reason}");Err(reason)}
+            Err(error)=>{let reason=error.to_string();self.set_notice_args(crate::i18n_notice::Kind::General,UiKey::BoardCouldNotFillFieldReason,vec![("reason",crate::i18n_core_error::core_error_arg(&error))]);Err(reason)}
         }
     }
     pub(super) fn board_field_picker_panel<'a>(&'a self,picker:&'a Picker)->Element<'a,Message>{
         let r=picker.request;
         if picker.retry_disabled {
             return column![
-                text(picker.target.label()).size(FONT_UI),
-                text(picker.notice.as_deref().unwrap_or("Поле не изменено. Откройте доску заново.")).size(FONT_SMALL).width(Length::Fill),
-                row![horizontal_space(),text_btn("Отмена",Message::BoardFieldPicker{request:r,action:Action::Close})]
+                localized_text(board_cards::display_field_target(picker.target)).size(FONT_UI),
+                localized_text(picker.notice.as_deref().unwrap_or(t(UiKey::BoardFieldUnchangedReopenTheBoard))).size(FONT_SMALL).width(Length::Fill),
+                row![horizontal_space(),text_btn(t(UiKey::BoardCancel),Message::BoardFieldPicker{request:r,action:Action::Close})]
             ].spacing(8).into();
         }
         let query=picker.query.trim().to_lowercase();
@@ -279,50 +285,50 @@ impl App {
         let ambiguous=|label:&str|counts.get(label).copied().unwrap_or_default()>1;
         let mut options=column![].spacing(5);
         let mut found=0;
-        for (choice,label) in picker.options.iter().zip(&labels).filter(|(o,_)|query.is_empty() || o.object.name.to_lowercase().contains(&query) || o.category.to_lowercase().contains(&query)){
+        for (choice,label) in picker.options.iter().zip(&labels).filter(|(o,_)|query.is_empty() || o.object.name.to_lowercase().contains(&query) || o.category.to_lowercase().contains(&query)||o.display_category.to_lowercase().contains(&query)){
             found+=1;
             let action=Message::BoardFieldPicker{request:r,action:Action::Choose(choice.object.id)};
             if ambiguous(label){
                 let details=column![
-                    text(label.clone()).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None),
-                    text(choice_identity(choice)).size(FONT_SMALL).wrapping(iced::widget::text::Wrapping::None).color(pal_muted()),
+                    localized_text(label.clone()).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None),
+                    localized_text(choice_identity(choice)).size(FONT_SMALL).wrapping(iced::widget::text::Wrapping::None).color(pal_muted()),
                 ].spacing(2);
                 options=options.push(button(details).padding([4,10]).style(ui_btn_style(false)).on_press(action).width(Length::Fill));
             }else{
                 options=options.push(text_btn(label,action).width(Length::Fill));
             }
         }
-        if found==0 {options=options.push(text("Нет подходящих объектов в «Мире»").size(FONT_SMALL).color(pal_muted()));}
+        if found==0 {options=options.push(localized_text(t(UiKey::BoardNoMatchingObjectsInWorld)).size(FONT_SMALL).color(pal_muted()));}
         let mut body=column![
-            text(picker.target.label()).size(FONT_UI),
-            text("Выберите объект. Его данные будут скопированы в карточку, а не связаны с оригиналом.").size(FONT_SMALL).color(pal_muted()),
-            text_input("Поиск по названию или категории", &picker.query).padding([6.5,8.0]).style(input_style)
+            localized_text(board_cards::display_field_target(picker.target)).size(FONT_UI),
+            localized_text(t(UiKey::BoardChooseAnObjectItsDataWillBeCopiedInto)).size(FONT_SMALL).color(pal_muted()),
+            text_input(t(UiKey::BoardSearchByNameOrCategory), &picker.query).font(board_cards::label_style(&picker.query,false,false).0).padding([6.5,8.0]).style(input_style)
                 .on_input(move |query| Message::BoardFieldPicker{request:r,action:Action::Search(query)}),
             scrollable(options).spacing(6.).height(Length::Fixed(205.)),
         ].spacing(8);
         if picker.image_allowed {
-            let label=if picker.image_occupied{"Заменить изображение с компьютера…"}else{"Добавить изображение с компьютера…"};
-            let pick=button(text(label).size(FONT_UI)).padding([7.,9.]).style(ui_btn_style(false))
+            let label=if picker.image_occupied{t(UiKey::BoardReplaceImageFromComputer)}else{t(UiKey::BoardAddImageFromComputer)};
+            let pick=button(localized_text(label).size(FONT_UI)).padding([7.,9.]).style(ui_btn_style(false))
                 .on_press_maybe(picker.image_pending.is_none().then(||Message::BoardFieldPicker{request:r,action:Action::PickImage}));
             body=body.push(hline()).push(pick);
-            if picker.image_pending.is_some(){body=body.push(text("Ожидание выбора файла…").size(FONT_SMALL).color(pal_muted()));}
+            if picker.image_pending.is_some(){body=body.push(localized_text(t(UiKey::BoardWaitingForFileSelection)).size(FONT_SMALL).color(pal_muted()));}
         }
-        if let Some(notice)=&picker.notice{body=body.push(text(notice.clone()).size(FONT_SMALL));}
+        if let Some(notice)=&picker.notice{body=body.push(localized_text(notice.clone()).size(FONT_SMALL));}
         if let Some(path)=&picker.image_confirm {
-            let name=path.file_name().and_then(|n|n.to_str()).unwrap_or("выбранное изображение");
+            let name=path.file_name().and_then(|n|n.to_str()).unwrap_or(t(UiKey::BoardSelectedImage));
             let name=board_cards::clipped_label(name,370.,FONT_UI,false);
-            body=body.push(text(format!("Заменить изображение на «{name}»? Данные объекта не изменятся.")).size(FONT_SMALL))
-                .push(text_btn("Заменить изображение",Message::BoardFieldPicker{request:r,action:Action::ConfirmImage}));
+            body=body.push(localized_text(f(UiKey::BoardReplaceTheImageWithNameObjectDataWillNot,&[("name",&(name).to_string())])).size(FONT_SMALL))
+                .push(text_btn(t(UiKey::BoardReplaceImage),Message::BoardFieldPicker{request:r,action:Action::ConfirmImage}));
         }
         if let Some(choice)=&picker.confirm {
             let name=board_cards::clipped_label(&choice.object.name,380.,FONT_UI,false);
-            body=body.push(text(format!("Заменить содержимое поля на «{name}»?")).size(FONT_UI));
+            body=body.push(localized_text(f(UiKey::BoardReplaceTheFieldContentsWithName,&[("name",&(name).to_string())])).size(FONT_UI));
             if ambiguous(&choice_label(choice)){
-                body=body.push(text(choice_identity(choice)).size(FONT_SMALL).color(pal_muted()));
+                body=body.push(localized_text(choice_identity(choice)).size(FONT_SMALL).color(pal_muted()));
             }
-            body=body.push(text_btn("Заменить",Message::BoardFieldPicker{request:r,action:Action::Confirm}));
+            body=body.push(text_btn(t(UiKey::BoardReplace),Message::BoardFieldPicker{request:r,action:Action::Confirm}));
         }
-        body.push(row![horizontal_space(),text_btn("Отмена",Message::BoardFieldPicker{request:r,action:Action::Close})]).into()
+        body.push(row![horizontal_space(),text_btn(t(UiKey::BoardCancel),Message::BoardFieldPicker{request:r,action:Action::Close})]).into()
     }
 }
 

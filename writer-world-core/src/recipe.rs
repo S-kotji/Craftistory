@@ -1,5 +1,8 @@
 //! Recipe grammar shared by the calculator and export reference validation.
 use serde_json::Value;
+use crate::error::{ValidationMessage as M,DiagnosticCode as C,DiagnosticArg as A};
+type R<T>=Result<T,M>;
+fn message(code:C,text:&str)->M{M::localized(code,text,vec![])}
 
 const MAX_INGREDIENTS:usize=200;
 #[derive(Clone,Debug,PartialEq,Eq,PartialOrd,Ord)]
@@ -7,65 +10,67 @@ pub enum Resource { Linked(i64), Named(String) }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Ingredient{pub resource:Resource,pub quantity:u64}
 
-pub fn amount(raw:&str)->Result<u64,String>{
-    raw.trim().parse::<u64>().ok().filter(|n|*n>0).ok_or_else(||"Количество должно быть положительным целым числом".into())
+pub fn amount(raw:&str)->Result<u64,String>{amount_typed(raw).map_err(String::from)}
+pub fn amount_typed(raw:&str)->R<u64>{
+    raw.trim().parse::<u64>().ok().filter(|n|*n>0).ok_or_else(||message(C::CoreIngredientQuantityPositiveInteger,"Количество должно быть положительным целым числом"))
 }
-fn quantity(value:&Value)->Result<u64,String>{
+fn quantity(value:&Value)->R<u64>{
     match value{
-        Value::Number(n)=>n.as_u64().filter(|n|*n>0).ok_or_else(||"Количество должно быть положительным целым числом".into()),
-        Value::String(s)=>amount(s),
-        _=>Err("Количество должно быть положительным целым числом".into()),
+        Value::Number(n)=>n.as_u64().filter(|n|*n>0).ok_or_else(||message(C::CoreIngredientQuantityPositiveInteger,"Количество должно быть положительным целым числом")),
+        Value::String(s)=>amount_typed(s),
+        _=>Err(message(C::CoreIngredientQuantityPositiveInteger,"Количество должно быть положительным целым числом")),
     }
 }
-fn named(name:&str)->Result<Resource,String>{
+fn named(name:&str)->R<Resource>{
     let name=name.trim();
-    if name.is_empty()||name.chars().count()>256{return Err("Укажите название ингредиента (до 256 символов)".into());}
+    if name.is_empty()||name.chars().count()>256{return Err(message(C::CoreIngredientNameLimit,"Укажите название ингредиента (до 256 символов)"));}
     Ok(Resource::Named(name.to_owned()))
 }
-fn linked(value:&Value)->Result<Resource,String>{
+fn linked(value:&Value)->R<Resource>{
     let id=match value{Value::String(s)=>s.parse::<i64>().ok(),Value::Number(n)=>n.as_i64(),_=>None};
-    id.filter(|n|*n>0).map(Resource::Linked).ok_or_else(||"Некорректный ID ресурса".into())
+    id.filter(|n|*n>0).map(Resource::Linked).ok_or_else(||message(C::CoreInvalidResourceId,"Некорректный ID ресурса"))
 }
-fn record(value:&Value)->Result<Ingredient,String>{
-    let o=value.as_object().ok_or("Каждый ингредиент должен содержать название/ID и количество")?;
-    let count=o.get("quantity").or_else(||o.get("amount")).or_else(||o.get("count")).ok_or("Не указано количество ингредиента")?;
+fn record(value:&Value)->R<Ingredient>{
+    let o=value.as_object().ok_or_else(||message(C::CoreRecipeIngredientNameAndQuantity,"Каждый ингредиент должен содержать название/ID и количество"))?;
+    let count=o.get("quantity").or_else(||o.get("amount")).or_else(||o.get("count")).ok_or_else(||message(C::CoreIngredientAmountMissing,"Не указано количество ингредиента"))?;
     let resource=if let Some(id)=o.get("resource_id").or_else(||o.get("object_id")){linked(id)?}
-    else{named(o.get("name").or_else(||o.get("resource_name")).and_then(Value::as_str).ok_or("Не указано название ресурса")?)?};
+    else{named(o.get("name").or_else(||o.get("resource_name")).and_then(Value::as_str).ok_or_else(||message(C::CoreResourceNameMissing,"Не указано название ресурса"))?)?};
     Ok(Ingredient{resource,quantity:quantity(count)?})
 }
-fn line(raw:&str)->Result<Ingredient,String>{
+fn line(raw:&str)->R<Ingredient>{
     let raw=raw.trim();
-    let (left,right)=raw.rsplit_once(':').or_else(||raw.rsplit_once('×')).ok_or_else(||format!("Укажите количество: «{}: 2»",raw.chars().take(80).collect::<String>()))?;
-    if let Ok(q)=amount(right){Ok(Ingredient{resource:named(left)?,quantity:q})}
-    else if raw.contains('×'){Ok(Ingredient{resource:named(right)?,quantity:amount(left)?})}
-    else{Err(format!("Некорректное количество для «{}»",left.trim()))}
+    let (left,right)=raw.rsplit_once(':').or_else(||raw.rsplit_once('×')).ok_or_else(||{let sample=raw.chars().take(80).collect::<String>();M::localized(C::CoreIngredientQuantityExample,format!("Укажите количество: «{}: 2»",sample),vec![("p0",A::Literal(sample))])})?;
+    if let Ok(q)=amount_typed(right){Ok(Ingredient{resource:named(left)?,quantity:q})}
+    else if raw.contains('×'){Ok(Ingredient{resource:named(right)?,quantity:amount_typed(left)?})}
+    else{Err(M::localized(C::CoreInvalidIngredientAmount,format!("Некорректное количество для «{}»",left.trim()),vec![("p0",A::Literal(left.trim().to_owned()))]))}
 }
-pub fn parse(value:&Value)->Result<Vec<Ingredient>,String>{
+pub fn parse(value:&Value)->Result<Vec<Ingredient>,String>{parse_typed(value).map_err(String::from)}
+pub fn parse_typed(value:&Value)->R<Vec<Ingredient>>{
     let mut result=Vec::new();
     match value{
         Value::String(raw)=>{
-            if raw.trim().is_empty(){return Err("Добавьте ингредиенты с количеством на одно изготовление".into());}
+            if raw.trim().is_empty(){return Err(message(C::CoreRecipeAddIngredients,"Добавьте ингредиенты с количеством на одно изготовление"));}
             if raw.trim_start().starts_with(['[','{']){
-                let parsed:Value=serde_json::from_str(raw).map_err(|_|"Не удалось прочитать список ингредиентов")?;
-                if !parsed.is_array()&&!parsed.is_object(){return Err("Ожидается список ингредиентов".into());}
-                return parse(&parsed);
+                let parsed:Value=serde_json::from_str(raw).map_err(|_|message(C::CoreIngredientListReadFailed,"Не удалось прочитать список ингредиентов"))?;
+                if !parsed.is_array()&&!parsed.is_object(){return Err(message(C::CoreRecipeListExpected,"Ожидается список ингредиентов"));}
+                return parse_typed(&parsed);
             }
             for text in raw.split(['\n',';']).filter(|s|!s.trim().is_empty()){
-                if result.len()>=MAX_INGREDIENTS{return Err("Слишком много ингредиентов (до 200)".into());}
+                if result.len()>=MAX_INGREDIENTS{return Err(message(C::CoreTooManyIngredients,"Слишком много ингредиентов (до 200)"));}
                 result.push(line(text)?);
             }
         },
         Value::Array(values)=>{
-            if values.len()>MAX_INGREDIENTS{return Err("Слишком много ингредиентов (до 200)".into());}
+            if values.len()>MAX_INGREDIENTS{return Err(message(C::CoreTooManyIngredients,"Слишком много ингредиентов (до 200)"));}
             for v in values{result.push(if let Some(s)=v.as_str(){line(s)?}else{record(v)?});}
         },
         Value::Object(map)=>{
-            if map.len()>MAX_INGREDIENTS{return Err("Слишком много ингредиентов (до 200)".into());}
+            if map.len()>MAX_INGREDIENTS{return Err(message(C::CoreTooManyIngredients,"Слишком много ингредиентов (до 200)"));}
             for (name,value) in map{result.push(Ingredient{resource:named(name)?,quantity:quantity(value)?});}
         },
-        _=>return Err("Добавьте список ингредиентов с количеством".into()),
+        _=>return Err(message(C::CoreRecipeIngredientListRequired,"Добавьте список ингредиентов с количеством")),
     }
-    if result.is_empty(){return Err("Добавьте ингредиенты с количеством на одно изготовление".into());}
+    if result.is_empty(){return Err(message(C::CoreRecipeAddIngredients,"Добавьте ингредиенты с количеством на одно изготовление"));}
     Ok(result)
 }
 
@@ -82,7 +87,8 @@ pub fn recipe_category(name: &str) -> bool {
 /// free-form or name-only legacy recipes remain exportable: the calculator is
 /// stricter about quantities, but a game export must not reinterpret custom text.
 /// JSON array strings are a supported typed-form representation too.
-pub fn linked_ingredient_ids(value: &Value) -> Result<Vec<i64>, String> {
+pub fn linked_ingredient_ids(value:&Value)->Result<Vec<i64>,String>{linked_ingredient_ids_typed(value).map_err(String::from)}
+pub fn linked_ingredient_ids_typed(value:&Value)->R<Vec<i64>>{
     let parsed_string;
     let v = if let Some(raw) = value.as_str().filter(|s| s.trim_start().starts_with('[')) {
         parsed_string = match serde_json::from_str::<Value>(raw) {
@@ -96,7 +102,7 @@ pub fn linked_ingredient_ids(value: &Value) -> Result<Vec<i64>, String> {
     for (index, ingredient) in records.iter().enumerate() {
         if ingredient.get("resource_id").is_none() && ingredient.get("object_id").is_none() { continue; }
         // Same ID precedence, validation, and quantity grammar as the calculator.
-        let item = record(ingredient).map_err(|error| format!("Ингредиент #{}: {error}", index+1))?;
+        let item = record(ingredient).map_err(|error| M::localized(C::CoreIngredientDiagnostic,format!("Ингредиент #{}: {error}",index+1),vec![("p0",A::Literal((index+1).to_string())),("error",error.as_arg())]))?;
         if let Resource::Linked(id) = item.resource { ids.push(id); }
     }
     Ok(ids)

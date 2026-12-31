@@ -1,5 +1,6 @@
 //! Onboarding, named story-node groups and floating board forms.
 use super::*;
+use crate::i18n_catalog::{t,f,UiKey,localized_text};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct VarsOrigin {
@@ -34,6 +35,8 @@ pub(super) struct BoardUx {
     pub vars_origin: Option<VarsOrigin>,
     pub report_pos: Option<(f32,f32)>,
     pub field_picker: Option<board_field_ui::Picker>,
+    pub adaptive_confirm:Option<board_adaptive_canvas::Confirm>,
+    pub adaptive_request:u64,
     pub field_picker_request: u64,
     pub card_edit_request:u64,
     pub edge_selection_revision:u64,
@@ -51,7 +54,7 @@ impl Default for BoardUx {
     fn default() -> Self {
         Self { editor_guide_hidden:false, board_guide_hidden:false,
             card_pos:None, edge_pos:None, dialogue_pos:None,
-            vars_pos:None, vars_request:0, vars_origin:None, report_pos:None,field_picker:None,field_picker_request:0,card_edit_request:0,edge_selection_revision:0,loaded_file_scope:None,loaded_layout_revision:0,context_create_origin:None,native_graph_gesture:None,last_graph_gesture:0,document_drop_request:0,document_drop_error_scope:None,world_drop_notice_request:0,world_drop_error:None }
+            vars_pos:None, vars_request:0, vars_origin:None, report_pos:None,field_picker:None,adaptive_confirm:None,adaptive_request:0,field_picker_request:0,card_edit_request:0,edge_selection_revision:0,loaded_file_scope:None,loaded_layout_revision:0,context_create_origin:None,native_graph_gesture:None,last_graph_gesture:0,document_drop_request:0,document_drop_error_scope:None,world_drop_notice_request:0,world_drop_error:None }
     }
 }
 impl BoardUx {
@@ -79,16 +82,16 @@ pub(super) fn empty_manuscript(doc:&Document)->bool {
 
 pub(super) fn grouped_board_create_entries()->Vec<(String,Message)> {
     let groups: &[(&str,&[&str])]=&[
-        ("История", &["scene","dialogue"]),
-        ("Логика и выбор", &["choice","condition","instruction"]),
-        ("Переходы и завершение", &["jump","hub","ending"]),
-        ("Мир и материалы", &["character","location","item","organization","craft","note","page"]),
+        (t(UiKey::BoardStory), &["scene","dialogue"]),
+        (t(UiKey::BoardLogicAndChoices), &["choice","condition","instruction"]),
+        (t(UiKey::BoardTransitionsAndEndings), &["jump","hub","ending"]),
+        (t(UiKey::BoardWorldAndMaterials), &["character","location","item","organization","craft","note","page"]),
     ];
     let mut entries=Vec::new();
     for (heading,keys) in groups {
         entries.push((format!("~{heading}"),Message::Noop));
         for key in *keys {
-            let label=story_node_type(key).map(|i|i.title).unwrap_or(match *key{"character"=>"Персонаж","location"=>"Локация","item"=>"Предмет","organization"=>"Организация","craft"=>"Крафт","note"=>"Заметка","page"=>"Страница",_=>key});
+            let label=board_cards::display_card_type(key);
             entries.push((format!("    {}",label),Message::BoardAddCard((*key).to_owned())));
         }
     }
@@ -114,41 +117,46 @@ pub(super) fn rgb_to_hsv(c:Color)->(f32,f32,f32) {
 impl App {
     pub(super) fn editor_start_guide(&self)->Element<'_,Message> {
         if self.board_ux.editor_guide_hidden {
-            return container(row![horizontal_space(), text_btn("Как начать",Message::ToggleStartGuide(TabKind::Editor))])
+            return container(row![horizontal_space(), text_btn(t(UiKey::BoardGettingStarted),Message::ToggleStartGuide(TabKind::Editor))])
                 .padding([3,8]).width(Length::Fill).into();
         }
-        let close=outlined_icon_button(ICON_CLOSE,"Скрыть подсказку",Message::ToggleStartGuide(TabKind::Editor),false,TOOL_BTN,TOOL_BTN);
+        let close=outlined_icon_button(ICON_CLOSE,t(UiKey::BoardHideTip),Message::ToggleStartGuide(TabKind::Editor),false,TOOL_BTN,TOOL_BTN);
         container(iced::widget::column![
-            row![panel_heading("Первая страница"),horizontal_space(),close].align_y(iced::Alignment::Center),
-            text("Щёлкните на белом листе и начните писать. Выделите текст, чтобы применить оформление; вставляйте ссылки и изображения из верхней панели. Ctrl+S сохраняет проект.")
+            row![panel_heading(t(UiKey::BoardFirstPage)),horizontal_space(),close].align_y(iced::Alignment::Center),
+            localized_text(t(UiKey::BoardClickTheWhitePageAndStartWritingSelectText))
                 .size(FONT_SMALL).color(pal_muted()),
         ].spacing(3)).padding([6,10]).width(Length::Fill).style(popup_box_style).into()
     }
 
     pub(super) fn push_board_floats<'a>(&'a self,layers:&mut Vec<Element<'a,Message>>) {
         // Common float layout measures and clamps the complete panel.
-        if let Some(picker)=&self.board_ux.field_picker {
+        if let Some(pending)=&self.board_ux.adaptive_confirm{
+            let close=Message::AdaptiveDropConfirm{request:pending.request,scope:pending.scope,accept:false};
+            layers.push(mouse_area(container(text("")).width(Length::Fill).height(Length::Fill))
+                .on_press(Message::Noop).on_release(close.clone()).on_right_press(Message::Noop).on_right_release(close.clone()).into());
+            layers.push(self.float_window(FloatKind::BoardCard,crate::i18n_catalog::t(crate::i18n_catalog::UiKey::AdaptiveReplaceTitle),460.,self.board_ux.card_pos,close,self.adaptive_confirm_panel(pending)));
+        }else if let Some(picker)=&self.board_ux.field_picker {
             let close=Message::BoardFieldPicker{request:picker.request,action:board_field_ui::Action::Close};
             layers.push(mouse_area(container(text("")).width(Length::Fill).height(Length::Fill))
                 .on_press(Message::Noop).on_release(close.clone()).on_right_press(Message::Noop).on_right_release(close.clone()).into());
-            layers.push(self.float_window(FloatKind::BoardCard,"Заполнить из мира",500.,self.board_ux.card_pos,close,self.board_field_picker_panel(picker)));
+            layers.push(self.float_window(FloatKind::BoardCard,t(UiKey::BoardFillFromWorld),500.,self.board_ux.card_pos,close,self.board_field_picker_panel(picker)));
         }else if let Some(edit)=self.card_edit.as_ref().filter(|_|!self.vars_open) {
             let close=if matches!(edit.original.card_type.as_str(),"dialogue"|"page"|"scene"){
                 Message::BoardCardEditScoped{scope:edit.typed.scope(edit),action:Box::new(Message::CardEditCancel)}
             }else{Message::CardEditCancel};
-            layers.push(self.float_window(FloatKind::BoardCard,"Редактировать карточку",500.,self.board_ux.card_pos,close,self.card_edit_panel()));
+            layers.push(self.float_window(FloatKind::BoardCard,t(UiKey::BoardEditCard),500.,self.board_ux.card_pos,close,self.card_edit_panel()));
         }
         if self.edge_edit.is_some() {
-            layers.push(self.float_window(FloatKind::BoardEdge,"Подпись связи",360.,self.board_ux.edge_pos,Message::EdgeLabelCancel,self.edge_label_panel()));
+            layers.push(self.float_window(FloatKind::BoardEdge,t(UiKey::BoardConnectionLabel),360.,self.board_ux.edge_pos,Message::EdgeLabelCancel,self.edge_label_panel()));
         }
         if self.dialogue_import_open {
-            layers.push(self.float_window(FloatKind::BoardDialogue,"Вставить диалог из текста",490.,self.board_ux.dialogue_pos,Message::DialogueImportCancel,self.dialogue_import_panel()));
+            layers.push(self.float_window(FloatKind::BoardDialogue,t(UiKey::BoardImportDialogueFromText),490.,self.board_ux.dialogue_pos,Message::DialogueImportCancel,self.dialogue_import_panel()));
         }
         if self.vars_open {
-            layers.push(self.float_window(FloatKind::BoardVars,"Переменные истории",520.,self.board_ux.vars_pos,Message::CardVarsAction{request:self.board_ux.vars_request,action:VarsAction::Close},self.variables_panel()));
+            layers.push(self.float_window(FloatKind::BoardVars,t(UiKey::BoardStoryVariables),520.,self.board_ux.vars_pos,Message::CardVarsAction{request:self.board_ux.vars_request,action:VarsAction::Close},self.variables_panel()));
         }
         if let Some(report)=&self.flow_report {
-            layers.push(self.float_window(FloatKind::BoardReport,"Проверить ветки и связи",600.,self.board_ux.report_pos,Message::FlowReportClose,self.flow_report_panel(report)));
+            layers.push(self.float_window(FloatKind::BoardReport,t(UiKey::BoardCheckBranchesAndConnections),600.,self.board_ux.report_pos,Message::FlowReportClose,self.flow_report_panel(report)));
         }
     }
 }

@@ -1,11 +1,17 @@
 //! Интерактивная доска. Состояние предпросмотра живёт только в памяти окна.
 use super::*;
+use crate::i18n_catalog::{t,f,UiKey,localized_text};
 use iced::widget::column;
 use writer_world_core::story_graph::{infer_connection_type, normalize_choice_options};
 use writer_world_core::story_play::{PlaySession, PlayStatus};
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct NodeTypeChoice{key:&'static str,label:&'static str}
+impl std::fmt::Display for NodeTypeChoice{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str(self.label)}
+}
 pub(super) enum BoardPreview {
-    Choose(Vec<i64>),
+    Choose{ids:Vec<i64>,selected:i64,request:u64},
     Reading { session: PlaySession, route: Vec<i64> },
 }
 
@@ -13,11 +19,14 @@ const HANDLE_RADIUS_PX: f32 = 13.;
 const SNAP_RADIUS_PX: f32 = 13.;
 const BOARD_SIDES: [&str; 4] = ["right","left","top","bottom"];
 
-fn nearest_card_port(card: &BoardCard, at: Point) -> (f32, &'static str) {
-    BOARD_SIDES.into_iter().map(|anchor| {
-        let p = graph_anchor_point(card,anchor);
+fn nearest_card_port_where(card:&BoardCard,at:Point,eligible:impl Fn(&BoardCard,&str)->bool)->Option<(f32,&'static str)> {
+    BOARD_SIDES.into_iter().filter(|anchor|eligible(card,anchor)).map(|anchor| {
+        let p=graph_anchor_point(card,anchor);
         ((at.x-p.x).hypot(at.y-p.y),anchor)
-    }).min_by(|a,b|a.0.total_cmp(&b.0)).expect("four anchors")
+    }).min_by(|a,b|a.0.total_cmp(&b.0))
+}
+fn nearest_card_port(card:&BoardCard,at:Point)->(f32,&'static str) {
+    nearest_card_port_where(card,at,|_,_|true).expect("four anchors")
 }
 
 pub(super) fn nearest_card_side(card:&BoardCard,at:Point)->&'static str {nearest_card_port(card,at).1}
@@ -26,28 +35,36 @@ pub(super) fn near_card(card:&BoardCard,at:Point,zoom:f32)->bool {
         .expand(20./zoom.max(0.01)).contains(at)
 }
 
-fn visible_gap_port(cards: &[BoardCard], at: Point, radius: f32) -> Option<(i64,&'static str)> {
-    let mut best = None::<(f32,i64,&'static str)>;
+fn visible_gap_port_where(cards:&[BoardCard],at:Point,radius:f32,eligible:impl Fn(&BoardCard,&str)->bool)->Option<(i64,&'static str)> {
+    let mut best=None::<(f32,i64,&'static str)>;
     for (index,card) in cards.iter().enumerate().rev() {
-        let (distance,anchor) = nearest_card_port(card,at);
-        if distance > radius || best.is_some_and(|(d,_,_)|distance>=d) { continue; }
-        let p = graph_anchor_point(card,anchor);
-        // Prefer the closest port. On a tie keep the topmost card, not the last scanned.
-        if cards[index+1..].iter().any(|above|node_contains(above,p)) { continue; }
+        let Some((distance,anchor))=nearest_card_port_where(card,at,&eligible) else{continue;};
+        if distance>radius||best.is_some_and(|(d,_,_)|distance>=d){continue;}
+        let p=graph_anchor_point(card,anchor);
+        // Prefer closest visible port, tie keeps topmost card.
+        if cards[index+1..].iter().any(|above|node_contains(above,p)){continue;}
         best=Some((distance,card.id,anchor));
     }
     best.map(|(_,id,anchor)|(id,anchor))
 }
 
-pub(super) fn board_port_at(cards: &[BoardCard], at: Point, zoom: f32) -> Option<(i64, &'static str)> {
-    let radius=HANDLE_RADIUS_PX/zoom.max(0.01);
-    if let Some(card)=cards.iter().rev().find(|c|node_contains(c,at)) {
-        let (dist,anchor)=nearest_card_port(card,at);
-        return (dist<=radius).then_some((card.id,anchor));
-    }
-    visible_gap_port(cards,at,radius)
+fn visible_gap_port(cards:&[BoardCard],at:Point,radius:f32)->Option<(i64,&'static str)> {
+    visible_gap_port_where(cards,at,radius,|_,_|true)
 }
 
+/// Both pointer hit-testing and painted port affordances use exactly this
+/// candidate set. Disabled source ports cannot mask a nearby eligible port.
+pub(super) fn board_port_at_where(cards:&[BoardCard],at:Point,zoom:f32,eligible:impl Fn(&BoardCard,&str)->bool)->Option<(i64,&'static str)> {
+    let radius=HANDLE_RADIUS_PX/zoom.max(0.01);
+    if let Some(card)=cards.iter().rev().find(|c|node_contains(c,at)){
+        let (dist,anchor)=nearest_card_port_where(card,at,&eligible)?;
+        return (dist<=radius).then_some((card.id,anchor));
+    }
+    visible_gap_port_where(cards,at,radius,eligible)
+}
+pub(super) fn board_port_at(cards:&[BoardCard],at:Point,zoom:f32)->Option<(i64,&'static str)> {
+    board_port_at_where(cards,at,zoom,|_,_|true)
+}
 pub(super) fn board_target_at(cards: &[BoardCard], at: Point, zoom: f32, src: i64) -> Option<(i64,&'static str)> {
     let radius=SNAP_RADIUS_PX/zoom.max(0.01);
     if let Some(target)=cards.iter().rev().find(|c|node_contains(c,at)) {
@@ -62,7 +79,7 @@ pub(super) fn board_target_at(cards: &[BoardCard], at: Point, zoom: f32, src: i6
 pub(super) struct CableTarget {
     pub id: i64,
     pub anchor: &'static str,
-    pub error: Option<String>,
+    pub error: Option<UiKey>,
 }
 
 pub(super) fn cable_target(cards: &[BoardCard], edges: &[BoardConnection], point: Point, z: f32, src: i64, source_anchor:Option<&str>) -> Option<CableTarget> {
@@ -93,7 +110,7 @@ pub(super) fn cable_spawn_position(cards: &[BoardCard], menu: BoardCableMenu, ki
     let (x,y)=(menu.drop.x as f64-anchor.x as f64,menu.drop.y as f64-anchor.y as f64);
     if !x.is_finite() || !y.is_finite() { return None; }
     let covered = cards.iter().any(|c| {
-        let size=card_size(c);
+        let size=board_adaptive_canvas::footprint(c);
         x<c.x+size.width as f64+5. && x+w+5.>c.x &&
             y<c.y+size.height as f64+5. && y+h+5.>c.y
     });
@@ -128,21 +145,21 @@ pub(super) fn connection_kind(source:&BoardCard,edges:&[BoardConnection],anchor:
     }
     infer_connection_type(source,edges)
 }
-pub(super) fn link_candidate(cards: &[BoardCard], edges: &[BoardConnection], src: i64, dst: i64) -> Result<(&'static str,String),String> {
+pub(super) fn link_candidate(cards: &[BoardCard], edges: &[BoardConnection], src: i64, dst: i64) -> Result<(&'static str,String),UiKey> {
     link_candidate_with_anchor(cards,edges,src,dst,None)
 }
-pub(super) fn link_candidate_with_anchor(cards: &[BoardCard], edges: &[BoardConnection], src: i64, dst: i64, source_anchor:Option<&str>) -> Result<(&'static str,String),String> {
-    if src == dst { return Err("Карточку нельзя соединить с собой".into()); }
-    let source = cards.iter().find(|c| c.id == src).ok_or("Исходная карточка не найдена")?;
-    let target = cards.iter().find(|c| c.id == dst).ok_or("Целевая карточка не найдена")?;
-    if source.board_id != target.board_id { return Err("Карточки находятся на разных досках".into()); }
+pub(super) fn link_candidate_with_anchor(cards: &[BoardCard], edges: &[BoardConnection], src: i64, dst: i64, source_anchor:Option<&str>) -> Result<(&'static str,String),UiKey> {
+    if src == dst { return Err(UiKey::BoardACardCannotConnectToItself); }
+    let source = cards.iter().find(|c| c.id == src).ok_or(UiKey::BoardSourceCardNotFound)?;
+    let target = cards.iter().find(|c| c.id == dst).ok_or(UiKey::BoardTargetCardNotFound)?;
+    if source.board_id != target.board_id { return Err(UiKey::BoardCardsAreOnDifferentBoards); }
     let kind = connection_kind(source,edges,source_anchor);
-    if source.card_type == "ending" { return Err("Из финала не должно быть переходов".into()); }
-    if source.card_type == "condition" && kind == "next" { return Err("Эта ветка условия уже соединена".into()); }
+    if source.card_type == "ending" { return Err(UiKey::BoardEndingsCannotHaveOutgoingTransitions); }
+    if source.card_type == "condition" && kind == "next" { return Err(UiKey::BoardThisConditionBranchIsAlreadyConnected); }
     let label = if kind == "choice" {
         if board_options::can_grow(source,cards,edges).is_err() &&
             board_options::unbound_count(source,cards,edges)==0 {
-            return Err("У карточки уже десять вариантов".into());
+            return Err(UiKey::BoardTheCardAlreadyHasTenOptions);
         }
         let values = card_field_values(&source.extra_json);
         let options = normalize_choice_options(values.get("choice_options").unwrap_or(&Value::Null));
@@ -151,7 +168,7 @@ pub(super) fn link_candidate_with_anchor(cards: &[BoardCard], edges: &[BoardConn
             let Some(destination)=cards.iter().find(|c|c.id==e.target_card_id && c.board_id==source.board_id && story_node_type(&c.card_type).is_some()) else { return false; };
             effective_choice_label(e,destination).trim().to_lowercase()==o.to_lowercase()
         }));
-        if !options.is_empty() && next.is_none() { return Err("Все ответы уже соединены. Добавьте вариант в карточке выбора".into()); }
+        if !options.is_empty() && next.is_none() { return Err(UiKey::BoardAllAnswersAreAlreadyConnectedAddAnOptionTo); }
         next.cloned().unwrap_or_else(|| {
             let fields = card_field_values(&target.extra_json);
             fields.get("menu_text").and_then(Value::as_str).filter(|s|!s.trim().is_empty())
@@ -164,7 +181,7 @@ pub(super) fn link_candidate_with_anchor(cards: &[BoardCard], edges: &[BoardConn
         } else {
             e.connection_type == kind || (kind == "next" && matches!(e.connection_type.as_str(),"arrow"|""))
         }) {
-        return Err("Эта связь уже есть".into());
+        return Err(UiKey::BoardThisConnectionAlreadyExists);
     }
     Ok((kind,label))
 }
@@ -192,6 +209,87 @@ pub(super) fn is_edit(m:&Message)->bool {
         MenuItem(super::Tool::Link|super::Tool::AddNode|super::Tool::DeleteNode|super::Tool::FlowLayout|super::Tool::ChoiceBranches|super::Tool::BoardZoomIn|super::Tool::BoardZoomOut|super::Tool::BoardZoomReset))
 }
 
+fn reader_expression_message(error:&writer_world_core::story_play::ExpressionDiagnostic)->String{
+    use writer_world_core::story_play::ExpressionDiagnostic::*;
+    use crate::i18n_catalog::{UiKey,t,f};
+    match error{
+        NumberRange=>t(UiKey::StoryExprNumberRange).into(),
+        InvalidNumber(s)=>f(UiKey::StoryExprInvalidNumber,&[("s",s)]),
+        BooleanExpected=>t(UiKey::StoryExprBooleanExpected).into(),
+        UnknownType(kind)=>f(UiKey::StoryExprUnknownType,&[("kind",kind)]),
+        TooLong=>t(UiKey::StoryExprTooLong).into(),
+        TooComplex=>t(UiKey::StoryExprTooComplex).into(),
+        EscapeInvalid=>t(UiKey::StoryExprEscapeInvalid).into(),
+        UnclosedQuote=>t(UiKey::StoryExprUnclosedQuote).into(),
+        UnsupportedSymbol(other)=>f(UiKey::StoryExprUnsupportedSymbol,&[("other",other)]),
+        DifferentTypes=>t(UiKey::StoryExprDifferentTypes).into(),
+        OrderingOnlyNumbers=>t(UiKey::StoryExprOrderingOnlyNumbers).into(),
+        ClosingParenExpected=>t(UiKey::StoryExprClosingParenExpected).into(),
+        ValueExpected=>t(UiKey::StoryExprValueExpected).into(),
+        UnknownVariableN(n)=>f(UiKey::StoryExprUnknownVariableN,&[("n",n)]),
+        VariableOrValueExpected=>t(UiKey::StoryExprVariableOrValueExpected).into(),
+        ParenDepth=>t(UiKey::StoryExprParenDepth).into(),
+        ExtraClosingParen=>t(UiKey::StoryExprExtraClosingParen).into(),
+        TrailingUnsupported=>t(UiKey::StoryExprTrailingUnsupported).into(),
+        AssignmentExpected=>t(UiKey::StoryExprAssignmentExpected).into(),
+        UnknownVariableName(name)=>f(UiKey::StoryExprUnknownVariableName,&[("name",name)]),
+        AssignmentTypeChange=>t(UiKey::StoryExprAssignmentTypeChange).into(),
+        NumericOps=>t(UiKey::StoryExprNumericOps).into(),
+        ActionOps=>t(UiKey::StoryExprActionOps).into()
+    }
+}
+fn reader_diagnostic_message(error:&writer_world_core::story_play::PlayDiagnostic)->String{
+    use writer_world_core::story_play::PlayDiagnostic::*;
+    use crate::i18n_catalog::{UiKey,t,f};
+    match error{
+        ExtraFieldsUnreadable=>t(UiKey::StoryCoreExtraFieldsUnreadable).into(),
+        DialogueUnreadable=>t(UiKey::StoryCoreDialogueUnreadable).into(),
+        EdgeInvalidTarget(id)=>f(UiKey::StoryCoreEdgeInvalidTarget,&[("p0",&id.to_string())]),
+        OptionNoTransition(opt)=>f(UiKey::StoryCoreOptionNoTransition,&[("opt",opt)]),
+        EndingOutgoingIgnored=>t(UiKey::StoryCoreEndingOutgoingIgnored).into(),
+        AmbiguousVariable(name)=>f(UiKey::StoryCoreAmbiguousVariable,&[("p0",name)]),
+        InvalidVariableName(name)=>f(UiKey::StoryCoreInvalidVariableName,&[("p0",name)]),
+        VariableDiagnostic(name,e)=>f(UiKey::StoryCoreVariableDiagnostic,&[("p0",name),("e",&reader_expression_message(e))]),
+        MissingAction=>t(UiKey::StoryCoreMissingAction).into(),
+        ActionFailed(e)=>f(UiKey::StoryCoreActionFailed,&[("e",&reader_expression_message(e))]),
+        ConditionFailed(e)=>f(UiKey::StoryCoreConditionFailed,&[("e",&reader_expression_message(e))]),
+        MultipleOutcomes=>t(UiKey::StoryCoreMultipleOutcomes).into(),
+        MissingTrue=>t(UiKey::StoryCoreMissingTrue).into(),
+        MissingFalse=>t(UiKey::StoryCoreMissingFalse).into(),
+        MissingJump=>t(UiKey::StoryCoreMissingJump).into(),
+        NoContinuation=>t(UiKey::StoryCoreNoContinuation).into(),
+        TransitionLimit(n)=>f(UiKey::StoryCoreTransitionLimit,&[("p0",&n.to_string())]),
+        SelectStart=>t(UiKey::StoryCoreSelectStart).into(),
+        DuplicateNode(id)=>f(UiKey::StoryCoreDuplicateNode,&[("p0",&id.to_string())]),
+        DuplicateEdge(id)=>f(UiKey::StoryCoreDuplicateEdge,&[("p0",&id.to_string())]),
+        BranchUnavailable=>t(UiKey::StoryCoreBranchUnavailable).into()
+    }
+}
+fn reader_fallback_title(kind:&str)->&'static str{
+    use crate::i18n_catalog::{UiKey,t};
+    t(match kind{"scene"=>UiKey::BoardCardTypeScene,"dialogue"=>UiKey::BoardDialogueType,"line"=>UiKey::BoardDialogueLine,"choice"=>UiKey::BoardCardTypeChoice,"condition"=>UiKey::BoardCondition,"instruction"=>UiKey::BoardAction,"jump"=>UiKey::BoardTransition,"hub"=>UiKey::BoardHubType,"ending"=>UiKey::BoardCardTypeEnding,_=>UiKey::StoryCoreFallbackNode})
+}
+fn reader_title(session:&PlaySession,id:i64)->String{
+    use writer_world_core::story_play::PlayTitle;
+    match session.title_source(id){
+        Some(PlayTitle::Authored(title))=>title.into(),
+        Some(PlayTitle::Fallback(kind))=>reader_fallback_title(kind).into(),
+        None=>crate::i18n_catalog::t(crate::i18n_catalog::UiKey::StoryCoreFallbackNode).into(),
+    }
+}
+fn reader_choice(session:&PlaySession,option:&writer_world_core::story_play::PlayChoice)->String{
+    use writer_world_core::story_play::PlayChoiceSource;
+    use crate::i18n_catalog::{UiKey,f};
+    match session.choice_source(option.edge_id){
+        Some(PlayChoiceSource::Generated{kind,target_id})=>{
+            let title=reader_title(session,target_id);
+            match kind{"true"=>f(UiKey::StoryCoreFallbackYes,&[("title",&title)]),"false"=>f(UiKey::StoryCoreFallbackNo,&[("title",&title)]),_=>title}
+        }
+        Some(PlayChoiceSource::Authored(label))=>label.into(),
+        None=>option.label.clone()
+    }
+}
+
 impl App {
     pub(super) fn cancel_board_link(&mut self) {
         self.board_ux.native_graph_gesture=None;
@@ -202,7 +300,7 @@ impl App {
     pub(super) fn connect_board_cards(&mut self, src:i64, dst:i64, sa:Option<&'static str>, ta:Option<&'static str>) {
         let (kind,label) = match link_candidate_with_anchor(&self.graph_cards,&self.graph_edges,src,dst,sa) {
             Ok(x)=>x,
-            Err(e)=>{ self.status=e; if self.link_mode { self.link_from=Some(src); } return; }
+            Err(e)=>{ self.set_notice_label(crate::i18n_notice::Kind::General,e); if self.link_mode { self.link_from=Some(src); } return; }
         };
         let Some(p) = &self.project else { return };
         let a = self.graph_cards.iter().find(|c|c.id==src).unwrap();
@@ -211,8 +309,8 @@ impl App {
         let message = format!("{} → {}{}", a.title, b.title, if !label.is_empty() {format!(" · {label}")} else { String::new() });
         let spec=ConnectionSpec {connection_type:kind.into(),label,source_anchor:if a.card_type=="condition"&&kind=="true"{"left"}else if a.card_type=="condition"&&kind=="false"{"right"}else{sa.unwrap_or(auto_s)}.into(),target_anchor:ta.unwrap_or(auto_t).into()};
         match p.db.create_board_connection(a.board_id,src,dst,&spec) {
-            Ok(id)=>{ self.cancel_board_link(); self.select_board_edge(id); self.load_graph(); self.status=message; }
-            Err(e)=>{self.status=format!("Не удалось сохранить связь: {e}"); if self.link_mode {self.link_from=Some(src);} }
+            Ok(id)=>{ self.cancel_board_link(); self.select_board_edge(id); self.load_graph(); self.set_notice_arg(crate::i18n_notice::Kind::General,crate::i18n_notice::Arg::literal(message)); }
+            Err(e)=>{self.set_notice_args(crate::i18n_notice::Kind::General,UiKey::BoardCouldNotSaveConnectionE,vec![("e",crate::i18n_core_error::core_error_arg(&e))]); if self.link_mode {self.link_from=Some(src);} }
         }
     }
 
@@ -224,24 +322,59 @@ impl App {
         // Find an unoccupied slot even when existing cards have custom dimensions.
         loop {
             let right=self.graph_cards.iter().filter(|c| {
-                let s=card_size(c); x<c.x+s.width as f64+30. && x+390.>c.x && y<c.y+s.height as f64+26. && y+256.>c.y
+                let s=board_adaptive_canvas::footprint(c); x<c.x+s.width as f64+30. && x+390.>c.x && y<c.y+s.height as f64+26. && y+256.>c.y
             }).map(|c|c.x+card_size(c).width as f64+42.).fold(x,f64::max);
             if right<=x { return (x,y); } x=right;
         }
     }
     pub(super) fn fit_board(&mut self) {
-        if self.graph_cards.is_empty() {return;}
-        let (mut l,mut t,mut r,mut b)=(f32::INFINITY,f32::INFINITY,f32::NEG_INFINITY,f32::NEG_INFINITY);
-        for c in &self.graph_cards {
-            let (x,y)=(c.x as f32,c.y as f32); let size=card_size(c);
-            if !x.is_finite() || !y.is_finite() {continue;}
-            l=l.min(x);t=t.min(y);r=r.max(x+size.width);b=b.max(y+size.height);
-        }
-        if !l.is_finite() {return;}
+        self.board_entry_fit_pending=None;
         let viewport = self.board_viewport.get().unwrap_or_else(|| Size::new(
             self.pane_width(PaneKind::Editor).unwrap_or_else(|| self.editor_width()),
             self.window_h - 200.,
         ));
+        self.fit_board_to_view(viewport,false);
+    }
+
+    /// The new workspace starts with a conservative fit even before the
+    /// renderer measures its canvas; the first real measurement may center
+    /// it more precisely. Do not retain the old board's cached dimensions.
+    pub(super) fn fit_board_on_entry(&mut self) {
+        self.board_entry_fit_pending=None;
+        self.board_viewport.set(None);
+        if self.graph_cards.is_empty(){
+            self.board_zoom=1.;self.graph_offset=(0.,0.);return;
+        }
+        let provisional=Size::new(
+            (self.pane_width(PaneKind::Editor).unwrap_or_else(||self.editor_width())-16.).max(48.),
+            (self.window_h-250.).max(48.)
+        );
+        self.fit_board_to_view(provisional,true);
+        self.board_entry_fit_pending=Some((self.board_zoom,self.graph_offset));
+    }
+
+    pub(super) fn finish_board_entry_fit(&mut self) {
+        let Some(initial)=self.board_entry_fit_pending else{return;};
+        if !self.graph_view || (self.board_zoom,self.graph_offset)!=initial
+            || self.graph_pan_last.is_some() || self.drag.is_some() || self.selected.is_some()
+            || self.ctx.is_some() || self.board_preview.is_some() || self.world_drag.is_some()
+            || self.board_ux.field_picker.is_some() || self.board_ux.adaptive_confirm.is_some() || self.card_edit.is_some() {
+            self.board_entry_fit_pending=None;return;
+        }
+        let Some(viewport)=self.board_viewport.get() else{return;};
+        self.board_entry_fit_pending=None;
+        self.fit_board_to_view(viewport,true);
+    }
+
+    fn fit_board_to_view(&mut self,viewport:Size,actual_title_bounds:bool) {
+        if self.graph_cards.is_empty() {return;}
+        let (mut l,mut t,mut r,mut b)=(f32::INFINITY,f32::INFINITY,f32::NEG_INFINITY,f32::NEG_INFINITY);
+        for c in &self.graph_cards {
+            let (x,y)=(c.x as f32,c.y as f32); let size=board_adaptive_canvas::footprint(c);
+            if !x.is_finite() || !y.is_finite() {continue;}
+            l=l.min(x);t=t.min(y);r=r.max(x+size.width);b=b.max(y+size.height);
+        }
+        if !l.is_finite() {return;}
         let (w,h) = (viewport.width.max(48.),viewport.height.max(48.));
         // Preserve the overview's preferred upper target of 125%, but use
         // the same valid range as the wheel and footer controls.
@@ -249,14 +382,31 @@ impl App {
         let zoom=clamp_board_zoom(((w-40.)/(r-l).max(1.))
             .min((h-40.)/(height+board_cards::TITLE_BAND_H))
             .min((h-40.-board_cards::TITLE_MIN_SCREEN)/height).min(1.25));
-        let padding=board_cards::title_padding(zoom);
-        self.board_zoom=zoom; self.graph_offset=((w-(r-l)*zoom)*0.5-l*zoom,(h-(b-t)*zoom+padding)*0.5-t*zoom);
+        self.board_zoom=zoom;
+        if actual_title_bounds {
+            // The zoom uses conservative title padding; center the exact
+            // union of body rectangles and painted exterior labels (including
+            // hub/ending labels attached to their rectangular bodies).
+            let(mut left,mut top,mut right,mut bottom)=(l*zoom,t*zoom,r*zoom,b*zoom);
+            for card in &self.graph_cards {
+                if let Some(label)=board_cards::external_title(card,zoom) {
+                    let rect=label.rect;
+                    if [rect.x,rect.y,rect.width,rect.height].into_iter().all(f32::is_finite){
+                        left=left.min(rect.x);top=top.min(rect.y);right=right.max(rect.x+rect.width);bottom=bottom.max(rect.y+rect.height);
+                    }
+                }
+            }
+            self.graph_offset=((w-right-left)*0.5,(h-bottom-top)*0.5);
+        }else{
+            let padding=board_cards::title_padding(zoom);
+            self.graph_offset=((w-(r-l)*zoom)*0.5-l*zoom,(h-(b-t)*zoom+padding)*0.5-t*zoom);
+        }
     }
     pub(super) fn board_card_fully_visible(&self,id:i64)->bool {
         let Some(view)=self.board_viewport.get() else{return false;};
         let Some(card)=self.graph_cards.iter().find(|c|c.id==id) else{return false;};
         let z=self.board_zoom;
-        let size=card_size(card);
+        let size=board_adaptive_canvas::footprint(card);
         let point=graph_model_to_screen(Point::new(card.x as f32,card.y as f32),z,self.graph_offset);
         let body=Rectangle::new(point,Size::new(size.width*z,size.height*z));
         let within=|r:Rectangle|r.x>=0.&&r.y>=0.&&r.x+r.width<=view.width&&r.y+r.height<=view.height;
@@ -270,20 +420,37 @@ impl App {
         }
     }
 
+    fn reader_error_notice(&mut self,diagnostic:&writer_world_core::story_play::PlayDiagnostic){
+        use writer_world_core::story_play::PlayDiagnostic::*;
+        use crate::i18n_catalog::UiKey;
+        match diagnostic{
+            SelectStart=>self.set_notice_label(i18n_notice::Kind::General,UiKey::StoryCoreSelectStart),
+            DuplicateNode(id)=>self.set_notice(i18n_notice::Kind::General,UiKey::StoryCoreDuplicateNode,&[("p0",&id.to_string())]),
+            DuplicateEdge(id)=>self.set_notice(i18n_notice::Kind::General,UiKey::StoryCoreDuplicateEdge,&[("p0",&id.to_string())]),
+            BranchUnavailable=>self.set_notice_label(i18n_notice::Kind::General,UiKey::StoryCoreBranchUnavailable),
+            other=>self.status=other.to_string(),
+        }
+    }
     pub(super) fn open_board_preview(&mut self) -> Task<Message> {
         if !self.graph_view || self.project.is_none() || self.graph_cards.is_empty() {
-            self.status="Добавьте первую сцену, чтобы начать прохождение".into(); return Task::none();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::StoryReaderNeedsFirstScene); return Task::none();
         }
         if self.card_edit.is_some() || self.edge_edit.is_some() || self.dialogue_import_open || self.vars_open {
-            self.status="Сначала завершите редактирование в открытой панели".into(); return Task::none();
+            self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::StoryReaderFinishEdits); return Task::none();
         }
         self.cancel_board_link(); self.flow_report=None; self.ctx=None;
         self.drag=None; self.graph_pan_last=None; self.board_band=None;
         let roots=PlaySession::starts(&self.graph_cards,&self.graph_edges);
         match roots.as_slice() {
             [id]=>{let id=*id;self.start_board_preview(id)}
-            []=>{self.status="На доске нет сюжетных узлов для прохождения".into();Task::none()}
-            _=>{self.board_preview=Some(BoardPreview::Choose(roots)); self.status="Выберите начальную сцену".into();Self::board_reader_top()}
+            []=>{self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::StoryReaderNoNodes);Task::none()}
+            _=>{
+                static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+                let request=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                let selected=roots[0];
+                self.board_preview=Some(BoardPreview::Choose{ids:roots,selected,request});
+                self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::StoryReaderChooseStart);Self::board_reader_top()
+            }
         }
     }
 
@@ -293,16 +460,34 @@ impl App {
         scrollable::scroll_to(scrollable::Id::new("board-story-reader"),scrollable::AbsoluteOffset::default())
     }
 
+    pub(super) fn choose_board_preview(&mut self,request:u64,id:i64){
+        if !self.graph_view||self.project.is_none(){return;}
+        if let Some(BoardPreview::Choose{ids,selected,request:current})=&mut self.board_preview{
+            if *current==request&&ids.contains(&id)&&self.graph_cards.iter().any(|c|c.id==id){*selected=id;}
+        }
+    }
+    pub(super) fn cancel_board_preview_choice(&mut self,request:u64){
+        if matches!(self.board_preview.as_ref(),Some(BoardPreview::Choose{request:current,..})if *current==request){
+            self.board_preview=None;self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::StoryReaderBoardEdit);
+        }
+    }
+    pub(super) fn confirm_board_preview(&mut self,request:u64,id:i64)->Task<Message>{
+        if matches!(self.board_preview.as_ref(),Some(BoardPreview::Choose{ids,selected,request:current})
+            if *current==request&&*selected==id&&ids.contains(&id)){
+            return self.start_board_preview(id);
+        }
+        Task::none()
+    }
     pub(super) fn start_board_preview(&mut self,id:i64) -> Task<Message> {
         if self.project.is_none() || !self.graph_view {return Task::none();}
-        match PlaySession::new(&self.graph_cards,&self.graph_edges,&self.variables,id) {
-            Ok(session)=>{self.board_preview=Some(BoardPreview::Reading{session,route:vec![id]}); self.status="Прохождение · проект не изменяется".into();Self::board_reader_top()}
-            Err(e)=>{self.status=e;Task::none()}
+        match PlaySession::new_diagnostic(&self.graph_cards,&self.graph_edges,&self.variables,id) {
+            Ok(session)=>{self.board_preview=Some(BoardPreview::Reading{session,route:vec![id]}); self.set_notice_label(i18n_notice::Kind::General,i18n_catalog::UiKey::StoryReaderNoWriteStatus);Self::board_reader_top()}
+            Err(e)=>{self.reader_error_notice(&e);Task::none()}
         }
     }
     pub(super) fn board_preview_step(&mut self,id:i64) -> Task<Message> {
         if let Some(BoardPreview::Reading{session,route})=&mut self.board_preview {
-            match session.advance(id) { Ok(())=>{route.push(session.frame().card_id);return Self::board_reader_top();}, Err(e)=>self.status=e }
+            match session.advance_diagnostic(id) { Ok(())=>{route.push(session.frame().card_id);return Self::board_reader_top();}, Err(e)=>self.reader_error_notice(&e) }
         }
         Task::none()
     }
@@ -331,31 +516,37 @@ impl App {
             // Persistent navigation even while the story/choices extend
             // beyond the viewport. Keep the end-of-page controls as well,
             // where the reader naturally arrives after the last choice.
-            let mut controls=row![text("Прохождение").size(FONT_UI)].spacing(8).align_y(iced::alignment::Vertical::Center);
-            if let BoardPreview::Reading{session,..}=preview {
-                controls=controls.push(button(text("Назад").size(FONT_UI)).height(Length::Fixed(TOOL_BTN)).padding([4,10])
-                    .style(ui_btn_style(false)).on_press_maybe(session.can_back().then_some(Message::BoardPlayBack)))
-                    .push(text_btn("Сначала",Message::BoardPlayRestart));
+            let mut controls=row![i18n_catalog::localized_text(i18n_catalog::t(i18n_catalog::UiKey::StoryReaderTitle)).size(FONT_UI)].spacing(8).align_y(iced::alignment::Vertical::Center);
+            match preview{
+                BoardPreview::Reading{session,..}=>{
+                    controls=controls.push(button(i18n_catalog::localized_text(i18n_catalog::t(i18n_catalog::UiKey::StoryReaderBack)).size(FONT_UI)).height(Length::Fixed(TOOL_BTN)).padding([4,10])
+                        .style(ui_btn_style(false)).on_press_maybe(session.can_back().then_some(Message::BoardPlayBack)))
+                        .push(text_btn(i18n_catalog::t(i18n_catalog::UiKey::StoryReaderRestart),Message::BoardPlayRestart)).push(text_btn(i18n_catalog::t(i18n_catalog::UiKey::StoryReaderExit),Message::BoardPlayExit));
+                }
+                BoardPreview::Choose{selected,request,..}=>{
+                    controls=controls.push(text_btn(i18n_catalog::t(i18n_catalog::UiKey::MapCancel),Message::BoardPlayCancel{request:*request}))
+                        .push(text_btn(i18n_catalog::t(i18n_catalog::UiKey::StoryReaderStart),Message::BoardPlayStart{request:*request,id:*selected}).style(ui_btn_style(true)));
+                }
             }
-            controls=controls.push(text_btn("Выйти",Message::BoardPlayExit));
             return self.aligned_toolbar_end(self.aligned_toolbar_start(self.tool_guide_button()).push(controls),self.tool_guide_button()).into();
         }
         if self.graph_cards.is_empty() && self.world_drag.is_none() { return self.aligned_toolbar_end(self.aligned_toolbar_start(self.tool_guide_button()),self.tool_guide_button()).into(); }
         let ib = |bytes,hint,message,active| outlined_icon_button(bytes,hint,message,active,TOOL_BTN,TOOL_BTN);
         let mut bar = row![
             ib(include_bytes!("../assets/icons/board-play.svg"),"Пройти историю",Message::BoardPlayOpen,false),
-            ib(include_bytes!("../assets/icons/board-validate.svg"),"Проверить ветки и связи: найти тупики и пропущенные переходы",Message::Tool(Tool::FlowValidate),false),
-            ib(ICON_LINK,"Потяните кружок на краю карточки к другой карточке или выберите начало и конец здесь",Message::Tool(Tool::Link),self.link_mode),
-            ib(ICON_VIEW_GRID,"Показать всю доску",Message::BoardFit,false),
-            ib(include_bytes!("../assets/icons/074-plot-auto-layout.svg"),"Расставить карточки автоматически по связям",self.board_layout_message(false),false),
-            ib(ICON_CARD_NEW,"Добавить отдельную карточку",Message::BoardMore,self.board_author.more)
+            ib(include_bytes!("../assets/icons/board-validate.svg"),t(UiKey::BoardCheckBranchesAndConnectionsFindDeadEndsAndMissing),Message::Tool(Tool::FlowValidate),false),
+            ib(ICON_LINK,t(UiKey::BoardDragTheCircleAtACardSEdgeTo),Message::Tool(Tool::Link),self.link_mode),
+            ib(ICON_VIEW_GRID,t(UiKey::BoardFitEntireBoard),Message::BoardFit,false),
+            ib(include_bytes!("../assets/icons/074-plot-auto-layout.svg"),t(UiKey::BoardArrangeCardsAutomaticallyByConnections),self.board_layout_message(false),false),
+            ib(ICON_CARD_NEW,t(UiKey::BoardAddStandaloneCard),Message::BoardMore,self.board_author.more)
         ].spacing(TOOL_GAP).align_y(iced::alignment::Vertical::Center);
         if self.board_author.more {
-            bar=bar.push(pick_list(STORY_NODE_TYPES.iter().filter(|i|i.key!="line").map(|i|i.title).collect::<Vec<_>>(),None::<&str>,|label|{
-                let k=STORY_NODE_TYPES.iter().find(|i|i.title==label).map_or("scene",|i|i.key);
-                Message::BoardAddCard(k.into())
-            }).placeholder("Тип карточки…").width(Length::Fixed(toolbar_slots(5)))
-                .text_size(FONT_UI).padding([5.5,8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) })
+            let entries=STORY_NODE_TYPES.iter().filter(|i|i.key!="line")
+                .map(|i|NodeTypeChoice{key:i.key,label:board_cards::display_card_type(i.key)}).collect::<Vec<_>>();
+            let(font,shaping)=board_cards::label_style(t(UiKey::BoardCardType2),false,false);
+            bar=bar.push(pick_list(entries,None::<NodeTypeChoice>,|option|Message::BoardAddCard(option.key.into()))
+                .placeholder(t(UiKey::BoardCardType2)).width(Length::Fixed(toolbar_slots(5)))
+                .font(font).text_shaping(shaping).text_size(FONT_UI).padding([5.5,8.0]).handle(pick_list::Handle::Arrow { size: Some(iced::Pixels(FONT_SMALL)) })
                 .style(combo_style).menu_style(combo_menu_style));
         }
         if self.settings.toolbar_alignment==settings::ToolbarAlignment::Left { bar.push(horizontal_space()).push(self.tool_guide_button()).into() } else { self.aligned_toolbar_end(self.aligned_toolbar_start(self.tool_guide_button()).push(bar),self.tool_guide_button()).into() }
@@ -381,12 +572,12 @@ impl App {
         const H:f32=151.;
         let x=(if point.x+W+14.<=view.width {point.x+10.} else {point.x-W-10.}).clamp(0.,(view.width-W).max(0.));
         let y=(point.y-12.).clamp(0.,(view.height-H).max(0.));
-        let mut choices=Column::new().spacing(3).push(text("Добавить и связать").size(FONT_SMALL).color(pal_muted()));
-        for (kind,title) in [("scene","Сцена"),("choice","Выбор"),("ending","Финал")] {
-            choices=choices.push(button(text(title).size(FONT_UI)).width(Length::Fill).padding([4,8]).style(ui_btn_style(false))
+        let mut choices=Column::new().spacing(3).push(localized_text(t(UiKey::BoardAddAndConnect)).size(FONT_SMALL).color(pal_muted()));
+        for (kind,title) in [("scene",t(UiKey::BoardScene)),("choice",t(UiKey::BoardChoice)),("ending",t(UiKey::BoardEnding))] {
+            choices=choices.push(button(localized_text(title).size(FONT_UI)).width(Length::Fill).padding([4,8]).style(ui_btn_style(false))
                 .on_press_maybe(cable_spawn_position(&self.graph_cards,menu,kind).is_some().then_some(Message::GraphCableSpawn(kind))));
         }
-        choices=choices.push(text_btn("Отмена",Message::GraphCableCancel).width(Length::Fill));
+        choices=choices.push(text_btn(t(UiKey::BoardCancel),Message::GraphCableCancel).width(Length::Fill));
         let popup=mouse_area(container(choices).width(Length::Fixed(W)).padding(8).style(popup_box_style)).on_press(Message::Noop);
         column![
             vertical_space().height(Length::Fixed(y)),
@@ -398,21 +589,21 @@ impl App {
         if let Some(preview) = &self.board_preview { return self.board_reader(preview); }
         if self.graph_cards.is_empty() {
             let mut guide=column![
-                text("Начните историю").size(26),
-                text_btn("Создать первую сцену",Message::BoardQuickAdd { from: None, kind: "scene" }).style(ui_btn_style(true)),
+                localized_text(t(UiKey::BoardStartYourStory)).size(26),
+                text_btn(t(UiKey::BoardCreateFirstScene),Message::BoardQuickAdd { from: None, kind: "scene" }).style(ui_btn_style(true)),
             ].spacing(10).align_x(iced::alignment::Horizontal::Center);
             if self.board_ux.board_guide_hidden {
-                guide=guide.push(text_btn("Как начать",Message::ToggleStartGuide(TabKind::Board)));
+                guide=guide.push(text_btn(t(UiKey::BoardGettingStarted),Message::ToggleStartGuide(TabKind::Board)));
             } else {
                 guide=guide.push(container(column![
-                    row![panel_heading("Первая история"),horizontal_space(),
-                        outlined_icon_button(ICON_CLOSE,"Скрыть подсказку",Message::ToggleStartGuide(TabKind::Board),false,TOOL_BTN,TOOL_BTN)]
+                    row![panel_heading(t(UiKey::BoardFirstStory)),horizontal_space(),
+                        outlined_icon_button(ICON_CLOSE,t(UiKey::BoardHideTip),Message::ToggleStartGuide(TabKind::Board),false,TOOL_BTN,TOOL_BTN)]
                         .align_y(iced::Alignment::Center),
-                    text("1. Создайте сцену: придумайте название и коротко опишите событие.").size(FONT_UI).color(pal_muted()),
-                    text("2. Перетяните связь из края карточки к другой карточке или на пустую доску.").size(FONT_UI).color(pal_muted()),
-                    text("3. Для развилки добавьте «Выбор» и соедините его варианты со сценами.").size(FONT_UI).color(pal_muted()),
-                    text("4. «Пройти историю» позволяет проверить маршрут читателя без изменения проекта.").size(FONT_UI).color(pal_muted()),
-                    text("Перетащите файл .txt или .md на доску, чтобы добавить карточку «Страница».").size(FONT_UI).color(pal_muted()),
+                    localized_text(t(UiKey::Board1CreateASceneGiveItANameAnd)).size(FONT_UI).color(pal_muted()),
+                    localized_text(t(UiKey::Board2DragAConnectionFromACardSEdge)).size(FONT_UI).color(pal_muted()),
+                    localized_text(t(UiKey::Board3ToBranchTheStoryAddAChoiceAnd)).size(FONT_UI).color(pal_muted()),
+                    localized_text(t(UiKey::Board4PlayThroughStoryLetsYouTestTheReader)).size(FONT_UI).color(pal_muted()),
+                    localized_text(t(UiKey::BoardDragATxtOrMdFileOntoTheBoard)).size(FONT_UI).color(pal_muted()),
                 ].spacing(7)).max_width(440.).padding(10).style(popup_box_style));
             }
             let guide = mouse_area(container(guide).padding(12).center_x(Length::Fill).center_y(Length::Fill))
@@ -422,9 +613,9 @@ impl App {
             });
         }
         let graph = crate::clipped_canvas::ordered_clipped_canvas_with_viewport(GraphCanvas {
-            viewport: &self.board_viewport,
+            locale:self.settings.language,viewport: &self.board_viewport,
             cards:&self.graph_cards, edges:&self.graph_edges, selected:self.selected, zoom:self.board_zoom,offset:self.graph_offset,
-            pan_active:self.graph_pan_last.is_some(),native_surface:self.graph_surface(),drag_active:self.drag.is_some() || self.port_from.is_some() || self.board_band.is_some(), image_handles:&self.graph_image_handles,snapshot_images:&self.graph_snapshot_images,
+            pan_active:self.graph_pan_last.is_some(),native_surface:self.graph_surface(),drag_active:self.drag.is_some() || self.port_from.is_some() || self.board_band.is_some(), image_handles:&self.graph_image_handles,snapshot_images:&self.graph_snapshot_images,adaptive_displays:&self.graph_adaptive_displays,
             dragged_world_kind:self.world_drag.as_ref().filter(|g|g.same_view(self)&&g.travelled(self.cursor_pos)).map(|g|g.kind.as_str()),
             port_from:self.port_from.or(self.link_from).or(self.board_cable_menu.map(|m|m.from)),
             port_pointer:self.port_pointer.or(self.board_cable_menu.map(|m|(m.drop.x,m.drop.y))),
@@ -448,42 +639,41 @@ impl App {
     fn board_reader<'a>(&'a self,preview:&'a BoardPreview)->Element<'a,Message> {
         let mut body=Column::new().spacing(12).width(Length::Fill);
         match preview {
-            BoardPreview::Choose(ids)=>{
-                body=body.push(text("С какой сцены начать?").size(24)).push(text("Есть несколько входов или замкнутый маршрут. Выберите точку входа.").size(FONT_UI).color(pal_muted()));
+            BoardPreview::Choose{ids,selected,request}=>{
+                body=body.push(i18n_catalog::localized_text(i18n_catalog::t(i18n_catalog::UiKey::StoryReaderStartHeading)).size(20));
+                let mut entries=Column::new().spacing(6).width(Length::Fill);
                 for id in ids {
                     if let Some(c)=self.graph_cards.iter().find(|c|c.id==*id) {
-                        // Root identity is part of the authored choice. A
-                        // fixed-height toolbar button hid all wrapped lines,
-                        // including the very suffix and ID distinguishing
-                        // similar titles. Natural height preserves every line
-                        // while a single line keeps the exact old padding,
-                        // label origin and 28px height (the default line
-                        // height is explicitly 1.3 times this fixed font).
+                        // Keep the entire wrapped title and stable ID. A
+                        // compact list selects first; Start stays available
+                        // above the scroll viewport even for many roots.
                         let padding=iced::Padding{top:4.,bottom:TOOL_BTN-4.-FONT_UI*1.3,left:10.,right:10.};
-                        body=body.push(button(text(format!("{} · №{}",c.title,id)).size(FONT_UI)
+                        entries=entries.push(button(i18n_catalog::localized_text(i18n_catalog::f(i18n_catalog::UiKey::StoryReaderRootTitleId,&[("p0",&c.title),("p1",&id.to_string())])).size(FONT_UI)
                             .line_height(iced::widget::text::LineHeight::Relative(1.3)))
-                            .padding(padding).style(ui_btn_style(false)).on_press(Message::BoardPlayStart(*id)));
+                            .width(Length::Fill).padding(padding).style(ui_btn_style(*selected==*id))
+                            .on_press(Message::BoardPlayPick{request:*request,id:*id}));
                     }
                 }
+                body=body.push(entries);
             }
             BoardPreview::Reading{session,route}=>{
-                let f=session.frame();
+                let (f,diagnostics)=session.frame_with_diagnostics();
                 let recent=route.iter().rev().skip(1).take(3).collect::<Vec<_>>();
                 let history=recent.into_iter().rev().filter_map(|id|self.graph_cards.iter().find(|c|c.id==*id)).map(|c|clip_chars(&c.title,24)).collect::<Vec<_>>().join(" / ");
-                body=body.push(text(format!("ШАГ {:02}   ·   №{}",route.len(),f.card_id)).size(FONT_SMALL).color(pal_muted()));
-                if !history.is_empty() {body=body.push(text(format!("Пройдено: {history}")).size(FONT_SMALL).color(pal_muted()));}
-                body=body.push(text(f.title).size(24)).push(hline());
-                if !f.body.trim().is_empty() {body=body.push(text(f.body).size(16));}
-                for w in f.warnings {body=body.push(text(format!("• {w}")).size(FONT_UI));}
-                let hint=match f.status { PlayStatus::Ending=>"Финал достигнут",PlayStatus::DeadEnd=>"Тупик · продолжение не задано",PlayStatus::Blocked=>"Переход заблокирован",PlayStatus::Limit=>"Достигнут предел шагов",PlayStatus::Playing=>if f.choices.len()>1 {"Выберите ответ или направление"} else {"Дальше по сюжету"} };
-                body=body.push(text(hint).size(FONT_UI).color(pal_muted()));
+                body=body.push(i18n_catalog::localized_text(i18n_catalog::f(i18n_catalog::UiKey::StoryReaderStep,&[("p0",&format!("{:02}",route.len())),("p1",&f.card_id.to_string())])).size(FONT_SMALL).color(pal_muted()));
+                if !history.is_empty() {body=body.push(i18n_catalog::localized_text(i18n_catalog::f(i18n_catalog::UiKey::StoryReaderVisited,&[("history",&history)])).size(FONT_SMALL).color(pal_muted()));}
+                body=body.push(i18n_catalog::localized_text(reader_title(session,f.card_id)).size(24)).push(hline());
+                if !f.body.trim().is_empty() {body=body.push(i18n_catalog::localized_text(f.body).size(16));}
+                for diagnostic in diagnostics {body=body.push(i18n_catalog::localized_text(format!("• {}",reader_diagnostic_message(&diagnostic))).size(FONT_UI));}
+                let hint=match f.status { PlayStatus::Ending=>i18n_catalog::t(i18n_catalog::UiKey::StoryReaderEndingReached),PlayStatus::DeadEnd=>i18n_catalog::t(i18n_catalog::UiKey::StoryReaderDeadEnd),PlayStatus::Blocked=>i18n_catalog::t(i18n_catalog::UiKey::StoryReaderBlocked),PlayStatus::Limit=>i18n_catalog::t(i18n_catalog::UiKey::StoryReaderStepLimit),PlayStatus::Playing=>if f.choices.len()>1 {i18n_catalog::t(i18n_catalog::UiKey::StoryReaderChooseDirection)} else {i18n_catalog::t(i18n_catalog::UiKey::StoryReaderNextStory)} };
+                body=body.push(i18n_catalog::localized_text(hint).size(FONT_UI).color(pal_muted()));
                 for option in f.choices {
-                    body=body.push(button(text(option.label).size(FONT_UI)).padding([8,12])
+                    body=body.push(button(i18n_catalog::localized_text(reader_choice(session,&option)).size(FONT_UI)).padding([8,12])
                         .width(Length::Fill).style(ui_btn_style(false)).on_press(Message::BoardPlayChoice(option.edge_id)));
                 }
                 body=body.push(hline()).push(row![
-                    button(text("Назад").size(FONT_UI)).padding([5,10]).style(ui_btn_style(false)).on_press_maybe(session.can_back().then_some(Message::BoardPlayBack)),
-                    text_btn("Сначала",Message::BoardPlayRestart),text_btn("К доске",Message::BoardPlayExit)].spacing(6).wrap());
+                    button(i18n_catalog::localized_text(i18n_catalog::t(i18n_catalog::UiKey::StoryReaderBack)).size(FONT_UI)).padding([5,10]).style(ui_btn_style(false)).on_press_maybe(session.can_back().then_some(Message::BoardPlayBack)),
+                    text_btn(i18n_catalog::t(i18n_catalog::UiKey::StoryReaderRestart),Message::BoardPlayRestart),text_btn(i18n_catalog::t(i18n_catalog::UiKey::StoryReaderBackToBoard),Message::BoardPlayExit)].spacing(6).wrap());
             }
         }
         scrollable(container(container(body).max_width(640).width(Length::Fill).padding(18).style(popup_box_style)).padding(12).center_x(Length::Fill))
@@ -1363,6 +1553,39 @@ mod tests {
         assert_eq!(changes(&a),count);
         let reopened=ProjectDatabase::open(d.path().join("Доска.nw")).unwrap(); assert_eq!(reopened.list_board_connections(b).unwrap().len(),2);
     }
+    #[test]
+    fn actual_reader_five_locales_preserve_authored_choice_and_localize_diagnostics(){
+        use crate::i18n_catalog::{UiKey,tr};
+        use iced::advanced::widget::Tree;
+        for locale in i18n::Locale::ALL{
+            let (_dir,mut a,b)=app();
+            let db=&a.project.as_ref().unwrap().db;
+            let source=db.create_board_card(b,"Авторский узел / 作者", "choice",0.,0.).unwrap();
+            let end=db.create_board_card(b,"Авторский финал", "ending",400.,0.).unwrap();
+            let dead=db.create_board_card(b,"Тупик автора", "scene",400.,240.).unwrap();
+            let link=db.create_board_connection(b,source,end,&ConnectionSpec{connection_type:"choice".into(),label:"Да: это текст автора".into(),..Default::default()}).unwrap();
+            let dead_link=db.create_board_connection(b,source,dead,&ConnectionSpec{connection_type:"choice".into(),label:"В поле".into(),..Default::default()}).unwrap();
+            a.load_graph();a.settings.language=locale;a.window_w=1500.;a.window_h=800.;
+            let count=changes(&a);
+            run(&mut a,Message::BoardPlayOpen);
+            let mut tree=Tree::new(a.main_view().as_widget());
+            let size=Size::new(1500.,800.);
+            let labels=toolbar_dropdown::tests::format_labels(&a,&mut tree,size);
+            for expected in [tr(locale,UiKey::StoryReaderTitle),"Авторский узел / 作者","Да: это текст автора","В поле"]{
+                assert!(labels.iter().any(|(label,bounds)|label==expected&&bounds.width>0.&&bounds.height>0.),"{locale:?} missing {expected:?}");
+            }
+            let _paint=toolbar_dropdown::tests::raster(&a,&mut tree,size,1.);
+            run(&mut a,Message::BoardPlayChoice(dead_link));
+            let labels=toolbar_dropdown::tests::format_labels(&a,&mut tree,size);
+            assert!(labels.iter().any(|(label,_)|label==tr(locale,UiKey::StoryReaderDeadEnd)));
+            assert!(labels.iter().any(|(label,_)|label==&format!("• {}",tr(locale,UiKey::StoryCoreNoContinuation))));
+            run(&mut a,Message::BoardPlayBack);run(&mut a,Message::BoardPlayChoice(link));
+            let labels=toolbar_dropdown::tests::format_labels(&a,&mut tree,size);
+            assert!(labels.iter().any(|(label,_)|label==tr(locale,UiKey::StoryReaderEndingReached)));
+            assert_eq!(changes(&a),count);
+        }
+    }
+
     #[test]
     fn condition_right_branch_can_be_chosen_first_without_changing_truth(){
         let (_dir,mut a,board)=app();

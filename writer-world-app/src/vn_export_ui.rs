@@ -2,6 +2,8 @@
 //! board/start and compiles before the destination is requested. No implicit
 //! saves or export on cancellation, stale selection, or existing destination.
 use super::*;
+use crate::i18n_catalog::{UiKey,t,f,tr,localized_text as ltext};
+use crate::i18n_notice::{Kind as NoticeKind,Arg};
 use writer_world_core::{models::{BoardCard,BoardConnection,StoryVariable},story_graph::is_story_node_type,story_play::renpy::{self,Diagnostic,EntryMode,RenpyScript}};
 
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -33,27 +35,27 @@ struct Snapshot{
     cards:Vec<BoardCard>,edges:Vec<BoardConnection>,vars:Vec<StoryVariable>,
 }
 impl Snapshot{
-    fn read(app:&App,scope:&Scope)->Result<Self,String>{
-        if Scope::capture(app).as_ref()!=Some(scope){return Err("Изменились проект, доска или выбранная карточка.".into());}
-        let db=&app.project.as_ref().ok_or("Нет открытого проекта")?.db;
-        let tx=db.connection().unchecked_transaction().map_err(|e|e.to_string())?;
-        let page=db.get_page(scope.space).map_err(|e|e.to_string())?.ok_or("Доска больше не существует")?;
-        if page.node_type!="page"||page.content!=format!("{SPACE_MARK}{}",scope.board){return Err("Изменилась связь с доской.".into());}
-        let board=db.get_default_board().map_err(|e|e.to_string())?.ok_or("Доска больше не существует")?;
-        if board.id!=scope.board{return Err("Изменилась активная доска.".into());}
-        let cards=db.list_board_cards(scope.board).map_err(|e|e.to_string())?;
-        let edges=db.list_board_connections(scope.board).map_err(|e|e.to_string())?;
-        let vars=db.list_story_variables(scope.board).map_err(|e|e.to_string())?;
-        let start=cards.iter().find(|c|c.id==scope.start&&is_story_node_type(&c.card_type)).ok_or("Сюжетная карточка больше не существует")?;
+    fn read(app:&App,scope:&Scope)->Result<Self,Arg>{
+        if Scope::capture(app).as_ref()!=Some(scope){return Err(Arg::catalog(UiKey::VnSelectionChanged,vec![]));}
+        let db=&app.project.as_ref().ok_or_else(||Arg::catalog(UiKey::ExportNoProject,vec![]))?.db;
+        let tx=db.connection().unchecked_transaction().map_err(|e|Arg::literal(e.to_string()))?;
+        let page=db.get_page(scope.space).map_err(|e|crate::i18n_core_error::core_error_arg(&e))?.ok_or_else(||Arg::catalog(UiKey::VnBoardMissing,vec![]))?;
+        if page.node_type!="page"||page.content!=format!("{SPACE_MARK}{}",scope.board){return Err(Arg::catalog(UiKey::VnBoardLinkChanged,vec![]));}
+        let board=db.get_default_board().map_err(|e|crate::i18n_core_error::core_error_arg(&e))?.ok_or_else(||Arg::catalog(UiKey::VnBoardMissing,vec![]))?;
+        if board.id!=scope.board{return Err(Arg::catalog(UiKey::VnBoardChanged,vec![]));}
+        let cards=db.list_board_cards(scope.board).map_err(|e|crate::i18n_core_error::core_error_arg(&e))?;
+        let edges=db.list_board_connections(scope.board).map_err(|e|crate::i18n_core_error::core_error_arg(&e))?;
+        let vars=db.list_story_variables(scope.board).map_err(|e|crate::i18n_core_error::core_error_arg(&e))?;
+        let start=cards.iter().find(|c|c.id==scope.start&&is_story_node_type(&c.card_type)).ok_or_else(||Arg::catalog(UiKey::VnStoryCardMissing,vec![]))?;
         let snapshot=Self{board_title:board.title,start_title:start.title.clone(),space_title:page.title,cards,edges,vars};
-        tx.commit().map_err(|e|e.to_string())?;
+        tx.commit().map_err(|e|Arg::literal(e.to_string()))?;
         Ok(snapshot)
     }
-    fn compile(&self,scope:&Scope)->Result<RenpyScript,String>{
+    fn compile(&self,scope:&Scope)->Result<RenpyScript,Arg>{
         // The same pure core compiler as compile_saved_board, using exactly
         // this read-transaction snapshot so the bytes are bound to the preview.
         renpy::compile(scope.board,scope.start,&self.cards,&self.edges,&self.vars,EntryMode::Standalone)
-            .map_err(|d|self.diagnostic_text(scope.board,&d))
+            .map_err(|d|self.diagnostic_arg(scope.board,&d))
     }
     // Resolve only against the immutable read-transaction snapshot that
     // produced this diagnostic. Never use the separately cached canvas or
@@ -78,6 +80,27 @@ impl Snapshot{
             ids.push(named_id("переменная",id,name));
         }
         format!("{} · {}",ids.join(", "),safe_diagnostic_message(&d.message))
+    }
+    fn diagnostic_arg(&self,board:i64,d:&Diagnostic)->Arg{
+        let same_board=d.board_id==board;
+        let board_name=same_board.then(||if safe_excerpt(&self.space_title,48).is_empty(){self.board_title.as_str()}else{self.space_title.as_str()});
+        let named=|kind:UiKey,id:i64,name:Option<&str>|{
+            let name=name.map(|s|safe_excerpt(s,48)).unwrap_or_default();
+            let suffix=if name.is_empty(){format!(" #{id}")}else{format!(" «{name}» #{id}")};
+            Arg::join("",vec![Arg::catalog(kind,vec![]),Arg::literal(suffix)])
+        };
+        let mut ids=vec![named(UiKey::VnDiagnosticBoard,d.board_id,board_name)];
+        if let Some(id)=d.card_id{
+            let title=unique_name(self.cards.iter().filter(|c|same_board&&c.board_id==board&&c.id==id).map(|c|c.title.as_str()));ids.push(named(UiKey::VnDiagnosticCard,id,title));
+        }
+        if let Some(id)=d.edge_id{
+            let label=unique_name(self.edges.iter().filter(|e|same_board&&e.board_id==board&&e.id==id).map(|e|e.label.as_str()));ids.push(named(UiKey::VnDiagnosticLink,id,label));
+        }
+        if let Some(id)=d.variable_id{
+            let name=unique_name(self.vars.iter().filter(|v|same_board&&v.board_id==board&&v.id==id).map(|v|v.name.as_str()));ids.push(named(UiKey::VnDiagnosticVariable,id,name));
+        }
+        let message=Arg::transform(crate::i18n_core_error::renpy_diagnostic_arg(d),safe_diagnostic_message);
+        Arg::join(" · ",vec![Arg::join(", ",ids),message])
     }
 }
 fn unique_name<'a>(mut names:impl Iterator<Item=&'a str>)->Option<&'a str>{
@@ -189,15 +212,15 @@ impl App{
                 // hide a new, identical diagnostic from a later attempt.
                 self.vn_export.next_request=self.vn_export.next_request.wrapping_add(1);
                 let Some(scope)=painted else{
-                    self.status="Экспорт Ren’Py не выполнен: откройте доску и выберите одну сюжетную карточку, с которой начнётся новелла.".into();
+                    self.set_notice_label(NoticeKind::VnExportError,UiKey::VnSelectStoryCardFirst);
                     return Task::none();
                 };
-                if self.vn_export_blocked(){self.status="Экспорт Ren’Py не выполнен: сначала завершите открытое редактирование или действие.".into();return Task::none();}
-                let snapshot=match Snapshot::read(self,&scope){Ok(snapshot)=>snapshot,Err(e)=>{self.status=format!("Экспорт Ren’Py не выполнен: {e}");return Task::none();}};
-                let script=match snapshot.compile(&scope){Ok(script)=>script,Err(e)=>{self.status=format!("Экспорт Ren’Py не выполнен: {e}");return Task::none();}};
+                if self.vn_export_blocked(){self.set_notice_label(NoticeKind::VnExportError,UiKey::VnEditInProgress);return Task::none();}
+                let snapshot=match Snapshot::read(self,&scope){Ok(snapshot)=>snapshot,Err(e)=>{self.set_notice_args(NoticeKind::VnExportError,UiKey::VnExportFailed,vec![("e",e)]);return Task::none();}};
+                let script=match snapshot.compile(&scope){Ok(script)=>script,Err(e)=>{self.set_notice_args(NoticeKind::VnExportError,UiKey::VnExportFailed,vec![("e",e)]);return Task::none();}};
                 // Format the capped warning list once, on open. Rendering the
                 // preview must not scan a large saved board on every frame.
-                let warning_texts=script.warnings.iter().take(100).map(|d|snapshot.diagnostic_text(scope.board,d)).collect();
+                let warning_texts=script.warnings.iter().take(100).map(|d|snapshot.diagnostic_arg(scope.board,d).render(self.settings.language)).collect();
                 let board_title=PreviewTitle::new(&snapshot.space_title,scope.board);
                 let start_title=PreviewTitle::new(&snapshot.start_title,scope.start);
                 self.vn_export.dialog=Some(Dialog{request:self.vn_export.next_request,scope,snapshot,script,warning_texts,picking:false,board_title,start_title});
@@ -205,22 +228,23 @@ impl App{
                 self.ctx=None;self.tab_overflow=None;self.font_grid_open=false;self.float_drag=None;self.invalidate_detached_input();
                 self.clear_docked_tree_drag();
                 if let Some(motion)=&mut self.tree_motion {motion.resume(Instant::now());}
-                self.status="Ren’Py: сценарий проверен. Подтвердите выбранную начальную карточку.".into();
+                self.set_notice_label(NoticeKind::General,UiKey::VnVerifiedStart);
                 Task::none()
             }
             Action::Cancel(request)=>{
-                if self.vn_export.request()==Some(request){self.vn_export.reset();self.status="Экспорт Ren’Py отменён".into();}
+                if self.vn_export.request()==Some(request){self.vn_export.reset();self.set_notice_label(NoticeKind::General,UiKey::VnExportCancelled);}
                 Task::none()
             }
             Action::Continue(request)=>{
                 let Some(d)=self.vn_export.dialog.as_ref().filter(|d|d.request==request&&!d.picking)else{return Task::none();};
-                if self.vn_export_blocked()||Snapshot::read(self,&d.scope).as_ref()!=Ok(&d.snapshot){
-                    self.vn_export.reset();self.status="Экспорт Ren’Py отменён: доска или её данные изменились. Откройте экспорт заново.".into();return Task::none();
+                if self.vn_export_blocked()||!Snapshot::read(self,&d.scope).is_ok_and(|snapshot|snapshot==d.snapshot){
+                    self.vn_export.reset();self.set_notice_label(NoticeKind::VnExportCanceled,UiKey::VnExportBoardChanged);return Task::none();
                 }
                 self.vn_export.dialog.as_mut().unwrap().picking=true;
-                project_creation::pick_save_dialog(self.main_window_id,||{
-                    rfd::AsyncFileDialog::new().set_title("Экспорт сценария Ren'Py 8.6.2 (.rpy)")
-                        .add_filter("Сценарий Ren’Py",&["rpy"]).set_file_name("worldwriter_story.rpy")
+                let locale=self.settings.language;
+                project_creation::pick_save_dialog_with(self.main_window_id,move||{
+                    rfd::AsyncFileDialog::new().set_title(tr(locale,UiKey::VnExportDialogTitle))
+                        .add_filter(tr(locale,UiKey::VnScript),&["rpy"]).set_file_name("worldwriter_story.rpy")
                 }).map(move|path|Message::VnExport(Action::Picked(request,path)))
             }
             Action::Picked(request,path)=>{self.finish_vn_export_pick(request,path);Task::none()}
@@ -230,13 +254,13 @@ impl App{
     pub(super) fn finish_vn_export_pick(&mut self,request:u64,path:Option<PathBuf>){
         if !self.vn_export.dialog.as_ref().is_some_and(|d|d.request==request&&d.picking){return;}
         let d=self.vn_export.dialog.take().unwrap();
-        let Some(path)=path else{self.status="Экспорт Ren’Py отменён".into();return;};
-        if self.vn_export_blocked()||Snapshot::read(self,&d.scope).as_ref()!=Ok(&d.snapshot){
-            self.status="Экспорт Ren’Py отменён: доска или её данные изменились. Откройте экспорт заново.".into();return;
+        let Some(path)=path else{self.set_notice_label(NoticeKind::General,UiKey::VnExportCancelled);return;};
+        if self.vn_export_blocked()||!Snapshot::read(self,&d.scope).is_ok_and(|snapshot|snapshot==d.snapshot){
+            self.set_notice_label(NoticeKind::VnExportCanceled,UiKey::VnExportBoardChanged);return;
         }
         match write_script(&path,&d.script.text){
-            Ok(())=>self.status=format!("Ren’Py: сохранён текстовый сценарий, карточек {}",d.script.exported_cards.len()),
-            Err(e)=>self.status=format!("Экспорт Ren’Py не выполнен: {e}"),
+            Ok(())=>self.set_notice(NoticeKind::General,UiKey::VnSavedCount,&[("p0",&d.script.exported_cards.len().to_string())]),
+            Err(e)=>self.set_notice_args(NoticeKind::VnExportError,UiKey::VnExportFailed,vec![("e",e)]),
         }
     }
 
@@ -247,43 +271,43 @@ impl App{
         // Keep the modal responsive even for very large boards. A capped
         // preview must explicitly say when the complete warning list is longer.
         for warning in &d.warning_texts{
-            warnings=warnings.push(text(warning).size(FONT_SMALL).width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
+            warnings=warnings.push(ltext(warning).size(FONT_SMALL).width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
         }
-        if d.script.warnings.len()>100{warnings=warnings.push(text(format!("Ещё предупреждений: {}. Исходные данные остаются в проекте.",d.script.warnings.len()-100)).size(FONT_SMALL));}
+        if d.script.warnings.len()>100{warnings=warnings.push(ltext(f(UiKey::VnAdditionalWarnings,&[("p0",&(d.script.warnings.len()-100).to_string())])).size(FONT_SMALL));}
         let body=iced::widget::column![
-            row![text("Визуальная новелла · Ren’Py 8.6.2").size(FONT_UI+2.0),horizontal_space(),
+            row![ltext(t(UiKey::VnExportTitle)).size(FONT_UI+2.0),horizontal_space(),
                 text_btn("×",Message::VnExport(Action::Cancel(request)))].align_y(iced::Alignment::Center),
             hline(),
-            d.board_title.view("Доска"),
-            d.start_title.view("Начальная карточка"),
-            text(format!("Карточек сценария: {} · Предупреждений: {}",d.script.exported_cards.len(),d.script.warnings.len())).size(FONT_SMALL),
+            d.board_title.view(t(UiKey::VnBoard)),
+            d.start_title.view(t(UiKey::VnStartingCard)),
+            ltext(f(UiKey::VnCounts,&[("p0",&d.script.exported_cards.len().to_string()),("p1",&d.script.warnings.len().to_string())])).size(FONT_SMALL),
             hline(),
-            text("Будет создан текстовый .rpy: диалоги, развилки, переходы и финалы. Картинки, файлы и несюжетные сведения не включаются. Это сценарий для нового проекта Ren’Py, не готовая игра.").size(FONT_UI).width(Length::Fill),
+            ltext(t(UiKey::VnOutputExplanation)).size(FONT_UI).width(Length::Fill),
             scrollable(warnings).height(Length::Fixed(if d.script.warnings.is_empty(){0.}else{160.})).width(Length::Fill),
-            row![horizontal_space(),text_btn("Отмена",Message::VnExport(Action::Cancel(request))),
-                button(text(if d.picking{"Выбор файла…"}else{"Сохранить .rpy…"}).size(FONT_UI)).padding([6.,12.]).style(ui_btn_style(true))
+            row![horizontal_space(),text_btn(t(UiKey::ExportCancel),Message::VnExport(Action::Cancel(request))),
+                button(ltext(if d.picking{t(UiKey::ExportPickingFile)}else{t(UiKey::VnSaveRpy)}).size(FONT_UI)).padding([6.,12.]).style(ui_btn_style(true))
                     .on_press_maybe((!d.picking).then_some(Message::VnExport(Action::Continue(request))))].spacing(8).align_y(iced::Alignment::Center)
         ].spacing(7);
         let card=container(body).padding(14).width(Length::Fixed(560.)).style(popup_box_style);
         Some(container(card).width(Length::Fill).height(Length::Fill).center_x(Length::Fill).center_y(Length::Fill).into())
     }
 }
-fn write_script(path:&std::path::Path,script:&str)->Result<(),String>{
+fn write_script(path:&std::path::Path,script:&str)->Result<(),Arg>{
     use std::io::Write;
     if !path.is_absolute()||!path.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("rpy")){
-        return Err("Выберите абсолютный путь к новому файлу .rpy".into());
+        return Err(Arg::catalog(UiKey::VnAbsolutePath,vec![]));
     }
     match path.symlink_metadata(){
-        Ok(_)=>return Err("Файл уже существует. Выберите другое имя.".into()),
+        Ok(_)=>return Err(Arg::catalog(UiKey::ExportFileExists,vec![])),
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
-        Err(e)=>return Err(e.to_string()),
+        Err(e)=>return Err(Arg::literal(e.to_string())),
     }
-    let parent=path.parent().ok_or("Недопустимый путь")?;
-    let mut temp=tempfile::NamedTempFile::new_in(parent).map_err(|e|e.to_string())?;
-    temp.as_file_mut().write_all(script.as_bytes()).map_err(|e|e.to_string())?;
-    temp.as_file_mut().flush().map_err(|e|e.to_string())?;
-    temp.as_file().sync_all().map_err(|e|e.to_string())?;
-    temp.persist_noclobber(path).map_err(|e|e.error.to_string())?;
+    let parent=path.parent().ok_or_else(||Arg::catalog(UiKey::ExportInvalidPath,vec![]))?;
+    let mut temp=tempfile::NamedTempFile::new_in(parent).map_err(|e|Arg::literal(e.to_string()))?;
+    temp.as_file_mut().write_all(script.as_bytes()).map_err(|e|Arg::literal(e.to_string()))?;
+    temp.as_file_mut().flush().map_err(|e|Arg::literal(e.to_string()))?;
+    temp.as_file().sync_all().map_err(|e|Arg::literal(e.to_string()))?;
+    temp.persist_noclobber(path).map_err(|e|Arg::literal(e.error.to_string()))?;
     Ok(())
 }
 
@@ -664,7 +688,7 @@ mod tests{
         let edge=BoardConnection{id:8,board_id:board,label:"Путь ↗".into(),..Default::default()};
         let var=StoryVariable{id:9,board_id:board,name:"Уровень".into(),..Default::default()};
         let snapshot=Snapshot{board_title:"Служебное имя".into(),space_title:"Глава 2".into(),start_title:"Архив".into(),cards:vec![c1,c2,c3,c4,foreign],edges:vec![edge],vars:vec![var]};
-        let d=Diagnostic{code:"fixture",board_id:board,card_id:Some(9007199254741102),edge_id:Some(8),variable_id:Some(9),message:"Исправьте маршрут.".into()};
+        let d=Diagnostic{code:"fixture",board_id:board,card_id:Some(9007199254741102),edge_id:Some(8),variable_id:Some(9),message:"Исправьте маршрут.".into(),presentation:None};
         let message=snapshot.diagnostic_text(board,&d);
         assert_eq!(message,"доска «Глава 2» #91, карточка «Архив» #9007199254741102, связь «Путь ↗» #8, переменная «Уровень» #9 · Исправьте маршрут.");
         let duplicate_title=Diagnostic{card_id:Some(9007199254741103),..d.clone()};

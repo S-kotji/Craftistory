@@ -211,7 +211,7 @@ fn real_editor_canvas_ink_and_logical_hitbox_agree_after_physical_scaling() {
         for dpi in ALL_DPI {
             let mut element:Element<'_,Message>=Element::new(ViewportPageCanvas {
                 revision: 0,
-                program:PageCanvas{doc:&doc,layout:&layout,caret:None,selection:None,image_handles:&images,dragging:false,ctrl:false,hover:None,ink:None},
+                program:PageCanvas{ locale: crate::i18n::Locale::Ru,doc:&doc,layout:&layout,caret:None,selection:None,image_handles:&images,dragging:false,ctrl:false,hover:None,ink:None},
                 width:Length::Fixed(bounds.width),height:Length::Fixed(bounds.height)
             });
             let mut tree=Tree::new(element.as_widget());
@@ -237,8 +237,8 @@ fn real_map_canvas_ink_and_logical_hitbox_agree_at_pan_and_zoom_after_physical_s
     map.set_marker_color(&marker,"#d11020");
     let multi=HashSet::new();let viewport=std::cell::Cell::new(None);let names=HashMap::new();
     for (zoom,offset) in [(1.,(12.,8.)),(1.5,(-8.,12.))] {for dpi in ALL_DPI {
-        let program=MapCanvas{drawing_scope:None,map:&map,selected:None,multi:&multi,zoom,offset,show_labels:false,name_preview:None,
-            placing:false,linking:false,link_from:None,selected_route:None,viewport:&viewport,drawing_mode:false,erasing:false,drawing_preview:&[],eraser_preview:None,drawing_preview_color:writer_world_core::map_model::DRAWING_COLOR,
+        let program=MapCanvas{locale:i18n::Locale::Ru,drawing_scope:None,map:&map,selected:None,multi:&multi,zoom,offset,show_labels:false,name_preview:None,
+            placing:false,linking:false,link_from:None,selected_route:None,viewport:&viewport,drawing_mode:false,erasing:false,drawing_preview:&[],eraser_preview:None,drawing_preview_color:writer_world_core::map_model::DRAWING_COLOR,drawing_preview_width:writer_world_core::map_model::DRAWING_WIDTH as f32,
             image_handles:&images,world_object_names:&names};
         let mut element=clipped_canvas(program);
         let mut tree=Tree::new(element.as_widget());
@@ -316,7 +316,7 @@ fn automatic_manuscript_black_matches_real_explicit_reference_and_preserves_link
         let images=HashMap::new();
         let size=Size::new(1100.,900.);let bounds=Rectangle::with_size(size);
         let element:Element<'_,Message>=Element::new(ViewportPageCanvas{
-            revision:0,program:PageCanvas{doc,layout:&geometry,caret:None,selection:None,image_handles:&images,dragging:false,ctrl:false,hover:None,ink:None},
+            revision:0,program:PageCanvas{ locale: crate::i18n::Locale::Ru,doc,layout:&geometry,caret:None,selection:None,image_handles:&images,dragging:false,ctrl:false,hover:None,ink:None},
             width:Length::Fixed(size.width),height:Length::Fixed(size.height)
         });
         let tree=Tree::new(element.as_widget());

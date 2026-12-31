@@ -1,11 +1,27 @@
 //! Basic manuscript formats. Uses the same saved publication scope and
 //! explicit manuscript-save gate as PDF, without invoking print layout.
 use super::*;
+use crate::i18n_catalog::{UiKey,t,f,tr,localized_text as ltext};
+use crate::i18n_notice::Kind as NoticeKind;
+use super::publication_ui::{export_control_shaping,export_control_font};
 use writer_world_core::{
     manuscript_export::{ManuscriptFormat,render_manuscript},
     publication::{PublicationScope,PublicationSnapshot},
 };
 use super::publication_ui::ScopeChoice;
+
+// Presentation only; core's canonical labels and export format bytes remain unchanged.
+fn display_format(format:ManuscriptFormat)->&'static str{match format{
+    ManuscriptFormat::Txt=>t(UiKey::CoreManuscriptTxtLabel),
+    ManuscriptFormat::Markdown=>format.label(),
+    ManuscriptFormat::Html=>t(UiKey::CoreManuscriptHtmlLabel),
+}}
+fn display_limitations(format:ManuscriptFormat)->&'static str{match format{
+    ManuscriptFormat::Txt=>t(UiKey::CoreTxtExportLimitations),
+    ManuscriptFormat::Markdown=>t(UiKey::CoreMarkdownExportLimitations),
+    ManuscriptFormat::Html=>t(UiKey::CoreHtmlExportLimitations),
+}}
+
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub(super) struct Origin{epoch:u64,path:PathBuf}
@@ -45,20 +61,20 @@ impl State{
     }
     pub(super) fn success_footer(&self,notice:&str,available:impl FnOnce()->f32)->Option<(String,String)>{
         let success=self.success.as_ref().filter(|s|s.notice==notice)?;
-        let prefix=format!("{} сохранён: ",success.format.label());
+        let prefix=f(UiKey::ExportSavedPrefix,&[("p0",display_format(success.format))]);
         let name=display_name(success.path.file_name().unwrap_or_default());
-        let visible=compact_success_name(&prefix,&format!("{} сохранён: ",success.format.extension().to_uppercase()),&name,available());
+        let visible=compact_success_name(&prefix,&f(UiKey::ExportSavedPrefix,&[("p0",&success.format.extension().to_uppercase())]),&name,available());
         let full=display_name(success.path.as_os_str());
         // The saved path already contains the full basename; don't duplicate
         // a long filename in the hint. A pathological extended path must not make a passive tooltip taller
         // than the viewport. Only that rare path display is abbreviated.
         let mut chars=full.chars();
         let head:String=chars.by_ref().take(1000).collect();
-        let headline=format!("{} сохранён",success.format.label());
+        let headline=f(UiKey::ExportSavedFormat,&[("p0",display_format(success.format))]);
         let hint=if chars.clone().count()>1000{
             let tail:String=chars.rev().take(1000).collect::<Vec<_>>().into_iter().rev().collect();
-            format!("{headline}\nПуть (сокращён): {head}…{tail}")
-        }else{format!("{headline}\nПуть: {full}")};
+            f(UiKey::ExportShortPath,&[("headline",&headline),("head",&head),("tail",&tail)])
+        }else{f(UiKey::ExportFullPath,&[("headline",&headline),("full",&full)])};
         Some((visible,hint))
     }
     fn next_id(&mut self)->u64{self.next=self.next.wrapping_add(1);self.next}
@@ -123,10 +139,10 @@ impl App{
             ||self.shutdown!=ShutdownState::Running
     }
     fn manuscript_snapshot(&self,origin:&Origin,scope:writer_world_core::publication::PublicationScope)->Result<PublicationSnapshot,String>{
-        if !origin.current(self){return Err("Проект изменился. Откройте экспорт заново.".into());}
-        if self.publication_dirty(){return Err("Сначала сохраните изменения рукописи.".into());}
-        let db=&self.project.as_ref().ok_or("Нет открытого проекта")?.db;
-        PublicationSnapshot::read(db,scope).map_err(|e|e.to_string())
+        if !origin.current(self){return Err(t(UiKey::ExportProjectChangedReopen).into());}
+        if self.publication_dirty(){return Err(t(UiKey::ManuscriptSaveFirst).into());}
+        let db=&self.project.as_ref().ok_or(t(UiKey::ExportNoProject))?.db;
+        PublicationSnapshot::read(db,scope).map_err(|e|crate::i18n_core_error::core_error_arg(&e).render(self.settings.language))
     }
     pub(super) fn manuscript_export_action(&mut self,action:Action)->Task<Message>{
         match action{
@@ -136,7 +152,7 @@ impl App{
                 if self.manuscript_export.open(){return Task::none();}
                 let Some(origin)=painted.filter(|o|o.current(self))else{return Task::none();};
                 if self.manuscript_export_blocked(){
-                    self.status="Экспорт рукописи не выполнен: сначала завершите открытое редактирование или действие.".into();
+                    self.set_notice_label(NoticeKind::General,UiKey::ManuscriptEditInProgress);
                     return Task::none();
                 }
                 let (scopes,full_scope_labels)=super::publication_ui::compact_scope_choices(self.publication_scope_choices(),440.);
@@ -156,9 +172,9 @@ impl App{
                 if !self.manuscript_export.dialog.as_ref().is_some_and(|d|d.id==id&&d.picking.is_none()&&d.origin.current(self))
                     ||self.manuscript_export_blocked(){return Task::none();}
                 if self.publication_dirty(){
-                    let saved=self.save_project();
+                    let saved=self.save_project();let display=self.display_notice(&self.status);
                     if let Some(d)=&mut self.manuscript_export.dialog{
-                        d.status=if saved&&!self.page_conflict_needed&&!self.page_recovery_needed{"Рукопись сохранена".into()}else{self.status.clone()};
+                        d.status=if saved&&!self.page_conflict_needed&&!self.page_recovery_needed{t(UiKey::ManuscriptSaved).into()}else{display};
                         d.failed_path=None;
                     }
                 }
@@ -166,7 +182,7 @@ impl App{
             Action::Continue(id)=>{
                 let Some(d)=self.manuscript_export.dialog.as_ref().filter(|d|d.id==id&&d.picking.is_none())else{return Task::none();};
                 if self.manuscript_export_blocked()||!d.origin.current(self){
-                    self.manuscript_export.reset();self.status="Экспорт рукописи отменён: проект или состояние изменились.".into();return Task::none();
+                    self.manuscript_export.reset();self.set_notice_label(NoticeKind::General,UiKey::ManuscriptExportStateChanged);return Task::none();
                 }
                 let format=d.format;
                 let snapshot=match self.manuscript_snapshot(&d.origin,d.scope.scope){
@@ -176,17 +192,18 @@ impl App{
                 let request=self.manuscript_export.next_id();
                 let d=self.manuscript_export.dialog.as_mut().unwrap();
                 d.picking=Some(Pending{request,snapshot});
-                d.status="Выберите новый файл…".into();d.failed_path=None;
-                let make:fn()->rfd::AsyncFileDialog=match format{
-                    ManuscriptFormat::Txt=>||rfd::AsyncFileDialog::new().set_title("Экспорт рукописи · TXT").add_filter("Текст UTF-8",&["txt"]).set_file_name("WorldWriter.txt"),
-                    ManuscriptFormat::Markdown=>||rfd::AsyncFileDialog::new().set_title("Экспорт рукописи · Markdown").add_filter("Markdown",&["md"]).set_file_name("WorldWriter.md"),
-                    ManuscriptFormat::Html=>||rfd::AsyncFileDialog::new().set_title("Экспорт рукописи · HTML").add_filter("Веб-страница",&["html"]).set_file_name("WorldWriter.html"),
+                d.status=t(UiKey::ExportPickNewFile).into();d.failed_path=None;
+                let locale=self.settings.language;
+                let make=move||match format{
+                    ManuscriptFormat::Txt=>rfd::AsyncFileDialog::new().set_title(tr(locale,UiKey::ManuscriptTxtTitle)).add_filter(tr(locale,UiKey::ManuscriptTextUtf8),&["txt"]).set_file_name("WorldWriter.txt"),
+                    ManuscriptFormat::Markdown=>rfd::AsyncFileDialog::new().set_title(tr(locale,UiKey::ManuscriptMarkdownTitle)).add_filter("Markdown",&["md"]).set_file_name("WorldWriter.md"),
+                    ManuscriptFormat::Html=>rfd::AsyncFileDialog::new().set_title(tr(locale,UiKey::ManuscriptHtmlTitle)).add_filter(tr(locale,UiKey::ExportWebPage),&["html"]).set_file_name("WorldWriter.html"),
                 };
-                return project_creation::pick_save_dialog(self.main_window_id,make)
+                return project_creation::pick_save_dialog_with(self.main_window_id,make)
                     .map(move|path|Message::ManuscriptExport(Action::Picked(request,path)));
             }
             Action::Cancel(id)=>{
-                if self.manuscript_export.request()==Some(id){self.manuscript_export.reset();self.status="Экспорт рукописи отменён".into();}
+                if self.manuscript_export.request()==Some(id){self.manuscript_export.reset();self.set_notice_label(NoticeKind::General,UiKey::ManuscriptExportCancelled);}
             }
             Action::Picked(request,path)=>self.finish_manuscript_export_pick(request,path),
         }
@@ -195,20 +212,20 @@ impl App{
     pub(super) fn finish_manuscript_export_pick(&mut self,request:u64,path:Option<PathBuf>){
         let Some(d)=self.manuscript_export.dialog.as_ref().filter(|d|d.picking.as_ref().is_some_and(|p|p.request==request))else{return;};
         if self.manuscript_export_blocked()||!d.origin.current(self){
-            self.manuscript_export.reset();self.status="Экспорт рукописи отменён: проект или состояние изменились.".into();return;
+            self.manuscript_export.reset();self.set_notice_label(NoticeKind::General,UiKey::ManuscriptExportStateChanged);return;
         }
         let Some(path)=path else{
-            let d=self.manuscript_export.dialog.as_mut().unwrap();d.picking=None;d.failed_path=None;d.status="Выбор файла отменён".into();return;
+            let d=self.manuscript_export.dialog.as_mut().unwrap();d.picking=None;d.failed_path=None;d.status=t(UiKey::ExportPickerCancelled).into();return;
         };
         let identity=d.picking.as_ref().unwrap().snapshot.content_identity();
         let same=self.manuscript_snapshot(&d.origin,d.scope.scope).is_ok_and(|s|s.content_identity()==identity);
         if !same{
-            let d=self.manuscript_export.dialog.as_mut().unwrap();d.picking=None;d.failed_path=None;d.status="Рукопись изменилась во время выбора файла. Повторите экспорт.".into();return;
+            let d=self.manuscript_export.dialog.as_mut().unwrap();d.picking=None;d.failed_path=None;d.status=t(UiKey::ManuscriptChangedDuringPicker).into();return;
         }
         let d=self.manuscript_export.dialog.as_mut().unwrap();
         let pending=d.picking.take().unwrap();let format=d.format;
         let bytes=match render_manuscript(&pending.snapshot,format){
-            Ok(bytes)=>bytes,Err(error)=>{d.status=error.to_string();d.failed_path=None;return;}
+            Ok(bytes)=>bytes,Err(error)=>{d.status=crate::i18n_core_error::core_error_arg(&error).render(self.settings.language);d.failed_path=None;return;}
         };
         match write_new_manuscript(path,format,&bytes){
             Ok(path)=>{self.manuscript_export.reset();self.status=self.manuscript_export.record_success(format,path);}
@@ -218,14 +235,14 @@ impl App{
     pub(super) fn manuscript_export_window(&self)->Option<Element<'_,Message>>{
         let d=self.manuscript_export.dialog.as_ref()?;let id=d.id;let dirty=self.publication_dirty();let picking=d.picking.is_some();
         let scope:Element<'_,Message>=if picking{
-            text(d.scope.label.clone()).size(FONT_UI).width(Length::Fill).into()
+            ltext(d.scope.label.clone()).size(FONT_UI).width(Length::Fill).into()
         }else{
             pick_list(d.scopes.clone(),Some(d.scope.clone()),move|scope|Message::ManuscriptExport(Action::Scope(id,scope)))
-                .width(Length::Fill).text_size(FONT_UI).style(combo_style).menu_style(combo_menu_style).into()
+                .width(Length::Fill).text_size(FONT_UI).text_shaping(export_control_shaping()).font(export_control_font()).style(combo_style).menu_style(combo_menu_style).into()
         };
         let mut body=iced::widget::column![
-            row![text(format!("Экспорт рукописи · {}",d.format.label())).size(FONT_UI+2.),horizontal_space(),text_btn("×",Message::ManuscriptExport(Action::Cancel(id)))].align_y(iced::Alignment::Center),
-            hline(),text("Область экспорта").size(FONT_SMALL).color(pal_muted()),scope,
+            row![ltext(f(UiKey::ManuscriptExportTitle,&[("p0",display_format(d.format))])).size(FONT_UI+2.),horizontal_space(),text_btn("×",Message::ManuscriptExport(Action::Cancel(id)))].align_y(iced::Alignment::Center),
+            hline(),ltext(t(UiKey::ManuscriptExportScope)).size(FONT_SMALL).color(pal_muted()),scope,
         ].spacing(8);
         let full_label=match d.scope.scope{
             PublicationScope::All=>None,
@@ -235,31 +252,31 @@ impl App{
             // The compact dropdown keeps its existing one-line geometry.
             // Verify an arbitrarily long selected path before saving without
             // allowing it to cover the action buttons or forcing a wide modal.
-            let details=container(text(full.clone()).size(FONT_SMALL).width(Length::Fill)
+            let details=container(ltext(full.clone()).size(FONT_SMALL).width(Length::Fill)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph))
                 .padding(iced::Padding{top:0.,right:12.,bottom:0.,left:0.});
-            body=body.push(text("Полный путь").size(FONT_SMALL).color(pal_muted()))
+            body=body.push(ltext(t(UiKey::ExportFullPathLabel)).size(FONT_SMALL).color(pal_muted()))
                 .push(container(scrollable(details).height(Length::Shrink).width(Length::Fill)).max_height(90.));
         }
-        body=body.push(text("Включаются только текстовые главы в порядке дерева страниц. Доски, карты и объекты мира остаются в проекте.").size(FONT_UI).width(Length::Fill))
-            .push(text(d.format.limitations()).size(FONT_SMALL).color(pal_muted()).width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
+        body=body.push(ltext(t(UiKey::ManuscriptScopeExplanation)).size(FONT_UI).width(Length::Fill))
+            .push(ltext(display_limitations(d.format)).size(FONT_SMALL).color(pal_muted()).width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
         if dirty{
-            body=body.push(text("Сначала сохраните изменения рукописи.").size(FONT_UI))
-                .push(text_btn("Сохранить изменения",Message::ManuscriptExport(Action::SaveCurrent(id))));
+            body=body.push(ltext(t(UiKey::ManuscriptSaveFirst)).size(FONT_UI))
+                .push(text_btn(t(UiKey::ExportSaveChanges),Message::ManuscriptExport(Action::SaveCurrent(id))));
         }
         if !d.status.is_empty(){
-            body=body.push(text(clip_chars(&d.status,640)).size(FONT_SMALL).width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
+            body=body.push(ltext(clip_chars(&d.status,640)).size(FONT_SMALL).width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
         }
         if let Some(path)=&d.failed_path{
-            let details=container(text(display_name(path.as_os_str())).size(FONT_SMALL).width(Length::Fill)
+            let details=container(ltext(display_name(path.as_os_str())).size(FONT_SMALL).width(Length::Fill)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph))
                 .padding(iced::Padding{top:0.,right:12.,bottom:0.,left:0.});
-            body=body.push(text("Путь назначения").size(FONT_SMALL).color(pal_muted()))
+            body=body.push(ltext(t(UiKey::ExportDestinationPath)).size(FONT_SMALL).color(pal_muted()))
                 .push(container(scrollable(details).height(Length::Shrink).width(Length::Fill)).max_height(90.));
         }
-        let label=if picking{"Выбор файла…".to_owned()}else{format!("Сохранить .{}…",d.format.extension())};
-        body=body.push(row![horizontal_space(),text_btn("Отмена",Message::ManuscriptExport(Action::Cancel(id))),
-            button(text(label).size(FONT_UI)).padding([6.,12.]).style(ui_btn_style(!picking&&!dirty))
+        let label=if picking{t(UiKey::ExportPickingFile).to_owned()}else{f(UiKey::ManuscriptSaveExtension,&[("p0",d.format.extension())])};
+        body=body.push(row![horizontal_space(),text_btn(t(UiKey::ExportCancel),Message::ManuscriptExport(Action::Cancel(id))),
+            button(ltext(label).size(FONT_UI)).padding([6.,12.]).style(ui_btn_style(!picking&&!dirty))
                 .on_press_maybe((!picking&&!dirty).then_some(Message::ManuscriptExport(Action::Continue(id))))
         ].spacing(8).align_y(iced::Alignment::Center));
         Some(container(container(body).padding(14).width(Length::Fixed(560.)).style(popup_box_style))
@@ -274,35 +291,35 @@ impl WriteFailure{
         // Report the requested destination instead of tempfile's private
         // intermediate name. The OS kind remains the source of the diagnosis.
         let reason=match error.kind(){
-            AlreadyExists=>"Файл уже существует. Выберите другое имя.",
-            NotFound=>"Папка назначения не найдена. Выберите существующую папку.",
-            NotADirectory=>"Часть пути не является папкой. Выберите существующую папку.",
-            IsADirectory=>"С таким именем уже есть папка. Выберите новое имя файла.",
-            PermissionDenied|ReadOnlyFilesystem=>"Нет доступа на запись. Выберите доступную папку.",
-            InvalidFilename=>"Имя файла или путь недопустимы либо слишком длинны. Сократите имя или выберите другую папку.",
-            InvalidInput=>"Недопустимый путь или имя файла. Проверьте имя и выберите новый путь.",
-            StorageFull|QuotaExceeded|FileTooLarge=>"Недостаточно места или превышен лимит размера файла. Выберите другую папку или диск.",
-            _=>"Не удалось записать файл. Проверьте путь, доступ к папке и свободное место.",
+            AlreadyExists=>t(UiKey::ExportFileExists),
+            NotFound=>t(UiKey::ExportDestinationMissing),
+            NotADirectory=>t(UiKey::ExportPathNotFolder),
+            IsADirectory=>t(UiKey::ExportFolderNameExists),
+            PermissionDenied|ReadOnlyFilesystem=>t(UiKey::ExportNoWriteAccess),
+            InvalidFilename=>t(UiKey::ExportInvalidPathLong),
+            InvalidInput=>t(UiKey::ExportInvalidNamePath),
+            StorageFull|QuotaExceeded|FileTooLarge=>t(UiKey::ExportDiskFull),
+            _=>t(UiKey::ExportWriteFailed),
         };
-        let message=if let Some(code)=error.raw_os_error(){format!("{reason} (код ОС: {code})")}else{reason.to_owned()};
+        let message=if let Some(code)=error.raw_os_error(){f(UiKey::ExportOsError,&[("reason",reason),("code",&code.to_string())])}else{reason.to_owned()};
         Self::new(path,message)
     }
 }
 fn write_new_manuscript(mut path:PathBuf,format:ManuscriptFormat,bytes:&[u8])->Result<PathBuf,WriteFailure>{
     use std::io::Write;
-    if !path.is_absolute()||path.file_name().is_none(){return Err(WriteFailure::new(&path,"Выберите абсолютный путь к новому файлу."));}
+    if !path.is_absolute()||path.file_name().is_none(){return Err(WriteFailure::new(&path,t(UiKey::ExportAbsolutePath)));}
     if path.extension().is_none(){path.set_extension(format.extension());}
     if !path.extension().is_some_and(|ext|ext.eq_ignore_ascii_case(format.extension())){
-        return Err(WriteFailure::new(&path,format!("Выберите файл с расширением .{}",format.extension())));
+        return Err(WriteFailure::new(&path,f(UiKey::ExportRequiredExtension,&[("p0",format.extension())])));
     }
     match path.symlink_metadata(){
         Ok(metadata)=>return Err(WriteFailure::new(&path,if metadata.is_dir(){
-            "С таким именем уже есть папка. Выберите новое имя файла."
-        }else{"Файл уже существует. Выберите другое имя."})),
+            t(UiKey::ExportFolderNameExists)
+        }else{t(UiKey::ExportFileExists)})),
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
         Err(e)=>return Err(WriteFailure::io(&path,e)),
     }
-    let parent=path.parent().ok_or_else(||WriteFailure::new(&path,"Недопустимый путь"))?;
+    let parent=path.parent().ok_or_else(||WriteFailure::new(&path,t(UiKey::ExportInvalidPath)))?;
     let mut temp=tempfile::NamedTempFile::new_in(parent).map_err(|e|WriteFailure::io(&path,e))?;
     temp.as_file_mut().write_all(bytes).map_err(|e|WriteFailure::io(&path,e))?;
     temp.as_file_mut().flush().map_err(|e|WriteFailure::io(&path,e))?;

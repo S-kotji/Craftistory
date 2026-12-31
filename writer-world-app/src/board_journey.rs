@@ -1,5 +1,6 @@
 //! The story-first authoring controls: append a real transition and name it in place.
 use super::*;
+use crate::i18n_catalog::{t,f,UiKey,localized_text};
 use iced::widget::column;
 use writer_world_core::story_graph::normalize_choice_options;
 
@@ -73,7 +74,7 @@ fn story_btn(label: impl ToString, message: Message, primary: bool) -> button::B
 }
 
 fn story_hint<'a>(hint: impl ToString) -> iced::widget::Text<'a> {
-    text(hint.to_string()).size(FONT_SMALL).color(pal_muted())
+    localized_text(hint.to_string()).size(FONT_SMALL).color(pal_muted())
 }
 
 fn same_answer(x: &str, y: &str) -> bool {
@@ -140,7 +141,7 @@ pub(super) fn persist_edge_label(
     db: &ProjectDatabase, original: &BoardConnection, cached_source: &BoardCard,
     cached_target: &BoardCard, initial_label: &str, answer: &str,
 ) -> Result<bool, String> {
-    let stale = || "Связь или варианты изменились. Откройте подпись заново.".to_owned();
+    let stale = || t(UiKey::BoardTheConnectionOrOptionsHaveChangedReopenTheLabel).to_owned();
     if db.get_default_board().map_err(|e| e.to_string())?.map(|b| b.id) != Some(original.board_id) {
         return Err(stale());
     }
@@ -161,23 +162,23 @@ pub(super) fn persist_edge_label(
 
     let mut expected_json = None;
     if named {
-        if answer.is_empty() { return Err("Введите текст ответа".into()); }
+        if answer.is_empty() { return Err(t(UiKey::BoardEnterTheAnswerText).into()); }
         if named_choice_routes(&cards, &edges, source, answer).any(|(id, _)| id != edge.id) {
-            return Err("Такой ответ уже есть у этого выбора".into());
+            return Err(t(UiKey::BoardThisChoiceAlreadyHasThatAnswer).into());
         }
         let mut values = card_field_values(&source.extra_json);
         let options = normalize_choice_options(values.get("choice_options").unwrap_or(&Value::Null));
         if !same_answer(&old_label, answer) && options.iter().any(|option| same_answer(option, answer)) {
-            return Err("Такой ответ уже указан в вариантах этого выбора".into());
+            return Err(t(UiKey::BoardThatAnswerIsAlreadyListedInThisChoiceS).into());
         }
         let declared = options.iter().any(|option| same_answer(option, &old_label));
         if declared && named_choice_routes(&cards, &edges, source, &old_label).any(|(id, _)| id != edge.id) {
-            return Err("У этого ответа несколько связей. Сначала устраните неоднозначность.".into());
+            return Err(t(UiKey::BoardThisAnswerHasMultipleConnectionsResolveTheAmbiguityFirst).into());
         }
         let before = values.clone();
         let revised = revise_declared_answer(&mut values, Some(&old_label), answer);
         if declared && !revised {
-            return Err("Старый формат варианта нельзя безопасно переименовать".into());
+            return Err(t(UiKey::BoardTheLegacyOptionFormatCannotBeRenamedSafely).into());
         }
         // revise_declared_answer also edits the ordering tail; preserve the
         // change even for standalone legacy edges absent from choice_options.
@@ -202,7 +203,7 @@ pub(super) fn persist_edge_label(
             !db.list_board_cards(edge.board_id).is_ok_and(|rows| rows.iter().any(|row| row.id == source.id && row.extra_json == *raw))
         })
     {
-        return Err("Не удалось подтвердить сохранение подписи и варианта".into());
+        return Err(t(UiKey::BoardCouldNotConfirmThatTheLabelAndOptionWere).into());
     }
     Ok(true)
 }
@@ -210,33 +211,33 @@ pub(super) fn persist_edge_label(
 /// Resolve an unlinked row using the exact spelling already stored in the list.
 fn unbound_choice(
     cards: &[BoardCard], edges: &[BoardConnection], source: i64, label: &str,
-) -> Result<String, String> {
+) -> Result<String, UiKey> {
     let source = cards.iter().find(|c| c.id == source && is_answer_card(c))
-        .ok_or("Исходный выбор больше не существует")?;
+        .ok_or(UiKey::BoardTheOriginalChoiceNoLongerExists)?;
     if named_choice_routes(cards, edges, source, label).next().is_some() {
-        return Err("У этого ответа уже есть продолжение. Откройте его по ответу.".into());
+        return Err(UiKey::BoardThisAnswerAlreadyHasAContinuationOpenItFrom);
     }
     let data = card_field_values(&source.extra_json);
     normalize_choice_options(data.get("choice_options").unwrap_or(&Value::Null))
         .into_iter().find(|option| same_answer(option, label))
-        .ok_or_else(|| "Ответ изменён или удалён. Начните связь заново.".into())
+        .ok_or_else(|| UiKey::BoardTheAnswerHasChangedOrWasRemovedStartConnecting)
 }
 
 pub(super) fn choice_link_allowed(
     cards: &[BoardCard], edges: &[BoardConnection], source: i64, target: i64, label: &str,
-) -> Result<(), String> {
+) -> Result<(), UiKey> {
     named_choice_label(cards,edges,source,target,label).map(|_| ())
 }
 
 fn named_choice_label(
     cards: &[BoardCard], edges: &[BoardConnection], source: i64, target: i64, label: &str,
-) -> Result<String, String> {
-    let source_card = cards.iter().find(|c| c.id == source).ok_or("Исходная карточка не найдена")?;
-    if source == target { return Err("Карточку нельзя соединить с собой".into()); }
+) -> Result<String, UiKey> {
+    let source_card = cards.iter().find(|c| c.id == source).ok_or(UiKey::BoardSourceCardNotFound)?;
+    if source == target { return Err(UiKey::BoardACardCannotConnectToItself); }
     if !cards.iter().any(|c| c.id == target && c.board_id == source_card.board_id
         && story_node_type(&c.card_type).is_some())
     {
-        return Err("Выберите сюжетную карточку этой доски".into());
+        return Err(UiKey::BoardSelectAStoryCardOnThisBoard);
     }
     unbound_choice(cards, edges, source, label)
 }
@@ -294,28 +295,28 @@ impl App {
 
     pub(super) fn cancel_board_quick(&mut self) {
         let recovery=self.board_author.option.take().and_then(|draft|draft.recovery_scope());
-        self.close_board_quick_without_write("Ввод отменён. Карточка и связи сохранены.");
+        self.close_board_quick_without_write(UiKey::BoardEditingCanceledTheCardAndItsConnectionsWerePreserved);
         if let Some((epoch,space,board))=recovery{
-            self.status=match self.refresh_board_scope(epoch,space,board){
-                Ok(())=>"Черновик закрыт. Доска обновлена.".into(),
-                Err(error)=>format!("Черновик закрыт. Откройте доску заново. {error}"),
+            match self.refresh_board_scope(epoch,space,board){
+                Ok(())=>self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardDraftClosedTheBoardWasRefreshed),
+                Err(error)=>self.set_notice(crate::i18n_notice::Kind::General,UiKey::BoardDraftClosedReopenTheBoardError,&[("error",&error)]),
             };
         }
     }
 
-    fn close_board_quick_without_write(&mut self,status:&str){
+    fn close_board_quick_without_write(&mut self,status:UiKey){
         let recovery=self.board_author.quick.as_ref().and_then(|q|q.rename_request.as_ref())
             .filter(|r|r.needs_refresh).map(|r|(r.epoch,r.space,r.original.board_id));
         self.board_author.quick=None;
-        self.status=if let Some((epoch,space,board))=recovery{
+        if let Some((epoch,space,board))=recovery{
             // A rejected rename may have been caused by an externally
             // changed row. Reopen the exact visible board read-only so the
             // next deliberate rename uses current data, not a stale draft.
             match self.refresh_board_scope(epoch,space,board){
-                Ok(())=>"Черновик закрыт. Доска обновлена.".into(),
-                Err(error)=>format!("Черновик закрыт. Откройте доску заново. {error}"),
+                Ok(())=>self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardDraftClosedTheBoardWasRefreshed),
+                Err(error)=>self.set_notice(crate::i18n_notice::Kind::General,UiKey::BoardDraftClosedReopenTheBoardError,&[("error",&error)]),
             }
-        }else{status.into()};
+        }else{self.set_notice_label(crate::i18n_notice::Kind::General,status);}
     }
 
     pub(super) fn change_quick_title(&mut self, value: String) {
@@ -332,7 +333,7 @@ impl App {
 
     pub(super) fn finish_story_title(&mut self) -> Task<Message> {
         if self.board_author.quick.as_ref().and_then(|q|q.title.as_ref()).is_some_and(|(_,v)|v.trim().is_empty()) {
-            self.status = "Введите название карточки".into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardEnterACardTitle);
             Task::none()
         } else if self.board_author.quick.as_ref().is_some_and(|q|q.answer.is_some()) {
             focus_quick_answer()
@@ -378,7 +379,7 @@ impl App {
             return Task::none();
         }
         if self.edge_edit.is_some() || self.vars_open || self.dialogue_import_open {
-            self.status = "Сначала завершите редактирование в открытой панели".into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardFinishEditingInTheOpenPanelFirst);
             return Task::none();
         }
         if matches!(action, BoardInlineAction::OpenSceneText)
@@ -406,14 +407,14 @@ impl App {
                 drop(routes);
                 match (first,ambiguous) {
                     (Some((_,target)), false) => self.reveal_choice_destination(card_id,target),
-                    (Some(_), true) => self.status = "У ответа несколько старых связей. Откройте нужную стрелку на доске.".into(),
-                    _ => self.status = "У ответа пока нет продолжения".into(),
+                    (Some(_), true) => self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardTheAnswerHasSeveralLegacyConnectionsOpenTheDesired),
+                    _ => self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardTheAnswerHasNoContinuationYet),
                 }
             }
             BoardInlineAction::FollowChoiceEdge(edge_id) if is_answer_card(card) => {
                 let target = self.story_outgoing(card_id).find(|e|e.id == edge_id && e.board_id == card.board_id).map(|e|e.target_card_id);
                 if let Some(target) = target { self.reveal_choice_destination(card_id,target); }
-                else { self.status = "Связь больше не существует".into(); }
+                else { self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardTheConnectionNoLongerExists); }
             }
             _ => {}
         }
@@ -432,7 +433,7 @@ impl App {
         self.cancel_board_link();
         self.select_story_card(target,false);
         self.reveal_story_card(target,Some(source));
-        self.status = "Открыто продолжение ответа".into();
+        self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardAnswerContinuationOpened);
     }
 
     /// The gesture already chose an answer. Persist it as-is, not the next
@@ -448,12 +449,12 @@ impl App {
         let result = (|| -> Result<i64,String> {
             let tx = project.db.connection().unchecked_transaction().map_err(|e|e.to_string())?;
             let board = project.db.get_default_board().map_err(|e|e.to_string())?
-                .ok_or("Активная доска не найдена")?;
+                .ok_or(t(UiKey::BoardNoActiveBoardFound))?;
             let cards = project.db.list_board_cards(board.id).map_err(|e|e.to_string())?;
             let edges = project.db.list_board_connections(board.id).map_err(|e|e.to_string())?;
-            let label = named_choice_label(&cards,&edges,source,target,label)?;
-            let a = cards.iter().find(|c| c.id == source).ok_or("Выбор не найден")?;
-            let b = cards.iter().find(|c| c.id == target).ok_or("Цель не найдена")?;
+            let label = named_choice_label(&cards,&edges,source,target,label).map_err(|key|t(key).to_owned())?;
+            let a = cards.iter().find(|c| c.id == source).ok_or(t(UiKey::BoardChoiceNotFound))?;
+            let b = cards.iter().find(|c| c.id == target).ok_or(t(UiKey::BoardTargetNotFound))?;
             let (default_source,default_target) = graph_anchor_pair(a,b);
             let edge = project.db.create_board_connection(board.id,source,target,&ConnectionSpec {
                 connection_type: "choice".into(), label,
@@ -468,9 +469,9 @@ impl App {
                 self.cancel_board_link();
                 self.select_board_edge(id);
                 self.load_graph();
-                self.status="Ответ соединён с продолжением".into();
+                self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardAnswerConnectedToTheContinuation);
             }
-            Err(error) => self.status=format!("Не удалось соединить ответ: {error}"),
+            Err(error) => self.set_notice(crate::i18n_notice::Kind::General,UiKey::BoardCouldNotConnectAnswerError,&[("error",&(error).to_string())]),
         }
     }
 
@@ -501,7 +502,7 @@ impl App {
         let dropped = if let Some(menu)=drop {
             if menu.board_id!=board.id || Some(menu.from)!=from { self.board_cable_menu=None; return Task::none(); }
             let Some(pos)=board_workspace::cable_spawn_position(&self.graph_cards,menu,kind) else {
-                self.status="В этом месте не помещается карточка".into(); return Task::none();
+                self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardTheCardDoesNotFitHere); return Task::none();
             };
             Some((menu,pos))
         } else { None };
@@ -522,14 +523,14 @@ impl App {
                 story_node_type(&card.card_type).is_some() && card.card_type != "ending"
             } else { can_append(card,outgoing.len()) };
             if !allowed || (card.card_type == "condition" && kind == "next") {
-                self.status = "У карточки уже задано продолжение".into();
+                self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardTheCardAlreadyHasAContinuation);
                 return Task::none();
             }
             let mut label = String::new();
             if let Some(answer) = named_choice {
                 match unbound_choice(&self.graph_cards,&self.graph_edges,id,answer) {
                     Ok(answer) => label=answer,
-                    Err(error) => { self.status=error; return Task::none(); }
+                    Err(error) => { self.set_notice_label(NoticeKind::General,error); return Task::none(); }
                 }
             } else if kind == "choice" {
                 let mut values = card_field_values(&card.extra_json);
@@ -571,10 +572,10 @@ impl App {
         let result = (|| -> Result<(i64, Option<i64>), String> {
             let db=&project.db;
             let tx = db.connection().unchecked_transaction().map_err(|e| e.to_string())?;
-            let space=self.active_space.ok_or("Исходная доска недоступна.")?;
+            let space=self.active_space.ok_or(t(UiKey::BoardSourceBoardIsUnavailable2))?;
             if !db.get_page(space).map_err(|e|e.to_string())?
                 .is_some_and(|page|page.node_type=="page"&&page.content==format!("{SPACE_MARK}{}",board.id)){
-                return Err("Доска изменилась. Откройте её заново.".into());
+                return Err(t(UiKey::BoardTheBoardHasChangedReopenIt).into());
             }
             // Position and source fields came from the displayed cards. Named
             // answer retries may use newly bound edges after the exact answer
@@ -582,22 +583,22 @@ impl App {
             let mut cards=db.list_board_cards(board.id).map_err(|e|e.to_string())?;
             let mut edges=db.list_board_connections(board.id).map_err(|e|e.to_string())?;
             if cards!=self.graph_cards||(named_choice.is_none()&&edges!=self.graph_edges) {
-                return Err("Доска изменилась в другом окне. Откройте её заново.".into());
+                return Err(t(UiKey::BoardTheBoardChangedInAnotherWindowReopenIt).into());
             }
             if let (Some(answer),Some((source,spec))) = (named_choice,transition.as_ref()) {
-                if unbound_choice(&cards,&edges,*source,answer)? != spec.label {
-                    return Err("Ответ изменился. Начните связь заново.".into());
+                if unbound_choice(&cards,&edges,*source,answer).map_err(|key|t(key).to_owned())? != spec.label {
+                    return Err(t(UiKey::BoardTheAnswerHasChangedStartConnectingAgain).into());
                 }
             }
             if ![pos.0,pos.1,card_w,card_h].iter().all(|v|v.is_finite())||card_w<=0.||card_h<=0.{
-                return Err("Некорректный размер или положение карточки.".into());
+                return Err(t(UiKey::BoardInvalidCardDimensionsOrPosition).into());
             }
             let before=tx.total_changes();
             // The final design is inserted once. No transient default-card update
             // can be silently ignored, and the same transaction includes the edge.
             if tx.execute("INSERT INTO board_cards(board_id,card_type,title,x,y,width,height,color) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                 (board.id,kind,title,pos.0,pos.1,card_w,card_h,info.color)).map_err(|e|e.to_string())?!=1{
-                return Err("Карточка не создана.".into());
+                return Err(t(UiKey::BoardCardWasNotCreated).into());
             }
             let id=tx.last_insert_rowid();
             cards.push(BoardCard{id,board_id:board.id,card_type:kind.into(),title:title.into(),content:String::new(),
@@ -606,7 +607,7 @@ impl App {
             let mut writes=1u64;
             let edge = if let Some((source, spec)) = &transition {
                 let edge=db.create_board_connection(board.id,*source,id,spec).map_err(|e|e.to_string())?;
-                if tx.changes()!=1{return Err("Связь не создана.".into());}
+                if tx.changes()!=1{return Err(t(UiKey::BoardConnectionWasNotCreated).into());}
                 edges.push(BoardConnection{id:edge,board_id:board.id,source_card_id:*source,target_card_id:id,
                     connection_type:spec.connection_type.clone(),label:spec.label.clone(),source_anchor:spec.source_anchor.clone(),
                     target_anchor:spec.target_anchor.clone()});
@@ -614,18 +615,18 @@ impl App {
                 Some(edge)
             } else { None };
             if let Some((source, raw)) = source_patch {
-                let src=cards.iter_mut().find(|c|c.id==source).ok_or("Исходная карточка недоступна.")?;
+                let src=cards.iter_mut().find(|c|c.id==source).ok_or(t(UiKey::BoardSourceCardIsUnavailable))?;
                 db.update_board_card(source,&BoardCardPatch{extra_json:Some(raw.clone()),..Default::default()}).map_err(|e|e.to_string())?;
-                if tx.changes()!=1{return Err("Ответ не сохранён.".into());}
+                if tx.changes()!=1{return Err(t(UiKey::BoardTheAnswerWasNotSaved).into());}
                 src.extra_json=raw;writes+=1;
             }
             if let Some((source,spec))=&transition {
                 if spec.connection_type=="choice" {
-                    let i=cards.iter().position(|c|c.id==*source).ok_or("Исходная карточка недоступна.")?;
+                    let i=cards.iter().position(|c|c.id==*source).ok_or(t(UiKey::BoardSourceCardIsUnavailable))?;
                     let needed=board_cards::answer_panel_height(board_cards::answer_entries(&cards[i],&cards,&edges).len());
                     if needed>cards[i].height {
                         db.update_board_card(*source,&BoardCardPatch{height:Some(needed),..Default::default()}).map_err(|e|e.to_string())?;
-                        if tx.changes()!=1{return Err("Размер карточки не сохранён.".into());}
+                        if tx.changes()!=1{return Err(t(UiKey::BoardCardSizeWasNotSaved).into());}
                         cards[i].height=needed;writes+=1;
                     }
                 }
@@ -635,14 +636,14 @@ impl App {
             if tx.total_changes().checked_sub(before)!=Some(writes)
                 ||db.list_board_cards(board.id).map_err(|e|e.to_string())?!=cards
                 ||db.list_board_connections(board.id).map_err(|e|e.to_string())?!=edges{
-                return Err("Не удалось подтвердить создание продолжения.".into());
+                return Err(t(UiKey::BoardCouldNotConfirmCreationOfTheContinuation).into());
             }
             tx.commit().map_err(|e| e.to_string())?;
             Ok((id, edge))
         })();
         let (id, edge) = match result {
             Ok(value) => value,
-            Err(error) => { self.status = format!("Не удалось добавить продолжение: {error}"); return Task::none(); }
+            Err(error) => { self.set_notice(crate::i18n_notice::Kind::General,UiKey::BoardCouldNotAddContinuationError,&[("error",&(error).to_string())]); return Task::none(); }
         };
         self.cancel_board_link();
         self.load_graph();
@@ -653,14 +654,14 @@ impl App {
             rename_request:None,
             answer: edge.filter(|_| prompt_for_answer).zip(transition.map(|(_, spec)| spec.label)),
         });
-        self.status = if from.is_none() { "Первая сцена создана".into() } else { "Карточка добавлена и соединена с предыдущей".into() };
+        self.set_notice_label(crate::i18n_notice::Kind::General,if from.is_none(){UiKey::BoardFirstSceneCreated}else{UiKey::BoardCardAddedAndConnectedToThePreviousOne});
         focus_quick_title()
     }
 
     fn free_story_slot(&self, mut x: f64, y: f64, card_w: f64, card_h: f64) -> (f64,f64) {
         loop {
             let right = self.graph_cards.iter().filter(|c| {
-                let s = card_size(c);
+                let s = board_adaptive_canvas::footprint(c);
                 x < c.x + s.width as f64 + 24. && x + card_w + 24. > c.x &&
                     y < c.y + s.height as f64 + 20. && y + card_h + 20. > c.y
             }).map(|c|c.x + card_size(c).width as f64 + 42.).fold(x,f64::max);
@@ -673,14 +674,14 @@ impl App {
         let Some(card) = self.graph_cards.iter().find(|c| c.id == id) else { return; };
         let view = self.board_viewport.get().unwrap_or_else(|| Size::new(self.editor_width(), (self.window_h - 250.).max(150.)));
         let z = self.board_zoom;
-        let size = card_size(card);
+        let size = board_adaptive_canvas::footprint(card);
         let mut x = card.x as f32 * z;
         let mut y = card.y as f32 * z;
         let mut width = size.width * z;
         let mut height = size.height * z;
         let available_h = (view.height - 46.).max(100.);
         if let Some(previous) = previous.and_then(|id|self.graph_cards.iter().find(|c|c.id==id)) {
-            let previous_size=card_size(previous);
+            let previous_size=board_adaptive_canvas::footprint(previous);
             let px=previous.x as f32*z; let py=previous.y as f32*z;
             let left=x.min(px); let top=y.min(py);
             let span_x=(x+width).max(px+previous_size.width*z)-left;
@@ -728,30 +729,30 @@ impl App {
             let original=&rename.original;
             if *id!=original.id||self.image_project_epoch!=rename.epoch||self.active_space!=rename.space
                 ||!self.graph_view||self.board_preview.is_some(){
-                return Err("Доска изменилась. Отмените и откройте карточку заново.".into());
+                return Err(t(UiKey::BoardTheBoardHasChangedCancelAndReopenTheCard).into());
             }
             // Imported names are data: an untouched field is a no-op, even
             // when it contains leading/trailing whitespace or is empty.
             if *value==original.title{return Ok(false);}
             let next=value.trim();
-            if next.is_empty(){return Err("Введите название карточки или нажмите «Отмена».".into());}
+            if next.is_empty(){return Err(t(UiKey::BoardEnterACardTitleOrSelectCancel).into());}
             if next==original.title{return Ok(false);}
-            let db=&self.project.as_ref().ok_or("Проект закрыт")?.db;
+            let db=&self.project.as_ref().ok_or(t(UiKey::BoardProjectIsClosed))?.db;
             let tx=db.connection().unchecked_transaction().map_err(|e|e.to_string())?;
             if !db.get_default_board().map_err(|e|e.to_string())?.is_some_and(|b|b.id==original.board_id)
                 ||rename.space.is_some_and(|space|!db.get_page(space).ok().flatten().is_some_and(|p|
                     p.node_type=="page"&&p.content==format!("{SPACE_MARK}{}",original.board_id))){
-                return Err("Пространство изменилось. Отмените и откройте карточку заново.".into());
+                return Err(t(UiKey::BoardTheWorkspaceHasChangedCancelAndReopenTheCard).into());
             }
             if !db.list_board_cards(original.board_id).map_err(|e|e.to_string())?.iter().any(|c|c==original){
-                return Err("Карточка изменилась. Отмените и откройте переименование заново.".into());
+                return Err(t(UiKey::BoardTheCardHasChangedCancelAndReopenTheRename).into());
             }
             let mut expected=original.clone();expected.title=next.to_owned();
             let writes=db.connection().total_changes();
             db.update_board_card(*id,&BoardCardPatch{title:Some(expected.title.clone()),..Default::default()}).map_err(|e|e.to_string())?;
             if db.connection().total_changes().checked_sub(writes)!=Some(1)
                 ||!db.list_board_cards(original.board_id).map_err(|e|e.to_string())?.iter().any(|c|c==&expected){
-                return Err("Запись названия не подтверждена. Повторите или отмените.".into());
+                return Err(t(UiKey::BoardTitleChangeCouldNotBeConfirmedRetryOrCancel).into());
             }
             tx.commit().map_err(|e|e.to_string())?;
             Ok(true)
@@ -760,16 +761,16 @@ impl App {
             Ok(changed)=>{
                 if changed{
                     self.board_author.quick=None;self.load_graph();
-                    if self.status.starts_with("Доска · карточек:"){self.status="Изменения сохранены".into();}
-                }else{self.close_board_quick_without_write("Название не изменилось");}
+                    if self.status.starts_with("Доска · карточек:"){self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardChangesSaved);}
+                }else{self.close_board_quick_without_write(UiKey::BoardTitleIsUnchanged);}
                 true
             }
             Err(error)=>{
                 if let Some(rename)=self.board_author.quick.as_mut().and_then(|q|q.rename_request.as_mut()){
-                    rename.error=Some(format!("Не удалось сохранить: {error}"));
+                    rename.error=Some(f(UiKey::BoardCouldNotSaveError,&[("error",&(error).to_string())]));
                     rename.needs_refresh=true;
                 }
-                self.status=format!("Не удалось сохранить: {error}");
+                self.set_notice(crate::i18n_notice::Kind::General,UiKey::BoardCouldNotSaveError,&[("error",&(error).to_string())]);
                 false
             }
         }
@@ -779,7 +780,7 @@ impl App {
         // Navigation, project save and unrelated clicks must never implicitly
         // confirm a new answer. Existing answer edits retain their old autosave.
         if self.board_author.option.as_ref().is_some_and(|draft|draft.is_new()) {
-            self.status="Завершите добавление варианта: «Готово» или «Отмена».".into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardFinishAddingTheOptionSelectDoneOrCancel);
             return false;
         }
         if self.board_author.option.is_some() && !self.save_board_option() {return false;}
@@ -787,11 +788,11 @@ impl App {
         let Some(draft) = self.board_author.quick.as_ref() else { return true; };
         let Some(project) = &self.project else { return false; };
         if draft.title.as_ref().is_some_and(|(_,s)|s.trim().is_empty()) {
-            self.status = "Введите название карточки или нажмите «Оставить как есть»".into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardEnterACardTitleOrSelectKeepAsIs);
             return false;
         }
         if draft.answer.as_ref().is_some_and(|(_,s)|s.trim().is_empty()) {
-            self.status = "Введите текст ответа или нажмите «Оставить как есть»".into();
+            self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardEnterTheAnswerTextOrSelectKeepAsIs);
             return false;
         }
         let title = draft.title.as_ref().and_then(|(id, title)| {
@@ -801,7 +802,7 @@ impl App {
         });
         let answer = if let Some((id, answer)) = draft.answer.as_ref() {
             let Some(edge) = self.graph_edges.iter().find(|e| e.id == *id) else {
-                self.status = "Связь больше не существует".into();
+                self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardTheConnectionNoLongerExists);
                 return false;
             };
             let Some(source) = self.graph_cards.iter().find(|c| c.id == edge.source_card_id) else { return false };
@@ -824,8 +825,8 @@ impl App {
             tx.commit().map_err(|e| e.to_string())
         })();
         match result {
-            Ok(()) => { self.board_author.quick = None; self.load_graph(); self.status = "Изменения сохранены".into(); true }
-            Err(error) => { self.status = format!("Не удалось сохранить: {error}"); false }
+            Ok(()) => { self.board_author.quick = None; self.load_graph(); self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::BoardChangesSaved); true }
+            Err(error) => { self.set_notice(crate::i18n_notice::Kind::General,UiKey::BoardCouldNotSaveError,&[("error",&(error).to_string())]); false }
         }
     }
 
@@ -840,53 +841,56 @@ impl App {
         let (Some(rename),Some((_,value)))=(&q.rename_request,&q.title) else{return;};let request=rename.request;
         let cancel=Message::BoardRename(request,inline_forms::Action::Cancel);
         let accept=Message::BoardRename(request,inline_forms::Action::Accept);
-        let mut form=column![story_hint("Название карточки"),world_clipped_control(world_form::board_keyboard_field(text_input("Напишите название",value).id(TITLE_INPUT)
+        let mut form=column![story_hint(t(UiKey::BoardCardTitle)),world_clipped_control(world_form::board_keyboard_field(text_input(t(UiKey::BoardEnterATitle),value).font(board_cards::label_style(value,false,false).0).id(TITLE_INPUT)
             .on_input(move|v|Message::BoardRename(request,inline_forms::Action::Input(v))).on_submit(accept.clone()).style(input_style).padding([5,8]).into()))].spacing(6);
         if let Some(error)=&rename.error{
-            form=form.push(text(error).size(FONT_SMALL).color(if is_dark(){hex(0xF5A5A5)}else{hex(0xA33B3B)})
+            form=form.push(localized_text(error).size(FONT_SMALL).color(if is_dark(){hex(0xF5A5A5)}else{hex(0xA33B3B)})
                 .width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
         }
-        let form=form.push(row![horizontal_space(),story_btn("Отмена",cancel.clone(),false),story_btn("Готово",accept,true)].spacing(6));
-        layers.push(self.float_window(FloatKind::BoardRename,"Переименовать карточку",380.,self.board_rename_pos,cancel,form.into()));
+        let form=form.push(row![horizontal_space(),story_btn(t(UiKey::BoardCancel),cancel.clone(),false),story_btn(t(UiKey::BoardDone),accept,true)].spacing(6));
+        layers.push(self.float_window(FloatKind::BoardRename,t(UiKey::BoardRenameCard),380.,self.board_rename_pos,cancel,form.into()));
     }
 
     pub(super) fn board_context_actions(&self) -> Option<Element<'_, Message>> {
         let mut content = Column::new().spacing(5).width(Length::Fill);
         if let Some(draft)=&self.board_author.option {
-            content=content.push(row![story_hint("Текст варианта"),
-                world_form::board_keyboard_field(text_input("Введите ответ", &draft.value).id(ANSWER_INPUT).on_input(Message::BoardQuickAnswer)
+            content=content.push(row![story_hint(t(UiKey::BoardOptionText)),
+                world_form::board_keyboard_field(text_input(t(UiKey::BoardEnterAnAnswer), &draft.value).font(board_cards::label_style(&draft.value,false,false).0).id(ANSWER_INPUT).on_input(Message::BoardQuickAnswer)
                     .on_submit(Message::BoardQuickSave).style(input_style).padding([5,8]).width(Length::Fill).into()),
-                story_btn("Готово",Message::BoardQuickSave,true),story_btn("Отмена",Message::BoardQuickCancel,false)
+                story_btn(t(UiKey::BoardDone),Message::BoardQuickSave,true),story_btn(t(UiKey::BoardCancel),Message::BoardQuickCancel,false)
             ].spacing(6).align_y(iced::alignment::Vertical::Center));
         } else if let Some(draft) = self.board_author.quick.as_ref().filter(|q|q.rename_request.is_none()) {
             let mut inputs = Row::new().spacing(6);
             if let Some((_, value)) = &draft.title {
-                inputs = inputs.push(column![story_hint("Название карточки"),
-                    world_form::board_keyboard_field(text_input("Напишите название", value).id(TITLE_INPUT).on_input(Message::BoardQuickTitle)
+                inputs = inputs.push(column![story_hint(t(UiKey::BoardCardTitle)),
+                    world_form::board_keyboard_field(text_input(t(UiKey::BoardEnterATitle), value).font(board_cards::label_style(value,false,false).0).id(TITLE_INPUT).on_input(Message::BoardQuickTitle)
                         .on_submit(Message::BoardQuickTitleDone).style(input_style).padding([5,8]).width(Length::Fill).into())].spacing(2));
             }
             if let Some((_, value)) = &draft.answer {
-                inputs = inputs.push(column![story_hint("Что выберет игрок"),
-                    world_form::board_keyboard_field(text_input("Напишите ответ", value).id(ANSWER_INPUT).on_input(Message::BoardQuickAnswer)
+                inputs = inputs.push(column![story_hint(t(UiKey::BoardWhatWillThePlayerChoose)),
+                    world_form::board_keyboard_field(text_input(t(UiKey::BoardEnterAnAnswer2), value).font(board_cards::label_style(value,false,false).0).id(ANSWER_INPUT).on_input(Message::BoardQuickAnswer)
                         .on_submit(Message::BoardQuickSave).style(input_style).padding([5,8]).width(Length::Fill).into())].spacing(2));
             }
             content = content.push(inputs).push(row![
-                story_btn("Готово", Message::BoardQuickSave, true),
-                story_btn("Оставить как есть", Message::BoardQuickCancel, false),
+                story_btn(t(UiKey::BoardDone), Message::BoardQuickSave, true),
+                story_btn(t(UiKey::BoardKeepAsIs), Message::BoardQuickCancel, false),
             ].spacing(6).wrap());
         } else if self.link_mode || self.port_from.is_some() || self.board_cable_menu.is_some() {
-            let hint = if self.board_cable_menu.is_some() { "Выберите, какую карточку создать." }
-                else if self.port_from.is_some() { "Отпустите на карточке или создайте новую в пустом месте." }
-                else if self.link_from.is_some() { "Укажите карточку, к которой ведёт переход." }
-                else { "Укажите, откуда начинается переход." };
-            content = content.push(row![story_hint(hint),story_btn("Отменить связь",Message::GraphCableCancel,false)].spacing(8).wrap());
+            let hint = if self.board_cable_menu.is_some() { t(UiKey::BoardChooseACardToCreate2) }
+                else if self.port_from.is_some() { t(UiKey::BoardReleaseOnACardOrCreateANewOne) }
+                else if self.link_from.is_some() { t(UiKey::BoardSelectTheCardTheTransitionLeadsTo) }
+                else { t(UiKey::BoardSpecifyWhereTheTransitionStarts) };
+            content = content.push(row![story_hint(hint),story_btn(t(UiKey::BoardCancelConnection),Message::GraphCableCancel,false)].spacing(8).wrap());
         } else if let Some(edge) = self.selected_edge.and_then(|id|self.graph_edges.iter().find(|e| e.id == id)) {
-            let label = answer_text(edge,self.graph_cards.iter().find(|c|c.id==edge.target_card_id));
+            let target=self.graph_cards.iter().find(|c|c.id==edge.target_card_id);
+            let label=if crate::i18n_catalog::current_locale()!=crate::i18n::Locale::Ru&&edge.label.trim().is_empty(){
+                target.map_or(t(UiKey::BoardUnlabeledAnswer),|card|if card.title.trim().is_empty(){board_cards::display_card_type(&card.card_type)}else{card.title.as_str()})
+            }else{answer_text(edge,target)};
             let edit = if self.is_choice_edge(edge) { Message::BoardQuickEditAnswer(edge.id) } else { Message::BoardEdgeLabelOpen(edge.id) };
             content = content.push(row![
-                story_hint(format!("Переход · {}",clip_chars(label,30))),
-                story_btn("Изменить подпись",edit,false),
-                story_btn("Удалить связь",self.board_edge_delete_message(edge,false),false),
+                story_hint(f(UiKey::BoardTransition2,&[("p0",&(clip_chars(label,30)).to_string())])),
+                story_btn(t(UiKey::BoardEditLabel),edit,false),
+                story_btn(t(UiKey::BoardDeleteConnection),self.board_edge_delete_message(edge,false),false),
             ].spacing(8).wrap());
         } else {
             // No actionable selection or active connection: leave the board
@@ -1289,7 +1293,10 @@ mod tests {
             assert_eq!(a.selected,Some(ends[i]));
             a.graph_offset=(30.,20.);a.selected=Some(src);
         }
-        send(&mut a,Message::BoardPlayOpen);send(&mut a,Message::BoardPlayStart(src));
+        send(&mut a,Message::BoardPlayOpen);
+        if let Some(BoardPreview::Choose{request,..})=a.board_preview.as_ref(){
+            let request=*request;send(&mut a,Message::BoardPlayPick{request,id:src});send(&mut a,Message::BoardPlayStart{request,id:src});
+        }
         let labels=frame(&a,&mut tree,Some("reader"));
         for i in 1..=10 {assert_eq!(labels[&format!("Путь {i}")].len(),1);}
         let current=|a:&App| match a.board_preview.as_ref().unwrap(){BoardPreview::Reading{session,..}=>session.frame(),_=>panic!()};

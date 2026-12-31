@@ -13,6 +13,15 @@ pub(super) const LIST_TILE_H:f32=THUMBNAIL_H+31.0;
 pub(super) const CARD_TILE_H:f32=LIST_TILE_H;
 const MAX_DISPLAY_CHARS:usize=512;
 
+/// WorldWriter's neutral image placeholder; the real photo occupies exactly
+/// the same fixed preview bounds. No localized text or hitbox is added.
+pub(super) fn image_placeholder(width:f32,height:f32)->Element<'static,Message>{
+    let art=super::icon_sized(include_bytes!("../assets/icons/world-image-placeholder.svg"),width.min(height)*0.58);
+    iced::widget::container(art).width(Length::Fixed(width)).height(Length::Fixed(height))
+        .center_x(Length::Fixed(width)).center_y(Length::Fixed(height)).clip(true).into()
+}
+
+
 pub(super) fn content_width(column_width:f32)->f32{(column_width-SCROLL_GUTTER).max(0.0)}
 pub(super) fn portrait_tile_width(preferred:bool,column_width:f32)->Option<f32>{
     (preferred && content_width(column_width)>=2.*WORLD_TILE_W+GALLERY_GAP).then_some(WORLD_TILE_W)

@@ -245,6 +245,9 @@ fn call(conn: &Connection,name:&str,args:&Map<String,Value>)->ToolResult {
             let full=card.as_object_mut().and_then(|v|v.remove("_fields_raw"));
             if let Some(Value::String(raw))=full {
                 if let Ok(value)=serde_json::from_str::<Value>(&raw) {
+                    // Both optional structured namespaces share the original
+                    // extra payload budget; full raw data remains pageable.
+                    let mut remaining=l as usize;
                     if value.get(crate::board_fields::KEY).is_some(){
                         match crate::board_fields::BoardFields::read(&raw) {
                             Ok(fields)=>{
@@ -252,12 +255,26 @@ fn call(conn: &Connection,name:&str,args:&Map<String,Value>)->ToolResult {
                                 // Preserve the existing response budget. Large
                                 // values remain reconstructible by paginating
                                 // extra_json with unchanged chunk arguments.
-                                if structured.to_string().chars().count()<=l as usize {
+                                let size=structured.to_string().chars().count();
+                                if size<=remaining {
+                                    remaining-=size;
                                     card["board_fields"]=structured;
                                     card["board_fields_status"]=json!("complete");
                                 }else{ card["board_fields_status"]=json!("read_extra_json_chunks"); }
                             },
                             Err(_)=>{card["board_fields_status"]=json!("unsupported_data");}
+                        }
+                    }
+                    if value.get(crate::board_adaptive::KEY).is_some(){
+                        match crate::board_adaptive::AdaptiveFields::read(&raw){
+                            Ok(fields)=>{
+                                let structured=fields.portable_value();
+                                if structured.to_string().chars().count()<=remaining{
+                                    card["adaptive_fields"]=structured;
+                                    card["adaptive_fields_status"]=json!("complete");
+                                }else{card["adaptive_fields_status"]=json!("read_extra_json_chunks");}
+                            },
+                            Err(_)=>{card["adaptive_fields_status"]=json!("unsupported_data");}
                         }
                     }
                 }
@@ -489,6 +506,53 @@ mod tests {
         assert!(got.get("board_fields").is_none());
         assert_eq!(got["next_offset"],8);
         assert!(conn.execute("UPDATE board_cards SET title='Wrong' WHERE id=?1",[id]).is_err());
+    }
+    #[test]
+    fn adaptive_fields_are_read_only_exact_and_share_the_typed_budget(){
+        use crate::board_adaptive::{AdaptiveFields,AdaptiveSlot,AdaptiveValue};
+        use crate::board_fields::{BoardFields,WorldSnapshot};
+        let d=tempfile::tempdir().unwrap();let p=d.path().join("adaptive.nw");
+        let writer=crate::ProjectDatabase::open(&p).unwrap();
+        let board=writer.create_board("Adaptive").unwrap();
+        let id=writer.create_board_card(board,"Node","condition",1.,2.).unwrap();
+        let conn=database(&p).unwrap();
+        let args=json!({"card_id":id});
+        let legacy=call(&conn,"read_board_card",args.as_object().unwrap()).unwrap();
+        assert!(legacy.get("adaptive_fields").is_none());
+        assert!(legacy.get("adaptive_fields_status").is_none());
+        let typed=BoardFields{condition_context:Some(WorldSnapshot{kind:"item".into(),name:"Ключ".into(),..Default::default()}),..Default::default()};
+        let fields=AdaptiveFields{next_slot_id:9_007_199_254_741_015,slots:vec![
+            AdaptiveSlot{slot_id:9_007_199_254_741_013,label:"Организация".into(),value:AdaptiveValue::World{world_object_id:9_007_199_254_741_011}},
+            AdaptiveSlot{slot_id:9_007_199_254_741_014,label:"Текст".into(),value:AdaptiveValue::Text{text:"Привет🙂\n ".into()}},
+        ]};
+        let raw=fields.write(&typed.write(r#"{"future":[1,null]}"#).unwrap()).unwrap();
+        writer.update_board_card(id,&crate::models::BoardCardPatch{extra_json:Some(raw.clone()),..Default::default()}).unwrap();
+        let got=call(&conn,"read_board_card",args.as_object().unwrap()).unwrap();
+        assert_eq!(got["board_fields_status"],"complete");assert_eq!(got["adaptive_fields_status"],"complete");
+        assert_eq!(got["adaptive_fields"],fields.portable_value());
+        assert_eq!(got["extra_json"],raw);
+        assert_eq!(got["adaptive_fields"]["slots"][0]["value"]["world_object_id"],"9007199254741011");
+        let a=serde_json::to_value(typed).unwrap().to_string().chars().count();
+        let b=fields.portable_value().to_string().chars().count();
+        let limit=a.max(b);assert!(limit<a+b);
+        let args=json!({"card_id":id,"limit":limit});
+        let got=call(&conn,"read_board_card",args.as_object().unwrap()).unwrap();
+        assert_eq!(got["board_fields_status"],"complete");
+        assert_eq!(got["adaptive_fields_status"],"read_extra_json_chunks");assert!(got.get("adaptive_fields").is_none());
+        let mut offset=0;let mut rebuilt=String::new();
+        loop{
+            let args=json!({"card_id":id,"limit":17,"offset":offset});
+            let got=call(&conn,"read_board_card",args.as_object().unwrap()).unwrap();
+            rebuilt.push_str(got["extra_json"].as_str().unwrap());
+            if let Some(next)=got["next_offset"].as_i64(){assert_eq!(next,offset+17);offset=next;}else{break;}
+        }
+        assert_eq!(rebuilt,raw);
+        let malformed=json!({(crate::board_adaptive::KEY):{"unsupported":1}}).to_string();
+        writer.update_board_card(id,&crate::models::BoardCardPatch{extra_json:Some(malformed.clone()),..Default::default()}).unwrap();
+        let got=call(&conn,"read_board_card",json!({"card_id":id}).as_object().unwrap()).unwrap();
+        assert_eq!(got["extra_json"],malformed);assert_eq!(got["adaptive_fields_status"],"unsupported_data");
+        assert!(conn.execute("UPDATE board_cards SET title='Wrong' WHERE id=?1",[id]).is_err());
+        assert_eq!(tool_specs().len(),13);
     }
     #[test]
     fn underlying_connection_cannot_mutate() {

@@ -1,6 +1,7 @@
 //! Styled object form using the existing canonical object fields and save gate.
 //! The multiline widget state is presentation only, never a new stored schema.
 use super::*;
+use crate::i18n_catalog::{UiKey,t,localized_text,current_locale};
 use iced::widget::text_editor;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -270,26 +271,104 @@ impl App{
 }
 
 /// Relative group labels; original stable keys and labels are never changed.
-fn group(key:&str)->&'static str{
-    match key {
-        "appearance"|"personality"|"motivation"=>"Портрет и характер",
-        "biography"|"participation"=>"История",
-        "geography"|"location_type"=>"Местность",
-        "atmosphere"|"architecture"|"population"|"points_of_interest"=>"Облик и жизнь",
-        "date"|"place"=>"Когда и где",
-        "participants"|"causes"|"consequences"=>"Участники и ход события",
-        "item_type"|"rarity"|"properties"=>"Характеристики",
-        "origin"|"owner"|"related_items"=>"Происхождение и связи",
-        "organization_type"|"territory"|"leadership"|"departments"|"groups"=>"Структура",
-        "goals"=>"Деятельность",
-        "result_name"|"ingredients"|"station"=>"Рецепт",
-        "requirements"|"craft_time"=>"Условия изготовления",
-        "organizations"|"relationships"|"related_events"|"connections"|"resources"=>"Ресурсы и связи",
-        _=>"Дополнительные сведения",
+/// Display aliases only. Existing category names and JSON field keys are
+/// identity-bearing project data and are never localized or rewritten.
+pub(super) fn category_label(category:&Category)->&str {
+    if !category.is_default {return &category.name;}
+    match category.name.as_str(){
+        "Персонажи"=>t(UiKey::WorldTreeBuiltinCharacters),
+        "Локации"=>t(UiKey::WorldTreeBuiltinLocations),
+        "Предметы"=>t(UiKey::WorldTreeBuiltinItems),
+        "Организации"=>t(UiKey::WorldTreeBuiltinOrganizations),
+        "Крафты"=>t(UiKey::WorldTreeBuiltinCrafts),
+        _=>&category.name,
     }
 }
-fn groups(schema:&'static[(&'static str,&'static str)])->Vec<(&'static str,Vec<(&'static str,&'static str)>)>{
-    let mut result:Vec<(&str,Vec<(&str,&str)>)>=Vec::new();
+/// A localized default can share its label with a custom authored category.
+/// Use stable ID qualification only in that display collision, never as the
+/// stored name or lookup key.
+pub(super) fn category_display_collision(category:&Category,all:&[Category])->bool {
+    let label=category_label(category);
+    all.iter().filter(|c|category_label(c)==label).take(2).count()>1
+}
+pub(super) fn category_display(category:&Category,all:&[Category])->String {
+    let label=category_label(category);
+    if category_display_collision(category,all){format!("{label} · #{}",category.id)}else{label.to_owned()}
+}
+/// Localize only labels from our built-in typed schemas, not user-defined
+/// field labels. The stable JSON key and fallback label remain untouched.
+pub(super) fn field_label<'a>(key:&str,fallback:&'a str)->&'a str {
+    match key {
+        "appearance"=>t(UiKey::WorldTreeWorldFieldAppearance),
+        "personality"=>t(UiKey::WorldTreeWorldFieldPersonality),
+        "motivation"=>t(UiKey::WorldTreeWorldFieldMotivation),
+        "biography"=>t(UiKey::WorldTreeWorldFieldBiography),
+        "organizations"=>t(UiKey::WorldTreeWorldFieldOrganizations),
+        "relationships"=>t(UiKey::WorldTreeWorldFieldRelationships),
+        "participation"=>t(UiKey::WorldTreeWorldFieldParticipation),
+        "geography"=>t(UiKey::WorldTreeWorldFieldGeography),
+        "location_type"=>t(UiKey::WorldTreeWorldFieldLocationType),
+        "atmosphere"=>t(UiKey::WorldTreeWorldFieldAtmosphere),
+        "architecture"=>t(UiKey::WorldTreeWorldFieldArchitecture),
+        "population"=>t(UiKey::WorldTreeWorldFieldPopulation),
+        "points_of_interest"=>t(UiKey::WorldTreeWorldFieldPointsOfInterest),
+        "resources"=>t(UiKey::WorldTreeWorldFieldResources),
+        "connections"=>t(UiKey::WorldTreeWorldFieldConnections),
+        "date"=>t(UiKey::WorldTreeWorldFieldDatePeriod),
+        "place"=>t(UiKey::WorldTreeWorldFieldPlace),
+        "participants"=>t(UiKey::WorldTreeWorldFieldParticipants),
+        "causes"=>t(UiKey::WorldTreeWorldFieldCauses),
+        "consequences"=>t(UiKey::WorldTreeWorldFieldConsequences),
+        "related_events"=>t(UiKey::WorldTreeWorldFieldRelatedEvents),
+        "item_type"=>t(UiKey::WorldTreeWorldFieldItemType),
+        "rarity"=>t(UiKey::WorldTreeWorldFieldRarity),
+        "properties"=>t(UiKey::WorldTreeWorldFieldProperties),
+        "origin"=>t(UiKey::WorldTreeWorldFieldOrigin),
+        "owner"=>t(UiKey::WorldTreeWorldFieldOwner),
+        "related_items"=>t(UiKey::WorldTreeWorldFieldRelatedItems),
+        "organization_type"=>t(UiKey::WorldTreeWorldFieldOrganizationType),
+        "territory"=>t(UiKey::WorldTreeWorldFieldTerritory),
+        "leadership"=>t(UiKey::WorldTreeWorldFieldLeadership),
+        "departments"=>t(UiKey::WorldTreeWorldFieldDepartments),
+        "groups"=>t(UiKey::WorldTreeWorldFieldGroups),
+        "goals"=>t(UiKey::WorldTreeWorldFieldGoals),
+        "result_name"=>t(UiKey::WorldTreeWorldFieldResult),
+        "ingredients"=>t(UiKey::WorldTreeWorldFieldIngredients),
+        "station"=>t(UiKey::WorldTreeWorldFieldStationPlace),
+        "requirements"=>t(UiKey::WorldTreeWorldFieldUnlockRequirements),
+        "craft_time"=>t(UiKey::WorldTreeWorldFieldCraftTime),
+        _=>fallback,
+    }
+}
+pub(super) fn form_font()->iced::Font {
+    let locale=current_locale();
+    #[cfg(target_os="windows")]
+    let font=match locale{crate::i18n::Locale::ZhHans=>Some("Microsoft YaHei UI"),crate::i18n::Locale::Ja=>Some("Yu Gothic UI"),_=>None};
+    #[cfg(not(target_os="windows"))]
+    let font=match locale{crate::i18n::Locale::ZhHans=>Some("Noto Sans CJK SC"),crate::i18n::Locale::Ja=>Some("Noto Sans CJK JP"),_=>None};
+    font.map_or(iced::Font::DEFAULT,iced::Font::with_name)
+}
+
+fn group(key:&str)->UiKey{
+    match key {
+        "appearance"|"personality"|"motivation"=>UiKey::WorldTreeWorldGroupPortraitPersonality,
+        "biography"|"participation"=>UiKey::WorldTreeWorldGroupHistory,
+        "geography"|"location_type"=>UiKey::WorldTreeWorldGroupTerrain,
+        "atmosphere"|"architecture"|"population"|"points_of_interest"=>UiKey::WorldTreeWorldGroupLookAndLife,
+        "date"|"place"=>UiKey::WorldTreeWorldGroupWhenWhere,
+        "participants"|"causes"|"consequences"=>UiKey::WorldTreeWorldGroupEventParticipantsProgress,
+        "item_type"|"rarity"|"properties"=>UiKey::WorldTreeWorldGroupAttributes,
+        "origin"|"owner"|"related_items"=>UiKey::WorldTreeWorldGroupOriginConnections,
+        "organization_type"|"territory"|"leadership"|"departments"|"groups"=>UiKey::WorldTreeWorldGroupStructure,
+        "goals"=>UiKey::WorldTreeWorldGroupActivities,
+        "result_name"|"ingredients"|"station"=>UiKey::WorldTreeWorldGroupRecipe,
+        "requirements"|"craft_time"=>UiKey::WorldTreeWorldGroupCraftRequirements,
+        "organizations"|"relationships"|"related_events"|"connections"|"resources"=>UiKey::WorldTreeWorldGroupResourcesConnections,
+        _=>UiKey::WorldTreeWorldGroupAdditionalDetails,
+    }
+}
+fn groups(schema:&'static[(&'static str,&'static str)])->Vec<(UiKey,Vec<(&'static str,&'static str)>)>{
+    let mut result:Vec<(UiKey,Vec<(&str,&str)>)>=Vec::new();
     for &(key,label) in schema{
         let name=group(key);
         if let Some((_,fields))=result.iter_mut().find(|(heading,_)|*heading==name){fields.push((key,label));}
@@ -311,7 +390,7 @@ fn input_area_style(theme:&Theme,status:text_editor::Status)->text_editor::Style
     style.value=pal_text();style.placeholder=pal_muted();style.selection=pal_accent();style
 }
 fn multiline<'a>(content:&'a text_editor::Content,placeholder:&'static str,height:f32,target:EditTarget,on_action:impl Fn(text_editor::Action)->Message+'a)->Element<'a,Message>{
-    keyboard_field(text_editor(content).placeholder(placeholder).height(Length::Fixed(height)).size(FONT_UI).padding(8)
+    keyboard_field(text_editor(content).font(form_font()).placeholder(placeholder).height(Length::Fixed(height)).size(FONT_UI).padding(8)
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph).style(input_area_style)
         .key_binding(|event| {
             if event.status==text_editor::Status::Focused && event.key==Key::Named(Named::Tab)
@@ -321,64 +400,74 @@ fn multiline<'a>(content:&'a text_editor::Content,placeholder:&'static str,heigh
         }).on_action(on_action).into(),target)
 }
 fn labeled<'a>(label:&'static str,field:Element<'a,Message>)->Element<'a,Message>{
-    iced::widget::column![text(label).size(FONT_SMALL).color(pal_muted()),world_clipped_control(container(field).width(Length::Fill).clip(true).into())]
+    iced::widget::column![localized_text(label).size(FONT_SMALL).color(pal_muted()),world_clipped_control(container(field).width(Length::Fill).clip(true).into())]
         .spacing(4).width(Length::Fill).into()
 }
 fn section<'a>(heading:&'static str,body:Column<'a,Message>)->Element<'a,Message>{
-    container(iced::widget::column![text(heading).size(FONT_UI+1.).color(pal_text())
-        .font(iced::Font{weight:iced::font::Weight::Bold,..Default::default()}),hline(),body].spacing(8))
+    container(iced::widget::column![localized_text(heading).size(FONT_UI+1.).color(pal_text())
+        .font(iced::Font{weight:iced::font::Weight::Bold,..form_font()}),hline(),body].spacing(8))
         .padding(10).width(Length::Fill)
         .style(|_|container::Style{background:Some(Background::Color(pal_panel_alt())),border:Border{color:pal_border(),width:1.,radius:4.0.into()},..Default::default()})
         .into()
 }
 
 pub(super) fn body(app:&App)->Element<'_,Message>{
-    let category=app.categories.iter().find(|c|Some(c.id)==app.selected_category).map(|c|c.name.as_str()).unwrap_or("Мир");
+    let selected=app.categories.iter().find(|c|Some(c.id)==app.selected_category);
+    let category=selected.map(|c|c.name.as_str()).unwrap_or("Мир");
+    let displayed_category=selected.map(category_label).unwrap_or_else(||t(UiKey::WorldTreeWorld));
     let id=app.selected_object.unwrap_or_default();let epoch=app.image_project_epoch;
     let photo:Element<'_,Message>=app.object_images.get(&id).map_or_else(
-        ||container(text("Нет изображения").size(FONT_SMALL).color(pal_muted())).center_x(Length::Fixed(110.)).center_y(Length::Fixed(124.)).into(),
+        ||world_cards::image_placeholder(110.,124.),
         |handle|Image::new(handle.clone()).width(Length::Fixed(110.)).height(Length::Fixed(124.)).content_fit(iced::ContentFit::Contain).into());
     let preview=container(photo).center_x(Length::Fixed(118.)).center_y(Length::Fixed(132.))
         .style(|_|container::Style{background:Some(Background::Color(pal_bg())),border:Border{color:pal_border(),width:1.,radius:4.0.into()},..Default::default()});
-    let photo_column=iced::widget::column![preview,text_btn("Изменить фото",Message::WorldAction(WorldAction::PickImage)).width(Length::Fill)].spacing(6).width(Length::Fixed(118.));
+    // Fixed portrait geometry is unchanged. The action can wrap to two
+    // lines, so its label is never silently clipped by the 118px column.
+    let photo_action=button(localized_text(t(UiKey::WorldTreeChangePhoto)).size(FONT_SMALL)
+        .width(Length::Fill).align_x(iced::alignment::Horizontal::Center)
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph))
+        .width(Length::Fill).height(Length::Fixed(TOOL_BTN+10.)).padding([4,4])
+        .style(ui_btn_style(false)).on_press(Message::WorldAction(WorldAction::PickImage));
+    let photo_column=iced::widget::column![preview,tip(photo_action,t(UiKey::WorldTreeChangePhoto),tooltip::Position::Bottom)].spacing(6).width(Length::Fixed(118.));
     let identity=iced::widget::column![
-        container(text(category.to_owned()).size(FONT_SMALL).color(pal_muted())).width(Length::Fill).clip(true),
-        labeled("Название",keyboard_field(text_input("Введите имя или название объекта",&app.object_name).padding([6.,8.]).style(input_style).on_input(Message::ObjectNameInput).width(Length::Fill).into(),EditTarget::Name)),
-        labeled("Краткое описание",keyboard_field(text_input("Одна фраза о главном",&app.object_short).id(text_input::Id::new("world-object-short")).padding([6.,8.]).style(input_style).on_input(Message::ObjectShortInput).width(Length::Fill).into(),EditTarget::Short)),
+        container(localized_text(displayed_category).size(FONT_SMALL).color(pal_muted())).width(Length::Fill).clip(true),
+        labeled(t(UiKey::WorldTreeName),keyboard_field(text_input(t(UiKey::WorldTreeEnterObjectNameHint),&app.object_name).font(form_font()).padding([6.,8.]).style(input_style).on_input(Message::ObjectNameInput).width(Length::Fill).into(),EditTarget::Name)),
+        labeled(t(UiKey::WorldTreeShortDescription),keyboard_field(text_input(t(UiKey::WorldTreeOneSentenceSummaryHint),&app.object_short).font(form_font()).id(text_input::Id::new("world-object-short")).padding([6.,8.]).style(input_style).on_input(Message::ObjectShortInput).width(Length::Fill).into(),EditTarget::Short)),
     ].spacing(8).width(Length::Fill);
     let mut form=iced::widget::column![
-        section("Основное",iced::widget::column![row![photo_column,identity].spacing(12).align_y(iced::Alignment::Start)]),
-        section("Описание",iced::widget::column![labeled("Полное описание",multiline(&app.world_form.description,"Расскажите подробнее",112.,EditTarget::Description,move|action|Message::WorldFormEdit{epoch,id,field:Field::Description,action}))]),
+        section(t(UiKey::WorldTreeWorldGroupBasics),iced::widget::column![row![photo_column,identity].spacing(12).align_y(iced::Alignment::Start)]),
+        section(t(UiKey::WorldTreeDescription),iced::widget::column![labeled(t(UiKey::WorldTreeFullDescription),multiline(&app.world_form.description,t(UiKey::WorldTreeDetailedDescriptionHint),112.,EditTarget::Description,move|action|Message::WorldFormEdit{epoch,id,field:Field::Description,action}))]),
     ].spacing(10);
     let raw=app.object_extra_json.text();
     for (heading,fields) in groups(world_typed_field_schema(category)) {
         let mut content=Column::new().spacing(10);
         for (key,label) in fields{
+            let label=field_label(key,label);
             let value=app.object_typed_values.get(key).map(String::as_str).unwrap_or("");
             let editor:Element<'_,Message>=if narrative(key)&&plain_json_field(&raw,key) {
                 if let Some(editor)=app.world_form.typed.get(key) {
                     multiline(editor,label,72.,EditTarget::Typed(key.into()),move|action|Message::WorldFormEdit{epoch,id,field:Field::Typed(key.into()),action})
                 } else {
-                    keyboard_field(text_input(label,value).on_input(move|value|Message::ObjectTypedFieldInput{key:key.into(),value}).style(input_style).padding([6.,8.]).width(Length::Fill).into(),EditTarget::Typed(key.into()))
+                    keyboard_field(text_input(label,value).font(form_font()).on_input(move|value|Message::ObjectTypedFieldInput{key:key.into(),value}).style(input_style).padding([6.,8.]).width(Length::Fill).into(),EditTarget::Typed(key.into()))
                 }
             }else{
-                keyboard_field(text_input(label,value).on_input(move|value|Message::ObjectTypedFieldInput{key:key.into(),value})
+                keyboard_field(text_input(label,value).font(form_font()).on_input(move|value|Message::ObjectTypedFieldInput{key:key.into(),value})
                     .style(input_style).padding([6.,8.]).width(Length::Fill).into(),EditTarget::Typed(key.into()))
             };
             content=content.push(labeled(label,editor));
             if key=="ingredients" && world_crafting::structured_ingredients_pending(app){
-                content=content.push(text(world_crafting::INGREDIENTS_DRAFT_NOTICE).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
+                content=content.push(localized_text(t(UiKey::WorldTreeCraftIngredientsJsonRequired)).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
             }
         }
-        form=form.push(section(heading,content));
-        if heading=="Рецепт"{
-            form=form.push(section("Калькулятор материалов",iced::widget::column![world_crafting::body(app)]));
+        form=form.push(section(t(heading),content));
+        if heading==UiKey::WorldTreeWorldGroupRecipe{
+            form=form.push(section(t(UiKey::WorldTreeMaterialsCalculator),iced::widget::column![world_crafting::body(app)]));
         }
     }
     // Preserve raw custom fields and all original types. The technical editor
     // remains reachable in the same form but doesn't dominate primary fields.
-    form=form.push(section("Дополнительные данные",iced::widget::column![
-        text("Пользовательские поля (JSON). Неизвестные ключи сохраняются.").size(FONT_SMALL).color(pal_muted()),
+    form=form.push(section(t(UiKey::WorldTreeWorldExtraData),iced::widget::column![
+        localized_text(t(UiKey::WorldTreeCustomJsonFieldsHint)).size(FONT_SMALL).color(pal_muted()),
         multiline(&app.object_extra_json,"{}",100.,EditTarget::Raw,Message::ObjectExtraEdit),
     ].spacing(6)));
     let body:Element<'_,Message>=container(form).width(Length::Fill).id(iced::widget::container::Id::new("world-object-form")).into();

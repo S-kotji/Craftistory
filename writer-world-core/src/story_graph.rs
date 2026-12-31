@@ -628,20 +628,44 @@ impl Level {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Finding {
     pub level: Level,
     pub message: String,
     /// Optional source of this diagnostic, independent of the authored
     /// wording. This is report metadata, not a stored project field.
     pub card_id: Option<i64>,
+    pub presentation:Option<crate::error::DiagnosticPresentation>,
 }
 
-fn finding(level: Level, message: String) -> Finding {
-    Finding { level, message, card_id: None }
+impl PartialEq for Finding{
+    fn eq(&self,other:&Self)->bool{self.level==other.level&&self.message==other.message&&self.card_id==other.card_id}
 }
-fn card_finding(card_id: i64, level: Level, message: String) -> Finding {
-    Finding { level, message, card_id: Some(card_id) }
+impl Eq for Finding{}
+use crate::error::{DiagnosticArg as A,DiagnosticCode as C,DiagnosticPresentation as P,ValidationMessage as M};
+fn finding(level: Level, message: M) -> Finding {
+    Finding { level, message:message.to_string(), card_id:None,presentation:message.presentation().cloned() }
+}
+fn card_finding(card_id:i64,level:Level,message:M)->Finding{
+    Finding {card_id:Some(card_id),..finding(level,message)}
+}
+fn generated(code:C)->A{A::Catalog(Box::new(P{code,args:vec![]}))}
+/// An authored title that happens to equal a system label remains authored.
+fn title_arg(card:&BoardCard,fallback_kind:&str)->A{
+    if !card.title.is_empty(){return A::Literal(card.title.clone());}
+    generated(match fallback_kind{
+        "scene"=>C::CoreNodeTypeScene,"dialogue"=>C::CoreNodeTypeDialogue,"line"=>C::CoreNodeTypeLine,
+        "choice"=>C::CoreNodeTypeChoice,"condition"=>C::CoreNodeTypeCondition,"instruction"=>C::CoreNodeTypeAction,
+        "jump"=>C::CoreNodeTypeTransition,"hub"=>C::CoreNodeTypeHub,"ending"=>C::CoreNodeTypeEnding,
+        _=>C::CoreNode
+    })
+}
+fn missing_branch_arg(missing_true:bool,missing_false:bool)->A{
+    let mut parts=Vec::new();
+    if missing_true {parts.push(generated(C::CoreConditionYes));}
+    if missing_true&&missing_false {parts.push(generated(C::CoreQuotedAndSeparator));}
+    if missing_false {parts.push(generated(C::CoreConditionNo));}
+    A::Join(parts,"")
 }
 
 fn parse_extra(card: &BoardCard) -> Map<String, Value> {
@@ -669,7 +693,7 @@ pub fn validate_story_flow(
     if flow.is_empty() {
         return vec![finding(
             Level::Info,
-            "На доске пока нет сюжетных узлов. Добавьте сцену, диалог или выбор.".to_string(),
+            M::localized(C::CoreBoardNoStoryNodes,"На доске пока нет сюжетных узлов. Добавьте сцену, диалог или выбор.".to_string(),vec![]),
         )];
     }
 
@@ -692,7 +716,7 @@ pub fn validate_story_flow(
         if (flow_ids.contains(&edge.source_card_id) && !all_ids.contains(&edge.target_card_id))
             || (flow_ids.contains(&edge.target_card_id) && !all_ids.contains(&edge.source_card_id))
         {
-            findings.push(finding(Level::Warning, format!("Связь #{} ссылается на отсутствующую карточку (#{} → #{}).", edge.id, edge.source_card_id, edge.target_card_id)));
+            findings.push(finding(Level::Warning, { let __diagnostic_p0=&(edge.id); let __diagnostic_p1=&(edge.source_card_id); let __diagnostic_p2=&(edge.target_card_id); M::localized(C::CoreStoryConnectionMissingCard,format!("Связь #{} ссылается на отсутствующую карточку (#{} → #{}).", __diagnostic_p0, __diagnostic_p1, __diagnostic_p2),vec![("p0",A::Literal(__diagnostic_p0.to_string())), ("p1",A::Literal(__diagnostic_p1.to_string())), ("p2",A::Literal(__diagnostic_p2.to_string()))]) }));
         }
     }
     let roots: Vec<i64> = flow
@@ -703,7 +727,7 @@ pub fn validate_story_flow(
     if roots.is_empty() {
         findings.push(finding(
             Level::Warning,
-            "Не найдено начальной точки: у каждого сюжетного узла есть входящая связь.".to_string(),
+            M::localized(C::CoreNoStartingPoint,"Не найдено начальной точки: у каждого сюжетного узла есть входящая связь.".to_string(),vec![]),
         ));
     }
 
@@ -711,16 +735,17 @@ pub fn validate_story_flow(
         let node_type = card.card_type.as_str();
         let default_title = story_node_type(node_type).map_or("Узел", |info| info.title);
         let title = if card.title.is_empty() { default_title } else { card.title.as_str() };
+        let title_kind=card.card_type.as_str();
         let node_edges: Vec<&BoardConnection> = outgoing.get(&card.id).cloned().unwrap_or_default();
         let extra = parse_extra(card);
 
         if is_answer_card(card) {
             if node_edges.len() < 2 {
-                findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: у выбора должно быть минимум два исхода.")));
+                findings.push(card_finding(card.id, Level::Warning, M::localized(C::CoreStoryChoiceTwoOutcomes,format!("«{title}»: у выбора должно быть минимум два исхода."),vec![("title",title_arg(card, title_kind))])));
             }
             let unlabeled = node_edges.iter().filter(|e| e.label.trim().is_empty()).count();
             if unlabeled > 0 {
-                findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: {unlabeled} исход(а) без подписи варианта.")));
+                findings.push(card_finding(card.id, Level::Warning, M::localized(C::CoreStoryUnlabeledOutcomes,format!("«{title}»: {unlabeled} исход(а) без подписи варианта."),vec![("title",title_arg(card, title_kind)), ("unlabeled",A::Literal(unlabeled.to_string()))])));
             }
             let options_value = extra.get("choice_options").cloned().unwrap_or(Value::Null);
             let options = normalize_choice_options(&options_value);
@@ -728,7 +753,7 @@ pub fn validate_story_flow(
             // The original board also allows authors to label connections by hand.
             // Those are real choices even if choice_options was never populated.
             if options.len() < 2 && labels.len() < 2 {
-                findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: добавьте минимум два разных варианта ответа.")));
+                findings.push(card_finding(card.id, Level::Warning, M::localized(C::CoreStoryChoiceRequiresTwoOptions,format!("«{title}»: добавьте минимум два разных варианта ответа."),vec![("title",title_arg(card, title_kind))])));
             }
             if !options.is_empty() {
                 let owned_edges: Vec<BoardConnection> = node_edges.iter().map(|e| (*e).clone()).collect();
@@ -737,7 +762,7 @@ pub fn validate_story_flow(
                     let shown: Vec<&str> = missing.iter().take(4).map(String::as_str).collect();
                     findings.push(card_finding(card.id, 
                         Level::Warning,
-                        format!("«{title}»: не созданы ветки для вариантов: {}.", shown.join(", ")),
+                        { let __diagnostic_p0=&(shown.join(", ")); M::localized(C::CoreStoryChoiceBranchesMissing,format!("«{title}»: не созданы ветки для вариантов: {}.", __diagnostic_p0),vec![("title",title_arg(card, title_kind)), ("p0",A::Literal(__diagnostic_p0.to_string()))]) },
                     ));
                 }
             }
@@ -754,44 +779,44 @@ pub fn validate_story_flow(
                 missing.push("Нет");
             }
             if !missing.is_empty() {
-                findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: не настроены ветки «{}».", missing.join("» и «"))));
+                findings.push(card_finding(card.id, Level::Warning, { let __diagnostic_p0=&(missing.join("» и «")); M::localized(C::CoreStoryConditionBranchMissing,format!("«{title}»: не настроены ветки «{}».", __diagnostic_p0),vec![("title",title_arg(card, title_kind)), ("p0",missing_branch_arg(!edge_types.contains(&"true"),!edge_types.contains(&"false")))]) }));
             }
             let true_count = edge_types.iter().filter(|t| **t == "true").count();
             let false_count = edge_types.iter().filter(|t| **t == "false").count();
             if true_count > 1 || false_count > 1 {
-                findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: у условия повторяется ветка «Да» или «Нет». Проверьте связи.")));
+                findings.push(card_finding(card.id, Level::Warning, M::localized(C::CoreStoryDuplicateConditionBranch,format!("«{title}»: у условия повторяется ветка «Да» или «Нет». Проверьте связи."),vec![("title",title_arg(card, title_kind))])));
             }
             let expression = field_text(&extra, "condition_expression").trim().to_string();
             if expression.is_empty() {
-                findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: не задано условие проверки.")));
+                findings.push(card_finding(card.id, Level::Warning, M::localized(C::CoreStoryConditionMissing,format!("«{title}»: не задано условие проверки."),vec![("title",title_arg(card, title_kind))])));
             } else if !expression_has_balanced_parentheses(&expression) {
-                findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: проверьте скобки в условии.")));
+                findings.push(card_finding(card.id, Level::Warning, M::localized(C::CoreStoryConditionParentheses,format!("«{title}»: проверьте скобки в условии."),vec![("title",title_arg(card, title_kind))])));
             }
         } else if node_type == "instruction" {
             let instruction = field_text(&extra, "instruction_expression").trim().to_string();
             if instruction.is_empty() {
-                findings.push(card_finding(card.id, Level::Info, format!("«{title}»: не описано действие над состоянием истории.")));
+                findings.push(card_finding(card.id, Level::Info, M::localized(C::CoreStoryActionMissing,format!("«{title}»: не описано действие над состоянием истории."),vec![("title",title_arg(card, title_kind))])));
             } else if !expression_has_balanced_parentheses(&instruction) {
-                findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: проверьте скобки в действии.")));
+                findings.push(card_finding(card.id, Level::Warning, M::localized(C::CoreStoryActionParentheses,format!("«{title}»: проверьте скобки в действии."),vec![("title",title_arg(card, title_kind))])));
             }
         } else if node_type == "jump" && !node_edges.iter().any(|e| e.connection_type == "jump") {
-            findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: переходу нужна связь типа «Переход» с целевым узлом.")));
+            findings.push(card_finding(card.id, Level::Warning, M::localized(C::CoreStoryTransitionNeedsLink,format!("«{title}»: переходу нужна связь типа «Переход» с целевым узлом."),vec![("title",title_arg(card, title_kind))])));
         } else if node_type == "ending" && !node_edges.is_empty() {
-            findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: финальный узел имеет исходящие связи. Уберите их или смените тип узла.")));
+            findings.push(card_finding(card.id, Level::Warning, M::localized(C::CoreStoryEndingOutgoing,format!("«{title}»: финальный узел имеет исходящие связи. Уберите их или смените тип узла."),vec![("title",title_arg(card, title_kind))])));
         } else if node_type == "hub" && node_edges.is_empty() {
-            findings.push(card_finding(card.id, Level::Info, format!("«{title}»: хаб пока не имеет исходящих переходов. Подключите к нему продолжения или точки возврата.")));
+            findings.push(card_finding(card.id, Level::Info, M::localized(C::CoreStoryHubNoOutgoing,format!("«{title}»: хаб пока не имеет исходящих переходов. Подключите к нему продолжения или точки возврата."),vec![("title",title_arg(card, title_kind))])));
         } else if node_type == "line" {
             let mut text = field_text(&extra, "dialogue_text");
             if text.is_empty() {
                 text = card.content.clone();
             }
             if text.trim().is_empty() {
-                findings.push(card_finding(card.id, Level::Info, format!("«{title}»: текст реплики пока пуст.")));
+                findings.push(card_finding(card.id, Level::Info, M::localized(C::CoreStoryEmptyLine,format!("«{title}»: текст реплики пока пуст."),vec![("title",title_arg(card, title_kind))])));
             }
         } else if node_type == "dialogue" && node_edges.is_empty() {
             let internal=crate::board_fields::BoardFields::read(&card.extra_json)
                 .is_ok_and(|fields|!fields.dialogue_lines.is_empty());
-            if !internal { findings.push(card_finding(card.id, Level::Info, format!("«{title}»: диалог пока не содержит связанных реплик или сцен."))); }
+            if !internal { findings.push(card_finding(card.id, Level::Info, M::localized(C::CoreStoryEmptyDialogue,format!("«{title}»: диалог пока не содержит связанных реплик или сцен."),vec![("title",title_arg(card, title_kind))]))); }
         }
     }
 
@@ -813,14 +838,16 @@ pub fn validate_story_flow(
     for card in &flow {
         if !visited.contains(&card.id) {
             let title = if card.title.is_empty() { "Узел" } else { card.title.as_str() };
-            findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: узел не достижим от начальной точки.")));
+            let title_kind="";
+            findings.push(card_finding(card.id, Level::Warning, M::localized(C::CoreStoryUnreachableNode,format!("«{title}»: узел не достижим от начальной точки."),vec![("title",title_arg(card, title_kind))])));
         } else if card.card_type != "ending" && outgoing.get(&card.id).is_some_and(|edges| edges.is_empty()) {
             // Atlas references are not playable edges. Match the rehearsal's
             // structural dead-end case, without executing scripts or imposing
             // a single root on a board containing several independent stories.
             let default_title = story_node_type(&card.card_type).map_or("Узел", |info| info.title);
             let title = if card.title.is_empty() { default_title } else { card.title.as_str() };
-            findings.push(card_finding(card.id, Level::Warning, format!("«{title}» (#{}): тупик — нет исходящих сюжетных связей. Добавьте продолжение или используйте узел «Финал».", card.id)));
+            let title_kind=card.card_type.as_str();
+            findings.push(card_finding(card.id, Level::Warning, { let __diagnostic_p0=&(card.id); M::localized(C::CoreStoryDeadEnd,format!("«{title}» (#{}): тупик — нет исходящих сюжетных связей. Добавьте продолжение или используйте узел «Финал».", __diagnostic_p0),vec![("title",title_arg(card, title_kind)), ("p0",A::Literal(__diagnostic_p0.to_string()))]) }));
         }
     }
 
@@ -833,7 +860,7 @@ pub fn validate_story_flow(
     if lowered.len() != variable_names.len() {
         findings.push(finding(
             Level::Warning,
-            "В списке переменных есть имена, отличающиеся только регистром. Переименуйте дубликаты.".to_string(),
+            M::localized(C::CoreCaseInsensitiveVariableDuplicates,"В списке переменных есть имена, отличающиеся только регистром. Переименуйте дубликаты.".to_string(),vec![]),
         ));
     }
     const RESERVED: [&str; 15] = [
@@ -857,18 +884,15 @@ pub fn validate_story_flow(
         if !unknown.is_empty() {
             let role = if node_type == "condition" { "Условие" } else { "Действие" };
             let title = if card.title.is_empty() { role } else { card.title.as_str() };
-            findings.push(card_finding(card.id, Level::Warning, format!("«{title}»: неизвестные переменные: {}.", unknown.join(", "))));
+            let title_kind=node_type;
+            findings.push(card_finding(card.id, Level::Warning, { let __diagnostic_p0=&(unknown.join(", ")); M::localized(C::CoreStoryUnknownVariables,format!("«{title}»: неизвестные переменные: {}.", __diagnostic_p0),vec![("title",title_arg(card, title_kind)), ("p0",A::Literal(__diagnostic_p0.to_string()))]) }));
         }
     }
 
     if findings.is_empty() {
         findings.push(finding(
             Level::Success,
-            format!(
-                "Схема выглядит связной: {} узлов и {} связей. Проверка не исполняет скрипты, а проверяет структуру.",
-                flow.len(),
-                edges.len()
-            ),
+            { let __diagnostic_p0=&(flow.len()); let __diagnostic_p1=&(edges.len()); M::localized(C::CoreStoryStructureLooksConnected,format!("Схема выглядит связной: {} узлов и {} связей. Проверка не исполняет скрипты, а проверяет структуру.", __diagnostic_p0, __diagnostic_p1),vec![("p0",A::Literal(__diagnostic_p0.to_string())), ("p1",A::Literal(__diagnostic_p1.to_string()))]) },
         ));
     }
     findings

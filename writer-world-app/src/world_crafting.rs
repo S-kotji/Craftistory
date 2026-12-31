@@ -1,10 +1,11 @@
 //! Recipe calculator uses the existing JSON ingredients field; no schema
 //! migration, no inventory mutation, no recursive production-chain assumptions.
 use super::*;
+use crate::i18n_catalog::{UiKey,t,f,localized_text,current_locale};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use writer_world_core::recipe::{amount, parse, Resource};
+use writer_world_core::recipe::{amount, amount_typed, parse_typed, Resource};
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct Calculation{batches:u64,produced:u64,extra:u64,ingredients:Vec<(String,u64)>}
 
@@ -17,22 +18,23 @@ pub(super) fn production_category(name:&str)->bool{
     ["предмет","ресурс","материал","крафт","рецепт","item","resource","material","craft","recipe"].iter().any(|needle|name.contains(needle))
 }
 fn calculate(raw:&str,wanted:&str,yield_count:&str,mut resolve:impl FnMut(i64)->Option<String>)->Result<Calculation,String>{
-    let wanted=amount(wanted)?;let per=amount(yield_count)?;
-    let v:Value=serde_json::from_str(raw).map_err(|_|"Исправьте дополнительные данные рецепта: некорректный JSON")?;
-    let ingredients=parse(v.get("ingredients").ok_or("Добавьте ингредиенты с количеством на одно изготовление")?)?;
+    let render_error=|e|crate::i18n_core_error::validation_arg(&e).render(current_locale());
+    let wanted=amount_typed(wanted).map_err(render_error)?;let per=amount_typed(yield_count).map_err(render_error)?;
+    let v:Value=serde_json::from_str(raw).map_err(|_|t(UiKey::WorldTreeCraftExtraInvalidJson))?;
+    let ingredients=parse_typed(v.get("ingredients").ok_or(t(UiKey::WorldTreeCraftAddIngredientsHint))?).map_err(render_error)?;
     let batches=(wanted-1)/per+1;
-    let produced=batches.checked_mul(per).ok_or("Слишком большое количество изделий")?;
+    let produced=batches.checked_mul(per).ok_or(t(UiKey::WorldTreeCraftUnitsTooMany))?;
     let mut totals:BTreeMap<Resource,u64>=BTreeMap::new();
     for i in ingredients{
         let total=totals.entry(i.resource).or_default();
-        *total=total.checked_add(i.quantity).ok_or("Слишком большое количество ресурса")?;
+        *total=total.checked_add(i.quantity).ok_or(t(UiKey::WorldTreeCraftResourceQuantityTooLarge))?;
     }
     let mut rows=Vec::new();
     let mut counts=BTreeMap::<String,usize>::new();
     for (resource,qty) in totals{
-        let name=match &resource{Resource::Linked(id)=>resolve(*id).ok_or_else(||format!("Ресурс #{} не найден в этом проекте",id))?,Resource::Named(name)=>name.clone()};
+        let name=match &resource{Resource::Linked(id)=>resolve(*id).ok_or_else(||f(UiKey::WorldTreeResourceNotInProject,&[("p0",&id.to_string())]))?,Resource::Named(name)=>name.clone()};
         *counts.entry(name.clone()).or_default()+=1;
-        rows.push((resource,name,qty.checked_mul(batches).ok_or("Слишком большое количество ресурса")?));
+        rows.push((resource,name,qty.checked_mul(batches).ok_or(t(UiKey::WorldTreeCraftResourceQuantityTooLarge))?));
     }
     // A linked ID and a legacy free-form name are separate ingredients even
     // when their display names coincide. Keep the compact label for unique
@@ -42,8 +44,8 @@ fn calculate(raw:&str,wanted:&str,yield_count:&str,mut resolve:impl FnMut(i64)->
     let ingredients=rows.into_iter().map(|(resource,name,quantity)|{
         if counts[&name]==1{return (name,quantity);}
         let base=match resource{
-            Resource::Linked(id)=>format!("{name} · объект #{id}"),
-            Resource::Named(_)=>format!("{name} · по названию"),
+            Resource::Linked(id)=>f(UiKey::WorldTreeResourceDisambiguationObject,&[("name",name.as_str()),("id",&id.to_string())]),
+            Resource::Named(_)=>f(UiKey::WorldTreeResourceDisambiguationName,&[("name",name.as_str())]),
         };
         let mut label=base.clone();
         let mut n=2;
@@ -59,6 +61,7 @@ fn calculate(raw:&str,wanted:&str,yield_count:&str,mut resolve:impl FnMut(i64)->
 struct CacheKey {
     epoch:u64,
     id:i64,
+    locale:crate::i18n::Locale,
     raw:String,
     wanted:String,
     per_batch:String,
@@ -82,7 +85,7 @@ fn calculation(app:&App,epoch:u64,id:i64,raw:String)->Result<Calculation,String>
     let version=||app.project.as_ref().and_then(|p|PageRowsVersion::read(&p.db));
     let before=version();
     let key=before.as_ref().map(|version|CacheKey{
-        epoch,id,raw:raw.clone(),wanted:state.wanted.clone(),per_batch:state.per_batch.clone(),version:version.clone(),
+        epoch,id,locale:current_locale(),raw:raw.clone(),wanted:state.wanted.clone(),per_batch:state.per_batch.clone(),version:version.clone(),
     });
     if let Some(key)=&key{
         if let Some((cached,result))=state.cache.borrow().as_ref(){
@@ -95,7 +98,7 @@ fn calculation(app:&App,epoch:u64,id:i64,raw:String)->Result<Calculation,String>
         // Never bless a result assembled across two concurrent revisions.
         // Leave the cache empty for the next render.
         *state.cache.borrow_mut()=None;
-        return Err("Данные ресурсов изменились во время расчёта. Повторите расчёт.".into());
+        return Err(t(UiKey::WorldTreeCraftResourcesChanged).into());
     }
     // Failed version read must not persist a stale result.
     *state.cache.borrow_mut()=key.map(|key|(key,result.clone()));
@@ -127,10 +130,10 @@ pub(super) fn body(app:&App)->Element<'_,Message>{
     let incomplete=structured_ingredients_pending(app);
     let result=if incomplete{Err(INGREDIENTS_DRAFT_NOTICE.into())}else{calculation(app,epoch,id,raw)};
     let mut form=iced::widget::column![
-        text("Материалы на нужное число изделий").size(FONT_UI).color(pal_text()),
+        localized_text(t(UiKey::WorldTreeMaterialsForRequiredUnits)).size(FONT_UI).color(pal_text()),
         row![
-            iced::widget::column![text("Нужно изделий").size(FONT_SMALL).color(pal_muted()),world_form::keyboard_field(text_input("1",wanted).on_input(move|value|Message::CraftWanted{epoch,id,value}).style(input_style).padding([6.,8.]).width(Length::Fill).into(),world_form::EditTarget::CraftWanted)].spacing(4).width(Length::Fill),
-            iced::widget::column![text("Выход за изготовление").size(FONT_SMALL).color(pal_muted()),world_form::keyboard_field(text_input("1",per).on_input(move|value|Message::CraftBatch{epoch,id,value}).style(input_style).padding([6.,8.]).width(Length::Fill).into(),world_form::EditTarget::CraftBatch)].spacing(4).width(Length::Fill),
+            iced::widget::column![localized_text(t(UiKey::WorldTreeCraftUnitsNeeded)).size(FONT_SMALL).color(pal_muted()),world_form::keyboard_field(text_input("1",wanted).on_input(move|value|Message::CraftWanted{epoch,id,value}).style(input_style).padding([6.,8.]).width(Length::Fill).into(),world_form::EditTarget::CraftWanted)].spacing(4).width(Length::Fill),
+            iced::widget::column![localized_text(t(UiKey::WorldTreeCraftOutputPerBatch)).size(FONT_SMALL).color(pal_muted()),world_form::keyboard_field(text_input("1",per).on_input(move|value|Message::CraftBatch{epoch,id,value}).style(input_style).padding([6.,8.]).width(Length::Fill).into(),world_form::EditTarget::CraftBatch)].spacing(4).width(Length::Fill),
         ].spacing(10),
     ].spacing(8);
     // The recipe can be perfectly valid while a temporary quantity is
@@ -139,21 +142,21 @@ pub(super) fn body(app:&App)->Element<'_,Message>{
     let wanted_invalid=amount(wanted).is_err();
     let batch_invalid=amount(per).is_err();
     if incomplete {
-        form=form.push(text(INGREDIENTS_DRAFT_NOTICE).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
+        form=form.push(localized_text(t(UiKey::WorldTreeCraftIngredientsJsonRequired)).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
     }else if wanted_invalid || batch_invalid {
-        if wanted_invalid {form=form.push(text("«Нужно изделий»: введите положительное целое число.").size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph));}
-        if batch_invalid {form=form.push(text("«Выход за изготовление»: введите положительное целое число.").size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph));}
+        if wanted_invalid {form=form.push(localized_text(t(UiKey::WorldTreeCraftRequiredPositiveInteger)).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph));}
+        if batch_invalid {form=form.push(localized_text(t(UiKey::WorldTreeCraftOutputPositiveInteger)).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph));}
     }else{match result {
         Ok(calc)=>{
-            form=form.push(text(format!("Изготовлений: {} · Получится: {} · Остаток: {}",calc.batches,calc.produced,calc.extra)).size(FONT_UI).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
+            form=form.push(localized_text(f(UiKey::WorldTreeCraftCalculationSummary,&[("p0",&calc.batches.to_string()),("p1",&calc.produced.to_string()),("p2",&calc.extra.to_string())])).size(FONT_UI).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
             for (name,qty) in calc.ingredients{
-                form=form.push(row![text(name).size(FONT_UI).wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill),text(qty.to_string()).size(FONT_UI).color(pal_text())].spacing(8));
+                form=form.push(row![localized_text(name).size(FONT_UI).wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill),text(qty.to_string()).size(FONT_UI).color(pal_text())].spacing(8));
             }
         },
-        Err(message)=>form=form.push(text(message).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph))
-            .push(text("В поле «Ингредиенты»: Дерево: 3 (каждый ресурс с новой строки). Количество — на одно изготовление.").size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph)),
+        Err(message)=>form=form.push(localized_text(message).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph))
+            .push(localized_text(t(UiKey::WorldTreeRecipeIngredientsExample)).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph)),
     }}
-    form.push(text("Расчёт справочный, рецепт и запасы не изменяются.").size(FONT_SMALL).color(pal_muted())).into()
+    form.push(localized_text(t(UiKey::WorldTreeCraftCalculationReadOnly)).size(FONT_SMALL).color(pal_muted())).into()
 }
 
 #[cfg(test)]

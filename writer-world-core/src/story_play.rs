@@ -11,6 +11,45 @@ use crate::story_graph::{is_story_node_type, normalize_choice_options, story_nod
 use expr::{Scalar, Vars};
 use serde_json::Value;
 
+pub use expr::ExpressionDiagnostic;
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum PlayDiagnostic {
+    ExtraFieldsUnreadable, DialogueUnreadable, EdgeInvalidTarget(i64),
+    OptionNoTransition(String), EndingOutgoingIgnored, AmbiguousVariable(String),
+    InvalidVariableName(String), VariableDiagnostic(String,ExpressionDiagnostic),
+    MissingAction, ActionFailed(ExpressionDiagnostic), ConditionFailed(ExpressionDiagnostic),
+    MultipleOutcomes, MissingTrue, MissingFalse, MissingJump, NoContinuation,
+    TransitionLimit(usize), SelectStart, DuplicateNode(i64), DuplicateEdge(i64), BranchUnavailable,
+}
+impl std::fmt::Display for PlayDiagnostic {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {use PlayDiagnostic::*;match self{
+        ExtraFieldsUnreadable=>f.write_str("Дополнительные поля карточки не удалось прочитать."),
+        DialogueUnreadable=>f.write_str("Типизированные реплики диалога не удалось прочитать."),
+        EdgeInvalidTarget(id)=>write!(f,"Связь #{id} не ведёт к сюжетному узлу этой доски."),
+        OptionNoTransition(opt)=>write!(f,"Для варианта «{opt}» нет перехода."),
+        EndingOutgoingIgnored=>f.write_str("Финал завершает прохождение; его исходящие связи не используются."),
+        AmbiguousVariable(name)=>write!(f,"Имя «{name}» неоднозначно; переменная недоступна."),
+        InvalidVariableName(name)=>write!(f,"Имя «{name}» недоступно в выражениях."),
+        VariableDiagnostic(name,e)=>write!(f,"{name}: {e}."),
+        MissingAction=>f.write_str("Действие не задано. Введите, например: has_key = true."),
+        ActionFailed(e)=>write!(f,"Действие не выполнено: {e}."),
+        ConditionFailed(e)=>write!(f,"Условие не вычислено: {e}."),
+        MultipleOutcomes=>f.write_str("У результата условия несколько исходов. Оставьте для него одну связь."),
+        MissingTrue=>f.write_str("Нет ветки «Да» для результата условия."),
+        MissingFalse=>f.write_str("Нет ветки «Нет» для результата условия."),
+        MissingJump=>f.write_str("Не назначен переход: нужна связь типа «Переход»."),
+        NoContinuation=>f.write_str("Нет продолжения. Соедините карточку со следующей или используйте узел «Финал»."),
+        TransitionLimit(n)=>write!(f,"Достигнут предел проверки: {n} переходов. Вернитесь назад или начните заново."),
+        SelectStart=>f.write_str("Выберите сюжетный узел для начала"),
+        DuplicateNode(id)=>write!(f,"Повторяется номер узла #{id}"),
+        DuplicateEdge(id)=>write!(f,"Повторяется номер связи #{id}"),
+        BranchUnavailable=>f.write_str("Эта ветка недоступна на текущем шаге"),
+    }}
+}
+/// Distinguishes canonical generated fallback from actual author data, with snapshot lifetime.
+pub enum PlayTitle<'a>{ Authored(&'a str), Fallback(&'a str) }
+pub enum PlayChoiceSource<'a>{ Authored(&'a str), Generated{kind:&'a str,target_id:i64} }
+
 pub const MAX_TRANSITIONS: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,18 +79,20 @@ pub struct PlayFrame {
 #[derive(Clone, Debug)]
 struct Exit {
     kind: String,
+    generated_label:bool,
     choice: PlayChoice,
 }
 #[derive(Clone, Debug)]
 struct Node {
     kind: String,
+    generated_title_kind:Option<String>,
     title: String,
     body: String,
     expression: String,
     options: Vec<String>,
     appended: Vec<String>,
     exits: Vec<Exit>,
-    warnings: Vec<String>,
+    warnings: Vec<PlayDiagnostic>,
 }
 impl Node {
     fn from_card(c: &BoardCard) -> Self {
@@ -61,7 +102,7 @@ impl Node {
             raw => match serde_json::from_str::<Value>(raw) {
                 Ok(obj @ Value::Object(_)) => obj,
                 _ => {
-                    warnings.push("Дополнительные поля карточки не удалось прочитать.".into());
+                    warnings.push(PlayDiagnostic::ExtraFieldsUnreadable);
                     Value::Null
                 }
             },
@@ -125,11 +166,12 @@ impl Node {
                         lines.push(format!("{name}: {}",line.text));
                     }
                 }
-                Err(_)=>warnings.push("Типизированные реплики диалога не удалось прочитать.".into()),
+                Err(_)=>warnings.push(PlayDiagnostic::DialogueUnreadable),
             }
         }
         Self {
             kind: if super::story_graph::is_answer_card(c) && c.card_type == "jump" { "jump-with-choices".into() } else { c.card_type.clone() },
+            generated_title_kind:c.title.trim().is_empty().then(||c.card_type.clone()),
             title,
             body: lines.join("\n"),
             expression,
@@ -144,7 +186,7 @@ impl Node {
 struct Visit {
     id: i64,
     previous_value: Option<(String, Scalar)>,
-    blocked: Option<String>,
+    blocked: Option<PlayDiagnostic>,
     /// Freeze the evaluated result for this visit; Back restores the same visible branch.
     condition: Option<bool>,
 }
@@ -153,7 +195,7 @@ pub struct PlaySession {
     nodes: Arc<BTreeMap<i64, Node>>,
     variables: Vars,
     path: Vec<Visit>,
-    initial_warnings: Arc<Vec<String>>,
+    initial_warnings: Arc<Vec<PlayDiagnostic>>,
 }
 impl PlaySession {
     /// Suggested roots in stable id order. Cycles without a root can be started explicitly.
@@ -190,10 +232,13 @@ impl PlaySession {
         vars: &[StoryVariable],
         start_id: i64,
     ) -> Result<Self, String> {
+        Self::new_diagnostic(cards,edges,vars,start_id).map_err(|e|e.to_string())
+    }
+    pub fn new_diagnostic(cards:&[BoardCard],edges:&[BoardConnection],vars:&[StoryVariable],start_id:i64)->Result<Self,PlayDiagnostic>{
         let board = cards
             .iter()
             .find(|c| c.id == start_id && is_story_node_type(&c.card_type))
-            .ok_or("Выберите сюжетный узел для начала")?
+            .ok_or(PlayDiagnostic::SelectStart)?
             .board_id;
         let mut nodes = BTreeMap::new();
         for c in cards
@@ -201,7 +246,7 @@ impl PlaySession {
             .filter(|c| c.board_id == board && is_story_node_type(&c.card_type))
         {
             if nodes.insert(c.id, Node::from_card(c)).is_some() {
-                return Err(format!("Повторяется номер узла #{}", c.id));
+                return Err(PlayDiagnostic::DuplicateNode(c.id));
             }
         }
         let atlas: BTreeSet<_> = cards
@@ -220,14 +265,11 @@ impl PlaySession {
                 if atlas.contains(&e.target_card_id) {
                     continue;
                 }
-                src.warnings.push(format!(
-                    "Связь #{} не ведёт к сюжетному узлу этой доски.",
-                    e.id
-                ));
+                src.warnings.push(PlayDiagnostic::EdgeInvalidTarget(e.id));
                 continue;
             };
             if !edge_ids.insert(e.id) {
-                return Err(format!("Повторяется номер связи #{}", e.id));
+                return Err(PlayDiagnostic::DuplicateEdge(e.id));
             }
             let label = if !e.label.trim().is_empty() {
                 e.label.trim().to_owned()
@@ -240,6 +282,7 @@ impl PlaySession {
             };
             src.exits.push(Exit {
                 kind: e.connection_type.clone(),
+                generated_label:e.label.trim().is_empty(),
                 choice: PlayChoice {
                     edge_id: e.id,
                     target_id: e.target_card_id,
@@ -274,7 +317,7 @@ impl PlaySession {
                 for opt in &n.options {
                     if !labels.contains(&opt.to_lowercase()) {
                         n.warnings
-                            .push(format!("Для варианта «{opt}» нет перехода."));
+                            .push(PlayDiagnostic::OptionNoTransition(opt.clone()));
                     }
                 }
             } else {
@@ -282,7 +325,7 @@ impl PlaySession {
             }
             if n.kind == "ending" && !n.exits.is_empty() {
                 n.warnings.push(
-                    "Финал завершает прохождение; его исходящие связи не используются.".into(),
+                    PlayDiagnostic::EndingOutgoingIgnored,
                 );
             }
         }
@@ -293,21 +336,18 @@ impl PlaySession {
             let name = v.name.trim().to_lowercase();
             if !seen.insert(name.clone()) {
                 variables.remove(&name);
-                initial_warnings.push(format!(
-                    "Имя «{}» неоднозначно; переменная недоступна.",
-                    v.name
-                ));
+                initial_warnings.push(PlayDiagnostic::AmbiguousVariable(v.name.clone()));
                 continue;
             }
             if !expr::valid_name(&name) {
-                initial_warnings.push(format!("Имя «{}» недоступно в выражениях.", v.name));
+                initial_warnings.push(PlayDiagnostic::InvalidVariableName(v.name.clone()));
                 continue;
             }
-            match Scalar::initial(&v.value_type, &v.initial_value) {
+            match Scalar::initial_diagnostic(&v.value_type, &v.initial_value) {
                 Ok(s) => {
                     variables.insert(name, s);
                 }
-                Err(e) => initial_warnings.push(format!("{}: {e}.", v.name)),
+                Err(e) => initial_warnings.push(PlayDiagnostic::VariableDiagnostic(v.name.clone(),e)),
             }
         }
         let mut s = Self {
@@ -329,7 +369,7 @@ impl PlaySession {
         };
         if n.kind == "instruction" {
             if n.expression.trim().is_empty() {
-                v.blocked = Some("Действие не задано. Введите, например: has_key = true.".into());
+                v.blocked = Some(PlayDiagnostic::MissingAction);
             } else {
                 match expr::change(&n.expression, &self.variables) {
                     Ok((key, value)) => {
@@ -339,20 +379,30 @@ impl PlaySession {
                             .map(|old| (key, old));
                     }
                     Err(e) => {
-                        v.blocked = Some(format!("Действие не выполнено: {e}."));
+                        v.blocked = Some(PlayDiagnostic::ActionFailed(e));
                     }
                 }
             }
         } else if n.kind == "condition" {
             match expr::condition(&n.expression, &self.variables) {
                 Ok(b) => v.condition = Some(b),
-                Err(e) => v.blocked = Some(format!("Условие не вычислено: {e}.")),
+                Err(e) => v.blocked = Some(PlayDiagnostic::ConditionFailed(e)),
             }
         }
         self.path.push(v);
     }
 
-    pub fn frame(&self) -> PlayFrame {
+    pub fn title_source(&self,id:i64)->Option<PlayTitle<'_>>{
+        let n=self.nodes.get(&id)?;
+        Some(match &n.generated_title_kind {Some(kind)=>PlayTitle::Fallback(kind),None=>PlayTitle::Authored(&n.title)})
+    }
+    pub fn choice_source(&self,edge_id:i64)->Option<PlayChoiceSource<'_>>{
+        let n=&self.nodes[&self.path.last()?.id];
+        let e=n.exits.iter().find(|e|e.choice.edge_id==edge_id)?;
+        Some(if e.generated_label{PlayChoiceSource::Generated{kind:&e.kind,target_id:e.choice.target_id}}else{PlayChoiceSource::Authored(&e.choice.label)})
+    }
+    pub fn frame(&self) -> PlayFrame {self.frame_with_diagnostics().0}
+    pub fn frame_with_diagnostics(&self) -> (PlayFrame,Vec<PlayDiagnostic>) {
         let v = self.path.last().expect("nonempty path");
         let n = &self.nodes[&v.id];
         let mut f = PlayFrame {
@@ -361,19 +411,21 @@ impl PlaySession {
             body: n.body.clone(),
             choices: vec![],
             status: PlayStatus::Playing,
-            warnings: n.warnings.clone(),
+            warnings: vec![],
         };
+        let mut notices=n.warnings.clone();
+        let finish=|mut f:PlayFrame,notices:Vec<PlayDiagnostic>|{ f.warnings=notices.iter().map(ToString::to_string).collect();(f,notices) };
         if self.path.len() == 1 {
-            f.warnings.extend(self.initial_warnings.iter().cloned());
+            notices.extend(self.initial_warnings.iter().cloned());
         }
         if let Some(reason) = &v.blocked {
             f.status = PlayStatus::Blocked;
-            f.warnings.push(reason.clone());
-            return f;
+            notices.push(reason.clone());
+            return finish(f,notices);
         }
         if n.kind == "ending" {
             f.status = PlayStatus::Ending;
-            return f;
+            return finish(f,notices);
         }
         let kind = if let Some(b) = v.condition {
             Some(if b { "true" } else { "false" })
@@ -391,40 +443,36 @@ impl PlaySession {
         if v.condition.is_some() && f.choices.len() > 1 {
             f.status = PlayStatus::Blocked;
             f.choices.clear();
-            f.warnings.push(
-                "У результата условия несколько исходов. Оставьте для него одну связь.".into(),
-            );
+            notices.push(PlayDiagnostic::MultipleOutcomes);
         } else if f.choices.is_empty() {
             f.status = PlayStatus::DeadEnd;
             let msg = match kind {
-                Some("true") => "Нет ветки «Да» для результата условия.",
-                Some("false") => "Нет ветки «Нет» для результата условия.",
-                Some("jump") => "Не назначен переход: нужна связь типа «Переход».",
+                Some("true") => PlayDiagnostic::MissingTrue,
+                Some("false") => PlayDiagnostic::MissingFalse,
+                Some("jump") => PlayDiagnostic::MissingJump,
                 _ => {
-                    "Нет продолжения. Соедините карточку со следующей или используйте узел «Финал»."
+                    PlayDiagnostic::NoContinuation
                 }
             };
-            f.warnings.push(msg.into());
+            notices.push(msg);
         } else if self.path.len() > self.transition_limit() {
             f.choices.clear();
             f.status = PlayStatus::Limit;
-            f.warnings.push(format!(
-                "Достигнут предел проверки: {} переходов. Вернитесь назад или начните заново.",
-                self.transition_limit()
-            ));
+            notices.push(PlayDiagnostic::TransitionLimit(self.transition_limit()));
         }
-        f
+        finish(f,notices)
     }
     fn transition_limit(&self) -> usize {
         MAX_TRANSITIONS.max(self.nodes.len())
     }
-    pub fn advance(&mut self, edge_id: i64) -> Result<(), String> {
+    pub fn advance(&mut self, edge_id: i64) -> Result<(), String> {self.advance_diagnostic(edge_id).map_err(|e|e.to_string())}
+    pub fn advance_diagnostic(&mut self,edge_id:i64)->Result<(),PlayDiagnostic>{
         let frame = self.frame();
         let e = frame
             .choices
             .iter()
             .find(|c| c.edge_id == edge_id)
-            .ok_or("Эта ветка недоступна на текущем шаге")?;
+            .ok_or(PlayDiagnostic::BranchUnavailable)?;
         self.enter(e.target_id);
         Ok(())
     }

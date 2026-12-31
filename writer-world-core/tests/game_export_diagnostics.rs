@@ -116,3 +116,34 @@ fn export_diagnostic_names_route_world_target_and_keeps_same_valid_snapshot(){
     expect_context(&db,&["Атлас","Тропа",&MAP.to_string(),"route-r",&MISSING.to_string(),"объект"]);
     db.set_project_setting(KEY,&original).unwrap();assert_eq!(snapshot(&db).unwrap(),good);
 }
+#[test]
+fn export_nested_generated_fallback_and_endpoint_diagnostics_keep_authored_names_literal(){
+    use writer_world_core::{Error,error::{DiagnosticArg,DiagnosticCode}};
+    let (_d,db)=fixture();let good=snapshot(&db).unwrap();let original=raw(&db);
+    db.connection().execute("UPDATE pages SET title='Карта' WHERE id=?1",[MAP]).unwrap();
+    let mut broken=original.clone();
+    broken["connections"][0]["title"]=json!("Без названия"); // actual author data, not a generated fallback
+    broken["connections"][0]["source_id"]=json!("");
+    broken["connections"][0]["target_id"]=json!("marker-b");
+    db.set_project_setting(KEY,&broken).unwrap();
+    let e=snapshot(&db).unwrap_err();
+    assert!(e.to_string().contains("отсутствует метка (источник); #без ID → #marker-b. «Карта» / «Без названия»"));
+    let Error::Validation(msg)=e else{panic!("expected typed validation")};
+    let p=msg.presentation().unwrap();
+    assert_eq!(p.code,DiagnosticCode::CoreExportRouteMissingMarker);
+    let arg=|key| &p.args.iter().find(|(k,_)|*k==key).unwrap().1;
+    assert!(matches!(arg("missing"),DiagnosticArg::Catalog(inner) if inner.code==DiagnosticCode::CoreMissingRouteSource));
+    assert!(matches!(arg("p0"),DiagnosticArg::Catalog(inner) if inner.code==DiagnosticCode::CoreDiagnosticWithoutId));
+    assert_eq!(arg("map_title"),&DiagnosticArg::Literal("Карта".into()));
+    assert_eq!(arg("route_title"),&DiagnosticArg::Literal("Без названия".into()));
+    broken["connections"][0]["title"]=json!("");
+    broken["connections"][0]["target_id"]=json!("missing");
+    db.set_project_setting(KEY,&broken).unwrap();
+    let Error::Validation(msg)=snapshot(&db).unwrap_err() else{panic!("expected typed validation")};
+    let p=msg.presentation().unwrap();
+    assert!(p.args.iter().any(|(k,v)| *k=="missing"&&matches!(v,DiagnosticArg::Catalog(inner) if inner.code==DiagnosticCode::CoreMissingRouteBothEnds)));
+    assert!(p.args.iter().any(|(k,v)| *k=="route_title"&&matches!(v,DiagnosticArg::Catalog(inner) if inner.code==DiagnosticCode::CoreDiagnosticUntitled)));
+    db.connection().execute("UPDATE pages SET title='Атлас' WHERE id=?1",[MAP]).unwrap();
+    db.set_project_setting(KEY,&original).unwrap();
+    assert_eq!(snapshot(&db).unwrap(),good);
+}

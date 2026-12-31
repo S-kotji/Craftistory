@@ -3,11 +3,27 @@
 //! never paginates; Apply replaces the snapshot, page navigation is lazy.
 use super::{App,FloatKind,Message,RowKind,FONT_UI,FONT_SMALL,ui_btn_style,input_style,combo_style,combo_menu_style,pal_muted,pal_panel,pal_panel_alt,pal_text,pal_border,pal_accent,hline,ImageHandle};
 use iced::{Background,Border,Color,Element,Length,Task,Theme};
+use crate::i18n_catalog::{UiKey,t,f,tr,localized_text as ltext};
+use crate::i18n_notice::{Kind as NoticeKind,Arg};
 use iced::widget::{button,checkbox,column,container,horizontal_space,pick_list,row,scrollable,text,text_input,Image};
 use std::{collections::HashMap,fmt,path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc}};
 use iced::futures::channel::oneshot;
 use writer_world_core::{ProjectDatabase,publication::{MarginsMm,PaperFormat,PrintConfig,PublicationScope}};
 use writer_world_pdf::{FontSet,PreparedPublication,PreviewFrame,PrintWorldLinks,prepare_project_with_world_links,write_new_pdf_cancellable};
+
+
+// The default Russian/Latin path is preserved. CJK controls use the same
+// family/fallback shaping as the translated text widgets.
+pub(super) fn export_control_shaping()->iced::widget::text::Shaping{
+    use crate::i18n::Locale;
+    if matches!(crate::i18n_catalog::current_locale(),Locale::ZhHans|Locale::Ja){iced::widget::text::Shaping::Advanced}else{iced::widget::text::Shaping::Basic}
+}
+pub(super) fn export_control_font()->iced::Font{
+    use crate::i18n::Locale;
+    #[cfg(target_os="windows")]let font=match crate::i18n_catalog::current_locale(){Locale::ZhHans=>Some("Microsoft YaHei UI"),Locale::Ja=>Some("Yu Gothic UI"),_=>None};
+    #[cfg(not(target_os="windows"))]let font=match crate::i18n_catalog::current_locale(){Locale::ZhHans=>Some("Noto Sans CJK SC"),Locale::Ja=>Some("Noto Sans CJK JP"),_=>None};
+    font.map(iced::Font::with_name).unwrap_or(iced::Font::DEFAULT)
+}
 
 const WIDTH:f32=790.;
 // The left PDF rail is 320px; reserve the native picker arrow/padding
@@ -48,7 +64,7 @@ fn scope_label(value:&str,scope:PublicationScope,duplicate:bool,available:f32)->
     let ordinary=crate::navigation::page_title(value,id,available,duplicate);
     let suffix=format!(" · #{id}");
     if !matches!(scope,PublicationScope::Folder(_))||ordinary==value||ordinary==format!("{value}{suffix}"){return ordinary;}
-    let prefix="Папка: ";
+    let prefix=t(UiKey::ExportFolderPrefix);
     let path=value.strip_prefix(prefix).unwrap_or(value);
     // Limit the measured suffix to the final display-relevant characters.
     // The full untruncated breadcrumb is shown below the selected option.
@@ -83,10 +99,10 @@ pub(super) fn compact_scope_choices(mut scopes:Vec<ScopeChoice>,available:f32)->
     (scopes,full_scope_labels)
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub(super) struct FormatChoice(PaperFormat);
+pub(super) struct FormatChoice(PaperFormat,crate::i18n::Locale);
 impl fmt::Display for FormatChoice{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{
     let (w,h)=self.0.size_mm();
-    write!(f,"{:?} ({w:.1} × {h:.1} мм)",self.0)
+    f.write_str(&crate::i18n_catalog::format(self.1,UiKey::PdfFormatDimensions,&[("p0",&format!("{:?}",self.0)),("w",&format!("{w:.1}")),("h",&format!("{h:.1}"))]).map_err(|_|fmt::Error)?)
 }}
 #[derive(Debug,Clone,Copy)]
 pub(super) enum Field{Top,Bottom,Left,Right,Gutter,First,Footer}
@@ -109,13 +125,13 @@ impl Draft{
             right:c.margins.right.to_string(),gutter:c.gutter_mm.to_string(),first:c.first_page_number.to_string(),footer,mirror:c.mirror,numbers:c.page_numbers,world_links_as_text:false}
     }
     fn config(&self)->Result<PrintConfig,String>{
-        let parse=|name:&str,s:&str|s.trim().replace(',',".").parse::<f32>().map_err(|_|format!("Введите число: {name}"));
+        let parse=|name:&str,s:&str|s.trim().replace(',',".").parse::<f32>().map_err(|_|f(UiKey::PdfNumericPrompt,&[("name",name)]));
         let c=PrintConfig{format:self.format,
-            margins:MarginsMm{top:parse("верхнее поле",&self.top)?,bottom:parse("нижнее поле",&self.bottom)?,left:parse("левое поле",&self.left)?,right:parse("правое поле",&self.right)?},
-            mirror:self.mirror,gutter_mm:parse("переплёт",&self.gutter)?,page_numbers:self.numbers,
-            first_page_number:if self.numbers{self.first.trim().parse::<u32>().map_err(|_|"Введите первый номер страницы")?}else{1}};
-        c.validate().map_err(|e|e.to_string())?;
-        if self.numbers&&self.footer.trim().is_empty(){return Err("Укажите гарнитуру номеров страниц".into());}
+            margins:MarginsMm{top:parse(t(UiKey::PdfFieldTop),&self.top)?,bottom:parse(t(UiKey::PdfFieldBottom),&self.bottom)?,left:parse(t(UiKey::PdfFieldLeft),&self.left)?,right:parse(t(UiKey::PdfFieldRight),&self.right)?},
+            mirror:self.mirror,gutter_mm:parse(t(UiKey::PdfFieldBinding),&self.gutter)?,page_numbers:self.numbers,
+            first_page_number:if self.numbers{self.first.trim().parse::<u32>().map_err(|_|t(UiKey::PdfFirstPagePrompt))?}else{1}};
+        c.validate().map_err(|e|crate::i18n_core_error::core_error_arg(&e).render(crate::i18n_catalog::current_locale()))?;
+        if self.numbers&&self.footer.trim().is_empty(){return Err(t(UiKey::PdfSpecifyPageNumberTypeface).into());}
         Ok(c)
     }
 }
@@ -132,7 +148,7 @@ struct Dialog{
     full_scope_labels:HashMap<i64,String>,
 }
 impl Dialog{
-    fn invalidate(&mut self){self.ready=None;self.frame=None;self.status="Нажмите «Обновить предпросмотр»".into();}
+    fn invalidate(&mut self){self.ready=None;self.frame=None;self.status=t(UiKey::PdfRefreshPreviewPrompt).into();}
 }
 enum Request{
     Prepare{session:u64,path:PathBuf,scope:PublicationScope,config:PrintConfig,footer:String,world_links:PrintWorldLinks},
@@ -141,41 +157,54 @@ enum Request{
     Reset,
 }
 struct Work{
-    request:Request,cancel:Arc<AtomicBool>,reply:Option<oneshot::Sender<Result<Reply,String>>>,
+    request:Request,cancel:Arc<AtomicBool>,reply:Option<oneshot::Sender<Result<Reply,String>>>,locale:crate::i18n::Locale,
 }
 struct WorkerPrepared{session:u64,publication:PreparedPublication}
+fn pdf_error_arg(error:&(dyn std::error::Error+'static))->Arg{
+    if let Some(d)=error.downcast_ref::<writer_world_pdf::PdfDiagnostic>(){
+        if let Some(key)=UiKey::from_code(d.code){
+            let mut args=d.args.iter().map(|(name,value)|(*name,Arg::literal(value.clone()))).collect::<Vec<_>>();
+            if let Some((name,inner))=&d.nested{args.push((*name,pdf_error_arg(inner.as_ref())));}
+            return Arg::catalog(key,args);
+        }
+    }
+    if let Some(e)=error.downcast_ref::<writer_world_core::Error>(){return crate::i18n_core_error::core_error_arg(e);}
+    Arg::literal(error.to_string())
+}
+
 fn worker(rx:mpsc::Receiver<Work>){
     let mut fonts:Option<FontSet>=None;
     let mut ready:Option<WorkerPrepared>=None;
     for job in rx{
+        let _locale=crate::i18n_catalog::enter(job.locale);
         let cancel=||job.cancel.load(Ordering::Acquire);
         let result=match job.request{
             Request::Reset=>{ready=None;fonts=None;continue;},
             Request::Prepare{session,path,scope,config,footer,world_links}=>{
                 ready=None;
                 (||->Result<Reply,String>{
-                    if cancel(){return Err("Отменено".into());}
-                    if fonts.is_none(){fonts=Some(FontSet::load_local(None).map_err(|e|e.to_string())?);}
+                    if cancel(){return Err(t(UiKey::PdfCancelled).into());}
+                    if fonts.is_none(){fonts=Some(FontSet::load_local(None).map_err(|e|pdf_error_arg(e.as_ref()).render(job.locale))?);}
                     let fonts=fonts.as_ref().unwrap();
-                    let db=ProjectDatabase::open_read_only(path).map_err(|e|e.to_string())?;
-                    let publication=prepare_project_with_world_links(&db,scope,config,fonts,&footer,world_links).map_err(|e|e.to_string())?;
+                    let db=ProjectDatabase::open_read_only(path).map_err(|e|crate::i18n_core_error::core_error_arg(&e).render(job.locale))?;
+                    let publication=prepare_project_with_world_links(&db,scope,config,fonts,&footer,world_links).map_err(|e|pdf_error_arg(e.as_ref()).render(job.locale))?;
                     drop(db);
-                    if cancel(){return Err("Отменено".into());}
-                    let frame=publication.preview_page(0,fonts,PREVIEW_W,PREVIEW_H).map_err(|e|e.to_string())?;
-                    if cancel(){return Err("Отменено".into());}
+                    if cancel(){return Err(t(UiKey::PdfCancelled).into());}
+                    let frame=publication.preview_page(0,fonts,PREVIEW_W,PREVIEW_H).map_err(|e|pdf_error_arg(e.as_ref()).render(job.locale))?;
+                    if cancel(){return Err(t(UiKey::PdfCancelled).into());}
                     ready=Some(WorkerPrepared{session,publication});
                     Ok(Reply::Frame(session,Arc::new(frame)))
                 })()
             },
             Request::Page{session,index}=>{
                 (||->Result<Reply,String>{
-                    let p=ready.as_ref().filter(|p|p.session==session).ok_or("Предпросмотр устарел")?;
-                    let f=fonts.as_ref().ok_or("Шрифты не подготовлены")?;
+                    let p=ready.as_ref().filter(|p|p.session==session).ok_or(t(UiKey::PdfPreviewOutdated))?;
+                    let f=fonts.as_ref().ok_or(t(UiKey::PdfFontsNotPrepared))?;
                     // A page-only failure never replaces the prepared snapshot.
                     let result=(||->Result<Reply,String>{
-                        if cancel(){return Err("Отменено".into());}
-                        let frame=p.publication.preview_page(index,f,PREVIEW_W,PREVIEW_H).map_err(|e|e.to_string())?;
-                        if cancel(){return Err("Отменено".into());}
+                        if cancel(){return Err(t(UiKey::PdfCancelled).into());}
+                        let frame=p.publication.preview_page(index,f,PREVIEW_W,PREVIEW_H).map_err(|e|pdf_error_arg(e.as_ref()).render(job.locale))?;
+                        if cancel(){return Err(t(UiKey::PdfCancelled).into());}
                         Ok(Reply::Frame(session,Arc::new(frame)))
                     })();
                     Ok(result.unwrap_or_else(|error|Reply::PageFailed(session,error)))
@@ -183,15 +212,15 @@ fn worker(rx:mpsc::Receiver<Work>){
             },
             Request::Export{session,path}=>{
                 (||->Result<Reply,String>{
-                    let p=ready.as_ref().filter(|p|p.session==session).ok_or("Предпросмотр устарел")?;
-                    let f=fonts.as_ref().ok_or("Шрифты не подготовлены")?;
+                    let p=ready.as_ref().filter(|p|p.session==session).ok_or(t(UiKey::PdfPreviewOutdated))?;
+                    let f=fonts.as_ref().ok_or(t(UiKey::PdfFontsNotPrepared))?;
                     // The prepared snapshot is valid and stays in the worker.
                     // A save-only failure must not invalidate it or the shown page.
                     let result=(||->Result<Reply,String>{
-                        if path.symlink_metadata().is_ok(){return Err("Файл уже существует. Выберите другое имя.".into());}
-                        if !path.extension().is_some_and(|s|s.eq_ignore_ascii_case("pdf")){return Err("Выберите файл с расширением PDF".into());}
-                        let bytes=p.publication.export(f,cancel).map_err(|e|e.to_string())?;
-                        write_new_pdf_cancellable(&path,&bytes,cancel).map_err(|e|e.to_string())?;
+                        if path.symlink_metadata().is_ok(){return Err(t(UiKey::ExportFileExists).into());}
+                        if !path.extension().is_some_and(|s|s.eq_ignore_ascii_case("pdf")){return Err(t(UiKey::PdfRequiredExtension).into());}
+                        let bytes=p.publication.export(f,cancel).map_err(|e|pdf_error_arg(e.as_ref()).render(job.locale))?;
+                        write_new_pdf_cancellable(&path,&bytes,cancel).map_err(|e|pdf_error_arg(e.as_ref()).render(job.locale))?;
                         Ok(Reply::Saved(path,bytes.len()))
                     })();
                     Ok(result.unwrap_or_else(|error|Reply::ExportFailed(session,error)))
@@ -214,7 +243,7 @@ impl State{
     pub(super) fn reset(&mut self){
         if let Some((_,flag,_))=self.pending.take(){flag.store(true,Ordering::Release);}
         self.dialog=None;
-        if let Some(sender)=&self.worker{let _=sender.send(Work{request:Request::Reset,cancel:Arc::new(AtomicBool::new(false)),reply:None});}
+        if let Some(sender)=&self.worker{let _=sender.send(Work{request:Request::Reset,cancel:Arc::new(AtomicBool::new(false)),reply:None,locale:crate::i18n_catalog::current_locale()});}
     }
     fn next_id(&mut self)->u64{self.next=self.next.wrapping_add(1);self.next}
     fn send(&mut self,dialog_id:u64,request:Request)->Task<Message>{
@@ -224,7 +253,7 @@ impl State{
         if self.worker.is_none(){
             let (send,recv)=mpsc::channel();
             if let Err(e)=std::thread::Builder::new().name("ww-publication".into()).spawn(move||worker(recv)){
-                if let Some(d)=&mut self.dialog{d.status=format!("Не удалось открыть предпросмотр: {e}");d.busy=false;}
+                if let Some(d)=&mut self.dialog{d.status=f(UiKey::PdfOpenPreviewFailed,&[("e",&e.to_string())]);d.busy=false;}
                 return Task::none();
             }
             self.worker=Some(send);
@@ -232,22 +261,23 @@ impl State{
         let page=match &request{Request::Page{session,index}=>Some((*session,*index)),_=>None};
         let job_id=self.next_id();let cancel=Arc::new(AtomicBool::new(false));
         let (reply,receive)=oneshot::channel();
-        if self.worker.as_ref().unwrap().send(Work{request,cancel:cancel.clone(),reply:Some(reply)}).is_err(){
+        if self.worker.as_ref().unwrap().send(Work{request,cancel:cancel.clone(),reply:Some(reply),locale:crate::i18n_catalog::current_locale()}).is_err(){
             self.worker=None;
-            if let Some(d)=&mut self.dialog{d.status="Предпросмотр прерван. Повторите.".into();d.busy=false;d.ready=None;d.frame=None;}
+            if let Some(d)=&mut self.dialog{d.status=t(UiKey::PdfPreviewInterrupted).into();d.busy=false;d.ready=None;d.frame=None;}
             return Task::none();
         }
         self.pending=Some((job_id,cancel,page));
-        Task::perform(async move{receive.await.unwrap_or_else(|_|Err("Работа прервана".into()))},
+        let interrupted=t(UiKey::PdfWorkInterrupted);
+        Task::perform(async move{receive.await.unwrap_or_else(|_|Err(interrupted.into()))},
             move|r|Message::Publication(Action::Completed(dialog_id,job_id,r)))
     }
 }
 impl App{
     pub(super) fn publication_scope_choices(&self)->Vec<ScopeChoice>{
-        let mut v=vec![ScopeChoice{scope:PublicationScope::All,label:"Весь проект".into()}];
+        let mut v=vec![ScopeChoice{scope:PublicationScope::All,label:t(UiKey::ExportWholeProject).into()}];
         if let Some(project)=&self.project{
             if let Some(row)=self.pages.iter().find(|r|r.id==project.page_id&&r.kind==RowKind::Page){
-                v.push(ScopeChoice{scope:PublicationScope::Chapter(row.id),label:format!("Текущая глава: {}",row.title)});
+                v.push(ScopeChoice{scope:PublicationScope::Chapter(row.id),label:f(UiKey::PdfCurrentChapter,&[("p0",&row.title)])});
             }
         }
         for r in self.pages.iter().filter(|r|r.kind==RowKind::Folder){
@@ -257,7 +287,7 @@ impl App{
                 let Some(row)=self.pages.iter().find(|r|r.id==p)else{break;};
                 labels.push(row.title.clone());parent=row.parent_id;
             }
-            labels.reverse();v.push(ScopeChoice{scope:PublicationScope::Folder(r.id),label:format!("Папка: {}",labels.join(" / "))});
+            labels.reverse();v.push(ScopeChoice{scope:PublicationScope::Folder(r.id),label:f(UiKey::ExportFolder,&[("p0",&labels.join(" / "))])});
         }v
     }
     pub(super) fn publication_dirty(&self)->bool{
@@ -268,14 +298,14 @@ impl App{
         let Some(d)=&mut self.publication.dialog else{return Task::none();};
         if d.busy||d.picking{return Task::none();}
         if dirty {
-            d.dirty_required=true; d.invalidate();d.status="Сохраните изменения для вёрстки".into();return Task::none();
+            d.dirty_required=true; d.invalidate();d.status=t(UiKey::PdfSaveChangesForLayout).into();return Task::none();
         }
         d.dirty_required=false;
         if d.epoch!=self.image_project_epoch||!self.project.as_ref().is_some_and(|p|p.db.path()==d.path){self.publication.reset();return Task::none();}
         let config=match d.draft.config(){Ok(c)=>c,Err(e)=>{d.invalidate();d.status=e;return Task::none();}};
         let id=d.id;let path=d.path.clone();let scope=d.draft.scope.scope;let footer=d.draft.footer.trim().to_owned();
         let world_links=if d.draft.world_links_as_text{PrintWorldLinks::AsText}else{PrintWorldLinks::Strict};
-        d.ready=None;d.frame=None;d.busy=true;d.status="Подготовка печатных листов…".into();
+        d.ready=None;d.frame=None;d.busy=true;d.status=t(UiKey::PdfPreparingPrintSheets).into();
         let session=self.publication.next_id();
         self.publication.send(id,Request::Prepare{session,path,scope,config,footer,world_links})
     }
@@ -283,7 +313,7 @@ impl App{
         match a{
             Action::Open=>{
                 self.menu_open=None;
-                if self.pending_export.is_some(){self.status="Сначала завершите выбор файла для экспорта JSON.".into();return Task::none();}
+                if self.pending_export.is_some(){self.set_notice_label(NoticeKind::General,UiKey::PdfFinishJsonPicker);return Task::none();}
                 if self.publication.open()||self.creation_draft.is_some()||self.object_rename.is_some()||self.pending_tree_delete.is_some()
                     ||self.pending_world_delete.is_some()||self.shortcuts_open||self.inline_name_open()||self.map_studio.removal_guard.is_some(){return Task::none();}
                 let Some(project)=&self.project else{return Task::none();};
@@ -299,7 +329,7 @@ impl App{
                 if let Some(d)=&mut self.publication.dialog{
                     if d.busy{
                         if let Some((_,flag,_))=&self.publication.pending{flag.store(true,Ordering::Release);}
-                        d.close_when_cancelled=true;d.status="Отмена…".into();return Task::none();
+                        d.close_when_cancelled=true;d.status=t(UiKey::PdfCancelling).into();return Task::none();
                     }
                 }
                 self.publication.reset();if self.float_drag.is_some_and(|(k,_)|k==FloatKind::Publication){self.float_drag=None;}
@@ -309,7 +339,7 @@ impl App{
                     // Only the explicit manuscript save flow, never a hidden
                     // save-all of unrelated world/board/map drafts.
                     if self.save_project(){return self.publication_apply();}
-                    if let Some(d)=&mut self.publication.dialog{d.status=self.status.clone();}
+                    let display=self.display_notice(&self.status);if let Some(d)=&mut self.publication.dialog{d.status=display;}
                 }
             },
             Action::Apply=>return self.publication_apply(),
@@ -321,7 +351,7 @@ impl App{
                 if d.epoch!=self.image_project_epoch||!self.project.as_ref().is_some_and(|p|p.db.path()==d.path){self.publication.reset();return Task::none();}
                 d.busy=false;
                 if d.close_when_cancelled{
-                    if let Ok(Reply::Saved(path,_))=&result{self.status=format!("PDF сохранён: {}",path.display());}
+                    if let Ok(Reply::Saved(path,_))=&result{self.set_notice(NoticeKind::General,UiKey::PdfSavedPath,&[("p0",&path.display().to_string())]);}
                     self.publication.reset();return Task::none();
                 }
                 match result{
@@ -330,12 +360,12 @@ impl App{
                             if d.ready!=Some(expected)||session!=expected||frame.sheet_index!=index||d.frame.is_none(){d.invalidate();return Task::none();}
                             // Cancel may race with an already computed result. Keep the
                             // last *visible* sheet and the same prepared save scope.
-                            if flag.load(Ordering::Acquire){d.status="Переход отменён".into();return Task::none();}
+                            if flag.load(Ordering::Acquire){d.status=t(UiKey::PdfNavigationCancelled).into();return Task::none();}
                         }
-                        d.frame=Some(Frame::new(&frame));d.status=if d.draft.world_links_as_text{"Предпросмотр готов · ссылки на объекты мира печатаются как текст"}else{"Предпросмотр готов"}.into();
+                        d.frame=Some(Frame::new(&frame));d.status=if d.draft.world_links_as_text{t(UiKey::PdfPreviewReadyLinksText)}else{t(UiKey::PdfPreviewReady)}.into();
                         d.ready=Some(session);
                     },
-                    Ok(Reply::Saved(path,n))=>{self.status=format!("PDF сохранён: {} ({} КБ)",path.display(),n/1024);self.publication.reset();},
+                    Ok(Reply::Saved(path,n))=>{self.set_notice(NoticeKind::General,UiKey::PdfSavedSize,&[("p0",&path.display().to_string()),("p1",&(n/1024).to_string())]);self.publication.reset();},
                     Ok(Reply::ExportFailed(session,error))=>{
                         if d.ready==Some(session)&&d.frame.is_some(){d.status=error;}
                         else{d.invalidate();}
@@ -352,14 +382,14 @@ impl App{
                 let Some((expected,session))=d.pick_request else{return Task::none();};
                 if request!=expected||!d.picking||d.ready!=Some(session)||d.epoch!=self.image_project_epoch{return Task::none();}
                 d.picking=false;d.pick_request=None;
-                let Some(path)=path else{d.status="Сохранение отменено".into();return Task::none();};
-                d.busy=true;d.status="Создание PDF…".into();let id=d.id;
+                let Some(path)=path else{d.status=t(UiKey::PdfSaveCancelled).into();return Task::none();};
+                d.busy=true;d.status=t(UiKey::PdfCreating).into();let id=d.id;
                 return self.publication.send(id,Request::Export{session,path});
             },
             other=>{
                 let Some(d)=&mut self.publication.dialog else{return Task::none();};
                 if matches!(other,Action::CancelWork){
-                    if let Some((_,flag,_))=&self.publication.pending{flag.store(true,Ordering::Release);d.status="Отмена…".into();}
+                    if let Some((_,flag,_))=&self.publication.pending{flag.store(true,Ordering::Release);d.status=t(UiKey::PdfCancelling).into();}
                     return Task::none();
                 }
                 if d.busy||d.picking{return Task::none();}
@@ -385,7 +415,7 @@ impl App{
                         let Some(frame)=&d.frame else{return Task::none();};
                         let target=if matches!(other,Action::Prev){frame.index.saturating_sub(1)}else{(frame.index+1).min(frame.total.saturating_sub(1))};
                         if target==frame.index{return Task::none();}
-                        d.busy=true;d.status="Подготовка листа…".into();let id=d.id;
+                        d.busy=true;d.status=t(UiKey::PdfPreparingSheet).into();let id=d.id;
                         return self.publication.send(id,Request::Page{session,index:target});
                     },
                     Action::Export=>{
@@ -393,8 +423,9 @@ impl App{
                         let request=self.publication.next_id();
                         let d=self.publication.dialog.as_mut().unwrap();
                         d.picking=true;d.pick_request=Some((request,session));
-                        self.dialog_task=Some(super::project_creation::pick_save_dialog(self.main_window_id,||rfd::AsyncFileDialog::new()
-                            .set_title("Сохранить печатное издание").add_filter("PDF",&["pdf"]).set_file_name("WorldWriter.pdf"))
+                        let locale=self.settings.language;
+                        self.dialog_task=Some(super::project_creation::pick_save_dialog_with(self.main_window_id,move||rfd::AsyncFileDialog::new()
+                            .set_title(tr(locale,UiKey::PdfSavePublication)).add_filter("PDF",&["pdf"]).set_file_name("WorldWriter.pdf"))
                             .map(move|path|Message::Publication(Action::Picked(request,path))));
                     },
                     _=>(),
@@ -408,7 +439,7 @@ impl App{
         let enabled=!d.busy&&!d.picking;
         let action=|a|Message::Publication(a);
         let cmd=|label:&'static str,a:Action,on:bool|{
-            button(text(label).size(FONT_UI)).padding([5.,8.]).style(ui_btn_style(on&&enabled)).on_press_maybe(enabled.then(||action(a)))
+            button(ltext(label).size(FONT_UI)).padding([5.,8.]).style(ui_btn_style(on&&enabled)).on_press_maybe(enabled.then(||action(a)))
         };
         let field=|label:&'static str,value:&str,which:Field|{
             let input=text_input("",value).padding([5.,7.]).style(input_style).width(Length::Fixed(74.));
@@ -416,22 +447,22 @@ impl App{
             // The reducer still guards queued events during preparation/picking.
             let input=if enabled{input.on_input(move|s|Message::Publication(Action::Field(which,s)))}
                 else{input.style(|theme,status|{let mut s=input_style(theme,status);s.value=pal_muted();s})};
-            row![text(label).size(FONT_SMALL).width(Length::Fill),input].align_y(iced::Alignment::Center).spacing(6)
+            row![ltext(label).size(FONT_SMALL).width(Length::Fill),input].align_y(iced::Alignment::Center).spacing(6)
         };
-        let formats=PaperFormat::ALL.into_iter().map(FormatChoice).collect::<Vec<_>>();
+        let formats=PaperFormat::ALL.into_iter().map(|paper|FormatChoice(paper,self.settings.language)).collect::<Vec<_>>();
         // A disabled, read-only control retains the selected value but cannot
         // open a picker or emit a change while the snapshot worker is busy.
         let format:Element<'_,Message>=if enabled{
-            pick_list(formats,Some(FormatChoice(d.draft.format)),|f|Message::Publication(Action::ChooseFormat(f))).width(Length::Fill).style(combo_style).menu_style(combo_menu_style).into()
-        }else{button(text(FormatChoice(d.draft.format).to_string())).width(Length::Fill).padding(5.).style(ui_btn_style(false)).into()};
+            pick_list(formats,Some(FormatChoice(d.draft.format,self.settings.language)),|f|Message::Publication(Action::ChooseFormat(f))).width(Length::Fill).text_shaping(export_control_shaping()).font(export_control_font()).style(combo_style).menu_style(combo_menu_style).into()
+        }else{button(ltext(FormatChoice(d.draft.format,self.settings.language).to_string())).width(Length::Fill).padding(5.).style(ui_btn_style(false)).into()};
         let scope:Element<'_,Message>=if enabled{
-            pick_list(d.scopes.clone(),Some(d.draft.scope.clone()),|s|Message::Publication(Action::ChooseScope(s))).width(Length::Fill).style(combo_style).menu_style(combo_menu_style).into()
-        }else{button(text(d.draft.scope.to_string()).wrapping(iced::widget::text::Wrapping::None)).width(Length::Fill).padding(5.).style(ui_btn_style(false)).into()};
+            pick_list(d.scopes.clone(),Some(d.draft.scope.clone()),|s|Message::Publication(Action::ChooseScope(s))).width(Length::Fill).text_shaping(export_control_shaping()).font(export_control_font()).style(combo_style).menu_style(combo_menu_style).into()
+        }else{button(ltext(d.draft.scope.to_string()).wrapping(iced::widget::text::Wrapping::None)).width(Length::Fill).padding(5.).style(ui_btn_style(false)).into()};
         let mut left=column![
-            row![cmd("Документ A4",Action::PresetA4,!d.draft.mirror&&d.draft.format==PaperFormat::A4),cmd("Книга A5",Action::PresetA5,d.draft.mirror&&d.draft.format==PaperFormat::A5)].spacing(6),
-            text("Формат листа").size(FONT_SMALL),
+            row![cmd(t(UiKey::PdfA4Document),Action::PresetA4,!d.draft.mirror&&d.draft.format==PaperFormat::A4),cmd(t(UiKey::PdfA5Book),Action::PresetA5,d.draft.mirror&&d.draft.format==PaperFormat::A5)].spacing(6),
+            ltext(t(UiKey::PdfSheetFormat)).size(FONT_SMALL),
             format,
-            text("Область издания").size(FONT_SMALL),
+            ltext(t(UiKey::PdfPublicationScope)).size(FONT_SMALL),
             scope,
         ].spacing(6).width(Length::Fixed(320.));
         let full=match d.draft.scope.scope{
@@ -442,63 +473,63 @@ impl App{
             // The one-line picker and its disabled/busy counterpart always
             // keep their size. Show the untruncated path only when needed;
             // it is independently bounded so the rest of the form stays usable.
-            let details=container(text(full.clone()).size(FONT_SMALL).width(Length::Fill)
+            let details=container(ltext(full.clone()).size(FONT_SMALL).width(Length::Fill)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph))
                 .padding(iced::Padding{top:0.,right:12.,bottom:0.,left:0.});
-            left=left.push(text("Полный путь").size(FONT_SMALL).color(pal_muted()))
+            left=left.push(ltext(t(UiKey::ExportFullPathLabel)).size(FONT_SMALL).color(pal_muted()))
                 .push(container(scrollable(details).height(Length::Shrink).width(Length::Fill)).max_height(64.));
         }
-        left=left.push(hline()).push(text("Поля, мм").size(FONT_UI))
-            .push(field("Верхнее",&d.draft.top,Field::Top))
-            .push(field("Нижнее",&d.draft.bottom,Field::Bottom))
-            .push(field(if d.draft.mirror{"Внутреннее"}else{"Левое"},&d.draft.left,Field::Left))
-            .push(field(if d.draft.mirror{"Внешнее"}else{"Правое"},&d.draft.right,Field::Right))
-            .push(field("Переплёт",&d.draft.gutter,Field::Gutter))
-            .push(checkbox("Зеркальные поля",d.draft.mirror).size(16).spacing(8).text_size(FONT_SMALL).width(Length::Fill)
-                .style(print_checkbox_style).on_toggle_maybe(enabled.then_some(|_|Message::Publication(Action::Mirror))))
+        left=left.push(hline()).push(ltext(t(UiKey::PdfMarginsMm)).size(FONT_UI))
+            .push(field(t(UiKey::PdfMarginTop),&d.draft.top,Field::Top))
+            .push(field(t(UiKey::PdfMarginBottom),&d.draft.bottom,Field::Bottom))
+            .push(field(if d.draft.mirror{t(UiKey::PdfMarginInner)}else{t(UiKey::PdfMarginLeft)},&d.draft.left,Field::Left))
+            .push(field(if d.draft.mirror{t(UiKey::PdfMarginOuter)}else{t(UiKey::PdfMarginRight)},&d.draft.right,Field::Right))
+            .push(field(t(UiKey::PdfGutter),&d.draft.gutter,Field::Gutter))
+            .push(checkbox(t(UiKey::PdfMirrorMargins),d.draft.mirror).size(16).spacing(8).text_size(FONT_SMALL).width(Length::Fill)
+                .text_shaping(export_control_shaping()).font(export_control_font()).style(print_checkbox_style).on_toggle_maybe(enabled.then_some(|_|Message::Publication(Action::Mirror))))
             .push(hline())
-            .push(checkbox("Номера страниц",d.draft.numbers).size(16).spacing(8).text_size(FONT_SMALL).width(Length::Fill)
-                .style(print_checkbox_style).on_toggle_maybe(enabled.then_some(|_|Message::Publication(Action::Numbers))));
+            .push(checkbox(t(UiKey::PdfPageNumbers),d.draft.numbers).size(16).spacing(8).text_size(FONT_SMALL).width(Length::Fill)
+                .text_shaping(export_control_shaping()).font(export_control_font()).style(print_checkbox_style).on_toggle_maybe(enabled.then_some(|_|Message::Publication(Action::Numbers))));
         if d.draft.numbers{
-            let footer=text_input("Установленный шрифт",&d.draft.footer).padding([5.,7.]).style(input_style);
+            let footer=text_input(t(UiKey::PdfInstalledFont),&d.draft.footer).font(export_control_font()).padding([5.,7.]).style(input_style);
             let footer=if enabled{footer.on_input(|s|Message::Publication(Action::Field(Field::Footer,s)))}
                 else{footer.style(|theme,status|{let mut s=input_style(theme,status);s.value=pal_muted();s})};
-            left=left.push(field("Первый номер",&d.draft.first,Field::First))
-                .push(text("Гарнитура номеров").size(FONT_SMALL))
+            left=left.push(field(t(UiKey::PdfFirstNumber),&d.draft.first,Field::First))
+                .push(ltext(t(UiKey::PdfPageNumberTypeface)).size(FONT_SMALL))
                 .push(footer);
         }
         left=left.push(hline())
-            .push(checkbox(WORLD_LINK_LABEL,d.draft.world_links_as_text).size(16).spacing(8).text_size(FONT_SMALL).width(Length::Fill)
-                .style(print_checkbox_style).on_toggle_maybe(enabled.then_some(|on|Message::Publication(Action::WorldLinksAsText(on)))));
-        if d.dirty_required{left=left.push(text("Сохраните изменения для вёрстки").size(FONT_SMALL)).push(cmd("Сохранить изменения",Action::Save,false));}
-        else{left=left.push(cmd("Обновить предпросмотр",Action::Apply,false));}
+            .push(checkbox(t(UiKey::PdfPrintWorldLinksAsText),d.draft.world_links_as_text).size(16).spacing(8).text_size(FONT_SMALL).width(Length::Fill)
+                .text_shaping(export_control_shaping()).font(export_control_font()).style(print_checkbox_style).on_toggle_maybe(enabled.then_some(|on|Message::Publication(Action::WorldLinksAsText(on)))));
+        if d.dirty_required{left=left.push(ltext(t(UiKey::PdfSaveChangesForLayout)).size(FONT_SMALL)).push(cmd(t(UiKey::ExportSaveChanges),Action::Save,false));}
+        else{left=left.push(cmd(t(UiKey::PdfRefreshPreview),Action::Apply,false));}
         let mut right=column![].spacing(6).width(Length::Fill);
         if let Some(f)=&d.frame {
             right=right.push(row![
-                button(text("‹").size(FONT_UI)).padding(5.).style(ui_btn_style(false)).on_press_maybe((enabled&&f.index>0).then(||action(Action::Prev))),
+                button(ltext("‹").size(FONT_UI)).padding(5.).style(ui_btn_style(false)).on_press_maybe((enabled&&f.index>0).then(||action(Action::Prev))),
                 horizontal_space(),
-                text(format!("Лист {} / {}{}",f.index+1,f.total,f.number.map(|n|format!(" · № {n}")).unwrap_or_default())).size(FONT_SMALL),
+                ltext(crate::i18n_catalog::f(UiKey::PdfSheetCount,&[("p0",&(f.index+1).to_string()),("p1",&f.total.to_string()),("p2",&f.number.map(|n|format!(" · № {n}")).unwrap_or_default())])).size(FONT_SMALL),
                 horizontal_space(),
-                button(text("›").size(FONT_UI)).padding(5.).style(ui_btn_style(false)).on_press_maybe((enabled&&f.index+1<f.total).then(||action(Action::Next))),
+                button(ltext("›").size(FONT_UI)).padding(5.).style(ui_btn_style(false)).on_press_maybe((enabled&&f.index+1<f.total).then(||action(Action::Next))),
             ].spacing(5).align_y(iced::Alignment::Center))
             .push(container(Image::new(f.handle.clone()).width(Length::Fixed(f.width as f32)).height(Length::Fixed(f.height as f32))).width(Length::Fill).center_x(Length::Fill))
-            .push(text(format!("{:.1} × {:.1} мм",f.pt_w*25.4/72.,f.pt_h*25.4/72.)).size(FONT_SMALL).color(pal_muted()));
+            .push(ltext(crate::i18n_catalog::f(UiKey::PdfDimensions,&[("p0",&format!("{:.1}",f.pt_w*25.4/72.)),("p1",&format!("{:.1}",f.pt_h*25.4/72.))])).size(FONT_SMALL).color(pal_muted()));
         }else{
-            right=right.push(container(text(if d.busy{"Подготовка листов…"}else{"Предпросмотр ещё не подготовлен"}).size(FONT_UI).color(pal_muted()))
+            right=right.push(container(ltext(if d.busy{t(UiKey::PdfPreparingSheets)}else{t(UiKey::PdfPreviewNotReady)}).size(FONT_UI).color(pal_muted()))
                 .width(Length::Fill).height(Length::Fixed(435.)).center_x(Length::Fill).center_y(Length::Fixed(435.)));
         }
-        right=right.push(text(&d.status).size(FONT_SMALL));
+        right=right.push(ltext(&d.status).size(FONT_SMALL));
         let can_export=enabled&&d.ready.is_some()&&d.frame.is_some();
         let body=column![
             row![left,right].spacing(14),
             hline(),
-            row![text("Экспорт сохранённого текста, без рукописных пометок").size(FONT_SMALL).color(pal_muted()).width(Length::Fill),
-                if d.busy {button(text("Отменить").size(FONT_UI)).padding(6.).style(ui_btn_style(false)).on_press(action(Action::CancelWork))}
-                else{button(text("Закрыть").size(FONT_UI)).padding(6.).style(ui_btn_style(false)).on_press(action(Action::Close))},
-                button(text("Сохранить PDF…").size(FONT_UI)).padding([6.,10.]).style(ui_btn_style(false)).on_press_maybe(can_export.then(||action(Action::Export)))
+            row![ltext(t(UiKey::PdfSavedTextOnly)).size(FONT_SMALL).color(pal_muted()).width(Length::Fill),
+                if d.busy {button(ltext(t(UiKey::PdfCancelAction)).size(FONT_UI)).padding(6.).style(ui_btn_style(false)).on_press(action(Action::CancelWork))}
+                else{button(ltext(t(UiKey::ExportClose)).size(FONT_UI)).padding(6.).style(ui_btn_style(false)).on_press(action(Action::Close))},
+                button(ltext(t(UiKey::PdfSavePdf)).size(FONT_UI)).padding([6.,10.]).style(ui_btn_style(false)).on_press_maybe(can_export.then(||action(Action::Export)))
             ].spacing(6).align_y(iced::Alignment::Center)
         ].spacing(8);
-        Some(self.float_window(FloatKind::Publication,"Вёрстка и экспорт PDF",WIDTH,self.publication.pos,action(Action::Close),body.into()))
+        Some(self.float_window(FloatKind::Publication,t(UiKey::PdfLayoutExportTitle),WIDTH,self.publication.pos,action(Action::Close),body.into()))
     }
 }
 
@@ -1020,6 +1051,49 @@ mod tests{
             assert_eq!(ProjectDatabase::open(&db_path).unwrap().list_pages().unwrap(),saved);
             assert_eq!(app.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get::<_,i64>(0)).unwrap(),changes);
         });
+    }
+
+    #[test]
+    fn actual_localized_pdf_dialog_selects_exact_scope_at_minimum(){
+        use crate::i18n::{Locale};use crate::i18n_catalog::{tr,UiKey};
+        let td=tempfile::tempdir().unwrap();crate::settings::with_test_file(td.path().join("settings.json"),||{
+            let path=td.path().join("localized.pdf-source.nw");let db=ProjectDatabase::open(&path).unwrap();
+            let chapter=db.create_page("Авторское имя · 原稿",PageKind::Page,None).unwrap();let saved=db.list_pages().unwrap();drop(db);
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));
+            let size=Size::new(1500.,800.);let _=app.update(Message::WindowResized(win,size.width,size.height));app.open_path(path.clone());
+            for locale in Locale::ALL{
+                app.settings.language=locale;let _=app.update(Message::Tool(crate::Tool::SetDark));
+                // A dirty manuscript shows the save gate without preparing a PDF worker.
+                app.editor_dirty_since=Some(std::time::Instant::now());let _=app.update(Message::Publication(Action::Open));
+                let mut tree=Tree::empty();let d=app.publication.dialog.as_ref().expect("PDF opened");
+                assert!(d.scopes.iter().any(|c|c.scope==PublicationScope::All&&c.label==tr(locale,UiKey::ExportWholeProject)));
+                assert!(d.scopes.iter().any(|c|c.scope==PublicationScope::Chapter(chapter)&&c.label.contains("Авторское имя")));
+                let labels=scope_labels(&app,&mut tree,size,Some(&format!("pdf-locale-{}",locale.code())));
+                let rect=app.float_metrics.borrow()[&FloatKind::Publication].rect;
+                for key in [UiKey::PdfLayoutExportTitle,UiKey::PdfSheetFormat,UiKey::PdfPublicationScope,UiKey::PdfMirrorMargins,UiKey::PdfSavePdf]{
+                    let label=tr(locale,key);let (_,actual)=labels.iter().find(|(s,r)|s==label&&rect.contains(r.center())).unwrap_or_else(||panic!("missing {locale:?}/{key:?}",));
+                    assert!(rect.contains(actual.center()));
+                }
+                // Deferred Display runs outside the view locale scope, but the choice carries its own locale.
+                let format=FormatChoice(PaperFormat::A4,locale).to_string();assert!(format.contains("A4"));assert_eq!(format.contains("мм"),locale==Locale::Ru);
+                let close=scope_choose_button(&app,&mut tree,size,tr(locale,UiKey::ExportClose),|m|matches!(m,Message::Publication(Action::Close)));
+                apply(&mut app,close);assert!(!app.publication.open());app.editor_dirty_since=None;
+                assert_eq!(ProjectDatabase::open(&path).unwrap().list_pages().unwrap(),saved);
+            }
+        });
+    }
+
+    #[test]
+    fn actual_pdf_typed_diagnostic_keeps_legacy_details_and_projects_five_locales(){
+        use crate::i18n::Locale;use crate::i18n_catalog::{UiKey,tr};
+        let td=tempfile::tempdir().unwrap();let missing=td.path().join("does-not-exist");
+        let error=match FontSet::load_local(Some(&missing)){Err(error)=>error,Ok(_)=>panic!("missing folder must fail")};
+        assert_eq!(error.to_string(),"Font directory does not exist");
+        let typed=error.downcast_ref::<writer_world_pdf::PdfDiagnostic>().expect("actual typed producer");
+        assert_eq!(typed.code,"PdfFontDirectoryMissing");
+        let arg=pdf_error_arg(error.as_ref());
+        for locale in Locale::ALL{assert_eq!(arg.render(locale),tr(locale,UiKey::PdfFontDirectoryMissing));}
+        assert!(!missing.exists());
     }
 
 }

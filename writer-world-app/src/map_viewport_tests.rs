@@ -2,7 +2,7 @@ use super::*;
 
 fn canvas_click(app: &App, bounds: Rectangle, screen: Point, key: mouse::Button) -> Message {
     let board = MapCanvas{
-        drawing_scope:None,
+        locale:i18n::Locale::Ru,drawing_scope:None,
         map: &app.map,
         selected: None,
         multi: &app.map_multi,
@@ -17,7 +17,7 @@ fn canvas_click(app: &App, bounds: Rectangle, screen: Point, key: mouse::Button)
         viewport: &app.map_studio.viewport,
         drawing_mode: false,erasing:false,
         drawing_preview: &[],eraser_preview:None,
-        drawing_preview_color: writer_world_core::map_model::DRAWING_COLOR,
+        drawing_preview_color: writer_world_core::map_model::DRAWING_COLOR,drawing_preview_width:writer_world_core::map_model::DRAWING_WIDTH as f32,
         image_handles: &app.map_image_handles,
         world_object_names: &app.map_world_object_names,
     };

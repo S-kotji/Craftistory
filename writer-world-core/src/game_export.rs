@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, Row};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use crate::recipe::{recipe_category, linked_ingredient_ids};
+use crate::recipe::{recipe_category, linked_ingredient_ids_typed};
 
 type Assets = BTreeSet<String>;
 fn asset(raw: &str, assets: &mut Assets) -> Option<String> {
@@ -14,21 +14,36 @@ fn asset(raw: &str, assets: &mut Assets) -> Option<String> {
     assets.insert(id.clone());
     Some(id)
 }
-fn invalid(reason: impl Into<String>) -> Error { Error::Validation(reason.into()) }
+fn invalid(reason: impl Into<crate::error::ValidationMessage>) -> Error { Error::Validation(reason.into()) }
 // Only user-visible names and stable IDs belong in diagnostics. In
 // particular never include arbitrary malformed JSON values or asset paths.
-fn diagnostic_label(value:&str,limit:usize)->String{
+fn diagnostic_label(value:&str,limit:usize)->crate::error::ValidationMessage{
     let value=value.trim();
-    if value.is_empty(){return "Без названия".into();}
+    if value.is_empty(){return crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreDiagnosticUntitled,"Без названия",vec![]);}
     let mut label:String=value.chars().take(limit).map(|c|if c.is_control(){' '}else{c}).collect();
     if value.chars().nth(limit).is_some(){label.push('…');}
-    label
+    label.into()
 }
-fn diagnostic_title(value:&str)->String{diagnostic_label(value,24)}
-fn diagnostic_id(value:&str)->String{
-    if value.is_empty(){"без ID".into()}else{diagnostic_label(value,64)}
+fn diagnostic_title(value:&str)->crate::error::ValidationMessage{diagnostic_label(value,24)}
+fn diagnostic_id(value:&str)->crate::error::ValidationMessage{
+    if value.is_empty(){crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreDiagnosticWithoutId,"без ID",vec![])}else{diagnostic_label(value,64)}
 }
-fn json_title(value:&Value)->String{diagnostic_title(value["title"].as_str().unwrap_or(""))}
+fn json_title(value:&Value)->crate::error::ValidationMessage{diagnostic_title(value["title"].as_str().unwrap_or(""))}
+fn map_title_message(title:&str,legacy:bool)->crate::error::ValidationMessage{
+    if legacy{crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreDiagnosticMap,"Карта",vec![])}
+    else{diagnostic_title(title)}
+}
+fn json_map_title(map:&Value)->crate::error::ValidationMessage{
+    map_title_message(map["title"].as_str().unwrap_or(""),map["page_id"].is_null()&&map["id"]=="legacy")
+}
+fn missing_endpoint_message(source_exists:bool,target_exists:bool)->crate::error::ValidationMessage{
+    use crate::error::{DiagnosticCode as C,ValidationMessage as M};
+    match (source_exists,target_exists){
+        (false,true)=>M::localized(C::CoreMissingRouteSource,"источник",vec![]),
+        (true,false)=>M::localized(C::CoreMissingRouteTarget,"цель",vec![]),
+        _=>M::localized(C::CoreMissingRouteBothEnds,"оба конца",vec![]),
+    }
+}
 fn id(row: &Row<'_>, index: usize) -> rusqlite::Result<String> { Ok(row.get::<_, i64>(index)?.to_string()) }
 fn ref_id(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<String>> {
     Ok(row.get::<_, Option<i64>>(index)?.map(|v| v.to_string()))
@@ -37,7 +52,7 @@ fn s(row: &Row<'_>, index: usize) -> rusqlite::Result<String> { row.get(index) }
 fn n(row: &Row<'_>, index: usize) -> rusqlite::Result<i64> { row.get(index) }
 fn f(row: &Row<'_>, index: usize) -> Result<f64> {
     let v: f64 = row.get(index)?;
-    if v.is_finite() { Ok(v) } else { Err(invalid("Некорректная геометрия карточки")) }
+    if v.is_finite() { Ok(v) } else { Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreInvalidCardGeometry, "Некорректная геометрия карточки", vec![]))) }
 }
 fn query<P: rusqlite::Params>(db: &Connection, sql: &str, args: P, mut decode: impl FnMut(&Row<'_>) -> Result<Value>) -> Result<Vec<Value>> {
     let mut stmt = db.prepare(sql)?;
@@ -112,9 +127,9 @@ fn portable_extra(raw: &str, assets: &mut Assets) -> Result<String> {
 
 fn map_record(db: &Connection, map_id: &str, page_id: Option<&str>, title: &str, key: &str, assets: &mut Assets) -> Result<Value> {
     let raw: Option<String> = db.query_row("SELECT value FROM project_meta WHERE key=?1",[key],|r|r.get(0)).optional()?;
-    let map_title=diagnostic_title(title);
+    let map_title=map_title_message(title,page_id.is_none());
     let raw: Option<Value> = raw.map(|s|serde_json::from_str(&s)
-        .map_err(|_|invalid(format!("Карта #{map_id} «{map_title}»: некорректный JSON. Проверьте карту.")))).transpose()?;
+        .map_err(|_|invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportMapInvalidJson, format!("Карта #{map_id} «{map_title}»: некорректный JSON. Проверьте карту."), vec![("map_id", crate::error::DiagnosticArg::Literal(map_id.to_string())), ("map_title", map_title.as_arg())])))).transpose()?;
     // The existing readability guard also rejects malformed marker world
     // IDs. Surface that specific location without accepting any older or
     // other invalid workspace shape that was previously rejected.
@@ -123,16 +138,16 @@ fn map_record(db: &Connection, map_id: &str, page_id: Option<&str>, title: &str,
             .into_iter().flatten().find(|m|m.get("world_object_id").is_some_and(|v|!v.is_null()&&marker_world_object_id(v).is_none())){
             let marker_id=diagnostic_id(marker["id"].as_str().unwrap_or(""));
             let marker_title=json_title(marker);
-            return Err(invalid(format!("Карта #{map_id}, метка «{marker_id}»: некорректный ID объекта мира (world_object_id). «{map_title}» / «{marker_title}». Проверьте связь.")));
+            return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportMarkerInvalidWorldId, format!("Карта #{map_id}, метка «{marker_id}»: некорректный ID объекта мира (world_object_id). «{map_title}» / «{marker_title}». Проверьте связь."), vec![("map_id", crate::error::DiagnosticArg::Literal(map_id.to_string())), ("marker_id", marker_id.as_arg()), ("map_title", map_title.as_arg()), ("marker_title", marker_title.as_arg())])));
         }
-        return Err(invalid(format!("Карта #{map_id} «{map_title}»: неподдерживаемые данные. Проверьте карту.")));
+        return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportMapUnsupportedData, format!("Карта #{map_id} «{map_title}»: неподдерживаемые данные. Проверьте карту."), vec![("map_id", crate::error::DiagnosticArg::Literal(map_id.to_string())), ("map_title", map_title.as_arg())])));
     }
     let mut seen = HashSet::new();
     for marker in raw.as_ref().and_then(|v|v.get("markers")).and_then(Value::as_array).into_iter().flatten() {
-        let i=marker.get("id").and_then(Value::as_str).filter(|s|!s.is_empty()).ok_or_else(||invalid(format!("Карта #{map_id} «{map_title}»: метка без ID. Проверьте карту.")))?;
-        if !seen.insert(i) { return Err(invalid(format!("Карта #{map_id} «{map_title}»: дублирующийся ID метки «{}». Проверьте карту.",diagnostic_id(i)))); }
+        let i=marker.get("id").and_then(Value::as_str).filter(|s|!s.is_empty()).ok_or_else(||invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportMarkerMissingId, format!("Карта #{map_id} «{map_title}»: метка без ID. Проверьте карту."), vec![("map_id", crate::error::DiagnosticArg::Literal(map_id.to_string())), ("map_title", map_title.as_arg())])))?;
+        if !seen.insert(i) { return Err(invalid({ let __diagnostic_p0 = &(diagnostic_id(i)); crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportDuplicateMarkerId, format!("Карта #{map_id} «{map_title}»: дублирующийся ID метки «{}». Проверьте карту.", __diagnostic_p0), vec![("map_id", crate::error::DiagnosticArg::Literal(map_id.to_string())), ("map_title", map_title.as_arg()), ("p0", __diagnostic_p0.as_arg())]) })); }
         if marker.get("world_object_id").is_some_and(|v|!v.is_null()&&marker_world_object_id(v).is_none()){
-            return Err(invalid(format!("Карта #{map_id}, метка «{}»: некорректный ID объекта мира (world_object_id). «{map_title}» / «{}». Проверьте связь.",diagnostic_id(i),json_title(marker))));
+            return Err(invalid({ let __diagnostic_p0 = &(diagnostic_id(i)); let __diagnostic_p1 = &(json_title(marker)); crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportAnonymousMarkerInvalidWorldId, format!("Карта #{map_id}, метка «{}»: некорректный ID объекта мира (world_object_id). «{map_title}» / «{}». Проверьте связь.", __diagnostic_p0, __diagnostic_p1), vec![("map_id", crate::error::DiagnosticArg::Literal(map_id.to_string())), ("p0", __diagnostic_p0.as_arg()), ("map_title", map_title.as_arg()), ("p1", __diagnostic_p1.as_arg())]) }));
         }
     }
     let data = MapData::from_value(raw.clone());
@@ -147,23 +162,23 @@ fn map_record(db: &Connection, map_id: &str, page_id: Option<&str>, title: &str,
     let mut routes=Vec::new();
     for c in &data.connections {
         let i=c.get("id").and_then(Value::as_str).filter(|s|!s.is_empty())
-            .ok_or_else(||invalid(format!("Карта #{map_id} «{map_title}»: маршрут «{}» без ID. Проверьте карту.",json_title(c))))?;
-        if !route_ids.insert(i) { return Err(invalid(format!("Карта #{map_id} «{map_title}»: дублирующийся ID маршрута «{}». Проверьте карту.",diagnostic_id(i)))); }
+            .ok_or_else(||invalid({ let __diagnostic_p0 = &(json_title(c)); crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportRouteMissingId, format!("Карта #{map_id} «{map_title}»: маршрут «{}» без ID. Проверьте карту.", __diagnostic_p0), vec![("map_id", crate::error::DiagnosticArg::Literal(map_id.to_string())), ("map_title", map_title.as_arg()), ("p0", __diagnostic_p0.as_arg())]) }))?;
+        if !route_ids.insert(i) { return Err(invalid({ let __diagnostic_p0 = &(diagnostic_id(i)); crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportDuplicateRouteId, format!("Карта #{map_id} «{map_title}»: дублирующийся ID маршрута «{}». Проверьте карту.", __diagnostic_p0), vec![("map_id", crate::error::DiagnosticArg::Literal(map_id.to_string())), ("map_title", map_title.as_arg()), ("p0", __diagnostic_p0.as_arg())]) })); }
         let source=c.get("source_id").and_then(Value::as_str).unwrap_or("");
         let target=c.get("target_id").and_then(Value::as_str).unwrap_or("");
         match (seen.contains(source),seen.contains(target)){
             (true,true)=>{},
             (a,b)=>{
-                let missing=match(a,b){(false,true)=>"источник",(true,false)=>"цель",_=>"оба конца"};
+                let missing=missing_endpoint_message(a,b);
                 let route_id=diagnostic_id(i);let route_title=json_title(c);
-                return Err(invalid(format!("Карта #{map_id}, маршрут «{route_id}»: отсутствует метка ({missing}); #{} → #{}. «{map_title}» / «{route_title}». Проверьте связь.",diagnostic_id(source),diagnostic_id(target))));
+                return Err(invalid({ let __diagnostic_p0 = &(diagnostic_id(source)); let __diagnostic_p1 = &(diagnostic_id(target)); crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportRouteMissingMarker, format!("Карта #{map_id}, маршрут «{route_id}»: отсутствует метка ({missing}); #{} → #{}. «{map_title}» / «{route_title}». Проверьте связь.", __diagnostic_p0, __diagnostic_p1), vec![("map_id", crate::error::DiagnosticArg::Literal(map_id.to_string())), ("route_id", route_id.as_arg()), ("missing", missing.as_arg()), ("p0", __diagnostic_p0.as_arg()), ("p1", __diagnostic_p1.as_arg()), ("map_title", map_title.as_arg()), ("route_title", route_title.as_arg())]) }));
             }
         }
         let world = match c.get("world_object_id") {
             None | Some(Value::Null) => None,
             Some(v) => Some(marker_world_object_id(v).ok_or_else(||{
                 let route_id=diagnostic_id(i);let route_title=json_title(c);
-                invalid(format!("Карта #{map_id}, маршрут «{route_id}»: некорректный ID объекта мира (world_object_id). «{map_title}» / «{route_title}». Проверьте связь."))
+                invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportRouteInvalidWorldId, format!("Карта #{map_id}, маршрут «{route_id}»: некорректный ID объекта мира (world_object_id). «{map_title}» / «{route_title}». Проверьте связь."), vec![("map_id", crate::error::DiagnosticArg::Literal(map_id.to_string())), ("route_id", route_id.as_arg()), ("map_title", map_title.as_arg()), ("route_title", route_title.as_arg())]))
             })?.to_string()),
         };
         routes.push(json!({"id":i,"title":c.get("title").and_then(Value::as_str).unwrap_or(""),"source_id":source,"target_id":target,"color":c.get("color").and_then(Value::as_str).unwrap_or(""),"world_object_id":world}));
@@ -183,11 +198,11 @@ pub fn snapshot(project: &ProjectDatabase) -> Result<Value> {
         let i=id(r,0)?; let node=s(r,2)?; let title=s(r,3)?; let content=s(r,4)?;
         let mut board=None;let mut map=None;let mut html=String::new();let mut text=String::new();
         let kind=if node=="folder" {"folder"} else if let Some(b)=content.strip_prefix("ww:space:") {
-            let b=b.parse::<i64>().map_err(|_|invalid("Некорректная ссылка на доску"))?;
+            let b=b.parse::<i64>().map_err(|_|invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreInvalidBoardReference, "Некорректная ссылка на доску", vec![])))?;
             board=Some(b.to_string()); "board"
         } else if let Some(suffix)=content.strip_prefix("ww:map:") {
             let key=format!("map_workspace{suffix}");
-            if !map_keys.insert(key.clone()){return Err(invalid("Две страницы ссылаются на одну карту"));}
+            if !map_keys.insert(key.clone()){return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreTwoPagesSameMap, "Две страницы ссылаются на одну карту", vec![])));}
             maps.push(map_record(db,&i,Some(&i),&title,&key,&mut assets)?);
             map=Some(i.clone()); "map"
         } else {
@@ -223,7 +238,7 @@ pub fn snapshot(project: &ProjectDatabase) -> Result<Value> {
         if recipe_categories.contains(category_id.as_str()) && !extra.trim().is_empty() {
             let raw:Value=serde_json::from_str(&extra)?;
             if let Some(ingredients)=raw.get("ingredients") {
-                let links=linked_ingredient_ids(ingredients).map_err(|error|invalid(format!("Рецепт «{name}» (объект #{object_id}): {error}")))?;
+                let links=linked_ingredient_ids_typed(ingredients).map_err(|error|invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportRecipeDiagnostic, format!("Рецепт «{name}» (объект #{object_id}): {error}"), vec![("name", crate::error::DiagnosticArg::Literal(name.to_string())), ("object_id", crate::error::DiagnosticArg::Literal(object_id.to_string())), ("error", error.as_arg())])))?;
                 if !links.is_empty() {recipe_links.push((object_id.clone(),name.clone(),links));}
             }
         }
@@ -235,14 +250,18 @@ pub fn snapshot(project: &ProjectDatabase) -> Result<Value> {
             let raw=s(c,11)?;
             let portable=portable_extra(&raw,&mut assets)?;
             let card_id=id(c,0)?;let card_title=s(c,2)?;
-            let linked=ref_id(c,10).map_err(|_|invalid(format!("Доска #{b}, карточка #{card_id}: некорректный ID объекта мира (linked_object_id). «{display_board}» / «{}». Проверьте связь.",diagnostic_title(&card_title))))?;
+            let linked=ref_id(c,10).map_err(|_|invalid({ let __diagnostic_p0 = &(diagnostic_title(&card_title)); crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportBoardInvalidWorldId, format!("Доска #{b}, карточка #{card_id}: некорректный ID объекта мира (linked_object_id). «{display_board}» / «{}». Проверьте связь.", __diagnostic_p0), vec![("b", crate::error::DiagnosticArg::Literal(b.to_string())), ("card_id", crate::error::DiagnosticArg::Literal(card_id.to_string())), ("display_board", display_board.as_arg()), ("p0", __diagnostic_p0.as_arg())]) }))?;
             let mut item=json!({"id":card_id,"card_type":s(c,1)?,"title":card_title,"content":s(c,3)?,"x":f(c,4)?,"y":f(c,5)?,"width":f(c,6)?,"height":f(c,7)?,"color":s(c,8)?,"linked_object_type":s(c,9)?,"linked_object_id":linked,"extra_json":portable});
             let value:Value=serde_json::from_str(&portable)?;
             if let Some(fields)=value.get(crate::board_fields::KEY){
                 // Validate new authoritative structured data. Leave old raw
                 // extra unchanged in its established portable string shape.
-                crate::board_fields::BoardFields::read(&raw).map_err(|e|invalid(format!("Карточка {}: {e}",item["id"])))?;
+                crate::board_fields::BoardFields::read(&raw).map_err(|e|invalid({ let __diagnostic_p0 = &(item["id"]); crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreCardDiagnostic, format!("Карточка {}: {e}", __diagnostic_p0), vec![("p0", crate::error::DiagnosticArg::Literal(__diagnostic_p0.to_string())), ("e", e.0.as_arg())]) }))?;
                 item["board_fields"]=fields.clone();
+            }
+            if value.get(crate::board_adaptive::KEY).is_some(){
+                let fields=crate::board_adaptive::AdaptiveFields::read(&raw).map_err(|e|invalid({ let __diagnostic_p0 = &(item["id"].as_str().unwrap_or("")); crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreAdaptiveExportInvalid, format!("Доска #{b}, карточка #{}: {e}", __diagnostic_p0), vec![("b", crate::error::DiagnosticArg::Literal(b.to_string())), ("p0", crate::error::DiagnosticArg::Literal(__diagnostic_p0.to_string())), ("e", crate::error::DiagnosticArg::Adaptive(e.code()))]) }))?;
+                item["adaptive_fields"]=fields.portable_value();
             }
             Ok(item)
         })?;
@@ -252,20 +271,20 @@ pub fn snapshot(project: &ProjectDatabase) -> Result<Value> {
         for e in &connections {
             let source=e["source_card_id"].as_str().unwrap_or("");
             let target=e["target_card_id"].as_str().unwrap_or("");
-            let missing=match (card_ids.contains(source),card_ids.contains(target)){
-                (true,true)=>continue,(false,true)=>"источник",(true,false)=>"цель",_=>"оба конца",
-            };
+            let (source_exists,target_exists)=(card_ids.contains(source),card_ids.contains(target));
+            if source_exists&&target_exists{continue;}
+            let missing=missing_endpoint_message(source_exists,target_exists);
             let edge_id=e["id"].as_str().unwrap_or("");
             let label=diagnostic_title(e["label"].as_str().unwrap_or(""));
-            let existing=cards.iter().find(|c|c["id"].as_str().is_some_and(|i|i==source||i==target)).map(json_title).unwrap_or_default();
-            return Err(invalid(format!("Доска #{b}, связь #{edge_id}: отсутствует карточка ({missing}); #{source} → #{target}. «{display_board}» / «{label}» / «{existing}». Проверьте связь.")));
+            let existing=cards.iter().find(|c|c["id"].as_str().is_some_and(|i|i==source||i==target)).map(json_title).unwrap_or_else(||"".into());
+            return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportBoardEdgeMissingCard, format!("Доска #{b}, связь #{edge_id}: отсутствует карточка ({missing}); #{source} → #{target}. «{display_board}» / «{label}» / «{existing}». Проверьте связь."), vec![("b", crate::error::DiagnosticArg::Literal(b.to_string())), ("edge_id", crate::error::DiagnosticArg::Literal(edge_id.to_string())), ("missing", missing.as_arg()), ("source", crate::error::DiagnosticArg::Literal(source.to_string())), ("target", crate::error::DiagnosticArg::Literal(target.to_string())), ("display_board", display_board.as_arg()), ("label", label.as_arg()), ("existing", existing.as_arg())])));
         }
         let variables=query(db,"SELECT id,name,value_type,initial_value,description FROM story_variables WHERE board_id=?1 ORDER BY id",[b],|v|
             Ok(json!({"id":id(v,0)?,"name":s(v,1)?,"value_type":s(v,2)?,"initial_value":s(v,3)?,"description":s(v,4)?})))?;
         Ok(json!({"id":b.to_string(),"title":board_title,"cards":cards,"connections":connections,"variables":variables}))
     })?;
     let board_ids:HashSet<_>=boards.iter().filter_map(|v|v["id"].as_str()).collect();
-    if pages.iter().any(|p|p["board_id"].as_str().is_some_and(|i|!board_ids.contains(i))) {return Err(invalid("Страница ссылается на отсутствующую доску"));}
+    if pages.iter().any(|p|p["board_id"].as_str().is_some_and(|i|!board_ids.contains(i))) {return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CorePageMissingBoard, "Страница ссылается на отсутствующую доску", vec![])));}
     let page_by_id:HashMap<_,_>=pages.iter().filter_map(|v|Some((v["id"].as_str()?,v))).collect();
     let category_ids:HashSet<_>=categories.iter().filter_map(|v|v["id"].as_str()).collect();
     let world_ids:HashSet<_>=world_objects.iter().filter_map(|v|v["id"].as_str()).collect();
@@ -275,8 +294,8 @@ pub fn snapshot(project: &ProjectDatabase) -> Result<Value> {
         if let Some(parent)=p["parent_id"].as_str() {
             let source=p["id"].as_str().unwrap_or("");
             match page_by_id.get(parent) {
-                None=>return Err(invalid(format!("Страница #{source} ссылается на отсутствующую папку #{parent}"))),
-                Some(row) if row["kind"]!="folder"=>return Err(invalid(format!("Страница #{source}: родитель #{parent} не является папкой"))),
+                None=>return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportPageMissingFolder, format!("Страница #{source} ссылается на отсутствующую папку #{parent}"), vec![("source", crate::error::DiagnosticArg::Literal(source.to_string())), ("parent", crate::error::DiagnosticArg::Literal(parent.to_string()))]))),
+                Some(row) if row["kind"]!="folder"=>return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportPageParentNotFolder, format!("Страница #{source}: родитель #{parent} не является папкой"), vec![("source", crate::error::DiagnosticArg::Literal(source.to_string())), ("parent", crate::error::DiagnosticArg::Literal(parent.to_string()))]))),
                 _=>{}
             }
         }
@@ -287,7 +306,7 @@ pub fn snapshot(project: &ProjectDatabase) -> Result<Value> {
         let mut path=HashSet::new();
         loop {
             if finished.contains(current) { break; }
-            if !path.insert(current) { return Err(invalid(format!("Цикл вложенности папок: папка #{current} ссылается сама на себя через родителей"))); }
+            if !path.insert(current) { return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportFolderCycle, format!("Цикл вложенности папок: папка #{current} ссылается сама на себя через родителей"), vec![("current", crate::error::DiagnosticArg::Literal(current.to_string()))]))); }
             let Some(parent)=page_by_id[current]["parent_id"].as_str() else {break;};
             current=parent;
         }
@@ -297,10 +316,10 @@ pub fn snapshot(project: &ProjectDatabase) -> Result<Value> {
         for link in links {
             match link {
                 LinkTarget::Page(id) if !page_by_id.get(id.to_string().as_str()).is_some_and(|row|row["kind"]=="page")=>{
-                    return Err(invalid(format!("Страница «{title}» (#{page_id}): ссылка на отсутствующую или не текстовую страницу #{id}")));
+                    return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportPageMissingTextPage, format!("Страница «{title}» (#{page_id}): ссылка на отсутствующую или не текстовую страницу #{id}"), vec![("title", crate::error::DiagnosticArg::Literal(title.to_string())), ("page_id", crate::error::DiagnosticArg::Literal(page_id.to_string())), ("id", crate::error::DiagnosticArg::Literal(id.to_string()))])));
                 }
                 LinkTarget::World(id) if !world_ids.contains(id.to_string().as_str())=>{
-                    return Err(invalid(format!("Страница «{title}» (#{page_id}): ссылка на отсутствующий объект мира #{id}")));
+                    return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportPageMissingWorldObject, format!("Страница «{title}» (#{page_id}): ссылка на отсутствующий объект мира #{id}"), vec![("title", crate::error::DiagnosticArg::Literal(title.to_string())), ("page_id", crate::error::DiagnosticArg::Literal(page_id.to_string())), ("id", crate::error::DiagnosticArg::Literal(id.to_string()))])));
                 }
                 _=>{}
             }
@@ -309,18 +328,25 @@ pub fn snapshot(project: &ProjectDatabase) -> Result<Value> {
     for (object_id,name,links) in recipe_links {
         for resource_id in links {
             if !world_ids.contains(resource_id.to_string().as_str()) {
-                return Err(invalid(format!("Рецепт «{name}» (объект #{object_id}): ресурс #{resource_id} не найден в этом проекте")));
+                return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportRecipeResourceMissing, format!("Рецепт «{name}» (объект #{object_id}): ресурс #{resource_id} не найден в этом проекте"), vec![("name", crate::error::DiagnosticArg::Literal(name.to_string())), ("object_id", crate::error::DiagnosticArg::Literal(object_id.to_string())), ("resource_id", crate::error::DiagnosticArg::Literal(resource_id.to_string()))])));
             }
         }
     }
     if world_objects.iter().any(|o|!category_ids.contains(o["category_id"].as_str().unwrap_or(""))) {
-        return Err(invalid("Объект ссылается на отсутствующую категорию"));
+        return Err(invalid(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreObjectMissingCategory, "Объект ссылается на отсутствующую категорию", vec![])));
     }
     for board in &boards {
         for card in board["cards"].as_array().into_iter().flatten(){
             if let Some(target)=card["linked_object_id"].as_str().filter(|i|!world_ids.contains(i)){
                 let board_id=board["id"].as_str().unwrap_or("");let card_id=card["id"].as_str().unwrap_or("");
-                return Err(invalid(format!("Доска #{board_id}, карточка #{card_id}: отсутствует объект мира #{target}. «{}» / «{}». Проверьте связь.",json_title(board),json_title(card))));
+                return Err(invalid({ let __diagnostic_p0 = &(json_title(board)); let __diagnostic_p1 = &(json_title(card)); crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportBoardMissingWorldObject, format!("Доска #{board_id}, карточка #{card_id}: отсутствует объект мира #{target}. «{}» / «{}». Проверьте связь.", __diagnostic_p0, __diagnostic_p1), vec![("board_id", crate::error::DiagnosticArg::Literal(board_id.to_string())), ("card_id", crate::error::DiagnosticArg::Literal(card_id.to_string())), ("target", crate::error::DiagnosticArg::Literal(target.to_string())), ("p0", __diagnostic_p0.as_arg()), ("p1", __diagnostic_p1.as_arg())]) }));
+            }
+            for field in card["adaptive_fields"]["slots"].as_array().into_iter().flatten(){
+                if let Some(target)=field["value"]["world_object_id"].as_str().filter(|i|!world_ids.contains(i)){
+                    let board_id=board["id"].as_str().unwrap_or("");let card_id=card["id"].as_str().unwrap_or("");
+                    let slot_id=field["slot_id"].as_str().unwrap_or("");
+                    return Err(invalid({ let __diagnostic_p0 = &(json_title(board)); let __diagnostic_p1 = &(json_title(card)); crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreAdaptiveExportMissingWorld, format!("Доска #{board_id}, карточка #{card_id}, пользовательское поле #{slot_id}: отсутствует объект мира #{target}. «{}» / «{}». Проверьте связь.", __diagnostic_p0, __diagnostic_p1), vec![("board_id", crate::error::DiagnosticArg::Literal(board_id.to_string())), ("card_id", crate::error::DiagnosticArg::Literal(card_id.to_string())), ("slot_id", crate::error::DiagnosticArg::Literal(slot_id.to_string())), ("target", crate::error::DiagnosticArg::Literal(target.to_string())), ("p0", __diagnostic_p0.as_arg()), ("p1", __diagnostic_p1.as_arg())]) }));
+                }
             }
         }
     }
@@ -328,7 +354,7 @@ pub fn snapshot(project: &ProjectDatabase) -> Result<Value> {
         for route in map["routes"].as_array().into_iter().flatten() {
             if let Some(target)=route["world_object_id"].as_str().filter(|i|!world_ids.contains(i)) {
                 let map_id=map["id"].as_str().unwrap_or(""); let route_id=diagnostic_id(route["id"].as_str().unwrap_or(""));
-                return Err(invalid(format!("Карта #{map_id}, маршрут «{route_id}»: отсутствует объект мира #{target}. «{}» / «{}». Проверьте связь.",json_title(map),json_title(route))));
+                return Err(invalid({ let __diagnostic_p0 = &(json_map_title(map)); let __diagnostic_p1 = &(json_title(route)); crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportRouteMissingWorld, format!("Карта #{map_id}, маршрут «{route_id}»: отсутствует объект мира #{target}. «{}» / «{}». Проверьте связь.", __diagnostic_p0, __diagnostic_p1), vec![("map_id", crate::error::DiagnosticArg::Literal(map_id.to_string())), ("route_id", route_id.as_arg()), ("target", crate::error::DiagnosticArg::Literal(target.to_string())), ("p0", __diagnostic_p0.as_arg()), ("p1", __diagnostic_p1.as_arg())]) }));
             }
         }
     }
@@ -336,7 +362,7 @@ pub fn snapshot(project: &ProjectDatabase) -> Result<Value> {
         for marker in map["markers"].as_array().into_iter().flatten(){
             if let Some(target)=marker["world_object_id"].as_str().filter(|i|!world_ids.contains(i)){
                 let map_id=map["id"].as_str().unwrap_or("");let marker_id=diagnostic_id(marker["id"].as_str().unwrap_or(""));
-                return Err(invalid(format!("Карта #{map_id}, метка «{marker_id}»: отсутствует объект мира #{target}. «{}» / «{}». Проверьте связь.",json_title(map),json_title(marker))));
+                return Err(invalid({ let __diagnostic_p0 = &(json_map_title(map)); let __diagnostic_p1 = &(json_title(marker)); crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreExportMarkerMissingWorld, format!("Карта #{map_id}, метка «{marker_id}»: отсутствует объект мира #{target}. «{}» / «{}». Проверьте связь.", __diagnostic_p0, __diagnostic_p1), vec![("map_id", crate::error::DiagnosticArg::Literal(map_id.to_string())), ("marker_id", marker_id.as_arg()), ("target", crate::error::DiagnosticArg::Literal(target.to_string())), ("p0", __diagnostic_p0.as_arg()), ("p1", __diagnostic_p1.as_arg())]) }));
             }
         }
     }

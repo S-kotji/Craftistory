@@ -1,6 +1,7 @@
 //! Navigation-only children of atlas and story-board files. Their records
 //! remain in their original workspaces; no extra pages or persistent copies.
 use super::*;
+use crate::i18n_catalog::{UiKey,f};
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub(super) enum ChildId { Marker(String), Card(i64) }
@@ -82,7 +83,8 @@ impl App {
                         size.height*0.5-(card.y as f32+card.height as f32*0.5)*self.board_zoom);
                     self.selected=Some(id);self.selected_edge=None;self.board_multi.clear();self.board_multi.insert(id);
                     self.tree_selected=Some(file);
-                    self.status=format!("Карточка: {}",card.title);
+                    let title=card.title.clone();
+                    self.set_notice(crate::i18n_notice::Kind::General,UiKey::WorldTreeBoardCardStatus,&[("p0",&title)]);
                 }
             }
             _=>{}

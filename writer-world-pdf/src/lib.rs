@@ -5,6 +5,20 @@ use unicode_script::{Script,UnicodeScript};
 mod preview;
 pub use preview::PreviewFrame;
 pub type PdfResult<T> = std::result::Result<T,Box<dyn Error>>;
+
+/// Typed PDF display diagnostics; canonical Display stays byte-for-byte compatible
+/// with existing library clients, rendered PDF content and legacy tests.
+#[derive(Debug)]
+pub struct PdfDiagnostic{
+    pub code:&'static str, pub args:Vec<(&'static str,String)>, legacy:String,
+    pub nested:Option<(&'static str,Box<dyn Error>)>,
+}
+impl std::fmt::Display for PdfDiagnostic{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str(&self.legacy)}}
+impl Error for PdfDiagnostic{fn source(&self)->Option<&(dyn Error+'static)>{self.nested.as_ref().map(|(_,e)|e.as_ref())}}
+fn pdf_diag(code:&'static str,legacy:impl Into<String>,args:Vec<(&'static str,String)>)->PdfDiagnostic{PdfDiagnostic{code,args,legacy:legacy.into(),nested:None}}
+fn pdf_label(code:&'static str,legacy:&'static str)->PdfDiagnostic{pdf_diag(code,legacy,vec![])}
+fn pdf_nested(code:&'static str,legacy:String,args:Vec<(&'static str,String)>,name:&'static str,error:Box<dyn Error>)->PdfDiagnostic{PdfDiagnostic{code,args,legacy,nested:Some((name,error))}}
+
 const MAX_ASSET_BYTES:u64=32*1024*1024;
 const MAX_IMAGE_PIXELS:u64=16_000_000;
 // Only static, already-resolved and embedding-permitted faces enter this LRU.
@@ -87,7 +101,7 @@ impl FontSet {
     pub fn load_local(directory:Option<&Path>)->PdfResult<Self>{
         let mut db=fontdb::Database::new();
         if let Some(dir)=directory{
-            if !dir.is_dir(){return Err("Font directory does not exist".into());}
+            if !dir.is_dir(){return Err(pdf_label("PdfFontDirectoryMissing","Font directory does not exist").into());}
             db.load_fonts_dir(dir);
         } else { db.load_system_fonts(); }
         Ok(Self{db,faces:RefCell::new(HashMap::new()),shape_cache:RefCell::new(ShapeCache::new()),
@@ -100,7 +114,7 @@ impl FontSet {
     /// Diagnostic counters; no authored strings, paths or private content.
     pub fn shape_cache_stats(&self)->ShapeCacheStats{self.shape_cache.borrow().stats}
     fn face(&self,s:&CharStyle)->PdfResult<Rc<FontFace>>{
-        let family=s.font_family.as_deref().ok_or("Missing authored font family")?;
+        let family=s.font_family.as_deref().ok_or_else(||pdf_label("PdfAuthoredFontMissing","Missing authored font family"))?;
         let key=(family.to_owned(),s.bold,s.italic);
         if let Some(face)=self.faces.borrow().get(&key).cloned(){return Ok(face);}
         let style=if s.italic {fontdb::Style::Italic}else{fontdb::Style::Normal};
@@ -111,19 +125,19 @@ impl FontSet {
             && f.weight==weight && f.style==style && f.stretch==fontdb::Stretch::Normal).collect();
         candidates.sort_by_key(|f| (f.post_script_name.clone(),match &f.source{fontdb::Source::File(path)=>path.to_string_lossy().into_owned(),_=>String::new()},f.index));
         if candidates.is_empty(){
-            return Err(format!("Установленный шрифт «{family}» с нужным начертанием (bold={}, italic={}) не найден. Выберите/установите именно эту гарнитуру.",s.bold,s.italic).into());
+            return Err(pdf_diag("PdfMissingFontStyle",format!("Установленный шрифт «{family}» с нужным начертанием (bold={}, italic={}) не найден. Выберите/установите именно эту гарнитуру.",s.bold,s.italic),vec![("family",family.to_string()),("p0",s.bold.to_string()),("p1",s.italic.to_string())]).into());
         }
         let mut last_error=String::new();
         let cache_id=self.faces.borrow().len(); // no face eviction/ID reuse
         for candidate in candidates{
             let loaded=self.db.with_face_data(candidate.id,|data,index|->PdfResult<FontFace>{
-                if data.len()>64*1024*1024{return Err("Font exceeds 64 MiB limit".into());}
-                let face=ttf_parser::Face::parse(data,index).map_err(|_|"Invalid font file")?;
-                if face.is_variable(){return Err("Variable font instances not supported yet".into());}
+                if data.len()>64*1024*1024{return Err(pdf_label("PdfFontTooLarge","Font exceeds 64 MiB limit").into());}
+                let face=ttf_parser::Face::parse(data,index).map_err(|_|pdf_label("PdfInvalidFontFile","Invalid font file"))?;
+                if face.is_variable(){return Err(pdf_label("PdfVariableFontUnsupported","Variable font instances not supported yet").into());}
                 if !matches!(face.permissions(),Some(ttf_parser::Permissions::Installable|ttf_parser::Permissions::PreviewAndPrint|ttf_parser::Permissions::Editable))
-                    || !face.is_subsetting_allowed() || !face.is_outline_embedding_allowed(){return Err("Font does not permit outline subset embedding".into());}
+                    || !face.is_subsetting_allowed() || !face.is_outline_embedding_allowed(){return Err(pdf_label("PdfFontEmbeddingDenied","Font does not permit outline subset embedding").into());}
                 let (units_per_em,ascender,descender,line_gap)=(face.units_per_em(),face.ascender(),face.descender(),face.line_gap());
-                let bytes=data.to_vec();let font=Font::new(bytes.clone().into(),index).ok_or("Unsupported font")?;
+                let bytes=data.to_vec();let font=Font::new(bytes.clone().into(),index).ok_or_else(||pdf_label("PdfUnsupportedFont","Unsupported font"))?;
                 Ok(FontFace{bytes,index,font,cache_id,units_per_em,ascender,descender,line_gap})
             });
             match loaded{
@@ -132,11 +146,11 @@ impl FontSet {
                 None=>last_error="Could not read installed font file".to_owned()
             }
         }
-        Err(format!("Не удалось законно встроить «{family}» (bold={}, italic={}): {last_error}",s.bold,s.italic).into())
+        Err(pdf_diag("PdfFontEmbeddingFailed",format!("Не удалось законно встроить «{family}» (bold={}, italic={}): {last_error}",s.bold,s.italic),vec![("family",family.to_string()),("p0",s.bold.to_string()),("p1",s.italic.to_string()),("last_error",last_error.to_string())]).into())
     }
     fn size(s:&CharStyle)->PdfResult<f32>{
-        let n=s.font_size_pt.ok_or("Missing font size")?;
-        if !(1. ..=240.).contains(&n){return Err("Invalid or unsupported font size".into());}Ok(n)
+        let n=s.font_size_pt.ok_or_else(||pdf_label("PdfMissingFontSize","Missing font size"))?;
+        if !(1. ..=240.).contains(&n){return Err(pdf_label("PdfInvalidFontSize","Invalid or unsupported font size").into());}Ok(n)
     }
     fn shape(&self,t:&str,s:&CharStyle)->PdfResult<(f32,f32,f32)>{
         #[cfg(feature="benchmark-reference")]
@@ -144,23 +158,23 @@ impl FontSet {
         let f=self.face(s)?;
         let size=Self::size(s)?;
         let (asc,height)=f.vertical(size);
-        if !asc.is_finite()||!height.is_finite()||height<=0.{return Err("Invalid shape metrics".into());}
+        if !asc.is_finite()||!height.is_finite()||height<=0.{return Err(pdf_label("PdfInvalidShapeMetrics","Invalid shape metrics").into());}
         if t.is_empty(){
             self.shape_cache.borrow_mut().stats.vertical_fast+=1;
             return Ok((0.,asc,height));
         }
         let cached=self.shape_cache.borrow_mut().get(f.cache_id,size.to_bits(),t);
         if let Some(metrics)=cached{return Ok(metrics);}
-        let face=ttf_parser::Face::parse(&f.bytes,f.index).map_err(|_|"Bad font")?;
+        let face=ttf_parser::Face::parse(&f.bytes,f.index).map_err(|_|pdf_label("PdfBadFont","Bad font"))?;
         let mut script=None;
         for c in t.chars(){
-            if c.is_control() || matches!(c,'\u{200E}'|'\u{200F}'|'\u{202A}'..='\u{202E}'|'\u{2066}'..='\u{2069}'){return Err("Unsupported control or directional character".into());}
+            if c.is_control() || matches!(c,'\u{200E}'|'\u{200F}'|'\u{202A}'..='\u{202E}'|'\u{2066}'..='\u{2069}'){return Err(pdf_label("PdfUnsupportedDirectionalCharacter","Unsupported control or directional character").into());}
             let sc=c.script();
             if !matches!(sc,Script::Common|Script::Inherited){
-                if !matches!(sc,Script::Latin|Script::Cyrillic|Script::Greek) || script.is_some_and(|last|last!=sc){return Err(format!("Unsupported mixed or complex script: {:?}",sc).into());}
+                if !matches!(sc,Script::Latin|Script::Cyrillic|Script::Greek) || script.is_some_and(|last|last!=sc){return Err(pdf_diag("PdfComplexScriptUnsupported",format!("Unsupported mixed or complex script: {:?}",sc),vec![("p0",format!("{:?}",sc))]).into());}
                 script=Some(sc);
             }
-            if face.glyph_index(c).is_none(){return Err(format!("Missing glyph: U+{:04X}",c as u32).into());}
+            if face.glyph_index(c).is_none(){return Err(pdf_diag("PdfMissingGlyph",format!("Missing glyph: U+{:04X}",c as u32),vec![("p0",format!("{:04X}",c as u32))]).into());}
         }
         // Rustybuzz from_face reuses the already validated ttf-parser face,
         // with precisely the same shaping configuration as from_slice.
@@ -169,7 +183,7 @@ impl FontSet {
         let shaped=rustybuzz::shape(&rb,&[],ub);
         let unit=size/f.units_per_em as f32;
         let width=shaped.glyph_positions().iter().map(|g|g.x_advance as f32).sum::<f32>()*unit;
-        if ![width,asc,height].iter().all(|n|n.is_finite())||width<0.||height<=0.{return Err("Invalid shape metrics".into());}
+        if ![width,asc,height].iter().all(|n|n.is_finite())||width<0.||height<=0.{return Err(pdf_label("PdfInvalidShapeMetrics","Invalid shape metrics").into());}
         let metrics=(width,asc,height);
         // Only successful glyph/script/geometry validation is cacheable.
         self.shape_cache.borrow_mut().insert(f.cache_id,size.to_bits(),t,metrics);
@@ -179,25 +193,25 @@ impl FontSet {
     fn shape_reference(&self,t:&str,s:&CharStyle)->PdfResult<(f32,f32,f32)>{
         let f=self.face(s)?;
         let size=Self::size(s)?;
-        let face=ttf_parser::Face::parse(&f.bytes,f.index).map_err(|_|"Bad font")?;
+        let face=ttf_parser::Face::parse(&f.bytes,f.index).map_err(|_|pdf_label("PdfBadFont","Bad font"))?;
         let mut script=None;
         for c in t.chars(){
-            if c.is_control() || matches!(c,'\u{200E}'|'\u{200F}'|'\u{202A}'..='\u{202E}'|'\u{2066}'..='\u{2069}'){return Err("Unsupported control or directional character".into());}
+            if c.is_control() || matches!(c,'\u{200E}'|'\u{200F}'|'\u{202A}'..='\u{202E}'|'\u{2066}'..='\u{2069}'){return Err(pdf_label("PdfUnsupportedDirectionalCharacter","Unsupported control or directional character").into());}
             let sc=c.script();
             if !matches!(sc,Script::Common|Script::Inherited){
-                if !matches!(sc,Script::Latin|Script::Cyrillic|Script::Greek) || script.is_some_and(|last|last!=sc){return Err(format!("Unsupported mixed or complex script: {:?}",sc).into());}
+                if !matches!(sc,Script::Latin|Script::Cyrillic|Script::Greek) || script.is_some_and(|last|last!=sc){return Err(pdf_diag("PdfComplexScriptUnsupported",format!("Unsupported mixed or complex script: {:?}",sc),vec![("p0",format!("{:?}",sc))]).into());}
                 script=Some(sc);
             }
-            if face.glyph_index(c).is_none(){return Err(format!("Missing glyph: U+{:04X}",c as u32).into());}
+            if face.glyph_index(c).is_none(){return Err(pdf_diag("PdfMissingGlyph",format!("Missing glyph: U+{:04X}",c as u32),vec![("p0",format!("{:04X}",c as u32))]).into());}
         }
-        let rb=rustybuzz::Face::from_slice(&f.bytes,f.index).ok_or("Bad shaping font")?;
+        let rb=rustybuzz::Face::from_slice(&f.bytes,f.index).ok_or_else(||pdf_label("PdfBadShapingFont","Bad shaping font"))?;
         let mut ub=rustybuzz::UnicodeBuffer::new();ub.push_str(t);ub.guess_segment_properties();
         let shaped=rustybuzz::shape(&rb,&[],ub);
         let unit=size/face.units_per_em() as f32;
         let width=shaped.glyph_positions().iter().map(|g|g.x_advance as f32).sum::<f32>()*unit;
         let asc=face.ascender() as f32*unit;
         let height=(face.ascender() as f32-face.descender() as f32+face.line_gap() as f32)*unit;
-        if ![width,asc,height].iter().all(|n|n.is_finite())||width<0.||height<=0.{return Err("Invalid shape metrics".into());}
+        if ![width,asc,height].iter().all(|n|n.is_finite())||width<0.||height<=0.{return Err(pdf_label("PdfInvalidShapeMetrics","Invalid shape metrics").into());}
         Ok((width,asc,height))
     }
 }
@@ -207,13 +221,13 @@ impl TextMeasurer for FontSet {
     fn baseline_offset(&self,s:&CharStyle)->f32{self.shape("",s).map(|m|m.1*4./3.).unwrap_or(f32::NAN)}
 }
 fn color(s:&str)->PdfResult<rgb::Color>{
-    let s=s.strip_prefix('#').ok_or("Unsupported color; expected #rrggbb")?;
-    if s.len()!=6||!s.is_ascii(){return Err("Invalid color".into());}
+    let s=s.strip_prefix('#').ok_or_else(||pdf_label("PdfUnsupportedColor","Unsupported color; expected #rrggbb"))?;
+    if s.len()!=6||!s.is_ascii(){return Err(pdf_label("PdfInvalidColor","Invalid color").into());}
     let n=u32::from_str_radix(s,16)?;
     Ok(rgb::Color::new((n>>16)as u8,(n>>8)as u8,n as u8))
 }
 fn rect(x:f32,y:f32,w:f32,h:f32)->PdfResult<Rect>{
-    if ![x,y,w,h].iter().all(|n|n.is_finite())||w<=0.||h<=0.{return Err("Invalid rectangle".into());}
+    if ![x,y,w,h].iter().all(|n|n.is_finite())||w<=0.||h<=0.{return Err(pdf_label("PdfInvalidRectangle","Invalid rectangle").into());}
     Rect::from_xywh(x,y,w,h).ok_or("Invalid rectangle".into())
 }
 fn fill_rect(surface:&mut krilla::surface::Surface<'_>,r:Rect,c:rgb::Color){
@@ -249,7 +263,7 @@ fn link_disposition(link:&str,ids:&HashMap<String,usize>,world_text:&std::collec
         let authority=link.split_once("://").unwrap().1.split(['/', '?','#']).next().unwrap_or("");
         if !authority.is_empty()&&!authority.contains('@') {return Ok(LinkDisposition::HttpUri);}
     }
-    Err(format!("Неподдерживаемая ссылка или цель вне области печати: {link}").into())
+    Err(pdf_diag("PdfUnsupportedLink",format!("Неподдерживаемая ссылка или цель вне области печати: {link}"),vec![("link",link.to_string())]).into())
 }
 struct LinkPreflight<'a>{
     db:&'a ProjectDatabase,ids:&'a HashMap<String,usize>,policy:PrintWorldLinks,
@@ -260,15 +274,15 @@ impl LinkPreflight<'_>{
         if let Some(raw)=world_link_id(link){
             if self.world_text.contains(link){return Ok(());}
             let id=raw.parse::<i64>().ok().filter(|id|*id>0&&id.to_string()==raw)
-                .ok_or_else(||format!("Некорректный ID объекта мира в ссылке: {link}"))?;
+                .ok_or_else(||pdf_diag("PdfInvalidWorldLinkId",format!("Некорректный ID объекта мира в ссылке: {link}"),vec![("link",link.to_string())]))?;
             // Read only existence, not the object content/name; the authored
             // label is authoritative. The validated destination set is frozen
             // for the prepared preview/export, not queried again later.
             let exists:bool=self.db.connection().query_row(
                 "SELECT EXISTS(SELECT 1 FROM world_objects WHERE id=?1)",[id],|row|row.get(0))?;
-            if !exists{return Err(format!("Объект мира с ID {id} не найден: {link}").into());}
+            if !exists{return Err(pdf_diag("PdfWorldLinkNotFound",format!("Объект мира с ID {id} не найден: {link}"),vec![("id",id.to_string()),("link",link.to_string())]).into());}
             if self.policy==PrintWorldLinks::Strict {
-                return Err(format!("Ссылка на объект мира не печатается как активная. Включите «Печатать ссылки на объекты мира как текст» и обновите предпросмотр. ({link})").into());
+                return Err(pdf_diag("PdfWorldLinkNotActive",format!("Ссылка на объект мира не печатается как активная. Включите «Печатать ссылки на объекты мира как текст» и обновите предпросмотр. ({link})"),vec![("link",link.to_string())]).into());
             }
             self.world_text.insert(link.to_owned());return Ok(());
         }
@@ -282,7 +296,7 @@ struct ApprovedImage{bytes:Vec<u8>,format:image::ImageFormat,w:u32,h:u32}
 impl ApprovedImage{
     fn rgba(&self)->PdfResult<image::RgbaImage>{
         let pixels=image::load_from_memory_with_format(&self.bytes,self.format)?.into_rgba8();
-        if pixels.dimensions()!=(self.w,self.h){return Err("Размер изображения изменился при декодировании".into());}
+        if pixels.dimensions()!=(self.w,self.h){return Err(pdf_label("PdfImageSizeChanged","Размер изображения изменился при декодировании").into());}
         Ok(pixels)
     }
     fn pdf_image(&self)->PdfResult<Image>{
@@ -292,38 +306,38 @@ impl ApprovedImage{
 struct ImageResolver { base:PathBuf, root:PathBuf, cache:HashMap<String,ApprovedImage> }
 impl ImageResolver {
     fn new(db:&ProjectDatabase)->PdfResult<Self>{
-        let base=db.path().parent().ok_or("Missing project parent")?.canonicalize()?;
-        let stem=db.path().file_stem().and_then(|s|s.to_str()).ok_or("Invalid project name")?;
+        let base=db.path().parent().ok_or_else(||pdf_label("PdfMissingProjectParent","Missing project parent"))?.canonicalize()?;
+        let stem=db.path().file_stem().and_then(|s|s.to_str()).ok_or_else(||pdf_label("PdfInvalidProjectName","Invalid project name"))?;
         let root=base.join(format!("{stem}_assets"));
         Ok(Self{base,root,cache:HashMap::new()})
     }
     fn get(&mut self,src:&str)->PdfResult<()>{
         if self.cache.contains_key(src){return Ok(());}
-        if src.contains(':')||src.is_empty(){return Err("Non-project image path".into());}
+        if src.contains(':')||src.is_empty(){return Err(pdf_label("PdfNonProjectImagePath","Non-project image path").into());}
         // WorldWriter stores OS-native relative separators. Normalize only
         // separators, never accept absolute/UNC paths or traversal.
         let portable=src.replace('\\',"/");
-        if portable.starts_with('/') || portable.split('/').any(|p|p=="."||p==".."||p.is_empty()){return Err("Non-project image path".into());}
+        if portable.starts_with('/') || portable.split('/').any(|p|p=="."||p==".."||p.is_empty()){return Err(pdf_label("PdfNonProjectImagePath","Non-project image path").into());}
         let relative=Path::new(&portable);
-        if relative.is_absolute()||relative.components().any(|c|!matches!(c,std::path::Component::Normal(_))){return Err("Non-project image path".into());}
+        if relative.is_absolute()||relative.components().any(|c|!matches!(c,std::path::Component::Normal(_))){return Err(pdf_label("PdfNonProjectImagePath","Non-project image path").into());}
         let candidate=self.base.join(relative);
-        if !candidate.starts_with(&self.root){return Err("Image not in project asset folder".into());}
+        if !candidate.starts_with(&self.root){return Err(pdf_label("PdfImageOutsideAssetFolder","Image not in project asset folder").into());}
         let root=self.root.canonicalize()?;
         // A symlinked root is not the selected project's own asset directory.
-        if root!=self.root{return Err("Asset root is redirected".into());}
+        if root!=self.root{return Err(pdf_label("PdfAssetRootRedirected","Asset root is redirected").into());}
         let file_path=candidate.canonicalize()?;
-        if !file_path.starts_with(&root)||!file_path.is_file(){return Err("Image escapes project asset folder".into());}
+        if !file_path.starts_with(&root)||!file_path.is_file(){return Err(pdf_label("PdfImageEscapesAssets","Image escapes project asset folder").into());}
         let mut f=fs::File::open(file_path)?;
-        if f.metadata()?.len()>MAX_ASSET_BYTES{return Err("Image exceeds byte limit".into());}
+        if f.metadata()?.len()>MAX_ASSET_BYTES{return Err(pdf_label("PdfImageByteLimit","Image exceeds byte limit").into());}
         let mut bytes=Vec::new(); std::io::Read::by_ref(&mut f).take(MAX_ASSET_BYTES+1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64>MAX_ASSET_BYTES{return Err("Image exceeds byte limit".into());}
+        if bytes.len() as u64>MAX_ASSET_BYTES{return Err(pdf_label("PdfImageByteLimit","Image exceeds byte limit").into());}
         // Existing app uses image 0.24; dimensions are inspected before decoding.
         let reader=image::io::Reader::new(std::io::Cursor::new(&bytes)).with_guessed_format()?;
         let (w,h)=reader.into_dimensions()?;
-        if w==0||h==0||u64::from(w)*u64::from(h)>MAX_IMAGE_PIXELS{return Err("Image exceeds pixel limit".into());}
+        if w==0||h==0||u64::from(w)*u64::from(h)>MAX_IMAGE_PIXELS{return Err(pdf_label("PdfImagePixelLimit","Image exceeds pixel limit").into());}
         let format=image::guess_format(&bytes)?;
         // Preserve the supplied raster frame. Animated formats are rejected rather than silently flattened.
-        if matches!(format,image::ImageFormat::Gif|image::ImageFormat::WebP){return Err("Animated or WebP input not yet supported; choose static PNG/JPEG/BMP".into());}
+        if matches!(format,image::ImageFormat::Gif|image::ImageFormat::WebP){return Err(pdf_label("PdfAnimatedOrWebpUnsupported","Animated or WebP input not yet supported; choose static PNG/JPEG/BMP").into());}
         self.cache.insert(src.to_owned(),ApprovedImage{bytes,format,w,h});
         Ok(())
     }
@@ -332,7 +346,7 @@ fn check_blocks(blocks:&[Block],doc:&Document,fonts:&FontSet,images:&mut ImageRe
     for b in blocks{
         match b{
             Block::Paragraph(p)=>{
-                if p.style.background.is_some()||p.style.align==Some(Align::Justify){return Err("Paragraph background/justification is not supported by this print backend".into());}
+                if p.style.background.is_some()||p.style.align==Some(Align::Justify){return Err(pdf_label("PdfParagraphStyleUnsupported","Paragraph background/justification is not supported by this print backend").into());}
                 // Default style may be required for empty lines or list markers.
                 let default=resolve_font_style(doc,&CharStyle::default());fonts.shape("",&default)?;
                 for inline in &p.inlines {
@@ -350,9 +364,9 @@ fn check_blocks(blocks:&[Block],doc:&Document,fonts:&FontSet,images:&mut ImageRe
             },
             Block::Table(t)=>{
                 // Core currently draws a standard table grid only. Explicit custom styling cannot be discarded.
-                for (k,v) in &t.attrs{if k!="border"||v!="1"{return Err(format!("Unsupported custom table property: {k}").into());}}
+                for (k,v) in &t.attrs{if k!="border"||v!="1"{return Err(pdf_diag("PdfUnsupportedTableProperty",format!("Unsupported custom table property: {k}"),vec![("k",k.to_string())]).into());}}
                 for c in t.rows.iter().flatten(){
-                    for (k,v) in &c.attrs{if !matches!(k.as_str(),"colspan"|"rowspan")||v!="1"{return Err(format!("Unsupported custom cell property: {k}").into());}}
+                    for (k,v) in &c.attrs{if !matches!(k.as_str(),"colspan"|"rowspan")||v!="1"{return Err(pdf_diag("PdfUnsupportedCellProperty",format!("Unsupported custom cell property: {k}"),vec![("k",k.to_string())]).into());}}
                     check_blocks(&c.blocks,doc,fonts,images,links)?;
                 }
             },
@@ -390,7 +404,7 @@ pub fn prepare_project_with_world_links(db:&ProjectDatabase,scope:PublicationSco
     if config.page_numbers {fonts.shape("0123456789",&foot)?;}
     let world_text={
         let mut links=LinkPreflight{db,ids:&ids,policy,world_text:std::collections::HashSet::new()};
-        for c in snap.chapters(){check_blocks(&c.document.blocks,&c.document,fonts,&mut images,&mut links).map_err(|e|format!("Глава «{}»: {e}",c.title))?;}
+        for c in snap.chapters(){check_blocks(&c.document.blocks,&c.document,fonts,&mut images,&mut links).map_err(|e|pdf_nested("PdfChapterError",format!("Глава «{}»: {e}",c.title),vec![("p0",c.title.clone())],"e",e))?;}
         links.world_text
     };
     let layout=PrintLayout::compute(&snap,config,fonts)?;
@@ -405,13 +419,13 @@ impl PreparedPublication {
     /// Stream one draw sheet at a time; cancellation is checked between sheets
     /// and expensive asset decoding. No output file exists until caller commits.
     pub fn export(&self,fonts:&FontSet,cancelled:impl Fn()->bool)->PdfResult<Vec<u8>>{
-    if cancelled(){return Err("Экспорт отменён".into());}
+    if cancelled(){return Err(pdf_label("ExportCancelled","Экспорт отменён").into());}
     let mut pdf_images:HashMap<String,Image>=HashMap::new();
     let mut pdf=PdfDoc::new();
     for index in 0..self.layout.sheets.len(){
-        if cancelled(){return Err("Экспорт отменён".into());}
+        if cancelled(){return Err(pdf_label("ExportCancelled","Экспорт отменён").into());}
         let pg=self.layout.draw_page_with_footer_font(&self.snapshot,index,fonts,&self.footer_family)?;
-        let mut page=pdf.start_page_with(PageSettings::from_wh(pg.width_pt,pg.height_pt).ok_or("Invalid page")?);
+        let mut page=pdf.start_page_with(PageSettings::from_wh(pg.width_pt,pg.height_pt).ok_or_else(||pdf_label("PdfInvalidPage","Invalid page"))?);
         let mut links=vec![];
         let mut surface=page.surface();
         for cmd in &pg.commands{
@@ -422,20 +436,20 @@ impl PreparedPublication {
                 },
                 DrawCommand::Image{src,x_pt,y_pt,width_pt,height_pt}=>{
                     rect(*x_pt,*y_pt,*width_pt,*height_pt)?;
-                    if cancelled(){return Err("Экспорт отменён".into());}
+                    if cancelled(){return Err(pdf_label("ExportCancelled","Экспорт отменён").into());}
                     if !pdf_images.contains_key(src){
-                        let asset=self.images.cache.get(src).ok_or("Unapproved image reference")?;
+                        let asset=self.images.cache.get(src).ok_or_else(||pdf_label("PdfUnapprovedImageReference","Unapproved image reference"))?;
                         pdf_images.insert(src.clone(),asset.pdf_image()?);
                     }
-                    let image=pdf_images.get(src).ok_or("Не удалось подготовить изображение")?;
+                    let image=pdf_images.get(src).ok_or_else(||pdf_label("PdfPrepareImageFailed","Не удалось подготовить изображение"))?;
                     surface.push_transform(&Transform::from_translate(*x_pt,*y_pt));
-                    surface.draw_image(image.clone(),Size::from_wh(*width_pt,*height_pt).ok_or("Image dimensions")?);surface.pop();
+                    surface.draw_image(image.clone(),Size::from_wh(*width_pt,*height_pt).ok_or_else(||pdf_label("PdfImageDimensions","Image dimensions"))?);surface.pop();
                 },
                 DrawCommand::Text{text,x_pt,y_pt,width_pt,height_pt,style:s}=>{
                     if text.is_empty(){continue;}
                     let (actual_width,ascent,actual_height)=fonts.shape(text,s)?;
-                    if (actual_width-*width_pt).abs()>0.05||(actual_height-*height_pt).abs()>0.05{return Err("Layout/renderer measurement mismatch".into());}
-                    if ![x_pt,y_pt,width_pt,height_pt].iter().all(|v|v.is_finite())||*x_pt<0.||*y_pt<0.||*x_pt+*width_pt>pg.width_pt+0.25||*y_pt+*height_pt>pg.height_pt+0.25{return Err("Text outside page".into());}
+                    if (actual_width-*width_pt).abs()>0.05||(actual_height-*height_pt).abs()>0.05{return Err(pdf_label("PdfLayoutRendererMismatch","Layout/renderer measurement mismatch").into());}
+                    if ![x_pt,y_pt,width_pt,height_pt].iter().all(|v|v.is_finite())||*x_pt<0.||*y_pt<0.||*x_pt+*width_pt>pg.width_pt+0.25||*y_pt+*height_pt>pg.height_pt+0.25{return Err(pdf_label("PdfTextOutsidePage","Text outside page").into());}
                     let f=fonts.face(s)?;let size=FontSet::size(s)?;let baseline=*y_pt+ascent;
                     let c=color(s.color.as_deref().unwrap_or("#000000"))?;
                     surface.set_fill(Some(Fill{paint:c.into(),..Fill::default()}));
@@ -461,7 +475,7 @@ impl PreparedPublication {
         for l in links {page.add_annotation(l);}
         page.finish();
     }
-    if cancelled(){return Err("Экспорт отменён".into());}
+    if cancelled(){return Err(pdf_label("ExportCancelled","Экспорт отменён").into());}
     pdf.finish().map_err(|e|format!("{e:?}").into())
     }
 }
@@ -469,12 +483,12 @@ pub fn write_new_pdf(output:&Path,bytes:&[u8])->PdfResult<()>{
     write_new_pdf_cancellable(output,bytes,||false)
 }
 pub fn write_new_pdf_cancellable(output:&Path,bytes:&[u8],cancelled:impl Fn()->bool)->PdfResult<()>{
-    if cancelled(){return Err("Экспорт отменён".into());}
-    if !output.extension().is_some_and(|e|e.eq_ignore_ascii_case("pdf")){return Err("Choose a .pdf path".into());}
-    if output.symlink_metadata().is_ok(){return Err("Destination exists".into());}
+    if cancelled(){return Err(pdf_label("ExportCancelled","Экспорт отменён").into());}
+    if !output.extension().is_some_and(|e|e.eq_ignore_ascii_case("pdf")){return Err(pdf_label("PdfChoosePdfPath","Choose a .pdf path").into());}
+    if output.symlink_metadata().is_ok(){return Err(pdf_label("PdfDestinationExists","Destination exists").into());}
     let parent=output.parent().filter(|x|!x.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
     let mut tmp=tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(bytes)?;tmp.as_file_mut().sync_all()?;if cancelled(){return Err("Экспорт отменён".into());}tmp.persist_noclobber(output)?;
+    tmp.write_all(bytes)?;tmp.as_file_mut().sync_all()?;if cancelled(){return Err(pdf_label("ExportCancelled","Экспорт отменён").into());}tmp.persist_noclobber(output)?;
     Ok(())
 }
 

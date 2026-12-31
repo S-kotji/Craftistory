@@ -111,12 +111,32 @@ fn actual_top_menu_geometry_paint_and_clicks_at_minimum_and_wide_in_both_themes(
                     assert_button(&open,&app,b,menu,label,button::Status::Active);
                     // The horizontal menu remains aligned under precisely the
                     // painted trigger. Export keeps its native anchored overlay.
-                    // The published Ren'Py menu expanded the intended width to
-                    // 330 px; assert the actual right edge, not its old 300 px width.
-                    let (popup_x,popup_y)=if menu==Menu::Export {((size.width-330.).min(b.x),b.y+b.height+4.)} else {(b.x,MENU_BAR_H)};
+                    // Format-first Export is now a compact six-row list.
+                    let (popup_x,popup_y)=if menu==Menu::Export {((size.width-220.).min(b.x),b.y+b.height+4.)} else {(b.x,MENU_BAR_H)};
                     assert!(open.quads.iter().any(|(q,bg,border)|near(q.x,popup_x)&&near(q.y,popup_y)&&q.width>80.&&q.height>40.&&*bg==Background::Color(pal_panel())&&near(border.width,1.)
-                        && (menu!=Menu::Export || near(q.width,330.)&&near(q.x+q.width,size.width))),
+                        && (menu!=Menu::Export || near(q.width,220.)&&near(q.x+q.width,size.width))),
                         "{label}: popup must be anchored at ({popup_x},{popup_y})");
+                    if menu==Menu::Export{
+                        use writer_world_core::manuscript_export::ManuscriptFormat;
+                        let expected=["TXT (.txt)…","Markdown (.md)…","HTML (.html)…","PDF (.pdf)…","JSON (.json)…","Ren’Py (.rpy)…"];
+                        let mut rows=open.labels.iter().filter(|(_,r)|r.x>=popup_x&&r.y>=popup_y&&r.y<popup_y+210.).collect::<Vec<_>>();
+                        rows.sort_by(|a,b|a.1.y.total_cmp(&b.1.y));
+                        // Labels may include underlying UI; the actual menu
+                        // rows must each paint exactly once and route correctly.
+                        let found=rows.iter().filter(|(s,_)|expected.contains(&s.as_str())).map(|(s,_)|s.as_str()).collect::<Vec<_>>();
+                        assert_eq!(found,expected);
+                        assert!(!open.labels.iter().any(|(s,_)|s.starts_with("JSON: изображения")||s.starts_with("Ren’Py: ")));
+                        for (i,name) in expected.iter().enumerate(){
+                            let r=rows.iter().find(|(s,_)|s.as_str()==*name).unwrap().1;
+                            let messages=toolbar_dropdown::tests::click(&app,&mut tree,size,r.center());
+                            assert!(messages.iter().any(|m|matches!((i,m),
+                                (0,Message::ManuscriptExport(manuscript_export_ui::Action::Open(ManuscriptFormat::Txt,_)))|
+                                (1,Message::ManuscriptExport(manuscript_export_ui::Action::Open(ManuscriptFormat::Markdown,_)))|
+                                (2,Message::ManuscriptExport(manuscript_export_ui::Action::Open(ManuscriptFormat::Html,_)))|
+                                (3,Message::Publication(publication_ui::Action::Open))|(4,Message::ExportGame)|
+                                (5,Message::VnExport(vn_export_ui::Action::Open(_))))),"wrong actual Export click for {name}: {messages:?}");
+                        }
+                    }
                     send(&mut app,Message::MenuClose);
                     send(&mut app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
                     assert!(app.menu_open.is_none());
@@ -280,9 +300,19 @@ fn actual_tamagotchi_about_toggle_paint_pointer_passthrough_and_persistence(){
         let msgs=toolbar_dropdown::tests::click(&app,&mut tree,size,at);assert!(msgs.iter().any(|m|matches!(m,Message::OpenRecent(q) if q==&path)),"click through sprite must reach true button");
         let other=iced::window::Id::unique();send(&mut app,Message::PetCursor(other,Some(Point::new(30.,100.))));assert_eq!(app.pet_motion.bounds(),Some(b));
         let ignored=pet::cursor_event(Event::Mouse(mouse::Event::CursorMoved{position:Point::new(600.,450.)}),event::Status::Ignored,win).unwrap();send(&mut app,ignored);assert!(app.pet_motion.moving());
-        let now=Instant::now();send(&mut app,Message::PetTick(now+Duration::from_millis(33)));assert_ne!(app.pet_motion.bounds(),Some(b));
-        for n in 2..40{send(&mut app,Message::PetTick(now+Duration::from_millis(n*33)));}
-        assert!(!app.pet_motion.moving());assert_eq!(app.cursor_pos,pointer);assert!(app.pet_motion.bounds().is_some());
+        let now=Instant::now();send(&mut app,Message::PetTick(now+Duration::from_millis(33)));assert_ne!(app.pet_motion.bounds(),Some(b));assert!(matches!(app.pet_motion.pose(),pet::Pose::Run{..}));
+        let mut frames=std::collections::BTreeSet::new();
+        for n in 2..40{send(&mut app,Message::PetTick(now+Duration::from_millis(n*33)));
+            if let pet::Pose::Run{frame,..}=app.pet_motion.pose(){if app.pet_motion.bounds().is_some()&&frames.insert(frame){toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,&format!("mascot-run-{frame}"));}}}
+        assert!(frames.len()>=3,"multiple consecutive running PNG frames must be selected");
+        assert!(!app.pet_motion.moving());assert_eq!(app.cursor_pos,pointer);assert!(app.pet_motion.bounds().is_some());assert!(matches!(app.pet_motion.pose(),pet::Pose::Idle{..}));
+        let idle=toolbar_dropdown::tests::raster(&app,&mut tree,size,1.);let bounds=app.pet_motion.bounds();
+        toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,"mascot-idle");send(&mut app,Message::PetTick(now+Duration::from_secs(9)));
+        assert!(matches!(app.pet_motion.pose(),pet::Pose::Sleep{..}));assert_eq!(app.pet_motion.tick_interval(),None);assert_eq!(app.pet_motion.bounds(),bounds);
+        let sleep=toolbar_dropdown::tests::raster(&app,&mut tree,size,1.);assert_ne!(idle.data(),sleep.data(),"sleep pose must visibly differ from idle");
+        toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,"mascot-sleep");
+        let woke=pet::cursor_event(Event::Mouse(mouse::Event::CursorMoved{position:Point::new(300.,550.)}),event::Status::Captured,win).unwrap();send(&mut app,woke);assert!(matches!(app.pet_motion.pose(),pet::Pose::Run{..}));
+        assert!(app.pet_motion.tick_interval().is_some());
         let m=pet::cursor_event(Event::Mouse(mouse::Event::CursorLeft),event::Status::Captured,win).unwrap();send(&mut app,m);assert!(app.pet_motion.bounds().is_none()&&!app.pet_motion.moving());
         open_about(&mut app,&mut tree);let m=click_label(&app,&mut tree,"Тамагочи: вкл.",|m|matches!(m,Message::ToggleTamagotchi));send(&mut app,m);assert!(!app.settings.tamagotchi&&!Settings::load().tamagotchi);assert!(app.pet_motion.bounds().is_none());
         send(&mut app,Message::ShortcutsClose);send(&mut app,Message::PetCursor(win,Some(c)));assert!(app.pet_motion.bounds().is_none());
@@ -445,5 +475,38 @@ fn actual_preferences_exit_prompt_owns_controls_over_open_export_and_cancel_rest
         let cancel=toolbar_dropdown::tests::click(&app,&mut tree,size,at).into_iter().find(|m|matches!(m,Message::ManuscriptExport(manuscript_export_ui::Action::Cancel(id))if *id==export)).expect("native restored export cancel");send(&mut app,cancel);
         assert!(!app.manuscript_export.open());assert_eq!(app.project.as_ref().unwrap().db.page_kind_snapshot(chapter).unwrap().unwrap(),before);
         assert_eq!(std::fs::read(&saved).unwrap(),prior);
+    });
+}
+
+#[test]
+fn actual_world_image_placeholder_replaces_text_and_renders_in_both_themes(){
+    let td=tempfile::tempdir().unwrap();settings::with_test_file(td.path().join("settings.json"),||{
+        let path=td.path().join("QA Image Placeholder.nw");let db=ProjectDatabase::open(&path).unwrap();
+        db.create_page("Рукопись",PageKind::Page,None).unwrap();
+        let cat=db.list_categories().unwrap().into_iter().find(|c|c.name=="Персонажи").unwrap().id;
+        let id=db.create_world_object(cat,"Placeholder QA").unwrap();drop(db);
+        let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));
+        let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));app.open_path(path);app.show_world=true;
+        send(&mut app,Message::CategorySelect(cat));send(&mut app,Message::SetWorldView(false));
+        let mut tree=Tree::empty();
+        for dark in [false,true] {
+            send(&mut app,Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));
+            app.object_images.remove(&id);
+            let p=painted(&app,&mut tree,size,mouse::Cursor::Unavailable);
+            assert!(!p.labels.iter().any(|(s,_)|s.to_lowercase()=="нет фото"||s=="Нет изображения"));
+            let label=p.labels.iter().find(|(s,_)|s=="Placeholder QA").expect("real World card").1;
+            let no_photo=toolbar_dropdown::tests::raster(&app,&mut tree,size,1.);
+            toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,&format!("image-placeholder-{}-gallery",dark));
+            let m=toolbar_dropdown::tests::click(&app,&mut tree,size,label.center()).into_iter().find(|m|matches!(m,Message::ObjectSelect(found) if *found==id)).expect("placeholder tile stays clickable");send(&mut app,m);send(&mut app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+            assert!(app.object_window);
+            let p=painted(&app,&mut tree,size,mouse::Cursor::Unavailable);assert!(!p.labels.iter().any(|(s,_)|s=="Нет изображения"));assert!(p.labels.iter().any(|(s,_)|s=="Изменить фото"));
+            let form_empty=toolbar_dropdown::tests::raster(&app,&mut tree,size,1.);
+            toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,&format!("image-placeholder-{}-form",dark));
+            app.object_images.insert(id,iced::widget::image::Handle::from_rgba(107,145,[35u8,120,199,255].repeat(107*145)));
+            let loaded=toolbar_dropdown::tests::raster(&app,&mut tree,size,1.);assert_ne!(form_empty.data(),loaded.data(),"actual photo replaces placeholder pixels");
+            toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,&format!("image-placeholder-{}-loaded",dark));
+            send(&mut app,Message::ObjectWindowClose);send(&mut app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+            assert!(!app.object_window);app.object_images.insert(id,iced::widget::image::Handle::from_rgba(107,145,[35u8,120,199,255].repeat(107*145)));let gallery_loaded=toolbar_dropdown::tests::raster(&app,&mut tree,size,1.);assert_ne!(no_photo.data(),gallery_loaded.data());
+        }
     });
 }

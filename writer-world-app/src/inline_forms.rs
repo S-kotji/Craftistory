@@ -1,5 +1,6 @@
 //! Naming forms retain an exact target and project epoch independently of selection.
 use super::*;
+use crate::i18n_catalog::{UiKey,t,localized_text};
 use iced::widget::column;
 
 #[derive(Clone,Debug)]
@@ -56,12 +57,12 @@ impl App {
             Ok(false)=>{
                 if self.inline_name.as_ref().is_some_and(|d|matches!(&d.target,Target::Page(_)|Target::Category(_)))&&self.inline_name_open(){
                     if self.inline_name.as_ref().is_some_and(|d|matches!(&d.target,Target::Category(_))){self.refresh_world();}else{self.refresh_pages();}
-                    self.status="Не переименовано. Черновик оставлен.".into();
-                    self.name_form_notice("Элемент изменился. Черновик оставлен. Скопируйте название и откройте форму заново.".into());
-                }else{self.cancel_inline_name();self.status="Название или проект изменились. Откройте форму заново.".into();}
+                    self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::WorldTreeRenameFailedDraftRetained);
+                    self.name_form_notice(t(UiKey::WorldTreeItemChangedRetainRenameDraft).into());
+                }else{self.cancel_inline_name();self.set_notice_label(crate::i18n_notice::Kind::General,UiKey::WorldTreeNameOrProjectChanged);}
                 false
             },
-            Err(e)=>{self.status=format!("Не удалось проверить название: {e}");self.name_form_notice(self.status.clone());false}
+            Err(e)=>{self.set_notice_args(crate::i18n_notice::Kind::General,UiKey::WorldTreeCheckNameFailed,vec![("e",crate::i18n_core_error::core_error_arg(&e))]);self.name_form_notice(self.display_notice(&self.status));false}
         }
     }
     pub(super) fn inline_name_action(&mut self,request:u64,action:Action) {
@@ -86,24 +87,24 @@ impl App {
         if !self.inline_name_open(){return;}
         let d=self.inline_name.as_ref().unwrap();let req=d.request;
         let (heading,placeholder,id,value,action)=match d.target {
-            Target::Page(ref identity)=>(if self.pages.iter().any(|r|r.id==identity.id&&r.is_folder){"Переименовать папку"}else{"Переименовать страницу"},"Название","rename-page",&self.rename_text,"Сохранить"),
-            Target::NewCategory=>("Создать категорию","Название категории","world-category-name",&self.world_category_name,"Создать"),
-            Target::Category(..)=>("Переименовать категорию","Название категории","world-category-name",&self.world_category_name,"Сохранить"),
-            Target::Object(..)=>("Создать объект","Название объекта","world-create-name",&self.world_create_object_name,"Создать"),
+            Target::Page(ref identity)=>(if self.pages.iter().any(|r|r.id==identity.id&&r.is_folder){t(UiKey::WorldTreeRenameFolder)}else{t(UiKey::WorldTreeRenamePage)},t(UiKey::WorldTreeName),"rename-page",&self.rename_text,t(UiKey::WorldTreeSave)),
+            Target::NewCategory=>(t(UiKey::WorldTreeCreateCategory),t(UiKey::WorldTreeCategoryName),"world-category-name",&self.world_category_name,t(UiKey::WorldTreeCreate)),
+            Target::Category(..)=>(t(UiKey::WorldTreeRenameCategory),t(UiKey::WorldTreeCategoryName),"world-category-name",&self.world_category_name,t(UiKey::WorldTreeSave)),
+            Target::Object(..)=>(t(UiKey::WorldTreeCreateObject),t(UiKey::WorldTreeObjectName),"world-create-name",&self.world_create_object_name,t(UiKey::WorldTreeCreate)),
         };
         let cancel=Message::InlineName(req,Action::Cancel);
         let accept=Message::InlineName(req,Action::Accept);
-        let mut form=column![text(placeholder).size(FONT_SMALL).color(pal_muted()),
+        let mut form=column![localized_text(placeholder).size(FONT_SMALL).color(pal_muted()),
             // TinySkia ignores the inner paragraph viewport. Use the same
             // renderer scissor as World forms without replacing the native
             // text input, its operations, selection or horizontal scroll.
-            world_clipped_control(text_input(placeholder,value).id(text_input::Id::new(id)).padding([6.5,8.]).style(input_style)
+            world_clipped_control(text_input(placeholder,value).font(world_form::form_font()).id(text_input::Id::new(id)).padding([6.5,8.]).style(input_style)
                 .on_input(move |v|Message::InlineName(req,Action::Input(v))).on_submit(accept.clone()).into()),
         ].spacing(6);
         if let Some(notice)=&d.notice{
-            form=form.push(text(notice).size(FONT_SMALL).color(pal_text()).width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
+            form=form.push(localized_text(notice.as_str()).size(FONT_SMALL).color(pal_text()).width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
         }
-        let form=form.push(row![horizontal_space(),text_btn("Отмена",cancel.clone()),text_btn(action,accept).style(ui_btn_style(true))].spacing(6));
+        let form=form.push(row![horizontal_space(),text_btn(t(UiKey::WorldTreeCancel),cancel.clone()),text_btn(action,accept).style(ui_btn_style(true))].spacing(6));
         // Modal backdrop prevents any underlying selection from replacing the target.
         layers.push(mouse_area(container(text("")).width(Length::Fill).height(Length::Fill))
             .on_press(cancel.clone()).on_right_press(cancel.clone()).into());

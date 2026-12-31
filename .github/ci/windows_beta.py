@@ -1,5 +1,6 @@
-"""Windows x64 candidate assembly on a standard GitHub-hosted runner.
-No GUI startup, release publication or source edits.
+"""Windows x64 stable candidate assembly on a standard GitHub-hosted runner.
+Native packaged startup and targeted software-renderer checks; no publication,
+manual mouse interaction or source edits.
 """
 from pathlib import Path
 import hashlib
@@ -10,13 +11,14 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_PATH = ROOT / ".github/ci/source.sha256"
 OUT = ROOT / "candidate-output"
-VERSION = "v0.82-beta.6"
+VERSION = "v0.82"
 
 def sha(p):
     with p.open("rb") as f:
@@ -91,6 +93,85 @@ def notices(meta):
         rows.append(f"| {p['name']} {p['version']} | {p.get('license') or 'See upstream'} | {', '.join(link) or 'No standalone text shipped in Cargo package; see upstream.'} |")
     return docs, "\n".join(rows)+"\n"
 
+# These tests use real Iced widgets/Canvas paint and Windows font discovery,
+# not a native desktop mouse. Run each once against one release test binary.
+NATIVE_TESTS = (
+    "actual_five_languages_layout_and_glyphs_min_large_both_themes",
+    "actual_board_five_locale_types_cjk_glyphs_and_stable_hits",
+    "actual_adaptive_multilingual_canvas_form_and_confirmation_preserve_data",
+    "actual_world_five_locale_aliases_photo_action_and_linked_drop_keep_storage_identity",
+    "actual_tamagotchi_about_toggle_paint_pointer_passthrough_and_persistence",
+)
+
+def isolated_env(env, profile):
+    result = dict(env)
+    for key, folder in (("APPDATA","roaming"),("LOCALAPPDATA","local"),("TEMP","temp"),("TMP","temp")):
+        path = profile/folder
+        path.mkdir(exist_ok=True)
+        result[key] = str(path)
+    return result
+
+def capture_check(command, path, *, env, cwd, timeout):
+    with path.open("wb") as log:
+        proc = subprocess.run(command, env=env, cwd=cwd, stdout=log,
+                              stderr=subprocess.STDOUT, timeout=timeout)
+    print(path.read_text(encoding="utf-8",errors="replace")[-12000:], flush=True)
+    proc.check_returncode()
+    return path.read_text(encoding="utf-8",errors="replace")
+
+def native_startup(exe, env):
+    with tempfile.TemporaryDirectory(prefix="ww-native-gui-", dir=os.environ["RUNNER_TEMP"]) as folder:
+        profile = Path(folder)
+        log = capture_check(["pwsh","-NoProfile","-NonInteractive","-File",
+                             str(ROOT/".github/ci/native_startup.ps1"),"-Executable",str(exe)],
+                            OUT/"NATIVE-STARTUP.log",env=isolated_env(env,profile),cwd=profile,timeout=85)
+        assert "PASS: packaged EXE input-idle" in log
+    return "responsive_main_window_and_graceful_close"
+
+def native_ui_tests(app, env):
+    # This inventory records the actual host's installed family names; glyph
+    # coverage is checked by the real renderer tests, not inferred from names.
+    capture_check(["pwsh","-NoProfile","-NonInteractive","-Command",
+                   "Add-Type -AssemblyName System.Drawing; "
+                   "$f=[System.Drawing.Text.InstalledFontCollection]::new(); "
+                   "$f.Families.Name | Sort-Object; $f.Dispose()"],
+                  OUT/"NATIVE-FONTS.log",env=env,cwd=app,timeout=30)
+    build_log = OUT/"NATIVE-UI-TEST-BUILD.log"
+    command = ["cargo","+1.100.1","test","--locked","--release","--bin","writer-world-app",
+               "--target","x86_64-pc-windows-msvc","-j","2","--no-run","--message-format","json"]
+    with build_log.open("wb") as log:
+        compiled = subprocess.run(command, env=env,cwd=app,stdout=log,stderr=subprocess.STDOUT,timeout=2400)
+    if compiled.returncode:
+        print(build_log.read_text(encoding="utf-8",errors="replace")[-12000:],flush=True)
+        compiled.check_returncode()
+    executables = []
+    for line in build_log.read_text(encoding="utf-8",errors="replace").splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get("reason")=="compiler-artifact" and row.get("profile",{}).get("test") and row.get("target",{}).get("name")=="writer-world-app" and row.get("executable"):
+            executables.append(Path(row["executable"]))
+    assert len(set(executables))==1, executables
+    binary=executables[0]
+    assert binary.is_file() and binary.suffix.lower()==".exe"
+    results=[]
+    for name in NATIVE_TESTS:
+        with tempfile.TemporaryDirectory(prefix="ww-native-test-",dir=os.environ["RUNNER_TEMP"]) as folder:
+            profile=Path(folder)
+            scope=isolated_env(env,profile)
+            listed=subprocess.check_output([str(binary),"--list",name],env=scope,cwd=profile,timeout=30).decode("utf-8",errors="strict")
+            matches=[row.removesuffix(": test") for row in listed.splitlines()
+                     if row.endswith(": test") and row.removesuffix(": test").split("::")[-1]==name]
+            assert len(matches)==1, (name,listed)
+            log=capture_check([str(binary),"--exact",matches[0],"--nocapture","--test-threads=1"],
+                              OUT/f"NATIVE-UI-{name}.log",env=scope,cwd=profile,timeout=180)
+            assert "test result: ok. 1 passed; 0 failed; 0 ignored" in log,(name,log)
+            results.append(matches[0])
+    return {"renderer":"Windows native test executable / Iced TinySkia software renderer",
+            "test_binary_sha256":sha(binary),"tests":results,"passed":len(results),
+            "physical_mouse":False}
+
 def main():
     assert os.name == "nt"
     assert (ROOT/"BUILD_VERSION.txt").read_text().strip() == VERSION
@@ -117,6 +198,8 @@ def main():
     print(smoke_log, flush=True)
     m = re.search(r"PASS: (\d+) assertions across 13 tools",smoke_log)
     assert smoke.returncode == 0 and m and int(m[1]) >= 102
+    startup = native_startup(exe, env)
+    ui_tests = native_ui_tests(app, env)
     assert verify_source() == source_files and sha(MANIFEST_PATH) == source_digest
     license_files, index = notices(meta)
     portable = OUT/f"WorldWriter-Windows-x64-{VERSION}.zip"
@@ -137,7 +220,7 @@ def main():
     assert verify_source() == source_files and sha(MANIFEST_PATH)==source_digest
     report={"version":VERSION,"commit":commit,"source_files":source_files,"source_manifest_sha256":source_digest,
             "locked":True,"native_build_seconds":round(elapsed,2),"native_mcp_assertions":int(m[1]),
-            "native_gui_manual":False,"exe":dict(exe_info,name=exe.name,size=exe.stat().st_size,sha256=sha(exe)),
+            "native_gui_startup":startup,"native_targeted_ui":ui_tests,"native_gui_manual":False,"exe":dict(exe_info,name=exe.name,size=exe.stat().st_size,sha256=sha(exe)),
             "portable":{"name":portable.name,"size":portable.stat().st_size,"sha256":sha(portable),"entries":len(files)+1}}
     (OUT/"BUILD-CHECK.json").write_text(json.dumps(report,indent=2)+"\n",encoding="utf-8")
     print("Verified candidate:",json.dumps(report),flush=True)

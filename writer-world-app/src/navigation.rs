@@ -1,5 +1,6 @@
 //! Responsive document tabs and flat search breadcrumbs. No toolbar or tree sort changes.
 use super::*;
+use crate::i18n_catalog::{UiKey,t};
 
 pub(super) const TAB_MIN:f32=104.;
 pub(super) const TAB_MAX:f32=180.;
@@ -35,7 +36,7 @@ pub(super) fn parent_path(row:&PageRow,by_id:&HashMap<i64,&PageRow>)->String {
         let Some(ancestor)=by_id.get(&id) else{break;};
         ancestors.push(ancestor.title.as_str());parent=ancestor.parent_id;
     }
-    ancestors.reverse();if ancestors.is_empty(){"Корень проекта".into()}else{ancestors.join(" / ")}
+    ancestors.reverse();if ancestors.is_empty(){t(UiKey::WorldTreeProjectRoot).into()}else{ancestors.join(" / ")}
 }
 
 /// Every flat result has context, including same-name entries in the same

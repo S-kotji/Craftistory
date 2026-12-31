@@ -10,20 +10,75 @@ pub(super) enum Scalar {
     Text(String),
 }
 pub(super) type Vars = BTreeMap<String, Scalar>;
-type R<T> = Result<T, String>;
+/// Rehearsal diagnostics retain their typed producer identity; Display is legacy Russian.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum ExpressionDiagnostic {
+    NumberRange,
+    InvalidNumber(String),
+    BooleanExpected,
+    UnknownType(String),
+    TooLong,
+    TooComplex,
+    EscapeInvalid,
+    UnclosedQuote,
+    UnsupportedSymbol(String),
+    DifferentTypes,
+    OrderingOnlyNumbers,
+    ClosingParenExpected,
+    ValueExpected,
+    UnknownVariableN(String),
+    VariableOrValueExpected,
+    ParenDepth,
+    ExtraClosingParen,
+    TrailingUnsupported,
+    AssignmentExpected,
+    UnknownVariableName(String),
+    AssignmentTypeChange,
+    NumericOps,
+    ActionOps
+}
+impl std::fmt::Display for ExpressionDiagnostic {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {match self{
+        Self::NumberRange=>f.write_str("Число вне допустимого диапазона"),
+        Self::InvalidNumber(s)=>write!(f,"Некорректное число: {s}"),
+        Self::BooleanExpected=>f.write_str("Ожидалось логическое значение"),
+        Self::UnknownType(kind)=>write!(f,"Неизвестный тип переменной: {kind}"),
+        Self::TooLong=>f.write_str("Выражение длиннее 4096 байт"),
+        Self::TooComplex=>f.write_str("Слишком сложное выражение (более 128 элементов)"),
+        Self::EscapeInvalid=>f.write_str("Неизвестная escape-последовательность в строке"),
+        Self::UnclosedQuote=>f.write_str("Не закрыты кавычки"),
+        Self::UnsupportedSymbol(other)=>write!(f,"Неподдерживаемый символ «{other}»"),
+        Self::DifferentTypes=>f.write_str("Типы сравниваемых значений различаются"),
+        Self::OrderingOnlyNumbers=>f.write_str("Сравнение по величине доступно только для чисел"),
+        Self::ClosingParenExpected=>f.write_str("Ожидалась закрывающая скобка"),
+        Self::ValueExpected=>f.write_str("Ожидалось значение"),
+        Self::UnknownVariableN(n)=>write!(f,"Неизвестная или некорректная переменная «{n}»"),
+        Self::VariableOrValueExpected=>f.write_str("Ожидались переменная, значение или скобки"),
+        Self::ParenDepth=>f.write_str("Вложенность скобок превышает 16"),
+        Self::ExtraClosingParen=>f.write_str("Лишняя закрывающая скобка"),
+        Self::TrailingUnsupported=>f.write_str("Неподдерживаемое выражение после значения"),
+        Self::AssignmentExpected=>f.write_str("Ожидалось присваивание: имя = значение"),
+        Self::UnknownVariableName(name)=>write!(f,"Неизвестная или некорректная переменная «{name}»"),
+        Self::AssignmentTypeChange=>f.write_str("Присваивание изменило бы тип переменной"),
+        Self::NumericOps=>f.write_str("Операции += и -= доступны только для чисел"),
+        Self::ActionOps=>f.write_str("Для действия используйте =, += или -=")
+    }}
+}
+type R<T> = Result<T, ExpressionDiagnostic>;
+
 
 fn finite(n: f64) -> R<f64> {
     if n.is_finite() {
         Ok(n)
     } else {
-        Err("Число вне допустимого диапазона".into())
+        Err(ExpressionDiagnostic::NumberRange)
     }
 }
 fn number(s: &str) -> R<f64> {
     finite(
         s.replace(',', ".")
             .parse()
-            .map_err(|_| format!("Некорректное число: {s}"))?,
+            .map_err(|_| ExpressionDiagnostic::InvalidNumber(s.to_string()))?,
     )
 }
 fn boolean(s: &str) -> Option<bool> {
@@ -34,25 +89,26 @@ fn boolean(s: &str) -> Option<bool> {
     }
 }
 impl Scalar {
-    pub(super) fn initial(kind: &str, raw: &str) -> R<Self> {
+    pub(super) fn initial(kind:&str,raw:&str)->Result<Self,String>{Self::initial_diagnostic(kind,raw).map_err(|e|e.to_string())}
+    pub(super) fn initial_diagnostic(kind: &str, raw: &str) -> R<Self> {
         match kind {
             "boolean" => match raw.trim().to_lowercase().as_str() {
                 "1" => Ok(Self::Bool(true)),
                 "0" => Ok(Self::Bool(false)),
                 s => boolean(s)
                     .map(Self::Bool)
-                    .ok_or("Ожидалось логическое значение".into()),
+                    .ok_or(ExpressionDiagnostic::BooleanExpected),
             },
             "number" => number(raw.trim()).map(Self::Num),
             "text" => Ok(Self::Text(raw.to_owned())),
-            _ => Err(format!("Неизвестный тип переменной: {kind}")),
+            _ => Err(ExpressionDiagnostic::UnknownType(kind.to_string())),
         }
     }
     fn bool(&self) -> R<bool> {
         if let Self::Bool(b) = self {
             Ok(*b)
         } else {
-            Err("Ожидалось логическое значение".into())
+            Err(ExpressionDiagnostic::BooleanExpected)
         }
     }
 }
@@ -102,7 +158,7 @@ pub(super) fn valid_name(s: &str) -> bool {
 }
 fn tokens(expr: &str) -> R<Vec<T>> {
     if expr.len() > 4096 {
-        return Err("Выражение длиннее 4096 байт".into());
+        return Err(ExpressionDiagnostic::TooLong);
     }
     let mut chars = expr.chars().peekable();
     let mut out = vec![];
@@ -111,7 +167,7 @@ fn tokens(expr: &str) -> R<Vec<T>> {
             continue;
         }
         if out.len() >= 128 {
-            return Err("Слишком сложное выражение (более 128 элементов)".into());
+            return Err(ExpressionDiagnostic::TooComplex);
         }
         out.push(match c {
             '(' => T::L,
@@ -138,11 +194,11 @@ fn tokens(expr: &str) -> R<Vec<T>> {
                             Some('n') => s.push('\n'),
                             Some('t') => s.push('\t'),
                             _ => {
-                                return Err("Неизвестная escape-последовательность в строке".into())
+                                return Err(ExpressionDiagnostic::EscapeInvalid)
                             }
                         },
                         Some(ch) => s.push(ch),
-                        None => return Err("Не закрыты кавычки".into()),
+                        None => return Err(ExpressionDiagnostic::UnclosedQuote),
                     }
                 }
                 T::Val(Scalar::Text(s))
@@ -173,7 +229,7 @@ fn tokens(expr: &str) -> R<Vec<T>> {
                 }
                 word(&s)
             }
-            other => return Err(format!("Неподдерживаемый символ «{other}»")),
+            other => return Err(ExpressionDiagnostic::UnsupportedSymbol(other.to_string())),
         });
     }
     Ok(out)
@@ -222,7 +278,7 @@ impl Parser<'_> {
         self.rem = rest;
         let b = self.atom()?;
         if std::mem::discriminant(&a) != std::mem::discriminant(&b) {
-            return Err("Типы сравниваемых значений различаются".into());
+            return Err(ExpressionDiagnostic::DifferentTypes);
         }
         let yes = match op {
             T::Eq => a == b,
@@ -237,7 +293,7 @@ impl Parser<'_> {
                         _ => unreachable!(),
                     }
                 } else {
-                    return Err("Сравнение по величине доступно только для чисел".into());
+                    return Err(ExpressionDiagnostic::OrderingOnlyNumbers);
                 }
             }
         };
@@ -249,9 +305,9 @@ impl Parser<'_> {
             if self.take(&T::R) {
                 return Ok(v);
             }
-            return Err("Ожидалась закрывающая скобка".into());
+            return Err(ExpressionDiagnostic::ClosingParenExpected);
         }
-        let (token, rest) = self.rem.split_first().ok_or("Ожидалось значение")?;
+        let (token, rest) = self.rem.split_first().ok_or(ExpressionDiagnostic::ValueExpected)?;
         self.rem = rest;
         match token {
             T::Val(v) => Ok(v.clone()),
@@ -259,8 +315,8 @@ impl Parser<'_> {
                 .vars
                 .get(n)
                 .cloned()
-                .ok_or_else(|| format!("Неизвестная или некорректная переменная «{n}»")),
-            _ => Err("Ожидались переменная, значение или скобки".into()),
+                .ok_or_else(|| ExpressionDiagnostic::UnknownVariableN(n.to_string())),
+            _ => Err(ExpressionDiagnostic::VariableOrValueExpected),
         }
     }
 }
@@ -272,11 +328,11 @@ fn evaluate(seq: &[T], vars: &Vars) -> R<Scalar> {
             T::L => {
                 depth += 1;
                 if depth > 16 {
-                    return Err("Вложенность скобок превышает 16".into());
+                    return Err(ExpressionDiagnostic::ParenDepth);
                 }
             }
             T::R => {
-                depth = depth.checked_sub(1).ok_or("Лишняя закрывающая скобка")?;
+                depth = depth.checked_sub(1).ok_or(ExpressionDiagnostic::ExtraClosingParen)?;
             }
             _ => (),
         }
@@ -284,7 +340,7 @@ fn evaluate(seq: &[T], vars: &Vars) -> R<Scalar> {
     let mut p = Parser { rem: seq, vars };
     let v = p.any()?;
     if !p.rem.is_empty() {
-        return Err("Неподдерживаемое выражение после значения".into());
+        return Err(ExpressionDiagnostic::TrailingUnsupported);
     }
     Ok(v)
 }
@@ -296,23 +352,23 @@ pub(super) fn condition(s: &str, vars: &Vars) -> R<bool> {
 pub(super) fn change(s: &str, vars: &Vars) -> R<(String, Scalar)> {
     let ts = tokens(s)?;
     let [T::Name(name), op, rest @ ..] = ts.as_slice() else {
-        return Err("Ожидалось присваивание: имя = значение".into());
+        return Err(ExpressionDiagnostic::AssignmentExpected);
     };
     let old = vars
         .get(name)
-        .ok_or_else(|| format!("Неизвестная или некорректная переменная «{name}»"))?;
+        .ok_or_else(|| ExpressionDiagnostic::UnknownVariableName(name.to_string()))?;
     let new = evaluate(rest, vars)?;
     let val = match op {
         T::Set if std::mem::discriminant(old) == std::mem::discriminant(&new) => new,
-        T::Set => return Err("Присваивание изменило бы тип переменной".into()),
+        T::Set => return Err(ExpressionDiagnostic::AssignmentTypeChange),
         T::Add | T::Sub => {
             if let (Scalar::Num(a), Scalar::Num(b)) = (old, new) {
                 Scalar::Num(finite(if *op == T::Add { a + b } else { a - b })?)
             } else {
-                return Err("Операции += и -= доступны только для чисел".into());
+                return Err(ExpressionDiagnostic::NumericOps);
             }
         }
-        _ => return Err("Для действия используйте =, += или -=".into()),
+        _ => return Err(ExpressionDiagnostic::ActionOps),
     };
     Ok((name.clone(), val))
 }
@@ -321,32 +377,34 @@ pub(super) fn change(s: &str, vars: &Vars) -> R<(String, Scalar)> {
 // against the initial typed variable table is static for this subset: no
 // operation changes a type, no numeric arithmetic, no side effects in tests.
 // Never pass raw expression text to a target-language interpreter.
-fn renpy_tokens(ts: &[T], ids: &BTreeMap<String,String>) -> R<String> {
+fn renpy_tokens(ts: &[T], ids: &BTreeMap<String,String>) -> Result<String,crate::error::ValidationMessage> {
+    use crate::error::{ValidationMessage as M,DiagnosticCode as C,DiagnosticArg as A};
     let mut out=Vec::with_capacity(ts.len());
     for t in ts {
         let p=match t {
-            T::Val(v)=>super::renpy::scalar_literal(v)?,
-            T::Name(n)=>ids.get(n).ok_or_else(||format!("Неизвестная переменная «{n}»"))?.clone(),
+            T::Val(v)=>super::renpy::scalar_literal_typed(v)?,
+            T::Name(n)=>ids.get(n).ok_or_else(||M::localized(C::CoreUnknownVariableN,format!("Неизвестная переменная «{n}»"),vec![("n",A::Literal(n.clone()))]))?.clone(),
             T::L=>"(".into(), T::R=>")".into(), T::Not=>"not".into(),
             T::And=>"and".into(), T::Or=>"or".into(),
             T::Eq=>"==".into(), T::Ne=>"!=".into(),
             T::Lt=>"<".into(), T::Le=>"<=".into(), T::Gt=>">".into(), T::Ge=>">=".into(),
-            T::Set|T::Add|T::Sub=>return Err("Недопустимый оператор в выражении Ren'Py".into()),
+            T::Set|T::Add|T::Sub=>return Err(M::localized(C::CoreRenpyInvalidOperator,"Недопустимый оператор в выражении Ren'Py",vec![])),
         };
         out.push(p);
     }
     Ok(out.join(" "))
 }
-pub(super) fn renpy_condition(s:&str, vars:&Vars, ids:&BTreeMap<String,String>)->R<String>{
+pub(super) fn renpy_condition(s:&str, vars:&Vars, ids:&BTreeMap<String,String>)->Result<String,crate::error::ValidationMessage>{
     let ts=tokens(s)?;
-    evaluate(&ts,vars)?.bool()?;
+    evaluate(&ts,vars).and_then(|v|v.bool())?;
     renpy_tokens(&ts,ids)
 }
-pub(super) fn renpy_assignment(s:&str, vars:&Vars, ids:&BTreeMap<String,String>)->R<String>{
+pub(super) fn renpy_assignment(s:&str, vars:&Vars, ids:&BTreeMap<String,String>)->Result<String,crate::error::ValidationMessage>{
+    use crate::error::{ValidationMessage as M,DiagnosticCode as C,DiagnosticArg as A};
     let ts=tokens(s)?;
-    let [T::Name(name),op,rest @ ..]=ts.as_slice() else{return Err("Ожидалось присваивание: имя = значение".into())};
-    if !matches!(op,T::Set){return Err("Первый экспорт Ren'Py поддерживает только присваивание =, не += и -=".into());}
+    let [T::Name(name),op,rest @ ..]=ts.as_slice() else{return Err(M::from(ExpressionDiagnostic::AssignmentExpected))};
+    if !matches!(op,T::Set){return Err(M::localized(C::CoreRenpyAssignmentOnly,"Первый экспорт Ren'Py поддерживает только присваивание =, не += и -=",vec![]));}
     change(s,vars)?;
-    let id=ids.get(name).ok_or_else(||format!("Неизвестная переменная «{name}»"))?;
+    let id=ids.get(name).ok_or_else(||M::localized(C::CoreUnknownVariableName,format!("Неизвестная переменная «{name}»"),vec![("name",A::Literal(name.clone()))]))?;
     Ok(format!("{id} = {}",renpy_tokens(rest,ids)?))
 }

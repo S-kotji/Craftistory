@@ -269,3 +269,56 @@ fn direct_image_invalid_or_trigger_failed_has_no_asset_copy(){
     assert!(field.name.is_empty()&&field.description.is_empty());
     assert!(db.resolve_board_snapshot_asset(&field.image_path).unwrap().unwrap().is_file());
 }
+
+#[test]
+fn item_and_organization_image_slots_use_verified_storage_and_preserve_legacy_fields() {
+    use BoardFieldTarget::*;
+    let d=tempfile::tempdir().unwrap();
+    let path=d.path().join("VisualSlots.nw");
+    let db=ProjectDatabase::open(&path).unwrap();
+    let (space,board)=fixture(&db);
+    let p=d.path().join("first.png");let q=d.path().join("replace.png");
+    image::RgbaImage::from_pixel(8,8,image::Rgba([32,94,152,255])).save(&p).unwrap();
+    image::RgbaImage::from_pixel(9,8,image::Rgba([171,62,92,255])).save(&q).unwrap();
+    let mut saved=Vec::new();
+    for (index,kind,category,target,wrong) in [
+        (0,"item","Предметы",ItemImage,OrganizationEmblem),
+        (1,"organization","Организации",OrganizationEmblem,ItemImage)
+    ]{
+        let id=db.create_board_card(board,kind,kind,120.*index as f64,10.).unwrap();
+        let raw=r#"{ "opaque" : { "keep" : 42 } }"#;
+        db.update_board_card(id,&BoardCardPatch{extra_json:Some(raw.into()),..Default::default()}).unwrap();
+        let old=db.list_board_cards(board).unwrap().into_iter().find(|c|c.id==id).unwrap();
+        assert_eq!(BoardFields::read(raw).unwrap().write(raw).unwrap(),raw);
+        assert!(db.set_board_field_image_verified(space,&old,wrong,&p,false).is_err());
+        assert_eq!(db.list_board_cards(board).unwrap().into_iter().find(|c|c.id==id).unwrap(),old);
+        let cat=db.list_categories().unwrap().into_iter().find(|c|c.name==category).unwrap();
+        let object_id=db.create_world_object(cat.id,"Источник").unwrap();
+        let object=db.get_world_object(object_id).unwrap().unwrap();
+        // Copy first, then image only: the source name remains and no original object is modified.
+        let copied=db.copy_world_to_board_field_verified(space,&old,&object,category,kind,target,false).unwrap();
+        let image=db.set_board_field_image_verified(space,&copied,target,&p,false).unwrap();
+        assert!(db.set_board_field_image_verified(space,&image,target,&q,false).is_err());
+        assert!(db.set_board_field_image_verified(space,&old,target,&q,true).is_err());
+        let replacement=db.set_board_field_image_verified(space,&image,target,&q,true).unwrap();
+        let fields=BoardFields::read(&replacement.extra_json).unwrap();
+        let snapshot=if kind=="item"{fields.item_image.as_ref().unwrap()}else{fields.organization_emblem.as_ref().unwrap()};
+        assert_eq!(snapshot.name,"Источник");
+        assert_eq!(db.get_world_object(object_id).unwrap().unwrap(),object);
+        assert_eq!(std::fs::read(db.resolve_asset_path(&snapshot.image_path)).unwrap(),std::fs::read(&q).unwrap());
+        assert_eq!(fields.image_paths().collect::<Vec<_>>(),[snapshot.image_path.as_str()]);
+        assert_eq!(serde_json::from_str::<Value>(&replacement.extra_json).unwrap()["opaque"]["keep"],42);
+        let explicit=serde_json::to_value(&fields).unwrap();
+        let slot=if kind=="item"{"item_image"}else{"organization_emblem"};
+        assert!(explicit[slot].is_object());
+        assert!(explicit.get(if kind=="item"{"organization_emblem"}else{"item_image"}).is_none());
+        let exported=game_export::snapshot(&db).unwrap();
+        let card=exported["boards"].as_array().unwrap().iter().find(|b|b["id"]==board.to_string()).unwrap()["cards"].as_array().unwrap().iter().find(|c|c["id"]==id.to_string()).unwrap();
+        assert!(card["board_fields"][slot]["image_asset_id"].as_str().is_some());
+        assert!(card["board_fields"][slot].get("image_path").is_none());
+        saved.push(replacement);
+    }
+    drop(db);
+    let db=ProjectDatabase::open(&path).unwrap();
+    assert_eq!(db.list_board_cards(board).unwrap(),saved);
+}

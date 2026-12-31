@@ -9,6 +9,9 @@ use iced::window::raw_window_handle::{
 };
 use iced::{window, Task};
 use writer_world_core::{models::PageKind, storage::ProjectDatabase};
+use crate::i18n::{self, Key, Locale};
+use crate::i18n_notice::Arg;
+use crate::i18n_catalog::UiKey;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -24,7 +27,7 @@ pub(super) struct Created {
 // Iced's public Message enum is clonable; the SQLite connection itself is not.
 // This transfers a single owning connection from the blocking worker to the UI.
 #[derive(Clone)]
-pub(super) struct Reply(Arc<Mutex<Option<Result<Created, String>>>>);
+pub(super) struct Reply(Arc<Mutex<Option<Result<Created, Arg>>>>);
 
 impl fmt::Debug for Reply {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -33,11 +36,11 @@ impl fmt::Debug for Reply {
 }
 
 impl Reply {
-    pub fn from_result(result: Result<Created, String>) -> Self {
+    pub fn from_result(result: Result<Created, Arg>) -> Self {
         Self(Arc::new(Mutex::new(Some(result))))
     }
 
-    pub fn take(self) -> Option<Result<Created, String>> {
+    pub fn take(self) -> Option<Result<Created, Arg>> {
         self.0.lock().ok()?.take()
     }
 }
@@ -57,11 +60,12 @@ impl HasDisplayHandle for WindowsOwner<'_> {
     }
 }
 
-fn save_dialog() -> rfd::AsyncFileDialog {
-    rfd::AsyncFileDialog::new()
-        .set_title("Создать новый проект Writer World")
-        .add_filter("Проект Writer World", &["nw"])
-        .set_file_name("Мой проект.nw")
+fn save_dialog(directory: Option<&Path>, locale: Locale) -> rfd::AsyncFileDialog {
+    let dialog = rfd::AsyncFileDialog::new()
+        .set_title(i18n::tr(locale, Key::NewProjectDialog))
+        .add_filter(i18n::tr(locale, Key::NewProjectFilter), &["nw"])
+        .set_file_name(i18n::tr(locale, Key::NewProjectFilename));
+    if let Some(directory) = directory.filter(|path| path.is_dir()) { dialog.set_directory(directory) } else { dialog }
 }
 
 fn pick_path(dialog: rfd::AsyncFileDialog) -> Task<Option<PathBuf>> {
@@ -70,11 +74,15 @@ fn pick_path(dialog: rfd::AsyncFileDialog) -> Task<Option<PathBuf>> {
     })
 }
 
-pub(super) fn pick_destination(owner: Option<window::Id>) -> Task<Option<PathBuf>> {
-    pick_save_dialog(owner, save_dialog)
+pub(super) fn pick_destination(owner: Option<window::Id>, directory: Option<PathBuf>, locale: Locale) -> Task<Option<PathBuf>> {
+    pick_save_dialog_with(owner, move || save_dialog(directory.as_deref(),locale))
 }
 
 pub(super) fn pick_save_dialog(owner: Option<window::Id>, make_dialog: fn() -> rfd::AsyncFileDialog) -> Task<Option<PathBuf>> {
+    pick_save_dialog_with(owner,make_dialog)
+}
+
+pub(super) fn pick_save_dialog_with(owner: Option<window::Id>, make_dialog: impl FnOnce() -> rfd::AsyncFileDialog + Send + 'static) -> Task<Option<PathBuf>> {
     if let Some(id) = owner {
         window::run_with_handle(id, move |handle| {
             let dialog = make_dialog();
@@ -89,6 +97,23 @@ pub(super) fn pick_save_dialog(owner: Option<window::Id>, make_dialog: fn() -> r
     }
 }
 
+fn pick_folder(dialog: rfd::AsyncFileDialog) -> Task<Option<PathBuf>> {
+    Task::perform(async move { dialog.pick_folder().await }, |folder| folder.map(|f| f.path().to_path_buf()))
+}
+
+pub(super) fn pick_directory(owner: Option<window::Id>, directory: Option<PathBuf>, locale: Locale) -> Task<Option<PathBuf>> {
+    let make_dialog=move || {
+        let dialog=rfd::AsyncFileDialog::new().set_title(i18n::tr(locale,Key::FolderDialog));
+        if let Some(path)=directory.as_deref().filter(|path| path.is_dir()) { dialog.set_directory(path) } else { dialog }
+    };
+    if let Some(id)=owner {
+        window::run_with_handle(id,move |handle| {
+            let dialog=make_dialog();
+            if matches!(handle.as_raw(),RawWindowHandle::Win32(_)){dialog.set_parent(&WindowsOwner(handle))}else{dialog}
+        }).then(pick_folder)
+    } else { pick_folder(make_dialog()) }
+}
+
 pub(super) fn normalized_path(mut path: PathBuf) -> PathBuf {
     if path.extension().map_or(true, |ext| !ext.eq_ignore_ascii_case("nw")) {
         path.set_extension("nw");
@@ -96,22 +121,26 @@ pub(super) fn normalized_path(mut path: PathBuf) -> PathBuf {
     path
 }
 
-fn existing_file(path: &Path) -> String {
-    format!("Файл «{}» уже существует. Выберите другое имя или откройте существующий проект.", path.display())
+fn existing_file(path: &Path) -> Arg {
+    Arg::catalog(UiKey::ProjectFileExists,vec![("p0",Arg::literal(path.display().to_string()))])
 }
+fn path_error(key:UiKey,path:&Path,error:Arg)->Arg{
+    Arg::catalog(key,vec![("p0",Arg::literal(path.display().to_string())),("error",error)])
+}
+fn detail_error(key:UiKey,error:Arg)->Arg{Arg::catalog(key,vec![("error",error)])}
 
 #[cfg(test)]
-pub(super) fn create_at(path: PathBuf) -> Result<Created, String> {
+pub(super) fn create_at(path: PathBuf) -> Result<Created, Arg> {
     create_at_with_format(path, 0)
 }
-pub(super) fn create_at_with_format(path: PathBuf, format: usize) -> Result<Created, String> {
-    if format >= super::PAGE_FORMATS.len() { return Err("Недопустимый формат листа".into()); }
+pub(super) fn create_at_with_format(path: PathBuf, format: usize) -> Result<Created, Arg> {
+    if format >= super::PAGE_FORMATS.len() { return Err(Arg::catalog(UiKey::ProjectInvalidPaper,vec![])); }
     let path = normalized_path(path);
     // symlink_metadata also treats a dangling symlink as an occupied filename.
     match std::fs::symlink_metadata(&path) {
         Ok(_) => return Err(existing_file(&path)),
         Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("Не удалось проверить «{}»: {error}", path.display())),
+        Err(error) => return Err(path_error(UiKey::ProjectVerifyFailed,&path,Arg::literal(error.to_string()))),
     }
 
     // Create a complete database next to the destination and atomically install it
@@ -120,25 +149,25 @@ pub(super) fn create_at_with_format(path: PathBuf, format: usize) -> Result<Crea
         .unwrap_or_else(|| Path::new("."));
     let working = tempfile::Builder::new().prefix(".writer-world-new-").suffix(".nw")
         .tempfile_in(folder)
-        .map_err(|error| format!("Не удалось создать проект «{}»: {error}", path.display()))?
+        .map_err(|error| path_error(UiKey::ProjectCreateFailed,&path,Arg::literal(error.to_string())))?
         .into_temp_path();
     let db = ProjectDatabase::open(&working)
-        .map_err(|error| format!("Не удалось создать базу проекта «{}»: {error}", path.display()))?;
+        .map_err(|error| path_error(UiKey::ProjectCreateDatabaseFailed,&path,crate::i18n_core_error::core_error_arg(&error)))?;
     db.set_project_setting("page_format", &serde_json::json!(format))
-        .map_err(|error| format!("Не удалось сохранить формат проекта: {error}"))?;
+        .map_err(|error| detail_error(UiKey::ProjectSaveFormatFailed,crate::i18n_core_error::core_error_arg(&error)))?;
     let page_id = db.create_page("Новая страница", PageKind::Page, None)
-        .map_err(|error| format!("Не удалось создать первую страницу: {error}"))?;
-    db.close().map_err(|error| format!("Не удалось завершить создание базы: {error}"))?;
+        .map_err(|error| detail_error(UiKey::ProjectCreateFirstPageFailed,crate::i18n_core_error::core_error_arg(&error)))?;
+    db.close().map_err(|error| detail_error(UiKey::ProjectFinishDatabaseFailed,crate::i18n_core_error::core_error_arg(&error)))?;
 
     working.persist_noclobber(&path).map_err(|error| {
         if error.error.kind() == ErrorKind::AlreadyExists {
             existing_file(&path)
         } else {
-            format!("Не удалось сохранить новый проект «{}»: {}", path.display(), error.error)
+            Arg::catalog(UiKey::ProjectSaveNewFailed,vec![("p0",Arg::literal(path.display().to_string())),("p1",Arg::literal(error.error.to_string()))])
         }
     })?;
     let db = ProjectDatabase::open(&path).map_err(|error|
-        format!("Проект «{}» создан, но открыть его не удалось: {error}", path.display()))?;
+        path_error(UiKey::ProjectCreatedOpenFailed,&path,crate::i18n_core_error::core_error_arg(&error)))?;
     Ok(Created { db, page_id })
 }
 
@@ -148,8 +177,8 @@ pub(super) async fn create_on_worker(path: PathBuf, format: usize) -> Reply {
         let _ = send.send(create_at_with_format(path, format));
     });
     let result = match worker {
-        Ok(_) => receive.await.unwrap_or_else(|_| Err("Создание проекта прервалось. Попробуйте ещё раз.".into())),
-        Err(error) => Err(format!("Не удалось запустить создание проекта: {error}")),
+        Ok(_) => receive.await.unwrap_or_else(|_| Err(Arg::catalog(UiKey::ProjectCreationInterrupted,vec![]))),
+        Err(error) => Err(detail_error(UiKey::ProjectLaunchCreationFailed,Arg::literal(error.to_string()))),
     };
     Reply::from_result(result)
 }

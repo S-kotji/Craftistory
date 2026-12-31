@@ -264,14 +264,14 @@ impl MapData {
             || self.connections.iter().any(|v| !v.is_object())
             || self.drawings.iter().any(|v| !v.is_object())
         {
-            return Err(crate::error::Error::validation("Данные карты имеют неизвестный формат"));
+            return Err(crate::error::Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreMapUnknownDataFormat,"Данные карты имеют неизвестный формат",vec![])));
         }
         Ok(())
     }
 
     fn encode_preserving_legacy(&self, previous: Option<&Value>) -> Result<String> {
         if !workspace_readable(previous) {
-            return Err(crate::error::Error::validation("Данные карты имеют неизвестный формат"));
+            return Err(crate::error::Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreMapUnknownDataFormat,"Данные карты имеют неизвестный формат",vec![])));
         }
         self.validate_for_save()?;
         Ok(serde_json::to_string(&WorkspaceView { map:self, previous:previous.and_then(Value::as_object) })?)
@@ -288,9 +288,9 @@ impl MapData {
     /// transaction. The editor must never bless a racing post-commit read.
     pub fn save_drawings_verified_snapshot(&self,db:&ProjectDatabase,file_id:Option<i64>,drawings:&[&Value])->Result<(Option<String>,String)> {
         db.write_bound_map_workspace_encoded(file_id,file_id.is_none(),|previous,_|{
-            let object=previous.and_then(Value::as_object).ok_or_else(||crate::error::Error::validation("Исходная карта недоступна"))?;
+            let object=previous.and_then(Value::as_object).ok_or_else(||crate::error::Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreSourceMapUnavailable,"Исходная карта недоступна",vec![])))?;
             if !workspace_readable(previous) || object.get("drawings").and_then(Value::as_array).map(Vec::as_slice)!=Some(self.drawings.as_slice()) {
-                return Err(crate::error::Error::validation("Рисунок карты изменился в другом окне. Откройте карту снова."));
+                return Err(crate::error::Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreMapDrawingChangedOtherWindow,"Рисунок карты изменился в другом окне. Откройте карту снова.",vec![])));
             }
             Ok(serde_json::to_string(&DrawingEditView{previous:object,drawings})?)
         })
@@ -311,7 +311,7 @@ impl MapData {
         expected: Option<&str>) -> Result<String> {
         db.write_bound_map_workspace_encoded(file_id,file_id.is_none(),|previous,raw|{
             if raw != expected {
-                return Err(crate::error::Error::validation("Карта изменена в другом окне. Откройте её снова; изменения не сохранены."));
+                return Err(crate::error::Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreMapChangedOtherWindow,"Карта изменена в другом окне. Откройте её снова; изменения не сохранены.",vec![])));
             }
             self.encode_preserving_legacy(previous)
         }).map(|(_,committed)| committed)
@@ -344,7 +344,7 @@ impl MapData {
     pub fn load(db: &ProjectDatabase) -> Result<MapData> {
         let raw = db.get_project_setting(&format!("{SETTING_KEY}{}", db.map_suffix()))?;
         if !workspace_readable(raw.as_ref()) {
-            return Err(crate::error::Error::validation("Данные карты имеют неизвестный формат"));
+            return Err(crate::error::Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreMapUnknownDataFormat,"Данные карты имеют неизвестный формат",vec![])));
         }
         Ok(MapData::from_value(raw))
     }

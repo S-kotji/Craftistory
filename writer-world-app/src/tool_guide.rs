@@ -1,61 +1,62 @@
 //! Compact, read-only descriptions of the actual toolbar controls.
 use super::*;
+use crate::i18n_catalog::{UiKey,t,localized_text};
 use iced::widget::column;
 
-struct Entry { icon: &'static [u8], label: &'static str, detail: &'static str }
-const fn e(icon: &'static [u8], label: &'static str, detail: &'static str)->Entry{Entry{icon,label,detail}}
+struct Entry { icon: &'static [u8], label: UiKey, detail: UiKey }
+const fn e(icon: &'static [u8], label: UiKey, detail: UiKey)->Entry{Entry{icon,label,detail}}
 const EDITOR:&[Entry]=&[
-    e(ICON_UNDO,"Отмена","Вернуть предыдущее действие (Ctrl+Z)."),
-    e(ICON_REDO,"Повтор","Повторить отменённое действие (Ctrl+Y)."),
-    e(include_bytes!("../assets/icons/guide-style.svg"),"Стиль","Обычный текст или заголовок."),
-    e(include_bytes!("../assets/icons/guide-font.svg"),"Шрифт и размер","Выбрать гарнитуру и размер текста."),
-    e(ICON_BOLD,"Полужирный","Выделить текст жирным."),
-    e(ICON_ITALIC,"Курсив","Выделить текст курсивом."),
-    e(ICON_UNDERLINE,"Подчёркнутый","Подчеркнуть текст."),
-    e(include_bytes!("../assets/icons/text-color-palette.svg"),"Цвет текста","Выбрать оттенок текста."),
-    e(ICON_ALIGN_LEFT,"Выравнивание","Расположить абзац слева, по центру, справа или по ширине."),
-    e(include_bytes!("../assets/icons/005-list-bullets.svg"),"Список","Маркеры, цифры, буквы или римские числа."),
-    e(ICON_QUOTE,"Цитата","Оформить абзац как цитату; повторный щелчок снимает оформление."),
-    e(ICON_LINK,"Гиперссылка","Вставить ссылку на страницу проекта или адрес."),
-    e(include_bytes!("../assets/icons/guide-pdf-export.svg"),"Вёрстка и PDF","Экспорт справа вверху. Ссылки на объекты мира по умолчанию не печатаются как активные; включите «Печатать ссылки на объекты мира как текст» и обновите предпросмотр. Исходные ссылки сохранятся."),
-    e(ICON_IMAGE,"Изображение","Добавить изображение в документ."),
-    e(ICON_TABLE,"Таблица","Вставить таблицу выбранного размера."),
-    e(include_bytes!("../assets/icons/map-pencil.svg"),"Рисование","Первый щелчок — рисование. Над «Закончить рисование» выберите карандаш, маркер, фломастер, кисть или ластик. Повторный щелчок по активной кнопке рисования (кроме ластика) — цвет и толщина. Выход — кнопка завершения или Esc."),
-    e(ICON_ERASER,"Ластик","Выбрать ластик над «Закончить рисование», провести по участку пометки и отпустить кнопку. Щёлкнуть значок карандаша рядом, чтобы рисовать снова. Ctrl+Z — отмена; Ctrl+Y — повтор."),
-    e(include_bytes!("../assets/icons/map-inspector.svg"),"Руководство","Открыть или закрыть это руководство."),
+    e(ICON_UNDO,UiKey::GuideUndo,UiKey::GuideUndoBody),
+    e(ICON_REDO,UiKey::GuideRedo,UiKey::GuideRedoBody),
+    e(include_bytes!("../assets/icons/guide-style.svg"),UiKey::GuideStyle,UiKey::GuideStyleBody),
+    e(include_bytes!("../assets/icons/guide-font.svg"),UiKey::GuideFontSize,UiKey::GuideFontSizeBody),
+    e(ICON_BOLD,UiKey::GuideBold,UiKey::GuideBoldBody),
+    e(ICON_ITALIC,UiKey::GuideItalic,UiKey::GuideItalicBody),
+    e(ICON_UNDERLINE,UiKey::GuideUnderline,UiKey::GuideUnderlineBody),
+    e(include_bytes!("../assets/icons/text-color-palette.svg"),UiKey::GuideTextColor,UiKey::GuideTextColorBody),
+    e(ICON_ALIGN_LEFT,UiKey::GuideAlignment,UiKey::GuideAlignmentBody),
+    e(include_bytes!("../assets/icons/005-list-bullets.svg"),UiKey::GuideList,UiKey::GuideListBody),
+    e(ICON_QUOTE,UiKey::GuideQuote,UiKey::GuideQuoteBody),
+    e(ICON_LINK,UiKey::GuideHyperlink,UiKey::GuideHyperlinkBody),
+    e(include_bytes!("../assets/icons/guide-pdf-export.svg"),UiKey::GuidePdf,UiKey::GuidePdfBody),
+    e(ICON_IMAGE,UiKey::GuideImage,UiKey::GuideImageBody),
+    e(ICON_TABLE,UiKey::GuideTable,UiKey::GuideTableBody),
+    e(include_bytes!("../assets/icons/map-pencil.svg"),UiKey::DrawGuideDrawingLabel,UiKey::DrawGuideEditorBodyUpdated),
+    e(ICON_ERASER,UiKey::DrawEraser,UiKey::DrawGuideEditorErase),
+    e(include_bytes!("../assets/icons/map-inspector.svg"),UiKey::MapGuideTitle,UiKey::GuideToggleBody),
 ];
 const BOARD:&[Entry]=&[
-    e(include_bytes!("../assets/icons/board-play.svg"),"Пройти историю","Посмотреть сюжет по его веткам."),
-    e(include_bytes!("../assets/icons/board-validate.svg"),"Проверить связи","Найти тупики и пропущенные переходы."),
-    e(ICON_LINK,"Связать карточки","Потянуть связь от кружка карточки к другой карточке."),
-    e(ICON_VIEW_GRID,"Показать всю доску","Вместить текущую схему в рабочую область."),
-    e(ICON_PLOT_LAYOUT,"Расположить узлы","Автоматически выровнять карточки по связям."),
-    e(ICON_CARD_NEW,"Добавить карточку","Выбрать тип и создать карточку истории."),
-    e(include_bytes!("../assets/icons/map-inspector.svg"),"Руководство","Открыть или закрыть это руководство."),
+    e(include_bytes!("../assets/icons/board-play.svg"),UiKey::StoryReaderPlay,UiKey::StoryGuidePlayDescription),
+    e(include_bytes!("../assets/icons/board-validate.svg"),UiKey::GuideValidateLinks,UiKey::GuideValidateLinksBody),
+    e(ICON_LINK,UiKey::GuideConnectCards,UiKey::GuideConnectCardsBody),
+    e(ICON_VIEW_GRID,UiKey::BoardFitAll,UiKey::GuideFitBoardBody),
+    e(ICON_PLOT_LAYOUT,UiKey::GuideArrangeNodes,UiKey::GuideArrangeNodesBody),
+    e(ICON_CARD_NEW,UiKey::GuideAddCard,UiKey::GuideAddCardBody),
+    e(include_bytes!("../assets/icons/map-inspector.svg"),UiKey::MapGuideTitle,UiKey::GuideToggleBody),
 ];
 const MAP:&[Entry]=&[
-    e(ICON_MARKER_NEW,"Добавить место","Щёлкнуть на карте, указать название."),
-    e(ICON_LINK_CARDS,"Соединить места","Выбрать первую и вторую метки."),
-    e(include_bytes!("../assets/icons/map-pencil.svg"),"Карандаш","Первый щелчок — рисование. Карандаш и ластик — над «Закончить рисование». Повторный щелчок по карандашу на панели — палитра цвета. Выход — кнопка завершения или Esc."),
-    e(ICON_ERASER,"Ластик","Выбрать ластик над «Закончить рисование», провести по участку штриха и отпустить кнопку. Щёлкнуть значок карандаша рядом, чтобы рисовать снова. Ctrl+Z — отмена; Ctrl+Y — повтор."),
-    e(include_bytes!("../assets/icons/map-clear-drawings.svg"),"Очистить рисунок","Удалить только штрихи. Ctrl+Z отменяет, Ctrl+Y повторяет."),
-    e(ICON_SEARCH,"Найти место","Найти метку по имени (Ctrl+F)."),
-    e(ICON_LABELS_ON,"Подписи","Показать или скрыть названия меток."),
-    e(include_bytes!("../assets/icons/map-fit.svg"),"Обзор всей карты","Вместить все места и рисунок."),
-    e(include_bytes!("../assets/icons/map-inspector.svg"),"Руководство","Выбрать метку или маршрут для просмотра; скрыть или показать эту панель."),
+    e(ICON_MARKER_NEW,UiKey::MapAddPlace,UiKey::GuideMapAddPlaceBody),
+    e(ICON_LINK_CARDS,UiKey::MapConnectPlaces,UiKey::GuideMapConnectBody),
+    e(include_bytes!("../assets/icons/map-pencil.svg"),UiKey::DrawPencil,UiKey::DrawGuideMapBodyUpdated),
+    e(ICON_ERASER,UiKey::DrawEraser,UiKey::DrawGuideMapErase),
+    e(include_bytes!("../assets/icons/map-clear-drawings.svg"),UiKey::DrawMapClearTitle,UiKey::DrawGuideClearDescription),
+    e(ICON_SEARCH,UiKey::MapFindPlace,UiKey::GuideMapFindBody),
+    e(ICON_LABELS_ON,UiKey::GuideMapLabels,UiKey::GuideMapLabelsBody),
+    e(include_bytes!("../assets/icons/map-fit.svg"),UiKey::MapFit,UiKey::GuideFitMapBody),
+    e(include_bytes!("../assets/icons/map-inspector.svg"),UiKey::MapGuideTitle,UiKey::GuideMapToggleBody),
 ];
 fn guide_item(entry:&Entry)->Element<'static,Message>{
     let marker:Element<'static,Message>=container(toolbar_icon(entry.icon,false))
         .center(Length::Fixed(28.)).into();
-    row![marker,column![text(entry.label).size(FONT_UI),text(entry.detail).size(FONT_SMALL).color(pal_muted())].spacing(2).width(Length::Fill)]
+    row![marker,column![localized_text(t(entry.label)).size(FONT_UI),localized_text(t(entry.detail)).size(FONT_SMALL).color(pal_muted())].spacing(2).width(Length::Fill)]
         .spacing(8).align_y(iced::Alignment::Start).width(Length::Fill).into()
 }
 pub(super) fn guide_body(mode:TabKind)->Element<'static,Message>{
     let entries=match mode{TabKind::Editor=>EDITOR,TabKind::Board=>BOARD,TabKind::Map=>MAP};
-    let mut list=column![text("Как пользоваться").size(15)].spacing(8);
+    let mut list=column![localized_text(t(UiKey::GuideHowToUse)).size(15)].spacing(8);
     // All three inspectors use the same narrow, vertically scrollable list.
     for entry in entries{list=list.push(guide_item(entry));}
-    if mode==TabKind::Map{list=list.push(hline()).push(text("Фон карты: щёлкните правой кнопкой на свободном месте и выберите команду фона.").size(FONT_SMALL).color(pal_muted()));}
+    if mode==TabKind::Map{list=list.push(hline()).push(localized_text(t(UiKey::GuideMapBackground)).size(FONT_SMALL).color(pal_muted()));}
     list.into()
 }
 
@@ -65,7 +66,7 @@ pub(super) const GUIDE_WIDTH:f32=205.;
 pub(super) const GUIDE_SIDE_MIN_WIDTH:f32=460.;
 
 pub(super) fn guide_tooltip(open:bool)->&'static str {
-    if open {"Скрыть руководство"} else {"Показать руководство"}
+    if open {t(UiKey::GuideHide)} else {t(UiKey::GuideShow)}
 }
 
 impl App {
@@ -86,12 +87,12 @@ impl App {
     }
     pub(super) fn tool_guide_panel(&self, side:bool)->Element<'_,Message>{
         let mode=self.active_tab();
-        let heading=match mode{TabKind::Editor=>"РЕДАКТОР",TabKind::Board=>"ДОСКА",TabKind::Map=>"КАРТА МИРА"};
+        let heading=match mode{TabKind::Editor=>t(UiKey::GuideHeadingEditor),TabKind::Board=>t(UiKey::GuideHeadingBoard),TabKind::Map=>t(UiKey::MapWorldHeading)};
         let fields=column![
-            row![text(heading).size(FONT_SMALL).color(pal_muted()),horizontal_space(),
+            row![localized_text(heading).size(FONT_SMALL).color(pal_muted()),horizontal_space(),
                 outlined_icon_button(ICON_CLOSE,guide_tooltip(true),Message::ToolGuideClose,false,TOOL_BTN,TOOL_BTN)]
                 .align_y(iced::Alignment::Center),
-            text("Руководство").size(20),
+            localized_text(t(UiKey::MapGuideTitle)).size(20),
             hline(),
             guide_body(mode),
         ].spacing(8).width(Length::Fill).padding(10);
@@ -465,12 +466,28 @@ mod tests{
     }
 
     #[test]
+    fn drawing_guide_five_locales_has_real_controls_and_updated_palette_instructions(){
+        use crate::i18n_catalog::{tr,with_locale};
+        for locale in i18n::Locale::ALL{
+            with_locale(locale,||{
+                assert_eq!(t(EDITOR.iter().find(|e|e.label==UiKey::DrawGuideDrawingLabel).unwrap().detail),tr(locale,UiKey::DrawGuideEditorBodyUpdated));
+                assert_eq!(t(MAP.iter().find(|e|e.label==UiKey::DrawPencil).unwrap().detail),tr(locale,UiKey::DrawGuideMapBodyUpdated));
+                assert_eq!(guide_tooltip(true),tr(locale,UiKey::GuideHide));
+                assert_eq!(guide_tooltip(false),tr(locale,UiKey::GuideShow));
+                let _editor=guide_body(TabKind::Editor);let _map=guide_body(TabKind::Map);
+            });
+        }
+        let ru=tr(i18n::Locale::Ru,UiKey::DrawGuideEditorBodyUpdated);
+        assert!(ru.contains("кольцо")&&ru.contains("пять")&&ru.contains("штрих")&&!ru.contains("Повторный щелчок"));
+    }
+
+    #[test]
     fn guide_name_and_tooltip_follow_visibility_in_all_modes(){
         assert_eq!(guide_tooltip(false),"Показать руководство");
         assert_eq!(guide_tooltip(true),"Скрыть руководство");
         for entries in [EDITOR,BOARD,MAP]{
             let last=entries.last().unwrap();
-            assert_eq!(last.label,"Руководство");
+            assert_eq!(crate::i18n_catalog::tr(crate::i18n::Locale::Ru,last.label),"Руководство");
             assert_eq!(last.icon,include_bytes!("../assets/icons/map-inspector.svg").as_slice());
         }
     }
@@ -485,7 +502,7 @@ mod tests{
             ("Вёрстка и PDF",include_bytes!("../assets/icons/guide-pdf-export.svg").as_slice()),
         ];
         for (label,icon) in expected {
-            assert_eq!(EDITOR.iter().find(|entry|entry.label==label).expect("guide row").icon,icon);
+            assert_eq!(EDITOR.iter().find(|entry|t(entry.label)==label).expect("guide row").icon,icon);
         }
         let was_dark=is_dark();
         for (dark,theme) in [(false,Theme::Light),(true,Theme::Dark)] {
@@ -509,9 +526,9 @@ mod tests{
                     icons.sort_by(|a,b|a.1.y.total_cmp(&b.1.y));
                     assert_eq!(icons.len(),entries.len(),"one painted SVG per guide row");
                     for (entry,(handle,bounds)) in entries.iter().zip(icons) {
-                        assert_eq!(handle,toolbar_icon_handle(entry.icon,false,dark).id(),"wrong guide icon: {}",entry.label);
+                        assert_eq!(handle,toolbar_icon_handle(entry.icon,false,dark).id(),"wrong guide icon: {}",t(entry.label));
                         assert!((bounds.x-5.).abs()<0.5&&(bounds.width-ICON_PX).abs()<0.5&&(bounds.height-ICON_PX).abs()<0.5
-                            &&bounds.y>=0.&&bounds.y+bounds.height<=size.height,"guide geometry: {} {:?}",entry.label,bounds);
+                            &&bounds.y>=0.&&bounds.y+bounds.height<=size.height,"guide geometry: {} {:?}",t(entry.label),bounds);
                     }
                 }
             }
@@ -604,6 +621,141 @@ mod tests{
             assert_eq!(app.map_studio.folded,folded);
         });
     }
+    // Audit41: real app entry, native toolbar/canvas events and saved settings.
+    fn audit41_capture(app:&App,tree:&mut Tree,size:Size,tag:&str)->bool {
+        let view=app.main_view();tree.diff(view.as_widget());let mut r=software();
+        let node=view.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+        let viewport=Rectangle::with_size(size);let theme=app.theme();let palette=theme.extended_palette();
+        view.as_widget().draw(tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+        let Renderer::Secondary(mut skia)=r else{panic!()};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let found=skia.layers().iter().flat_map(|l|l.text.iter()).flat_map(|item|item.as_slice()).any(|t|{
+            let label=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+            label.as_deref()==Some("Руководство")&&t.visible_bounds().is_some()
+        });
+        if let Some(dir)=std::env::var_os("WW_AUDIT41_FRAMES"){
+            let (w,h)=(size.width as u32,size.height as u32);let mut p=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();
+            let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),1.);
+            skia.draw::<&str>(&mut p.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
+            p.save_png(PathBuf::from(dir).join(format!("{tag}.png"))).unwrap();
+        }
+        found
+    }
+    fn audit41_open(path:&PathBuf,size:Size)->App{
+        let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));
+        let _=app.update(Message::WindowResized(win,size.width,size.height));
+        app.open_path(path.clone());assert_eq!(app.project.as_ref().unwrap().db.path(),path);
+        app
+    }
+    fn audit41_tick(app:&mut App){let _=app.update(Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));}
+    #[test]
+    fn actual_audit41_map_guide_manual_preference_reentry_and_restart(){
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("Guide.nw");let db=ProjectDatabase::open(&path).unwrap();
+        let page=db.create_page("Глава QA",PageKind::Page,None).unwrap();
+        let mut map=MapData::default();let marker=map.add_marker("Архив","location",100.,100.);
+        let (map_a,sa)=db.create_map_file_verified(None,Some(map.to_value())).unwrap();let (map_b,sb)=db.create_map_file_verified(None,None).unwrap();
+        let key_a=format!("{}{}",writer_world_core::map_model::SETTING_KEY,sa);let key_b=format!("{}{}",writer_world_core::map_model::SETTING_KEY,sb);db.set_project_setting(&key_b,&map.to_value()).unwrap();
+        let original_map_a=db.get_project_setting_raw(&key_a).unwrap();let original_map_b=db.get_project_setting_raw(&key_b).unwrap();
+        let original_pages=db.list_pages().unwrap();let size=Size::new(1500.,800.);let mut problems=Vec::new();
+        for dark in [false,true]{
+            let tag=if dark{"dark"}else{"light"};let settings_path=dir.path().join(format!("{tag}.json"));
+            std::fs::write(&settings_path,serde_json::to_vec(&json!({"dark":dark,"accent":1122867,"light_accent":4478310,"toolbar_alignment":"right","tamagotchi":false,"pages_visible":true,"world_visible":true,"world_width":440.})).unwrap()).unwrap();
+            crate::settings::with_test_file(settings_path.clone(),||{
+                let mut app=audit41_open(&path,size);let mut tree=Tree::empty();
+                let select=|app:&mut App,id|{let _=app.update(Message::TreeSelect(id));audit41_tick(app);};
+                let toggle=|app:&mut App,tree:&mut Tree|{
+                    let (_,msg)=toolbar_dropdown::tests::locate(app,tree,size,false,
+                        |r|(r.width-TOOL_BTN).abs()<0.1&&(r.height-TOOL_BTN).abs()<0.1&&r.y<140.,
+                        |m|matches!(m,Message::MapFoldInspector));
+                    let _=app.update(msg);audit41_tick(app);
+                };
+                let check=|app:&App,tree:&mut Tree,stage:&str,want:bool,problems:&mut Vec<String>|{
+                    let shown=audit41_capture(app,tree,size,&format!("guide-{tag}-{stage}"));let visible=app.guide_visible();
+                    eprintln!("guide {tag} {stage}: expected={want} state={visible} painted={shown}");
+                    if visible!=want||shown!=want{problems.push(format!("{tag} {stage}: visible={visible} painted={shown} want={want}"));}
+                };
+                select(&mut app,map_a);check(&app,&mut tree,"first",true,&mut problems);
+                toggle(&mut app,&mut tree);check(&app,&mut tree,"manual-close",false,&mut problems);
+                let folded_saved=||serde_json::from_slice::<Value>(&std::fs::read(&settings_path).unwrap()).unwrap()["map_guide_folded"].as_bool();
+                assert_eq!(folded_saved(),Some(true),"manual close is persisted immediately");
+                select(&mut app,page);select(&mut app,map_a);check(&app,&mut tree,"same-map-reentry",false,&mut problems);
+                // Selecting a marker intentionally opens its inspector but must
+                // not turn a temporary inspection into the manual preference.
+                assert!(app.map_context_select(marker.clone()));audit41_tick(&mut app);
+                assert_eq!(folded_saved(),Some(true),"temporary inspector cannot rewrite manual preference");
+                select(&mut app,map_b);check(&app,&mut tree,"other-map",false,&mut problems);
+                app.open_path(path.clone());select(&mut app,map_a);check(&app,&mut tree,"project-reopen",false,&mut problems);
+                drop(app);let mut app=audit41_open(&path,size);let mut tree=Tree::empty();
+                select(&mut app,map_a);check(&app,&mut tree,"restart-closed",false,&mut problems);
+                // Explicit reopen is also remembered (baseline already opens).
+                if !app.guide_visible(){toggle(&mut app,&mut tree);}
+                check(&app,&mut tree,"manual-open",true,&mut problems);
+                assert_eq!(folded_saved(),Some(false),"manual open persists");
+                drop(app);let mut app=audit41_open(&path,size);select(&mut app,map_b);check(&app,&mut tree,"restart-open",true,&mut problems);
+                let saved:Value=serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+                for (key,value) in [("dark",json!(dark)),("accent",json!(1122867)),("light_accent",json!(4478310)),("toolbar_alignment",json!("right")),("tamagotchi",json!(false)),("pages_visible",json!(true)),("world_visible",json!(true)),("world_width",json!(440.))]{assert_eq!(saved[key],value,"unrelated setting {key}");}
+                assert_eq!(db.list_pages().unwrap(),original_pages);
+                assert_eq!(app.map, map);assert_eq!(db.get_project_setting_raw(&key_a).unwrap(),original_map_a);assert_eq!(db.get_project_setting_raw(&key_b).unwrap(),original_map_b);
+            });
+        }
+        assert!(problems.is_empty(),"guide visibility regression: {problems:#?}");
+    }
+    #[test]
+    fn actual_audit41_board_entry_fits_distant_bounds_and_keeps_manual_camera(){
+        use toolbar_dropdown::tests::{geometry,event_at};
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("Boards.nw");let db=ProjectDatabase::open(&path).unwrap();
+        let page=db.create_page("Глава QA",PageKind::Page,None).unwrap();
+        let a=db.create_space_file_verified(None).unwrap();let b=db.create_space_file_verified(None).unwrap();let empty=db.create_space_file_verified(None).unwrap();
+        let board_id=|file|db.get_page(file).unwrap().unwrap().content.strip_prefix(SPACE_MARK).unwrap().parse::<i64>().unwrap();
+        for(file,x,y) in [(a,14000.,-8400.),(b,-22000.,16500.)]{
+            let board=board_id(file);
+            for (title,kind,dx,dy) in [("Сцена","scene",0.,0.),("Хаб","hub",740.,-220.),("Финал","ending",1090.,530.),("Заметка","note",-280.,380.)]{
+                db.create_board_card(board,title,kind,x+dx,y+dy).unwrap();
+            }
+        }
+        let original_a=db.list_board_cards(board_id(a)).unwrap();let original_b=db.list_board_cards(board_id(b)).unwrap();
+        let original_pages=db.list_pages().unwrap();let size=Size::new(1500.,800.);let mut problems=Vec::new();
+        for dark in [false,true]{
+            let tag=if dark{"dark"}else{"light"};let settings_path=dir.path().join(format!("board-{tag}.json"));
+            std::fs::write(&settings_path,serde_json::to_vec(&json!({"dark":dark,"pages_visible":true,"world_visible":true})).unwrap()).unwrap();
+            crate::settings::with_test_file(settings_path,||{
+                let mut app=audit41_open(&path,size);let mut tree=Tree::empty();
+                let select=|app:&mut App,id|{let _=app.update(Message::TreeSelect(id));audit41_tick(app);};
+                let check=|app:&App,tree:&mut Tree,stage:&str,problems:&mut Vec<String>|{
+                    audit41_capture(app,tree,size,&format!("board-{tag}-{stage}"));
+                    let view=app.board_viewport.get().unwrap();let n=app.graph_cards.iter().filter(|c|app.board_card_fully_visible(c.id)).count();
+                    eprintln!("board {tag} {stage}: {n}/{} actual fully-visible body+type, view={view:?}, zoom={}, offset={:?}",app.graph_cards.len(),app.board_zoom,app.graph_offset);
+                    if n!=app.graph_cards.len(){problems.push(format!("{tag} {stage}: {n}/{}",app.graph_cards.len()));}
+                };
+                select(&mut app,a);check(&app,&mut tree,"a-entry",&mut problems);
+                let view=app.board_viewport.get().unwrap();let rect=geometry(&app,&mut tree,size).0.into_iter().find(|r|(r.width-view.width).abs()<0.1&&(r.height-view.height).abs()<0.1&&r.y>90.).unwrap();
+                let p=Point::new(rect.x+rect.width*0.5,rect.y+rect.height*0.5);let q=Point::new(p.x+36.,p.y+21.);
+                for (at,event) in [(p,mouse::Event::ButtonPressed(mouse::Button::Middle)),(q,mouse::Event::CursorMoved{position:q}),(q,mouse::Event::ButtonReleased(mouse::Button::Middle)),(q,mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Lines{x:0.,y:1.}})] {
+                    let(_,ms)=event_at(&app,&mut tree,size,at,Event::Mouse(event));assert!(!ms.is_empty(),"real camera event");
+                    for m in ms{let _=app.update(m);}
+                }
+                let manual=(app.board_zoom,app.graph_offset);assert_ne!(manual.1,(0.,0.));
+                audit41_capture(&app,&mut tree,size,&format!("board-{tag}-manual"));let _=app.update(Message::AutosaveTick(Instant::now()+Duration::from_secs(1)));
+                assert_eq!((app.board_zoom,app.graph_offset),manual,"ordinary paint/autosave must preserve camera");
+                app.load_graph();assert_eq!((app.board_zoom,app.graph_offset),manual,"ordinary row refresh must preserve camera");
+                select(&mut app,a);assert_eq!((app.board_zoom,app.graph_offset),manual,"same-board reselect must preserve camera");
+                select(&mut app,b);check(&app,&mut tree,"b-entry",&mut problems);
+                let _=app.update(Message::AutosaveTick(Instant::now()+Duration::from_secs(1)));
+                assert!(app.board_entry_fit_pending.is_none());
+                check(&app,&mut tree,"b-measured",&mut problems);
+                let fitted=(app.board_zoom,app.graph_offset);let _=app.update(Message::AutosaveTick(Instant::now()+Duration::from_secs(2)));
+                assert_eq!((app.board_zoom,app.graph_offset),fitted,"one-time measured correction only");
+                select(&mut app,empty);audit41_capture(&app,&mut tree,size,&format!("board-{tag}-empty"));
+                if (app.board_zoom,app.graph_offset)!=(1.,(0.,0.)){problems.push(format!("{tag} empty camera {:?} {}",app.graph_offset,app.board_zoom));}
+                select(&mut app,page);select(&mut app,a);check(&app,&mut tree,"a-return",&mut problems);
+                drop(app);let mut app=audit41_open(&path,size);let mut tree=Tree::empty();select(&mut app,b);check(&app,&mut tree,"b-restart",&mut problems);
+                assert_eq!(db.list_board_cards(board_id(a)).unwrap(),original_a);assert_eq!(db.list_board_cards(board_id(b)).unwrap(),original_b);assert_eq!(db.list_pages().unwrap(),original_pages);
+                assert_eq!(db.connection().query_row("PRAGMA integrity_check",[],|row|row.get::<_,String>(0)).unwrap(),"ok");
+            });
+        }
+        assert!(problems.is_empty(),"board entry regression: {problems:#?}");
+    }
+
 }
 
 #[cfg(test)]

@@ -600,6 +600,30 @@ mod tests {
         }
         labels
     }
+    // Locate the actual scrollable viewport, not an absolute position from
+    // the old top-left popup placement. Layout updates its opening metrics.
+    fn card_form_viewport(app:&App,tree:&mut Tree,size:Size)->Rectangle {
+        let view=app.main_view();tree.diff(view.as_widget());let r=software();
+        let node=view.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+        let origin=app.measured_float_origin(FloatKind::BoardCard);
+        let height=(app.window_h*0.27).clamp(112.,265.);
+        let expected=(origin.0+20.,origin.1+52.);
+        fn walk(l:Layout<'_>,expected:(f32,f32),height:f32,out:&mut Vec<Rectangle>){
+            let b=l.bounds();
+            if (b.x-expected.0).abs()<0.2&&(b.y-expected.1).abs()<0.2
+                &&(b.width-460.).abs()<0.2&&(b.height-height).abs()<0.2 {out.push(b);}
+            for c in l.children(){walk(c,expected,height,out);}
+        }
+        let mut found=Vec::new();walk(Layout::new(&node),expected,height,&mut found);
+        let b=*found.first().unwrap_or_else(||panic!("actual card form scroll viewport missing: {origin:?}, {height}"));
+        assert!(found.iter().all(|r|*r==b));
+        assert!(b.x>=0.&&b.y>=0.&&b.x+b.width<=size.width&&b.y+b.height<=size.height);
+        b
+    }
+    fn card_form_row_visible(view:Rectangle,row:Rectangle)->bool {
+        row.y>=view.y+1.&&row.y+row.height<=view.y+view.height-2.
+            &&row.x>=view.x&&row.x+row.width<=view.x+view.width
+    }
     fn label(app:&App,tree:&mut Tree,name:&str)->Rectangle{
         let ls=render(app,tree,None);
         ls.iter().rev().find(|(s,b)|s==name && b.x>=0.&&b.x+b.width<=SIZE.width&&b.y>=0.&&b.y+b.height<=SIZE.height)
@@ -1458,19 +1482,23 @@ mod tests {
                 save.x+save.width // text ends exactly one 10px button padding before panel edge
             };
             let wheel=|app:&mut App,tree:&mut Tree,amount:f32|{
-                let at=Point::new(lane(app,tree)+5.,250.);
+                let viewport=card_form_viewport(app,tree,size);
+                let at=Point::new(lane(app,tree)+5.,viewport.center().y);
+                assert!(viewport.contains(at),"actual scroll lane inside viewport: {viewport:?} {at:?}");
                 for m in dispatch_event_at_size(app,tree,size,at,Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Pixels{x:0.,y:amount}})){send(app,m);}
             };
-            let visible=|r:Rectangle|r.y>=163.&&r.y+r.height<=376.;
+            
             let find=|app:&mut App,tree:&mut Tree,label:&str,dy:f32|{
                 for _ in 0..30{
-                    if let Some((_,r))=render_at_size(app,tree,size,None).into_iter().find(|(s,r)|s==label&&visible(*r)){return r;}
+                    let vp=card_form_viewport(app,tree,size);
+                    if let Some((_,r))=render_at_size(app,tree,size,None).into_iter().find(|(s,r)|s==label&&card_form_row_visible(vp,*r)){return r;}
                     wheel(app,tree,dy);
                 }
                 panic!("could not scroll to actual {label}");
             };
             let row_label=|app:&App,tree:&mut Tree,label:&str,y:f32|{
-                render_at_size(app,tree,size,None).into_iter().find(|(s,r)|s==label&&visible(*r)&&(r.center().y-y).abs()<4.).map(|(_,r)|r)
+                let vp=card_form_viewport(app,tree,size);
+                render_at_size(app,tree,size,None).into_iter().find(|(s,r)|s==label&&card_form_row_visible(vp,*r)&&(r.center().y-y).abs()<4.).map(|(_,r)|r)
             };
             let mut violations=vec![];
             for dark in [true,false]{
@@ -1498,12 +1526,14 @@ mod tests {
                     }
                 }
                 let labels=render_at_size(&app,&mut tree,size,None);
-                let right_crosses=labels.iter().filter(|(s,r)|s=="×"&&visible(*r)&&r.x>700.).collect::<Vec<_>>();
+                let vp=card_form_viewport(&app,&mut tree,size);
+                eprintln!("actual centered {theme} form viewport {vp:?}");
+                let right_crosses=labels.iter().filter(|(s,r)|s=="×"&&card_form_row_visible(vp,*r)&&r.x>vp.center().x).collect::<Vec<_>>();
                 assert_eq!(right_crosses.len(),2,"both right participant rows reachable");
                 for (_,r) in right_crosses{
                     if r.x+r.width+10.>right-4.{violations.push(format!("{theme} dialogue participant Remove extends into scrollbar"));}
                 }
-                let speaker=labels.iter().find(|(s,r)|s.ends_with(" · слева #11")&&visible(*r)).expect("full selected speaker side and ID");
+                let speaker=labels.iter().find(|(s,r)|s.ends_with(" · слева #11")&&card_form_row_visible(vp,*r)).expect("full selected speaker side and ID");
                 assert!(speaker.0.contains("...")||speaker.0.contains('…'),"long name should elide without losing side/id: {}",speaker.0);
                 assert!(speaker.1.x+speaker.1.width<up.map(|r|r.x).unwrap_or(remove.x),"speaker text must not overlap row controls");
                 close(&mut app,&mut tree,"Закрыть");
@@ -1560,10 +1590,11 @@ mod tests {
             let _=find(&mut app,&mut tree,"+ Участник справа",42.);
             let mut remove_at=None;
             for _ in 0..14{
+                let vp=card_form_viewport(&app,&mut tree,size);
                 let labels=render_at_size(&app,&mut tree,size,None);
-                let p=labels.iter().find(|(s,r)|s.starts_with("Правый запасной")&&visible(*r));
+                let p=labels.iter().find(|(s,r)|s.starts_with("Правый запасной")&&card_form_row_visible(vp,*r));
                 if let Some((_,p))=p{
-                    remove_at=labels.iter().find(|(s,r)|s=="×"&&visible(*r)&&r.x>700.&&(r.center().y-p.center().y).abs()<5.).map(|(_,r)|Point::new(r.x+r.width+7.,r.center().y));
+                    remove_at=labels.iter().find(|(s,r)|s=="×"&&card_form_row_visible(vp,*r)&&r.x>vp.center().x&&(r.center().y-p.center().y).abs()<5.).map(|(_,r)|Point::new(r.x+r.width+7.,r.center().y));
                     if remove_at.is_some(){break;}
                 }
                 wheel(&mut app,&mut tree,-20.);
@@ -1661,17 +1692,20 @@ mod tests {
                 assert!(app.card_edit.is_none());
             };
             let wheel=|app:&mut App,tree:&mut Tree,amount:f32|{
-                let save=locate(app,tree,"Сохранить");let at=Point::new(save.x+save.width+5.,250.);
+                let viewport=card_form_viewport(app,tree,size);
+                let save=locate(app,tree,"Сохранить");let at=Point::new(save.x+save.width+5.,viewport.center().y);
+                assert!(viewport.contains(at));
                 for m in dispatch_event_at_size(app,tree,size,at,Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Pixels{x:0.,y:amount}})){send(app,m);}
             };
-            let visible=|r:Rectangle|r.y>=163.&&r.y+r.height<=376.;
+            
             let mut violations=vec![];
             for (id,point,prefix,tag,target) in [(dialogue,Point::new(400.,245.),"Дубликат","dialogue",12u64),(scene,Point::new(400.,565.),"Тёзка","scene",43u64)]{
                 open_form(&mut app,&mut tree,id,point);
                 let mut rows=vec![];
                 for _ in 0..30{
+                    let vp=card_form_viewport(&app,&mut tree,size);
                     let labels=render_at_size(&app,&mut tree,size,None);
-                    rows=labels.into_iter().filter(|(s,r)|s.starts_with(prefix)&&visible(*r)).collect();
+                    rows=labels.into_iter().filter(|(s,r)|s.starts_with(prefix)&&card_form_row_visible(vp,*r)).collect();
                     if rows.len()==2{break;}
                     wheel(&mut app,&mut tree,-24.);
                 }
@@ -1682,7 +1716,8 @@ mod tests {
                 let distinct=rows[0].0!=rows[1].0&&rows[1].0.ends_with(&format!("#{target}"))&&if id==dialogue{rows[0].0.contains("Север")&&rows[1].0.contains("Юг")}else{rows[0].0.ends_with("#42")};
                 if !distinct {violations.push(format!("{tag} participants indistinguishable: {:?}",rows.iter().map(|r|&r.0).collect::<Vec<_>>()));close(&mut app,&mut tree,"Закрыть");continue;}
                 let labels=render_at_size(&app,&mut tree,size,None);
-                let cross=labels.iter().find(|(s,r)|s=="×"&&visible(*r)&&r.x>rows[1].1.x&&(r.center().y-rows[1].1.center().y).abs()<4.).expect("matching visible remove control").1;
+                let vp=card_form_viewport(&app,&mut tree,size);
+                let cross=labels.iter().find(|(s,r)|s=="×"&&card_form_row_visible(vp,*r)&&r.x>rows[1].1.x&&(r.center().y-rows[1].1.center().y).abs()<4.).expect("matching visible remove control").1;
                 assert!(rows[1].1.x+rows[1].1.width<cross.x,"label must not cover Remove: {rows:?} {cross:?}");
                 click(&mut app,&mut tree,cross.center(),&|m|matches!(m,Message::BoardDialogueEdit{action:Action::RemoveParticipant(i)|Action::RemoveSceneParticipant(i),..}if *i==target));
                 close(&mut app,&mut tree,"Сохранить");
@@ -1783,13 +1818,15 @@ mod tests {
             };
             let dpoint=Point::new(400.,245.);
             open_form(&mut app,&mut tree,dialogue,dpoint);
-            let dlabel=button(&app,&mut tree,"Описание диалога");
-            let description_at=Point::new(dlabel.x+400.,dlabel.y+20.);
-            // Actual wheel over title scrolls the participant and reply form.
+            let _description=button(&app,&mut tree,"Описание диалога");
+            let viewport=card_form_viewport(&app,&mut tree,size);
+            let description_at=Point::new(viewport.x+viewport.width-5.,viewport.center().y);
+            eprintln!("actual centered dialogue edit viewport {viewport:?}; wheel {description_at:?}");
+            // Actual wheel over the scroll lane scrolls the participant and reply form.
             let mut row_at=None;
             for _i in 0..18 {
                 let labels=render_at_size(&app,&mut tree,size,None);
-                if let Some((_,r))=labels.iter().find(|(s,b)|s=="1."&&b.y>=145.&&b.y+b.height+65.<370.){
+                if let Some((_,r))=labels.iter().find(|(s,b)|s=="1."&&card_form_row_visible(viewport,*b)&&b.y+b.height+65.<viewport.y+viewport.height-6.){
                     row_at=Some(Point::new(r.x+70.,r.y+r.height+32.));break;
                 }
                 let messages=dispatch_event_at_size(&mut app,&mut tree,size,description_at,Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Pixels{x:0.,y:-45.}}));
@@ -1900,6 +1937,10 @@ mod tests {
                 let (cat,id,name,_)=&objects[0];select(&mut app,*cat,false);
                 let manuscript=db.get_page(page).unwrap().unwrap();let space_row=db.get_page(space).unwrap().unwrap();
                 let capture=|app:&App,tree:&mut Tree,name:&str|{
+                    // Native GUI always paints the canvas before a drop; optional
+                    // evidence must not control whether that frame exists.
+                    let _=render(app,tree,None);
+                    assert!(app.board_viewport.get().is_some());
                     if let Some(dir)=std::env::var_os("WW_DND_FRAME_DIR"){
                         let pix=toolbar_dropdown::tests::raster(app,tree,SIZE,1.);
                         toolbar_dropdown::tests::save_software_evidence(&pix,&PathBuf::from(dir).join(format!("{name}.png")));

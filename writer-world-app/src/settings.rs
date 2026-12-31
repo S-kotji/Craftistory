@@ -296,6 +296,12 @@ impl Settings {
         self.persistence.borrow_mut().notice.take()
     }
 
+    /// The unresolved write error remains actionable even after a later
+    /// navigation notice replaces the one-shot notification.
+    pub fn pending_error(&self) -> Option<String> {
+        self.persistence.borrow().pending_error.clone()
+    }
+
     #[cfg(test)]
     pub(crate) fn test_write_counts(&self) -> (usize, usize) {
         let state = self.persistence.borrow();

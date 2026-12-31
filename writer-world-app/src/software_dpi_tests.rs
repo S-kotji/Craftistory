@@ -185,3 +185,61 @@ fn rotation_crosses_the_unrotated_bounds_and_respects_physical_clip() {
         assert!(actual.data()==expected.data(),"rotation clip incorrectly skips or leaks pixels at dpi {scale}");
     }
 }
+
+#[test]
+fn raster_fractional_origin_rotation_opacity_and_clip_match_analytic_physical_reference(){
+    use iced_tiny_skia::core::image::Renderer as _;
+    // Low-resolution raster exaggerated deliberately, ordinary positive
+    // fractional destination and nonuniform scaling. Symmetric red/blue
+    // source colors leave the renderer's existing BGR convention untouched.
+    let (sw,sh)=(5u32,3u32);
+    let bytes=(0..sw*sh).flat_map(|i|if i==7{[16,222,16,96]}else if i%2==0{[232,16,232,255]}else{[24,180,24,255]}).collect::<Vec<_>>();
+    let handle=core::image::Handle::from_rgba(sw,sh,bytes.clone());
+    let mut source=tiny_skia::Pixmap::new(sw,sh).unwrap();
+    for (out,rgba) in source.data_mut().chunks_exact_mut(4).zip(bytes.chunks_exact(4)){
+        let color=tiny_skia::ColorU8::from_rgba(rgba[0],rgba[1],rgba[2],rgba[3]).premultiply();
+        out.copy_from_slice(&[color.red(),color.green(),color.blue(),color.alpha()]);
+    }
+    let rect=Rectangle{x:41.25,y:36.5,width:57.5,height:31.25};
+    let mut violations=vec![];
+    for dpi in [1.,1.25,1.5,2.]{for (angle,opacity,clipped) in [(0f32,1f32,false),(0.,0.4,true),(0.37,0.8,false),(0.37,1.,true)]{
+        let mut r=software();
+        if clipped{r.start_layer(CLIP);}
+        r.draw_image(core::Image::new(handle.clone()).rotation(core::Radians(angle)).opacity(opacity)
+            .filter_method(core::image::FilterMethod::Nearest),rect);
+        if clipped{r.end_layer();}
+        let actual=raster(&mut r,LOGICAL,dpi);
+        let mut expected=tiny_skia::Pixmap::new(actual.width(),actual.height()).unwrap();
+        expected.fill(tiny_skia::Color::WHITE);
+        // Independent analytic affine coefficients: source pixel (u,v) maps
+        // to the destination rect and DPI, then rotates around its center.
+        // No source-space integer origin or Iced layout transform is used.
+        let physical=scale_rect(rect,dpi);
+        let center=physical.center();let c=angle.cos();let s=angle.sin();
+        let sx=physical.width/sw as f32;let sy=physical.height/sh as f32;
+        let dx=physical.x-center.x;let dy=physical.y-center.y;
+        let affine=tiny_skia::Transform::from_row(c*sx,s*sx,-s*sy,c*sy,center.x+c*dx-s*dy,center.y+s*dx+c*dy);
+        expected.draw_pixmap(0,0,source.as_ref(),&tiny_skia::PixmapPaint{
+            quality:tiny_skia::FilterQuality::Nearest,opacity,..Default::default()
+        },affine,None);
+        if clipped{
+            let clip=scale_rect(CLIP,dpi);let (w,h)=(expected.width(),expected.height());
+            for y in 0..h{for x in 0..w{
+                if x<(clip.x as u32)||x>=((clip.x+clip.width) as u32)||y<(clip.y as u32)||y>=((clip.y+clip.height) as u32){
+                    let i=((y*w+x)*4) as usize;expected.data_mut()[i..i+4].copy_from_slice(&[255;4]);
+                }
+            }}
+        }
+        let expected_bbox=ink_bounds(&expected,[255;4]).expect("oracle must paint");
+        let actual_bbox=ink_bounds(&actual,[255;4]);
+        let changed=actual.data().chunks_exact(4).zip(expected.data().chunks_exact(4)).filter(|(a,b)|a!=b).count();
+        eprintln!("raster DPI {dpi} angle {angle} clipped={clipped}: expected={expected_bbox:?} actual={actual_bbox:?} changed={changed}");
+        // Independent f32 matrix multiplication can round the exact boundary
+        // one way or another. Permit at most two edge pixels in the rotated
+        // cases; unrotated exact oracle is bit-identical.
+        if actual_bbox!=Some(expected_bbox)||changed>if angle==0.{0}else{2}{
+            violations.push(format!("DPI {dpi} angle {angle} clipped={clipped}: expected={expected_bbox:?}, actual={actual_bbox:?}, diff={changed}"));
+        }
+    }}
+    assert!(violations.is_empty(),"fractional physical raster origin mismatch: {violations:#?}");
+}

@@ -26,8 +26,17 @@ pub(super) struct BoardAuthor {
 #[derive(Clone, Default)]
 struct QuickEdit {
     title: Option<(i64, String)>,
-    rename_request: Option<(u64,u64,i64,String)>,
+    rename_request: Option<RenameDraft>,
     answer: Option<(i64, String)>,
+}
+#[derive(Clone)]
+struct RenameDraft {
+    request:u64,
+    epoch:u64,
+    space:Option<i64>,
+    original:BoardCard,
+    error:Option<String>,
+    needs_refresh:bool,
 }
 
 pub(super) fn focus_quick_title() -> Task<Message> {
@@ -284,13 +293,36 @@ impl App {
     pub(super) fn quick_edit_open(&self) -> bool { self.board_author.quick.is_some() || self.board_author.option.is_some() }
 
     pub(super) fn cancel_board_quick(&mut self) {
-        self.board_author.option=None;
-        self.board_author.quick = None;
-        self.status = "Ввод отменён. Карточка и связи сохранены.".into();
+        let recovery=self.board_author.option.take().and_then(|draft|draft.recovery_scope());
+        self.close_board_quick_without_write("Ввод отменён. Карточка и связи сохранены.");
+        if let Some((epoch,space,board))=recovery{
+            self.status=match self.refresh_board_scope(epoch,space,board){
+                Ok(())=>"Черновик закрыт. Доска обновлена.".into(),
+                Err(error)=>format!("Черновик закрыт. Откройте доску заново. {error}"),
+            };
+        }
+    }
+
+    fn close_board_quick_without_write(&mut self,status:&str){
+        let recovery=self.board_author.quick.as_ref().and_then(|q|q.rename_request.as_ref())
+            .filter(|r|r.needs_refresh).map(|r|(r.epoch,r.space,r.original.board_id));
+        self.board_author.quick=None;
+        self.status=if let Some((epoch,space,board))=recovery{
+            // A rejected rename may have been caused by an externally
+            // changed row. Reopen the exact visible board read-only so the
+            // next deliberate rename uses current data, not a stale draft.
+            match self.refresh_board_scope(epoch,space,board){
+                Ok(())=>"Черновик закрыт. Доска обновлена.".into(),
+                Err(error)=>format!("Черновик закрыт. Откройте доску заново. {error}"),
+            }
+        }else{status.into()};
     }
 
     pub(super) fn change_quick_title(&mut self, value: String) {
-        if let Some((_, title)) = self.board_author.quick.as_mut().and_then(|q| q.title.as_mut()) { *title = value; }
+        if let Some(q)=self.board_author.quick.as_mut(){
+            if let Some((_,title))=q.title.as_mut(){*title=value;}
+            if let Some(rename)=q.rename_request.as_mut(){rename.error=None;}
+        }
     }
 
     pub(super) fn change_quick_answer(&mut self, value: String) {
@@ -321,9 +353,10 @@ impl App {
     pub(super) fn edit_story_title(&mut self, id: i64) -> Task<Message> {
         if !self.persist_board_quick() { return Task::none(); }
         if let Some(c) = self.graph_cards.iter().find(|c| c.id == id) {
-            let original=c.title.clone();let request=self.allocate_name_request();
-            self.board_rename_pos=(480.,90.);
-            self.board_author.quick = Some(QuickEdit { title: Some((id, original.clone())), answer: None, rename_request:Some((request,self.image_project_epoch,id,original)) });
+            let original=c.clone();let request=self.allocate_name_request();
+            self.board_rename_pos=None;
+            self.board_author.quick = Some(QuickEdit { title: Some((id, original.title.clone())), answer: None,
+                rename_request:Some(RenameDraft{request,epoch:self.image_project_epoch,space:self.active_space,original,error:None,needs_refresh:false}) });
             return focus_quick_title();
         }
         Task::none()
@@ -433,9 +466,7 @@ impl App {
         match result {
             Ok(id) => {
                 self.cancel_board_link();
-                self.board_multi.clear();
-                self.selected=None;
-                self.selected_edge=Some(id);
+                self.select_board_edge(id);
                 self.load_graph();
                 self.status="Ответ соединён с продолжением".into();
             }
@@ -538,31 +569,73 @@ impl App {
             self.board_view_origin()
         };
         let result = (|| -> Result<(i64, Option<i64>), String> {
-            let tx = project.db.connection().unchecked_transaction().map_err(|e| e.to_string())?;
+            let db=&project.db;
+            let tx = db.connection().unchecked_transaction().map_err(|e| e.to_string())?;
+            let space=self.active_space.ok_or("Исходная доска недоступна.")?;
+            if !db.get_page(space).map_err(|e|e.to_string())?
+                .is_some_and(|page|page.node_type=="page"&&page.content==format!("{SPACE_MARK}{}",board.id)){
+                return Err("Доска изменилась. Откройте её заново.".into());
+            }
+            // Position and source fields came from the displayed cards. Named
+            // answer retries may use newly bound edges after the exact answer
+            // is revalidated below, preserving the existing retry workflow.
+            let mut cards=db.list_board_cards(board.id).map_err(|e|e.to_string())?;
+            let mut edges=db.list_board_connections(board.id).map_err(|e|e.to_string())?;
+            if cards!=self.graph_cards||(named_choice.is_none()&&edges!=self.graph_edges) {
+                return Err("Доска изменилась в другом окне. Откройте её заново.".into());
+            }
             if let (Some(answer),Some((source,spec))) = (named_choice,transition.as_ref()) {
-                let cards = project.db.list_board_cards(board.id).map_err(|e|e.to_string())?;
-                let edges = project.db.list_board_connections(board.id).map_err(|e|e.to_string())?;
                 if unbound_choice(&cards,&edges,*source,answer)? != spec.label {
                     return Err("Ответ изменился. Начните связь заново.".into());
                 }
             }
-            let id = project.db.create_board_card(board.id, title, kind, pos.0, pos.1).map_err(|e| e.to_string())?;
-            project.db.update_board_card(id, &BoardCardPatch { width: Some(card_w), height: Some(card_h), color: Some(info.color.into()), ..Default::default() }).map_err(|e| e.to_string())?;
+            if ![pos.0,pos.1,card_w,card_h].iter().all(|v|v.is_finite())||card_w<=0.||card_h<=0.{
+                return Err("Некорректный размер или положение карточки.".into());
+            }
+            let before=tx.total_changes();
+            // The final design is inserted once. No transient default-card update
+            // can be silently ignored, and the same transaction includes the edge.
+            if tx.execute("INSERT INTO board_cards(board_id,card_type,title,x,y,width,height,color) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                (board.id,kind,title,pos.0,pos.1,card_w,card_h,info.color)).map_err(|e|e.to_string())?!=1{
+                return Err("Карточка не создана.".into());
+            }
+            let id=tx.last_insert_rowid();
+            cards.push(BoardCard{id,board_id:board.id,card_type:kind.into(),title:title.into(),content:String::new(),
+                x:pos.0,y:pos.1,width:card_w,height:card_h,color:info.color.into(),
+                linked_object_type:String::new(),linked_object_id:None,extra_json:"{}".into()});
+            let mut writes=1u64;
             let edge = if let Some((source, spec)) = &transition {
-                Some(project.db.create_board_connection(board.id, *source, id, spec).map_err(|e| e.to_string())?)
+                let edge=db.create_board_connection(board.id,*source,id,spec).map_err(|e|e.to_string())?;
+                if tx.changes()!=1{return Err("Связь не создана.".into());}
+                edges.push(BoardConnection{id:edge,board_id:board.id,source_card_id:*source,target_card_id:id,
+                    connection_type:spec.connection_type.clone(),label:spec.label.clone(),source_anchor:spec.source_anchor.clone(),
+                    target_anchor:spec.target_anchor.clone()});
+                writes+=1;
+                Some(edge)
             } else { None };
             if let Some((source, raw)) = source_patch {
-                project.db.update_board_card(source, &BoardCardPatch { extra_json: Some(raw), ..Default::default() }).map_err(|e| e.to_string())?;
+                let src=cards.iter_mut().find(|c|c.id==source).ok_or("Исходная карточка недоступна.")?;
+                db.update_board_card(source,&BoardCardPatch{extra_json:Some(raw.clone()),..Default::default()}).map_err(|e|e.to_string())?;
+                if tx.changes()!=1{return Err("Ответ не сохранён.".into());}
+                src.extra_json=raw;writes+=1;
             }
             if let Some((source,spec))=&transition {
                 if spec.connection_type=="choice" {
-                    let cards=project.db.list_board_cards(board.id).map_err(|e|e.to_string())?;
-                    let edges=project.db.list_board_connections(board.id).map_err(|e|e.to_string())?;
-                    if let Some(src)=cards.iter().find(|c|c.id==*source) {
-                        let needed=board_cards::answer_panel_height(board_cards::answer_entries(src,&cards,&edges).len());
-                        if needed>src.height {project.db.update_board_card(*source,&BoardCardPatch{height:Some(needed),..Default::default()}).map_err(|e|e.to_string())?;}
+                    let i=cards.iter().position(|c|c.id==*source).ok_or("Исходная карточка недоступна.")?;
+                    let needed=board_cards::answer_panel_height(board_cards::answer_entries(&cards[i],&cards,&edges).len());
+                    if needed>cards[i].height {
+                        db.update_board_card(*source,&BoardCardPatch{height:Some(needed),..Default::default()}).map_err(|e|e.to_string())?;
+                        if tx.changes()!=1{return Err("Размер карточки не сохранён.".into());}
+                        cards[i].height=needed;writes+=1;
                     }
                 }
+            }
+            // A trigger can ignore or rewrite data despite a successful SQL
+            // statement. Check the complete expected card/edge rows before commit.
+            if tx.total_changes().checked_sub(before)!=Some(writes)
+                ||db.list_board_cards(board.id).map_err(|e|e.to_string())?!=cards
+                ||db.list_board_connections(board.id).map_err(|e|e.to_string())?!=edges{
+                return Err("Не удалось подтвердить создание продолжения.".into());
             }
             tx.commit().map_err(|e| e.to_string())?;
             Ok((id, edge))
@@ -646,6 +719,62 @@ impl App {
             .is_some_and(|(source, target)| named_answer_edge(edge, source, target))
     }
 
+    /// Rename only the exact card represented by this dialog. A rejected
+    /// SQLite UPDATE is not success; retain the author's text for retry.
+    fn persist_board_rename(&mut self)->bool{
+        let Some(q)=self.board_author.quick.as_ref()else{return true;};
+        let (Some(rename),Some((id,value)))=(&q.rename_request,&q.title)else{return false;};
+        let result=(||->Result<bool,String>{
+            let original=&rename.original;
+            if *id!=original.id||self.image_project_epoch!=rename.epoch||self.active_space!=rename.space
+                ||!self.graph_view||self.board_preview.is_some(){
+                return Err("Доска изменилась. Отмените и откройте карточку заново.".into());
+            }
+            // Imported names are data: an untouched field is a no-op, even
+            // when it contains leading/trailing whitespace or is empty.
+            if *value==original.title{return Ok(false);}
+            let next=value.trim();
+            if next.is_empty(){return Err("Введите название карточки или нажмите «Отмена».".into());}
+            if next==original.title{return Ok(false);}
+            let db=&self.project.as_ref().ok_or("Проект закрыт")?.db;
+            let tx=db.connection().unchecked_transaction().map_err(|e|e.to_string())?;
+            if !db.get_default_board().map_err(|e|e.to_string())?.is_some_and(|b|b.id==original.board_id)
+                ||rename.space.is_some_and(|space|!db.get_page(space).ok().flatten().is_some_and(|p|
+                    p.node_type=="page"&&p.content==format!("{SPACE_MARK}{}",original.board_id))){
+                return Err("Пространство изменилось. Отмените и откройте карточку заново.".into());
+            }
+            if !db.list_board_cards(original.board_id).map_err(|e|e.to_string())?.iter().any(|c|c==original){
+                return Err("Карточка изменилась. Отмените и откройте переименование заново.".into());
+            }
+            let mut expected=original.clone();expected.title=next.to_owned();
+            let writes=db.connection().total_changes();
+            db.update_board_card(*id,&BoardCardPatch{title:Some(expected.title.clone()),..Default::default()}).map_err(|e|e.to_string())?;
+            if db.connection().total_changes().checked_sub(writes)!=Some(1)
+                ||!db.list_board_cards(original.board_id).map_err(|e|e.to_string())?.iter().any(|c|c==&expected){
+                return Err("Запись названия не подтверждена. Повторите или отмените.".into());
+            }
+            tx.commit().map_err(|e|e.to_string())?;
+            Ok(true)
+        })();
+        match result{
+            Ok(changed)=>{
+                if changed{
+                    self.board_author.quick=None;self.load_graph();
+                    if self.status.starts_with("Доска · карточек:"){self.status="Изменения сохранены".into();}
+                }else{self.close_board_quick_without_write("Название не изменилось");}
+                true
+            }
+            Err(error)=>{
+                if let Some(rename)=self.board_author.quick.as_mut().and_then(|q|q.rename_request.as_mut()){
+                    rename.error=Some(format!("Не удалось сохранить: {error}"));
+                    rename.needs_refresh=true;
+                }
+                self.status=format!("Не удалось сохранить: {error}");
+                false
+            }
+        }
+    }
+
     pub(super) fn persist_board_quick(&mut self) -> bool {
         // Navigation, project save and unrelated clicks must never implicitly
         // confirm a new answer. Existing answer edits retain their old autosave.
@@ -654,17 +783,9 @@ impl App {
             return false;
         }
         if self.board_author.option.is_some() && !self.save_board_option() {return false;}
+        if self.board_author.quick.as_ref().is_some_and(|q|q.rename_request.is_some()){return self.persist_board_rename();}
         let Some(draft) = self.board_author.quick.as_ref() else { return true; };
         let Some(project) = &self.project else { return false; };
-        if let Some((_,epoch,id,original))=&draft.rename_request {
-            let valid=if *epoch==self.image_project_epoch {
-                match self.graph_cards.iter().find(|c|c.id==*id) {
-                    Some(c)=>project.db.list_board_cards(c.board_id).map(|rows|rows.iter().any(|r|r.id==*id&&r.title==*original)),
-                    None=>Ok(false),
-                }
-            }else{Ok(false)};
-            match valid {Ok(true)=>{},Ok(false)=>{self.board_author.quick=None;self.status="Карточка изменилась. Откройте переименование заново.".into();return false;},Err(e)=>{self.status=format!("Не удалось проверить карточку: {e}");return false;}}
-        }
         if draft.title.as_ref().is_some_and(|(_,s)|s.trim().is_empty()) {
             self.status = "Введите название карточки или нажмите «Оставить как есть»".into();
             return false;
@@ -709,18 +830,23 @@ impl App {
     }
 
     pub(super) fn board_rename_open(&self)->bool { self.board_author.quick.as_ref().is_some_and(|q|q.rename_request.is_some()) }
+    pub(super) fn board_rename_request(&self)->Option<u64>{self.board_author.quick.as_ref()?.rename_request.as_ref().map(|r|r.request)}
     pub(super) fn board_rename_action(&mut self,request:u64,action:inline_forms::Action) {
-        if !self.board_author.quick.as_ref().and_then(|q|q.rename_request.as_ref()).is_some_and(|(r,e,_,_)|*r==request&&*e==self.image_project_epoch){return;}
+        if !self.board_author.quick.as_ref().and_then(|q|q.rename_request.as_ref()).is_some_and(|r|r.request==request&&r.epoch==self.image_project_epoch){return;}
         match action {inline_forms::Action::Input(v)=>self.change_quick_title(v),inline_forms::Action::Accept=>{let _=self.persist_board_quick();},inline_forms::Action::Cancel=>self.cancel_board_quick()}
     }
     pub(super) fn push_board_rename<'a>(&'a self,layers:&mut Vec<Element<'a,Message>>) {
         let Some(q)=self.board_author.quick.as_ref() else{return;};
-        let (Some((request,_,_,_)),Some((_,value)))=(&q.rename_request,&q.title) else{return;};let request=*request;
+        let (Some(rename),Some((_,value)))=(&q.rename_request,&q.title) else{return;};let request=rename.request;
         let cancel=Message::BoardRename(request,inline_forms::Action::Cancel);
         let accept=Message::BoardRename(request,inline_forms::Action::Accept);
-        let form=column![story_hint("Название карточки"),world_clipped_control(text_input("Напишите название",value).id(TITLE_INPUT)
-            .on_input(move|v|Message::BoardRename(request,inline_forms::Action::Input(v))).on_submit(accept.clone()).style(input_style).padding([5,8]).into()),
-            row![horizontal_space(),story_btn("Отмена",cancel.clone(),false),story_btn("Готово",accept,true)].spacing(6)].spacing(6);
+        let mut form=column![story_hint("Название карточки"),world_clipped_control(world_form::board_keyboard_field(text_input("Напишите название",value).id(TITLE_INPUT)
+            .on_input(move|v|Message::BoardRename(request,inline_forms::Action::Input(v))).on_submit(accept.clone()).style(input_style).padding([5,8]).into()))].spacing(6);
+        if let Some(error)=&rename.error{
+            form=form.push(text(error).size(FONT_SMALL).color(if is_dark(){hex(0xF5A5A5)}else{hex(0xA33B3B)})
+                .width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
+        }
+        let form=form.push(row![horizontal_space(),story_btn("Отмена",cancel.clone(),false),story_btn("Готово",accept,true)].spacing(6));
         layers.push(self.float_window(FloatKind::BoardRename,"Переименовать карточку",380.,self.board_rename_pos,cancel,form.into()));
     }
 
@@ -728,21 +854,21 @@ impl App {
         let mut content = Column::new().spacing(5).width(Length::Fill);
         if let Some(draft)=&self.board_author.option {
             content=content.push(row![story_hint("Текст варианта"),
-                text_input("Введите ответ", &draft.value).id(ANSWER_INPUT).on_input(Message::BoardQuickAnswer)
-                    .on_submit(Message::BoardQuickSave).style(input_style).padding([5,8]).width(Length::Fill),
+                world_form::board_keyboard_field(text_input("Введите ответ", &draft.value).id(ANSWER_INPUT).on_input(Message::BoardQuickAnswer)
+                    .on_submit(Message::BoardQuickSave).style(input_style).padding([5,8]).width(Length::Fill).into()),
                 story_btn("Готово",Message::BoardQuickSave,true),story_btn("Отмена",Message::BoardQuickCancel,false)
             ].spacing(6).align_y(iced::alignment::Vertical::Center));
         } else if let Some(draft) = self.board_author.quick.as_ref().filter(|q|q.rename_request.is_none()) {
             let mut inputs = Row::new().spacing(6);
             if let Some((_, value)) = &draft.title {
                 inputs = inputs.push(column![story_hint("Название карточки"),
-                    text_input("Напишите название", value).id(TITLE_INPUT).on_input(Message::BoardQuickTitle)
-                        .on_submit(Message::BoardQuickTitleDone).style(input_style).padding([5,8]).width(Length::Fill)].spacing(2));
+                    world_form::board_keyboard_field(text_input("Напишите название", value).id(TITLE_INPUT).on_input(Message::BoardQuickTitle)
+                        .on_submit(Message::BoardQuickTitleDone).style(input_style).padding([5,8]).width(Length::Fill).into())].spacing(2));
             }
             if let Some((_, value)) = &draft.answer {
                 inputs = inputs.push(column![story_hint("Что выберет игрок"),
-                    text_input("Напишите ответ", value).id(ANSWER_INPUT).on_input(Message::BoardQuickAnswer)
-                        .on_submit(Message::BoardQuickSave).style(input_style).padding([5,8]).width(Length::Fill)].spacing(2));
+                    world_form::board_keyboard_field(text_input("Напишите ответ", value).id(ANSWER_INPUT).on_input(Message::BoardQuickAnswer)
+                        .on_submit(Message::BoardQuickSave).style(input_style).padding([5,8]).width(Length::Fill).into())].spacing(2));
             }
             content = content.push(inputs).push(row![
                 story_btn("Готово", Message::BoardQuickSave, true),
@@ -760,7 +886,7 @@ impl App {
             content = content.push(row![
                 story_hint(format!("Переход · {}",clip_chars(label,30))),
                 story_btn("Изменить подпись",edit,false),
-                story_btn("Удалить связь",Message::DeleteSelectedEdge,false),
+                story_btn("Удалить связь",self.board_edge_delete_message(edge,false),false),
             ].spacing(8).wrap());
         } else {
             // No actionable selection or active connection: leave the board
@@ -1125,10 +1251,10 @@ mod tests {
             };
             assert!(viewport.contains(start)&&viewport.contains(at));
             let pressed=mouse_event(&mut a,&mut tree,start,mouse::Event::ButtonPressed(mouse::Button::Left));
-            assert!(pressed.iter().any(|m|matches!(m,Message::BoardChoicePortPress{id,label} if *id==src && label==&name)),"actual row socket: {pressed:?}");
+            assert!(pressed.iter().any(|m|matches!(m.graph_gesture_intent(),Message::BoardChoicePortPress{id,label} if *id==src && label==&name)),"actual row socket: {pressed:?}");
             mouse_event(&mut a,&mut tree,at,mouse::Event::CursorMoved{position:at});
             let released=mouse_event(&mut a,&mut tree,at,mouse::Event::ButtonReleased(mouse::Button::Left));
-            assert!(released.iter().any(|m|matches!(m,Message::GraphDrop{..})));
+            assert!(released.iter().any(|m|matches!(m.graph_gesture_intent(),Message::GraphDrop{..})));
             let e=a.graph_edges.iter().find(|e|e.label==name).unwrap();
             assert_eq!(e.source_anchor,board_cards::CHOICE_ROW_ANCHOR);
             assert_eq!(e.target_card_id,*dst);ids.push(e.id);

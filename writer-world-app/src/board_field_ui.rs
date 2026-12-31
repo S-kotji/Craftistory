@@ -87,7 +87,13 @@ impl App {
         };
         let occupied=fields.target_is_occupied(target);
         let image_allowed=target.accepts_image(&expected.card_type);
-        let image_occupied=fields.target_has_image(target);
+        // The visible portrait/location may be the linked World thumbnail,
+        // not an independently copied BoardFields snapshot. The same
+        // displayed image still needs explicit replacement confirmation.
+        let visible_linked_image=expected.linked_object_type=="world"&&expected.linked_object_id.is_some()
+            && matches!(target,BoardFieldTarget::Portrait|BoardFieldTarget::LocationImage)
+            && self.graph_image_handles.get(&expected.id).is_some_and(|im|im.1.0>0&&im.1.1>0);
+        let image_occupied=fields.target_has_image(target)||visible_linked_image;
         let options=match choices_for_field(&project.db,&expected,target){
             Ok(options)=>options,Err(error)=>{self.status=error;return;}
         };
@@ -135,7 +141,18 @@ impl App {
         }
         let mut image=None;
         let choice=match action {
-            Action::Close=>{self.float_drag=None;return;}
+            Action::Close=>{
+                if picker.retry_disabled {
+                    // A rejected picker must not send the user back to an
+                    // obsolete canvas. Refresh only the exact active board,
+                    // read-only, before a fresh deliberate field click.
+                    self.status=match self.refresh_board_scope(picker.epoch,Some(picker.space),picker.expected.board_id){
+                        Ok(())=>"Доска обновлена. Откройте поле ещё раз.".into(),
+                        Err(error)=>format!("Не удалось обновить доску: {error}"),
+                    };
+                }
+                self.float_drag=None;return;
+            }
             Action::Search(query)=>{picker.query=query;picker.confirm=None;picker.image_confirm=None;None}
             Action::Choose(id)=>{
                 picker.image_confirm=None;
@@ -171,9 +188,17 @@ impl App {
                     self.float_drag=None;
                 }
                 Err(error)=>{
-                    self.status=format!("Изображение не изменено: {error}");
-                    picker.notice=Some(self.status.clone());
-                    self.board_ux.field_picker=Some(picker);
+                    // A bad file is retryable on the same live target. A
+                    // stale saved card is not: invalidate the old controls
+                    // just as for rejected World copies, then refresh on
+                    // intentional close.
+                    if !self.field_picker_saved_target_matches(&picker){
+                        self.recover_board_field_picker(picker,error.to_string());
+                    }else{
+                        self.status=format!("Изображение не изменено: {error}");
+                        picker.notice=Some(self.status.clone());
+                        self.board_ux.field_picker=Some(picker);
+                    }
                 }
             }
         }else if let Some(choice)=choice {
@@ -182,6 +207,14 @@ impl App {
             }
             self.float_drag=None;
         }else{self.board_ux.field_picker=Some(picker);}
+    }
+    fn field_picker_saved_target_matches(&self,picker:&Picker)->bool{
+        self.project.as_ref().is_some_and(|project|{
+            project.db.get_page(picker.space).ok().flatten().is_some_and(|page|
+                page.node_type=="page"&&page.content==format!("{SPACE_MARK}{}",picker.expected.board_id))
+                && project.db.list_board_cards(picker.expected.board_id).ok().is_some_and(|cards|
+                    cards.iter().any(|c|c==&picker.expected))
+        })
     }
     fn recover_board_field_picker(&mut self,mut picker:Picker,reason:String){
         // Failure means no transaction committed. Never let a queued confirm
@@ -194,12 +227,10 @@ impl App {
         // card, or retry is disabled. A new copy always verifies in storage
         // again; refreshing source choices does not relax that check.
         let refreshed=self.project.as_ref().and_then(|project|{
-            let page=project.db.get_page(picker.space).ok()??;
-            if page.node_type!="page"||page.content!=format!("{SPACE_MARK}{}",picker.expected.board_id){return None;}
-            let cards=project.db.list_board_cards(picker.expected.board_id).ok()?;
-            if !cards.iter().any(|c|c==&picker.expected){return None;}
+            if !self.field_picker_saved_target_matches(&picker){return None;}
             Some(choices_for_field(&project.db,&picker.expected,picker.target))
         });
+        let target_unavailable=refreshed.is_none();
         let advice=match refreshed{
             Some(Ok(options))=>{
                 picker.options=options;picker.query.clear();
@@ -211,10 +242,14 @@ impl App {
             }
             None=>{
                 picker.retry_disabled=true;picker.options.clear();
-                "Карточка недоступна или изменилась. Закройте окно и откройте доску заново.".to_owned()
+                "Карточка недоступна или изменилась. Закройте окно, чтобы обновить текущую доску.".to_owned()
             }
         };
-        picker.notice=Some(format!("Поле не изменено: {reason} {advice}"));
+        picker.notice=Some(if target_unavailable{
+            // The generic storage reason also asks to reopen the card.
+            // Replace that duplicate instruction with the one safe action.
+            format!("Поле не изменено. {advice}")
+        }else{format!("Поле не изменено: {reason} {advice}")});
         self.status=picker.notice.clone().unwrap();
         self.board_ux.field_picker=Some(picker);
     }

@@ -339,7 +339,7 @@ mod tests{
             let start=|a:&mut App,tree:&mut Tree,mode:TabKind|{
                 let(_,m)=toolbar_dropdown::tests::locate(a,tree,size,false,
                     |b|(b.width-48.).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,
-                    |m|if mode==TabKind::Editor{matches!(m,Message::Ink(Action::PanelToggle))}else{matches!(m,Message::MapBrushPalette)});
+                    |m|if mode==TabKind::Editor{matches!(m.ink_intent(),Some(Action::PanelToggle))}else{matches!(m.map_ink_intent(),Message::MapBrushPalette)});
                 let _=a.update(m);settle(a);
             };
             let capture=|a:&App,tree:&mut Tree,tag:&str|{
@@ -413,12 +413,12 @@ mod tests{
                     let status=app.status.clone();
                     let (finish,_)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,
                         |b|(b.width-DRAW_FINISH_W).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,
-                        |m|if mode==TabKind::Editor{matches!(m,Message::Ink(Action::FinishDrawing))}else{matches!(m,Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::Tool(Tool::MapSelect)))});
+                        |m|if mode==TabKind::Editor{matches!(m.ink_intent(),Some(Action::FinishDrawing))}else{matches!(m.map_ink_intent(),Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::Tool(Tool::MapSelect)))});
                     let pen_rect=|b:Rectangle|(b.width-TOOL_BTN).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1;
                     if mode==TabKind::Editor {
                         for pen in [Pen::Marker,Pen::Pen,Pen::Brush,Pen::Eraser,Pen::Pencil]{
                             let(b,m)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,pen_rect,
-                               |m|matches!(m,Message::Ink(Action::AdjacentTool{pen:p,..}) if *p==pen));
+                               |m|matches!(m.ink_intent(),Some(Action::AdjacentTool{pen:p,..}) if *p==pen));
                             assert!(b.y+b.height<=finish.y+0.1);
                             let _=app.update(m);assert_eq!(app.ink.erasing(),pen==Pen::Eraser);
                             let name=match pen{Pen::Pencil=>"Карандаш",Pen::Marker=>"Маркер",Pen::Pen=>"Фломастер",Pen::Brush=>"Кисть",Pen::Eraser=>"Ластик"};
@@ -427,7 +427,7 @@ mod tests{
                     }else{
                         for eraser in [true,false]{
                             let(b,m)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,pen_rect,
-                               |m|matches!(m,Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::MapAdjacentTool(e) if *e==eraser)));
+                               |m|matches!(m.map_ink_intent(),Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::MapAdjacentTool(e) if *e==eraser)));
                             assert!(b.y+b.height<=finish.y+0.1);
                             let _=app.update(m);assert_eq!(app.map_studio.erasing,eraser);
                             assert!(app.status.starts_with(if eraser{"Ластик"}else{"Карандаш"}), "map status: {}",app.status);
@@ -438,12 +438,12 @@ mod tests{
                     assert!(if mode==TabKind::Editor{app.ink.panel_visible()}else{app.map_studio.brush_palette_open});
                     toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,&format!("{tag}-palette"));
                     let messages=toolbar_dropdown::tests::click(&app,&mut tree,size,Point::new(800.,650.));
-                    assert!(messages.iter().any(|m|if mode==TabKind::Editor{matches!(m,Message::Ink(Action::PanelClose))}else{matches!(m,Message::ColorWindow(false))}),"actual outside click closes settings {messages:?}");
+                    assert!(messages.iter().any(|m|if mode==TabKind::Editor{matches!(m.ink_intent(),Some(Action::PanelClose))}else{matches!(m,Message::PaletteAction(_,PaletteAction::Close))}),"actual outside click closes settings {messages:?}");
                     for m in messages{let _=app.update(m);}settle(&mut app);
                     assert!(!(if mode==TabKind::Editor{app.ink.panel_visible()}else{app.map_studio.brush_palette_open}));
                     let(_,m)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,
                         |b|(b.width-DRAW_FINISH_W).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,
-                        |m|if mode==TabKind::Editor{matches!(m,Message::Ink(Action::FinishDrawing))}else{matches!(m,Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::Tool(Tool::MapSelect)))});
+                        |m|if mode==TabKind::Editor{matches!(m.ink_intent(),Some(Action::FinishDrawing))}else{matches!(m.map_ink_intent(),Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::Tool(Tool::MapSelect)))});
                     let _=app.update(m);assert!(!(if mode==TabKind::Editor{app.ink.mode()}else{app.map_drawing_mode}));
                     assert_eq!(app.editor.document().to_html(),original);
                     observed.push((tag,labels,status));
@@ -567,7 +567,7 @@ mod tests{
                             assert_eq!(app.editor.document().to_html(),orig);
                         }else{
                             let at=Point::new(body.x+64.,body.y+64.);
-                            let press=main_click(&app,size,at).into_iter().find(|msg|matches!(msg,Message::GraphPress{id,..} if *id==scene)).expect("canvas accessible next to guide");
+                            let press=main_click(&app,size,at).into_iter().find(|msg|matches!(msg.graph_gesture_intent(),Message::GraphPress{id,..} if *id==scene)).expect("canvas accessible next to guide");
                             let _=app.update(press);assert_eq!(app.selected,Some(scene));
                             let _=app.update(Message::GraphRelease);
                             assert_eq!(app.graph_cards,cards);assert!(app.tool_guide_open);

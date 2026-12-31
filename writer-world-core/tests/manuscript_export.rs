@@ -67,3 +67,42 @@ fn html_standalone_safe_styles_tables_lists_and_no_asset_links(){
     assert_eq!(doc.matches("[Изображение]").count(),2);
     for forbidden in ["<img","src=","href=","onclick=","javascript:","https://evil.example","file:///C:/Secret.png","url("]{assert!(!doc.contains(forbidden),"{forbidden} in HTML");}
 }
+
+#[test]
+fn markdown_preserves_authored_whitespace_in_native_saved_text_and_tables(){
+    use writer_world_core::document::Document;
+    // The editor's own native save dialect preserves authored whitespace
+    // (ordinary HTML imports intentionally collapse it). Include a split
+    // char-style run, explicit line break, heading, list and table cells.
+    let native=r#"<html><head><meta name="qrichtext" content="1" /></head><body><p>Абзац  <b> </b>Раздел  </p><p> Пробел<br>  Строка </p><h2>Заголовок    два  </h2><ul><li> Пункт   один  </li></ul><table><tr><th>Название</th><th>Значение</th></tr><tr><td>Ячейка   А  </td><td>  Б<br>  В  </td></tr></table><p>&lt;тег&gt;  **[x]**</p></body></html>"#;
+    let canonical=Document::from_html(native).to_html();
+    let pages=vec![page(1,None,"folder","Папка  мира",0,""),page(2,Some(1),"page","Глава  мира",0,&canonical)];
+    let txt=render(pages.clone(),S::Chapter(2),F::Txt);
+    let md=render(pages.clone(),S::Chapter(2),F::Markdown);
+    let html=render(pages,S::Chapter(2),F::Html);
+    eprintln!("native TXT:\n{txt}\nnative Markdown:\n{md}");
+    if let Some(dir)=std::env::var_os("WW_MANUSCRIPT_CONTENT_PROOF"){
+        let dir=std::path::PathBuf::from(dir);
+        std::fs::write(dir.join("core-native.html"),&canonical).unwrap();
+        std::fs::write(dir.join("core-native.txt"),&txt).unwrap();
+        std::fs::write(dir.join("core-native.md"),&md).unwrap();
+        std::fs::write(dir.join("core-export.html"),&html).unwrap();
+    }
+    assert!(txt.contains("Папка: Папка  мира\nГлава  мира\n\nАбзац   Раздел  \n Пробел\n  Строка \nЗаголовок    два  \n"));
+    assert!(txt.contains("•  Пункт   один  \n"));
+    assert!(txt.contains("Ячейка   А  \t  Б\n  В  \n"));
+    assert!(html.contains("Абзац  <strong> </strong>Раздел  "));
+    assert!(html.contains(" Пробел<br>  Строка "));
+    // Ordinary consecutive/edge spaces in Markdown are collapsed/trimmed by
+    // GFM readers. Numeric references preserve literal U+0020, not NBSP.
+    for expected in [
+        "Папка: Папка&#32;&#32;мира",
+        "# Глава&#32;&#32;мира",
+        "Абзац&#32;&#32;&#32;Раздел&#32;&#32;",
+        "&#32;Пробел<br>&#32;&#32;Строка&#32;",
+        "## Заголовок&#32;&#32;&#32;&#32;два&#32;&#32;",
+        "- &#32;Пункт&#32;&#32;&#32;один&#32;&#32;",
+        "| Ячейка&#32;&#32;&#32;А&#32;&#32; | &#32;&#32;Б<br>&#32;&#32;В&#32;&#32; |",
+        "&lt;тег&gt;&#32;&#32;\\*\\*\\[x\\]\\*\\*",
+    ]{assert!(md.contains(expected),"native Markdown loses authored text: {expected:?}");}
+}

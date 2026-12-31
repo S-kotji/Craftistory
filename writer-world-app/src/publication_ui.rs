@@ -3,13 +3,16 @@
 //! never paginates; Apply replaces the snapshot, page navigation is lazy.
 use super::{App,FloatKind,Message,RowKind,FONT_UI,FONT_SMALL,ui_btn_style,input_style,combo_style,combo_menu_style,pal_muted,pal_panel,pal_panel_alt,pal_text,pal_border,pal_accent,hline,ImageHandle};
 use iced::{Background,Border,Color,Element,Length,Task,Theme};
-use iced::widget::{button,checkbox,column,container,horizontal_space,pick_list,row,text,text_input,Image};
-use std::{fmt,path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc}};
+use iced::widget::{button,checkbox,column,container,horizontal_space,pick_list,row,scrollable,text,text_input,Image};
+use std::{collections::HashMap,fmt,path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc}};
 use iced::futures::channel::oneshot;
 use writer_world_core::{ProjectDatabase,publication::{MarginsMm,PaperFormat,PrintConfig,PublicationScope}};
 use writer_world_pdf::{FontSet,PreparedPublication,PreviewFrame,PrintWorldLinks,prepare_project_with_world_links,write_new_pdf_cancellable};
 
 const WIDTH:f32=790.;
+// The left PDF rail is 320px; reserve the native picker arrow/padding
+// and scrollbar, so even long row labels stay within its actual paint area.
+const PDF_SCOPE_LABEL_W:f32=280.;
 const PREVIEW_W:u32=380;
 const PREVIEW_H:u32=520;
 const WORLD_LINK_LABEL:&str="Печатать ссылки на объекты мира как текст";
@@ -37,6 +40,48 @@ fn print_checkbox_style(_: &Theme,status:checkbox::Status)->checkbox::Style{
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub(super) struct ScopeChoice{pub(super) scope:PublicationScope,pub(super) label:String}
 impl fmt::Display for ScopeChoice{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str(&self.label)}}
+// Prefer the end of a long folder breadcrumb (the actual leaf and its
+// nearest parents), not a repeated root prefix. Keep the stable ID and
+// original path separately; label compaction must not influence scope lookup.
+fn scope_label(value:&str,scope:PublicationScope,duplicate:bool,available:f32)->String{
+    let id=match scope{PublicationScope::All=>return value.to_owned(),PublicationScope::Chapter(id)|PublicationScope::Folder(id)=>id};
+    let ordinary=crate::navigation::page_title(value,id,available,duplicate);
+    let suffix=format!(" · #{id}");
+    if !matches!(scope,PublicationScope::Folder(_))||ordinary==value||ordinary==format!("{value}{suffix}"){return ordinary;}
+    let prefix="Папка: ";
+    let path=value.strip_prefix(prefix).unwrap_or(value);
+    // Limit the measured suffix to the final display-relevant characters.
+    // The full untruncated breadcrumb is shown below the selected option.
+    let mut tail:Vec<char>=path.chars().rev().take(512).collect();
+    tail.reverse();
+    let tail=tail.into_iter().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    let starts:Vec<_>=tail.char_indices().map(|(i,_)|i).chain([tail.len()]).collect();
+    let make=|i:usize|format!("{prefix}…{}{}",tail[starts[i]..].trim_start(),suffix);
+    let(mut lo,mut hi)=(0,starts.len()-1);
+    while lo<hi{
+        let mid=(lo+hi)/2;
+        if crate::board_cards::label_width(&make(mid),FONT_UI,false)<=available{hi=mid;}else{lo=mid+1;}
+    }
+    make(lo)
+}
+// Both manuscript exporters and PDF use the same source scope choices and
+// identity-preserving display compaction. Only their measured width differs.
+pub(super) fn compact_scope_choices(mut scopes:Vec<ScopeChoice>,available:f32)->(Vec<ScopeChoice>,HashMap<i64,String>){
+    let mut counts=HashMap::<String,usize>::new();
+    for s in &scopes{*counts.entry(s.label.clone()).or_default()+=1;}
+    let mut full_scope_labels=HashMap::new();
+    for s in &mut scopes{
+        if let PublicationScope::Chapter(id)|PublicationScope::Folder(id)=s.scope{
+            let duplicate=counts.get(&s.label).copied().unwrap_or(0)>1;
+            let shown=scope_label(&s.label,s.scope,duplicate,available);
+            if shown!=s.label&&shown!=format!("{} · #{id}",s.label){
+                full_scope_labels.insert(id,s.label.clone());
+            }
+            s.label=shown;
+        }
+    }
+    (scopes,full_scope_labels)
+}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub(super) struct FormatChoice(PaperFormat);
 impl fmt::Display for FormatChoice{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{
@@ -84,6 +129,7 @@ impl Frame{
 struct Dialog{
     id:u64,epoch:u64,path:PathBuf,draft:Draft,scopes:Vec<ScopeChoice>,ready:Option<u64>,frame:Option<Frame>,status:String,
     dirty_required:bool,picking:bool,pick_request:Option<(u64,u64)>,busy:bool,close_when_cancelled:bool,
+    full_scope_labels:HashMap<i64,String>,
 }
 impl Dialog{
     fn invalidate(&mut self){self.ready=None;self.frame=None;self.status="Нажмите «Обновить предпросмотр»".into();}
@@ -156,14 +202,15 @@ fn worker(rx:mpsc::Receiver<Work>){
     }
 }
 pub(super) struct State{
-    dialog:Option<Dialog>,pub(super) pos:(f32,f32),next:u64,
+    dialog:Option<Dialog>,pub(super) pos:Option<(f32,f32)>,next:u64,
     worker:Option<mpsc::Sender<Work>>,pending:Option<(u64,Arc<AtomicBool>,Option<(u64,usize)>)>,
 }
 impl Default for State{
-    fn default()->Self{Self{dialog:None,pos:(360.,70.),next:0,worker:None,pending:None}}
+    fn default()->Self{Self{dialog:None,pos:None,next:0,worker:None,pending:None}}
 }
 impl State{
     pub(super) fn open(&self)->bool{self.dialog.is_some()}
+    pub(super) fn opening_request(&self)->Option<u64>{self.dialog.as_ref().map(|d|d.id)}
     pub(super) fn reset(&mut self){
         if let Some((_,flag,_))=self.pending.take(){flag.store(true,Ordering::Release);}
         self.dialog=None;
@@ -241,11 +288,11 @@ impl App{
                     ||self.pending_world_delete.is_some()||self.shortcuts_open||self.inline_name_open()||self.map_studio.removal_guard.is_some(){return Task::none();}
                 let Some(project)=&self.project else{return Task::none();};
                 let path=project.db.path().to_path_buf();
-                let scopes=self.publication_scope_choices();let scope=scopes[0].clone();
+                let (scopes,full_scope_labels)=compact_scope_choices(self.publication_scope_choices(),PDF_SCOPE_LABEL_W);let scope=scopes[0].clone();
                 let footer=if cfg!(target_os="windows"){"Arial"}else{"Noto Serif"}.to_owned();
                 let id=self.publication.next_id();let dirty=self.publication_dirty();
                 self.publication.dialog=Some(Dialog{id,epoch:self.image_project_epoch,path,draft:Draft::with_preset(PrintConfig::document_a4(),scope,footer),
-                    scopes,ready:None,frame:None,status:String::new(),dirty_required:dirty,picking:false,pick_request:None,busy:false,close_when_cancelled:false});
+                    scopes,ready:None,frame:None,status:String::new(),dirty_required:dirty,picking:false,pick_request:None,busy:false,close_when_cancelled:false,full_scope_labels});
                 return self.publication_apply();
             },
             Action::Close=>{
@@ -379,24 +426,39 @@ impl App{
         }else{button(text(FormatChoice(d.draft.format).to_string())).width(Length::Fill).padding(5.).style(ui_btn_style(false)).into()};
         let scope:Element<'_,Message>=if enabled{
             pick_list(d.scopes.clone(),Some(d.draft.scope.clone()),|s|Message::Publication(Action::ChooseScope(s))).width(Length::Fill).style(combo_style).menu_style(combo_menu_style).into()
-        }else{button(text(d.draft.scope.to_string())).width(Length::Fill).padding(5.).style(ui_btn_style(false)).into()};
+        }else{button(text(d.draft.scope.to_string()).wrapping(iced::widget::text::Wrapping::None)).width(Length::Fill).padding(5.).style(ui_btn_style(false)).into()};
         let mut left=column![
             row![cmd("Документ A4",Action::PresetA4,!d.draft.mirror&&d.draft.format==PaperFormat::A4),cmd("Книга A5",Action::PresetA5,d.draft.mirror&&d.draft.format==PaperFormat::A5)].spacing(6),
             text("Формат листа").size(FONT_SMALL),
             format,
             text("Область издания").size(FONT_SMALL),
             scope,
-            hline(),text("Поля, мм").size(FONT_UI),
-            field("Верхнее",&d.draft.top,Field::Top),field("Нижнее",&d.draft.bottom,Field::Bottom),
-            field(if d.draft.mirror{"Внутреннее"}else{"Левое"},&d.draft.left,Field::Left),
-            field(if d.draft.mirror{"Внешнее"}else{"Правое"},&d.draft.right,Field::Right),
-            field("Переплёт",&d.draft.gutter,Field::Gutter),
-            checkbox("Зеркальные поля",d.draft.mirror).size(16).spacing(8).text_size(FONT_SMALL).width(Length::Fill)
-                .style(print_checkbox_style).on_toggle_maybe(enabled.then_some(|_|Message::Publication(Action::Mirror))),
-            hline(),
-            checkbox("Номера страниц",d.draft.numbers).size(16).spacing(8).text_size(FONT_SMALL).width(Length::Fill)
-                .style(print_checkbox_style).on_toggle_maybe(enabled.then_some(|_|Message::Publication(Action::Numbers))),
         ].spacing(6).width(Length::Fixed(320.));
+        let full=match d.draft.scope.scope{
+            PublicationScope::All=>None,
+            PublicationScope::Chapter(id)|PublicationScope::Folder(id)=>d.full_scope_labels.get(&id),
+        };
+        if let Some(full)=full{
+            // The one-line picker and its disabled/busy counterpart always
+            // keep their size. Show the untruncated path only when needed;
+            // it is independently bounded so the rest of the form stays usable.
+            let details=container(text(full.clone()).size(FONT_SMALL).width(Length::Fill)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph))
+                .padding(iced::Padding{top:0.,right:12.,bottom:0.,left:0.});
+            left=left.push(text("Полный путь").size(FONT_SMALL).color(pal_muted()))
+                .push(container(scrollable(details).height(Length::Shrink).width(Length::Fill)).max_height(64.));
+        }
+        left=left.push(hline()).push(text("Поля, мм").size(FONT_UI))
+            .push(field("Верхнее",&d.draft.top,Field::Top))
+            .push(field("Нижнее",&d.draft.bottom,Field::Bottom))
+            .push(field(if d.draft.mirror{"Внутреннее"}else{"Левое"},&d.draft.left,Field::Left))
+            .push(field(if d.draft.mirror{"Внешнее"}else{"Правое"},&d.draft.right,Field::Right))
+            .push(field("Переплёт",&d.draft.gutter,Field::Gutter))
+            .push(checkbox("Зеркальные поля",d.draft.mirror).size(16).spacing(8).text_size(FONT_SMALL).width(Length::Fill)
+                .style(print_checkbox_style).on_toggle_maybe(enabled.then_some(|_|Message::Publication(Action::Mirror))))
+            .push(hline())
+            .push(checkbox("Номера страниц",d.draft.numbers).size(16).spacing(8).text_size(FONT_SMALL).width(Length::Fill)
+                .style(print_checkbox_style).on_toggle_maybe(enabled.then_some(|_|Message::Publication(Action::Numbers))));
         if d.draft.numbers{
             let footer=text_input("Установленный шрифт",&d.draft.footer).padding([5.,7.]).style(input_style);
             let footer=if enabled{footer.on_input(|s|Message::Publication(Action::Field(Field::Footer,s)))}
@@ -447,8 +509,8 @@ mod tests{
     use iced::{Size,Rectangle,advanced::widget::Tree,futures::{executor::block_on,StreamExt}};
     use crate::toolbar_dropdown::tests::{locate,frame,click};
 
-    fn apply(app:&mut App,m:Message){
-        let t=app.update(m);
+    fn apply(app:&mut App,m:Message){let t=app.update(m);finish_task(app,t);}
+    fn finish_task(app:&mut App,t:Task<Message>){
         if let Some(mut stream)=iced_runtime::task::into_stream(t){
             let mut messages=Vec::new();
             block_on(async{
@@ -477,7 +539,7 @@ mod tests{
             let label=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
             if let(Some(label),Some(bounds))=(label,t.visible_bounds()){labels.push((label,bounds*item.transformation()));}
         }}}
-        let (x,y)=app.publication.pos;
+        let (x,y)=app.measured_float_origin(FloatKind::Publication);
         let hit=labels.iter().find(|(t,b)|t.split_whitespace().eq(name.split_whitespace())&&b.x>=x&&b.x<x+WIDTH&&b.y>=y&&b.y<y+900.&&b.width.is_finite()&&b.height.is_finite())
             .unwrap_or_else(||panic!("actual publication label {name:?} not found: {labels:?}")).1;
         drop(el);
@@ -721,4 +783,243 @@ mod tests{
         d.gutter="4".into();d.footer.clear();assert!(d.config().is_err());
         d.numbers=false;assert!(d.config().is_ok());
     }
+    // Actual Iced dropdown rows, including their measured visible clip. The
+    // Cached row's centered glyph anchor is used, not its inflated viewport
+    // rectangle, so the real mouse click chooses the visible option.
+    fn scope_labels(app:&App,tree:&mut Tree,size:Size,stage:Option<&str>)->Vec<(String,Rectangle)>{
+        use iced::{mouse,Font,Pixels,advanced::{layout,renderer,Layout,Renderer as _}};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let mut view=app.main_view();tree.diff(view.as_widget());
+        let mut r=crate::Renderer::Secondary(iced_tiny_skia::Renderer::new(Font::DEFAULT,Pixels(FONT_UI)));
+        let node=view.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+        let viewport=Rectangle::with_size(size);let theme=app.theme();let palette=theme.extended_palette();
+        let style=renderer::Style{text_color:palette.background.base.text};
+        view.as_widget().draw(tree,&mut r,&theme,&style,Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+        if let Some(mut o)=view.as_widget_mut().overlay(tree,Layout::new(&node),&r,iced::Vector::ZERO){
+            let on=o.layout(&r,size);let l=Layout::new(&on);
+            r.with_layer(l.bounds(),|r|o.draw(r,&theme,&style,l,mouse::Cursor::Unavailable));
+        }
+        let crate::Renderer::Secondary(mut skia)=r else{panic!()};let mut labels=Vec::new();
+        for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+            let name=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|line|line.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+            let bounds=match t{
+                RenderedText::Cached{content,bounds,clip_bounds,size,vertical_alignment,..}
+                    if *vertical_alignment==iced::alignment::Vertical::Center
+                    && app.publication.dialog.as_ref().is_some_and(|d|d.scopes.iter().any(|c|c.label==*content))=>{
+                        Rectangle{x:bounds.x,y:bounds.y-size.0/2.,width:crate::board_cards::label_width(content,size.0,false),height:size.0}.intersection(clip_bounds)
+                    }
+                _=>t.visible_bounds(),
+            };
+            if let(Some(name),Some(bounds))=(name,bounds){if let Some(clipped)=(bounds*item.transformation()).intersection(&layer.bounds){if clipped.width>1.&&clipped.height>1.{labels.push((name,clipped));}}}
+        }}} 
+        if let(Some(stage),Some(dir))=(stage,std::env::var_os("WW_DROPDOWN_FRAME_DIR")){
+            let mut pix=tiny_skia::Pixmap::new(size.width as u32,size.height as u32).unwrap();
+            let mut mask=tiny_skia::Mask::new(size.width as u32,size.height as u32).unwrap();
+            let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(size.width as u32,size.height as u32),1.);
+            skia.draw::<&str>(&mut pix.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
+            pix.save_png(PathBuf::from(dir).join(format!("{stage}.png"))).unwrap();
+        }
+        labels
+    }
+    fn scope_event(app:&App,tree:&mut Tree,size:Size,at:iced::Point,e:iced::mouse::Event)->Vec<Message>{
+        use iced::{mouse,event,advanced::{layout,Layout,Shell},Event,Font,Pixels};
+        let mut view=app.main_view();tree.diff(view.as_widget());
+        let r=crate::Renderer::Secondary(iced_tiny_skia::Renderer::new(Font::DEFAULT,Pixels(FONT_UI)));
+        let node=view.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+        let mut out=Vec::new();let mut sh=Shell::new(&mut out);let mut cb=iced::advanced::clipboard::Null;
+        let ev=Event::Mouse(e);
+        let status=if let Some(mut o)=view.as_widget_mut().overlay(tree,Layout::new(&node),&r,iced::Vector::ZERO){
+            let on=o.layout(&r,size);o.on_event(ev.clone(),Layout::new(&on),mouse::Cursor::Available(at),&r,&mut cb,&mut sh)
+        }else{event::Status::Ignored};
+        if status==event::Status::Ignored{
+            view.as_widget_mut().on_event(tree,ev,Layout::new(&node),mouse::Cursor::Available(at),&r,&mut cb,&mut sh,&Rectangle::with_size(size));
+        }
+        drop(sh);out
+    }
+    fn scope_press(app:&App,tree:&mut Tree,size:Size,at:iced::Point)->Vec<Message>{
+        use iced::mouse;
+        let mut out=Vec::new();
+        for e in [mouse::Event::CursorMoved{position:at},mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{
+            out.extend(scope_event(app,tree,size,at,e));
+        }
+        out
+    }
+    fn scope_button(app:&App,tree:&mut Tree,size:Size,label:&str)->Rectangle{
+        let labels=scope_labels(app,tree,size,None);
+        let bounds=app.float_metrics.borrow()[&FloatKind::Publication].rect;
+        labels.iter().rev().find(|(s,r)|s==label&&bounds.contains(r.center())).unwrap_or_else(||panic!("actual PDF control {label:?} not found: {labels:?}")).1
+    }
+    fn scope_choose_button(app:&App,tree:&mut Tree,size:Size,label:&str,accept:impl Fn(&Message)->bool)->Message{
+        let bounds=scope_button(app,tree,size,label);
+        scope_press(app,tree,size,bounds.center()).into_iter().find(accept).unwrap_or_else(||panic!("PDF control {label:?} did not emit expected message at {bounds:?}"))
+    }
+
+    fn open_pdf(app:&mut App,tree:&mut Tree,size:Size){
+        let(_,m)=locate(app,tree,size,false,|r|r.y<34.&&r.x>size.width-220.&&r.height>12.,|m|matches!(m,Message::ToggleMenu(Menu::Export)));apply(app,m);
+        let(_,m)=locate(app,tree,size,true,|r|r.height>10.&&r.width>20.,|m|matches!(m,Message::Publication(Action::Open)));apply(app,m);
+        assert!(app.publication.dialog.as_ref().unwrap().ready.is_some(), "PDF initial preview: {}",app.publication.dialog.as_ref().unwrap().status);
+    }
+    fn open_scope_menu(app:&mut App,tree:&mut Tree,size:Size){
+        let selected=app.publication.dialog.as_ref().unwrap().draft.scope.label.clone();
+        let at=scope_button(app,tree,size,&selected).center();
+        for m in scope_press(app,tree,size,at){apply(app,m);}
+    }
+    fn choose_visible_scope(app:&mut App,tree:&mut Tree,size:Size,scope:PublicationScope,labels:&[(String,Rectangle)]){
+        let chosen=app.publication.dialog.as_ref().unwrap().scopes.iter().find(|c|c.scope==scope).unwrap().label.clone();
+        let at=labels.iter().rev().find(|(s,_)|s==&chosen).expect("exact compact scope visible in actual overlay").1.center();
+        let m=scope_press(app,tree,size,at).into_iter().find(|m|matches!(m,Message::Publication(Action::ChooseScope(c))if c.scope==scope)).expect("actual click routes exact scope ID");
+        eprintln!("Actual PDF scope click: {m:?} at {at:?}");
+        apply(app,m);
+        let d=app.publication.dialog.as_ref().unwrap();
+        assert_eq!(d.draft.scope.scope,scope);assert!(d.ready.is_none());
+    }
+    fn verify_full_scope_preview(app:&mut App,tree:&mut Tree,size:Size,scope:PublicationScope,tag:&str){
+        let id=match scope{PublicationScope::Chapter(id)|PublicationScope::Folder(id)=>id,_=>panic!()};
+        let full=app.publication.dialog.as_ref().unwrap().full_scope_labels[&id].clone();
+        let labels=scope_labels(app,tree,size,Some(&format!("pdf-scope-selected-{tag}")));
+        assert!(labels.iter().any(|(s,_)|s=="Полный путь"));
+        let rect=labels.iter().find(|(s,_)|s==&full).expect("full original path rendered in PDF").1;
+        eprintln!("PDF full path {tag} actual viewport {rect:?}");
+        assert!(rect.height<=66.&&rect.width<=320.);
+        assert!(scope_button(app,tree,size,"Обновить предпросмотр").y>rect.y+rect.height);
+        for m in scope_event(app,tree,size,rect.center(),iced::mouse::Event::WheelScrolled{delta:iced::mouse::ScrollDelta::Pixels{x:0.,y:-500.}}){apply(app,m);}
+        scope_labels(app,tree,size,Some(&format!("pdf-scope-scroll-{tag}")));
+        // The inner preview scroll must not hide Apply or the exact selection.
+        assert_eq!(app.publication.dialog.as_ref().unwrap().draft.scope.scope,scope);
+        assert!(scope_button(app,tree,size,"Обновить предпросмотр").y<size.height);
+    }
+    fn prepare_and_export_scope(app:&mut App,tree:&mut Tree,size:Size,scope:PublicationScope,td:&tempfile::TempDir,tag:&str){
+        let m=scope_choose_button(app,tree,size,"Обновить предпросмотр",|m|matches!(m,Message::Publication(Action::Apply)));
+        let task=app.update(m);
+        let d=app.publication.dialog.as_ref().unwrap();assert!(d.busy&&d.ready.is_none());
+        let shown=d.draft.scope.label.clone();
+        let busy=scope_labels(app,tree,size,Some(&format!("pdf-scope-busy-{tag}")));
+        let r=busy.iter().find(|(s,_)|s==&shown).expect("actual busy compact label").1;
+        assert!(crate::board_cards::label_width(&shown,FONT_UI,false)<=r.width+1.);
+        assert!(!scope_press(app,tree,size,r.center()).iter().any(|m|matches!(m,Message::Publication(Action::ChooseScope(_)))));
+        finish_task(app,task);
+        let d=app.publication.dialog.as_ref().unwrap();assert_eq!(d.draft.scope.scope,scope);
+        assert!(d.ready.is_some()&&d.frame.as_ref().unwrap().total==1);
+        let session=d.ready.unwrap();
+        scope_labels(app,tree,size,Some(&format!("pdf-scope-preview-{tag}")));
+        // The real picker cancellation must keep the prepared scope, then
+        // reject its delayed callback after a new Save PDF click.
+        let m=scope_choose_button(app,tree,size,"Сохранить PDF…",|m|matches!(m,Message::Publication(Action::Export)));
+        let _native=app.update(m);let first=app.publication.dialog.as_ref().unwrap().pick_request.unwrap().0;
+        apply(app,Message::Publication(Action::Picked(first,None)));
+        let d=app.publication.dialog.as_ref().unwrap();assert_eq!(d.ready,Some(session));assert_eq!(d.draft.scope.scope,scope);
+        let m=scope_choose_button(app,tree,size,"Сохранить PDF…",|m|matches!(m,Message::Publication(Action::Export)));
+        let _native=app.update(m);let request=app.publication.dialog.as_ref().unwrap().pick_request.unwrap().0;assert_ne!(request,first);
+        let stale=td.path().join(format!("stale-{tag}.pdf"));apply(app,Message::Publication(Action::Picked(first,Some(stale.clone()))));
+        assert!(!stale.exists());assert_eq!(app.publication.dialog.as_ref().unwrap().pick_request.unwrap().0,request);
+        let pdf=td.path().join(format!("scope-{tag}-proof.pdf"));apply(app,Message::Publication(Action::Picked(request,Some(pdf.clone()))));
+        assert!(!app.publication.open()&&std::fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
+        if let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR"){std::fs::copy(&pdf,PathBuf::from(dir).join(pdf.file_name().unwrap())).unwrap();}
+    }
+
+    #[test]
+    fn actual_pdf_scope_long_and_duplicate_labels_remain_identifiable_at_minimum(){
+        let td=tempfile::tempdir().unwrap();
+        let db_path=td.path().join("Области PDF.nw");
+        let db=ProjectDatabase::open(&db_path).unwrap();
+        let family=if cfg!(target_os="windows"){"Arial"}else{"Noto Serif"};
+        let current=db.create_page("Текущая глава",PageKind::Page,None).unwrap();
+        let root=db.create_page(&format!("{}Общий корень","Очень длинное название ".repeat(20)),PageKind::Folder,None).unwrap();
+        let north=db.create_page("СЕВЕРНЫЙ ОТДЕЛ",PageKind::Folder,Some(root)).unwrap();
+        let south=db.create_page("ЮЖНЫЙ ОТДЕЛ",PageKind::Folder,Some(root)).unwrap();
+        let a=db.create_page("Архив",PageKind::Folder,Some(north)).unwrap();
+        let b=db.create_page("Архив",PageKind::Folder,Some(south)).unwrap();
+        let dup1=db.create_page("Дубликат",PageKind::Folder,None).unwrap();
+        let dup2=db.create_page("Дубликат",PageKind::Folder,None).unwrap();
+        for (f,marker) in [(a,"NORTH_UNIQUE_ZZ"),(b,"SOUTH_UNIQUE_ZZ"),(dup1,"DUPLICATE_ONE_ZZ"),(dup2,"DUPLICATE_TWO_ZZ")]{
+            let page=db.create_page("Глава",PageKind::Page,Some(f)).unwrap();
+            db.update_page(page,&PagePatch{content:Some(format!("<html><body style='font-family:{family};font-size:12pt'><p>{marker}</p></body></html>")),..Default::default()}).unwrap();
+        }
+        db.update_page(current,&PagePatch{content:Some(format!("<html><body style='font-family:{family};font-size:12pt'><p>CURRENT_ONLY_ZZ</p></body></html>")),..Default::default()}).unwrap();
+        let saved=db.list_pages().unwrap();
+        crate::settings::with_test_file(td.path().join("settings.json"),||{
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));app.open_path(db_path.clone());
+            app.show_pages=true;app.show_world=true;apply(&mut app,Message::TreeSelect(current));
+            let size=Size::new(1500.,800.);let _=app.update(Message::WindowResized(win,size.width,size.height));
+            let changes=app.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get::<_,i64>(0)).unwrap();
+            let mut tree=Tree::empty();
+            for (target,tag,dark) in [(a,"north-dark",true),(b,"south-light",false),(dup2,"duplicate-dark",true)]{
+                app.settings.dark=dark;crate::set_dark_mode(dark);
+                open_pdf(&mut app,&mut tree,size);
+                open_scope_menu(&mut app,&mut tree,size);
+                let labels=scope_labels(&app,&mut tree,size,Some(&format!("pdf-scope-menu-{tag}")));
+                let d=app.publication.dialog.as_ref().unwrap();
+                for (id,word) in [(a,"СЕВЕРНЫЙ"),(b,"ЮЖНЫЙ"),(dup1,"Дубликат"),(dup2,"Дубликат")]{
+                    let c=d.scopes.iter().find(|c|c.scope==PublicationScope::Folder(id)).unwrap();
+                    let width=crate::board_cards::label_width(&c.label,FONT_UI,false);
+                    let actual=labels.iter().filter(|(s,_)|s==&c.label).collect::<Vec<_>>();
+                    eprintln!("PDF scope {id}: label={:?}; measured full width={width}; actual rows={actual:?}",c.label);
+                    assert!(c.label.contains(word)&&c.label.ends_with(&format!("#{id}"))&&width<=PDF_SCOPE_LABEL_W);
+                    assert!(actual.iter().any(|(_,r)|r.width+1.>=width),"not fully painted: {c:?}");
+                }
+                choose_visible_scope(&mut app,&mut tree,size,PublicationScope::Folder(target),&labels);
+                if target==a||target==b{
+                    let full=&app.publication.dialog.as_ref().unwrap().full_scope_labels[&target];
+                    assert!(full.starts_with("Папка: Очень длинное название")&&full.ends_with(if target==a{"СЕВЕРНЫЙ ОТДЕЛ / Архив"}else{"ЮЖНЫЙ ОТДЕЛ / Архив"}));
+                    verify_full_scope_preview(&mut app,&mut tree,size,PublicationScope::Folder(target),tag);
+                }else{assert!(!app.publication.dialog.as_ref().unwrap().full_scope_labels.contains_key(&target));}
+                prepare_and_export_scope(&mut app,&mut tree,size,PublicationScope::Folder(target),&td,tag);
+                assert_eq!(ProjectDatabase::open(&db_path).unwrap().list_pages().unwrap(),saved);
+                assert_eq!(app.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get::<_,i64>(0)).unwrap(),changes);
+            }
+        });
+    }
+
+    #[test]
+    fn actual_pdf_many_scopes_scroll_and_long_current_chapter_export_exact_id(){
+        let td=tempfile::tempdir().unwrap();let db_path=td.path().join("Большая рукопись PDF.nw");
+        let db=ProjectDatabase::open(&db_path).unwrap();
+        let family=if cfg!(target_os="windows"){"Arial"}else{"Noto Serif"};
+        let long_title=format!("{}ФИНАЛ","Очень длинная текущая глава ".repeat(20));
+        let current=db.create_page(&long_title,PageKind::Page,None).unwrap();
+        db.update_page(current,&PagePatch{content:Some(format!("<html><body style='font-family:{family};font-size:12pt'><p>CURRENT_LONG_ZZ</p></body></html>")),..Default::default()}).unwrap();
+        for i in 0..45{db.create_page(&format!("Папка {i:02}"),PageKind::Folder,None).unwrap();}
+        let a=db.create_page("Дубликат",PageKind::Folder,None).unwrap();let b=db.create_page("Дубликат",PageKind::Folder,None).unwrap();
+        for (f,marker) in [(a,"MANY_FIRST_ZZ"),(b,"MANY_SECOND_ZZ")]{
+            let id=db.create_page("Глава",PageKind::Page,Some(f)).unwrap();
+            db.update_page(id,&PagePatch{content:Some(format!("<html><body style='font-family:{family};font-size:12pt'><p>{marker}</p></body></html>")),..Default::default()}).unwrap();
+        }
+        let saved=db.list_pages().unwrap();
+        crate::settings::with_test_file(td.path().join("settings.json"),||{
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));app.open_path(db_path.clone());
+            app.show_pages=true;app.show_world=true;apply(&mut app,Message::TreeSelect(current));
+            let size=Size::new(1500.,800.);let _=app.update(Message::WindowResized(win,size.width,size.height));
+            app.settings.dark=false;crate::set_dark_mode(false);let mut tree=Tree::empty();
+            let changes=app.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get::<_,i64>(0)).unwrap();
+            open_pdf(&mut app,&mut tree,size);open_scope_menu(&mut app,&mut tree,size);
+            let d=app.publication.dialog.as_ref().unwrap();assert_eq!(d.scopes.len(),49);
+            let target=d.scopes.iter().find(|c|c.scope==PublicationScope::Folder(b)).unwrap().label.clone();
+            assert_eq!(target,format!("Папка: Дубликат · #{b}"));
+            let top=scope_labels(&app,&mut tree,size,Some("pdf-scope-many-top-light"));
+            assert!(!top.iter().any(|(s,_)|s==&target),"expected target outside dropdown viewport");
+            for _ in 0..12{
+                let labels=scope_labels(&app,&mut tree,size,None);
+                if labels.iter().any(|(s,r)|s==&target&&r.y>=20.&&r.y+r.height<=790.){break;}
+                let at=labels.iter().rev().find(|(s,r)|s.starts_with("Папка: Папка ")&&r.y>20.&&r.y+r.height<790.).expect("visible scope row to scroll").1.center();
+                for m in scope_event(&app,&mut tree,size,at,iced::mouse::Event::WheelScrolled{delta:iced::mouse::ScrollDelta::Pixels{x:0.,y:-240.}}){apply(&mut app,m);}
+            }
+            let bottom=scope_labels(&app,&mut tree,size,Some("pdf-scope-many-bottom-light"));
+            for id in [a,b]{assert!(bottom.iter().any(|(s,_)|s==&format!("Папка: Дубликат · #{id}")));}
+            choose_visible_scope(&mut app,&mut tree,size,PublicationScope::Folder(b),&bottom);
+            prepare_and_export_scope(&mut app,&mut tree,size,PublicationScope::Folder(b),&td,"many-light");
+            app.settings.dark=true;crate::set_dark_mode(true);
+            open_pdf(&mut app,&mut tree,size);open_scope_menu(&mut app,&mut tree,size);
+            let labels=scope_labels(&app,&mut tree,size,Some("pdf-scope-long-chapter-menu-dark"));
+            let d=app.publication.dialog.as_ref().unwrap();let c=d.scopes.iter().find(|c|c.scope==PublicationScope::Chapter(current)).unwrap();
+            assert!(c.label.starts_with("Текущая глава:")&&c.label.ends_with(&format!("#{current}")));
+            assert!(crate::board_cards::label_width(&c.label,FONT_UI,false)<=PDF_SCOPE_LABEL_W);
+            assert_eq!(d.full_scope_labels[&current],format!("Текущая глава: {long_title}"));
+            choose_visible_scope(&mut app,&mut tree,size,PublicationScope::Chapter(current),&labels);
+            verify_full_scope_preview(&mut app,&mut tree,size,PublicationScope::Chapter(current),"long-chapter-dark");
+            prepare_and_export_scope(&mut app,&mut tree,size,PublicationScope::Chapter(current),&td,"long-chapter-dark");
+            assert_eq!(ProjectDatabase::open(&db_path).unwrap().list_pages().unwrap(),saved);
+            assert_eq!(app.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get::<_,i64>(0)).unwrap(),changes);
+        });
+    }
+
 }

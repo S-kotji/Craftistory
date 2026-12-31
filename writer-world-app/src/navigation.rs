@@ -99,6 +99,24 @@ pub(super) fn clipped_path(value:&str,available:f32)->String {
     format!("…{}",value[starts[lo]..].trim_start())
 }
 
+/// In a repeated, clipped search result a short root name is more useful
+/// than an indistinguishable tail. Keep both when they fit the actual label
+/// width; ordinary breadcrumbs and long roots retain the original behavior.
+/// The result reports whether the complete root is visibly preserved.
+pub(super) fn search_path(value:&str,root:&str,available:f32,repeated:bool)->(String,bool) {
+    let clipped=clipped_path(value,available);
+    if !repeated||clipped==value||root.is_empty(){return(clipped,false);}
+    let prefix=format!("{root} / ");
+    let Some(rest)=value.strip_prefix(&prefix) else{return(clipped,false);};
+    let width=|s:&str|board_cards::label_width(s,FONT_SMALL,false);
+    let room=available-width(&prefix);
+    // Leave room for a useful tail, not just an ellipsis next to a root.
+    if room<width("…xxxx"){return(clipped,false);}
+    let tail=clipped_path(rest,room);
+    let shown=format!("{prefix}{tail}");
+    if !tail.is_empty()&&tail!="…"&&width(&shown)<=available{(shown,true)}else{(clipped,false)}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,7 +351,7 @@ mod tests {
                 fn find(l:iced::advanced::Layout<'_>,out:&mut Vec<Rectangle>){let b=l.bounds();if (b.height-42.).abs()<0.1&&b.width>180.&&!out.iter().any(|r|(r.y-b.y).abs()<0.1){out.push(b);}for c in l.children(){find(c,out);}}
                 let mut rows=vec![];find(iced::advanced::Layout::new(&node),&mut rows);rows.sort_by(|x,y|x.y.total_cmp(&y.y));assert_eq!(rows.len(),2,"{rows:?}");rows[index]};
             let messages=click(app.sidebar(),size,Point::new(bounds.x+80.,bounds.y+30.));
-            let select=messages.into_iter().find(|m|matches!(m,Message::TreeSelect(_))).expect("actual search row click");assert!(matches!(select,Message::TreeSelect(clicked) if clicked==id));
+            let select=messages.into_iter().find(|m|matches!(m,Message::SearchResultSelect(_))).expect("actual search row click");assert!(matches!(&select,Message::SearchResultSelect(scope) if scope.row.id==id));
             let _=app.update(select);assert_eq!(app.active_file(),Some(id));assert!(app.editor.document().plain_text().contains(if index==0{"Северная"}else{"Южная"}));
         }
         let _=app.update(Message::TogglePageSearch);assert!(app.search.is_empty());

@@ -184,7 +184,7 @@ pub(super) fn is_edit(m:&Message)->bool {
     use Message::*;
     matches!(m, GraphPress{..}|GraphPortPress{..}|BoardChoicePortPress{..}|BoardCardAction{..}|BoardNoteEdit(_)|GraphCableLeave|GraphCableSpawn(_)|GraphCableCancel|GraphRelease|GraphDrop{..}|GraphMove{..}|GraphBandStart{..}|
         GraphZoomAt{..}|BoardFit|GraphPanStart{..}|GraphPanMove{..}|GraphPanEnd|BoardQuickSelect(_)|
-        BoardAddOption(_)|BoardEditOption(_,_)|DeleteSelectedEdge|OpenCardEdit|CardEditSave|CardEditCancel|CardEditDiscard|BoardSetCardType{..}|BoardSetEdgeType{..}|
+        BoardAddOption(_)|BoardEditOption(_,_)|DeleteSelectedEdge|BoardDeleteEdge(_)|OpenCardEdit|CardEditSave|CardEditCancel|CardEditDiscard|BoardSetCardType{..}|BoardSetEdgeType{..}|
         BoardSetEdgeAnchors{..}|BoardEdgeLabelOpen(_)|EdgeLabelSave|BoardAddCard(_)|DialogueImportCreate|CardVarsOpen(_)|CardVarsAction{..}|
         BoardQuickAdd{..}|BoardQuickRename(_)|BoardQuickEditAnswer(_)|BoardQuickTitle(_)|BoardQuickTitleDone|BoardQuickAnswer(_)|BoardQuickSave|BoardQuickCancel|
         CtxAction(super::CtxAction::ObjAddToBoard{..}|super::CtxAction::BoardDelete{..}|super::CtxAction::BoardLinkSelectedWorld|super::CtxAction::BoardUnlinkWorld,_)|
@@ -194,6 +194,7 @@ pub(super) fn is_edit(m:&Message)->bool {
 
 impl App {
     pub(super) fn cancel_board_link(&mut self) {
+        self.board_ux.native_graph_gesture=None;
         self.link_mode = false; self.link_from = None;
         self.port_from = None; self.port_pointer = None; self.board_port_anchor = None; self.board_cable_menu = None; self.choice_cable_label=None;
     }
@@ -210,7 +211,7 @@ impl App {
         let message = format!("{} → {}{}", a.title, b.title, if !label.is_empty() {format!(" · {label}")} else { String::new() });
         let spec=ConnectionSpec {connection_type:kind.into(),label,source_anchor:if a.card_type=="condition"&&kind=="true"{"left"}else if a.card_type=="condition"&&kind=="false"{"right"}else{sa.unwrap_or(auto_s)}.into(),target_anchor:ta.unwrap_or(auto_t).into()};
         match p.db.create_board_connection(a.board_id,src,dst,&spec) {
-            Ok(id)=>{ self.cancel_board_link(); self.board_multi.clear(); self.selected=None; self.selected_edge=Some(id); self.load_graph(); self.status=message; }
+            Ok(id)=>{ self.cancel_board_link(); self.select_board_edge(id); self.load_graph(); self.status=message; }
             Err(e)=>{self.status=format!("Не удалось сохранить связь: {e}"); if self.link_mode {self.link_from=Some(src);} }
         }
     }
@@ -250,6 +251,17 @@ impl App {
             .min((h-40.-board_cards::TITLE_MIN_SCREEN)/height).min(1.25));
         let padding=board_cards::title_padding(zoom);
         self.board_zoom=zoom; self.graph_offset=((w-(r-l)*zoom)*0.5-l*zoom,(h-(b-t)*zoom+padding)*0.5-t*zoom);
+    }
+    pub(super) fn board_card_fully_visible(&self,id:i64)->bool {
+        let Some(view)=self.board_viewport.get() else{return false;};
+        let Some(card)=self.graph_cards.iter().find(|c|c.id==id) else{return false;};
+        let z=self.board_zoom;
+        let size=card_size(card);
+        let point=graph_model_to_screen(Point::new(card.x as f32,card.y as f32),z,self.graph_offset);
+        let body=Rectangle::new(point,Size::new(size.width*z,size.height*z));
+        let within=|r:Rectangle|r.x>=0.&&r.y>=0.&&r.x+r.width<=view.width&&r.y+r.height<=view.height;
+        within(body)&&board_cards::external_title(card,z).is_none_or(|t|within(Rectangle{
+            x:t.rect.x+self.graph_offset.0,y:t.rect.y+self.graph_offset.1,..t.rect}))
     }
     pub(super) fn focus_board_card(&mut self,id:i64) {
         if self.graph_cards.len()<=5 {self.fit_board(); return;}
@@ -307,6 +319,13 @@ impl App {
         Task::none()
     }
 
+    pub(super) fn graph_surface(&self)->Option<GraphSurface>{
+        self.board_file_drop_scope().map(|file|GraphSurface{file,revision:self.board_ux.loaded_layout_revision})
+    }
+    pub(super) fn board_layout_message(&self,context:bool)->Message{
+        self.board_file_drop_scope().map_or(Message::Noop,|scope|Message::BoardLayoutScoped{
+            scope,revision:self.board_ux.loaded_layout_revision,context})
+    }
     pub(super) fn board_tools(&self) -> Element<'_,Message> {
         if let Some(preview)=&self.board_preview {
             // Persistent navigation even while the story/choices extend
@@ -328,7 +347,7 @@ impl App {
             ib(include_bytes!("../assets/icons/board-validate.svg"),"Проверить ветки и связи: найти тупики и пропущенные переходы",Message::Tool(Tool::FlowValidate),false),
             ib(ICON_LINK,"Потяните кружок на краю карточки к другой карточке или выберите начало и конец здесь",Message::Tool(Tool::Link),self.link_mode),
             ib(ICON_VIEW_GRID,"Показать всю доску",Message::BoardFit,false),
-            ib(include_bytes!("../assets/icons/074-plot-auto-layout.svg"),"Расставить карточки автоматически по связям",Message::Tool(Tool::FlowLayout),false),
+            ib(include_bytes!("../assets/icons/074-plot-auto-layout.svg"),"Расставить карточки автоматически по связям",self.board_layout_message(false),false),
             ib(ICON_CARD_NEW,"Добавить отдельную карточку",Message::BoardMore,self.board_author.more)
         ].spacing(TOOL_GAP).align_y(iced::alignment::Vertical::Center);
         if self.board_author.more {
@@ -393,6 +412,7 @@ impl App {
                     text("2. Перетяните связь из края карточки к другой карточке или на пустую доску.").size(FONT_UI).color(pal_muted()),
                     text("3. Для развилки добавьте «Выбор» и соедините его варианты со сценами.").size(FONT_UI).color(pal_muted()),
                     text("4. «Пройти историю» позволяет проверить маршрут читателя без изменения проекта.").size(FONT_UI).color(pal_muted()),
+                    text("Перетащите файл .txt или .md на доску, чтобы добавить карточку «Страница».").size(FONT_UI).color(pal_muted()),
                 ].spacing(7)).max_width(440.).padding(10).style(popup_box_style));
             }
             let guide = mouse_area(container(guide).padding(12).center_x(Length::Fill).center_y(Length::Fill))
@@ -404,7 +424,7 @@ impl App {
         let graph = crate::clipped_canvas::ordered_clipped_canvas_with_viewport(GraphCanvas {
             viewport: &self.board_viewport,
             cards:&self.graph_cards, edges:&self.graph_edges, selected:self.selected, zoom:self.board_zoom,offset:self.graph_offset,
-            pan_active:self.graph_pan_last.is_some(),drag_active:self.drag.is_some() || self.port_from.is_some() || self.board_band.is_some(), image_handles:&self.graph_image_handles,snapshot_images:&self.graph_snapshot_images,
+            pan_active:self.graph_pan_last.is_some(),native_surface:self.graph_surface(),drag_active:self.drag.is_some() || self.port_from.is_some() || self.board_band.is_some(), image_handles:&self.graph_image_handles,snapshot_images:&self.graph_snapshot_images,
             dragged_world_kind:self.world_drag.as_ref().filter(|g|g.same_view(self)&&g.travelled(self.cursor_pos)).map(|g|g.kind.as_str()),
             port_from:self.port_from.or(self.link_from).or(self.board_cable_menu.map(|m|m.from)),
             port_pointer:self.port_pointer.or(self.board_cable_menu.map(|m|(m.drop.x,m.drop.y))),
@@ -487,6 +507,13 @@ mod tests {
     fn run(a:&mut App,m:Message) {let _=a.update(m);}
     #[test]
     fn actual_named_choice_cable_spawn_final_preserves_mouse_drop_at_two_zooms() {
+        actual_cable_spawn_final(false);
+    }
+    #[test]
+    fn actual_story_cable_rejects_ignored_edge_and_retries() {
+        actual_cable_spawn_final(true);
+    }
+    fn actual_cable_spawn_final(inject_ignored_edge:bool) {
         use iced::advanced::{layout,renderer,widget::Tree,Layout,Shell};
         use iced_tiny_skia::graphics::text::Text as RenderedText;
         let size=Size::new(1100.,650.);let viewport=Rectangle::with_size(size);
@@ -519,10 +546,10 @@ mod tests {
                 messages
             };
             let pressed=mouse_event(&mut a,&mut tree,start,mouse::Event::ButtonPressed(mouse::Button::Left));
-            assert!(pressed.iter().any(|m|matches!(m,Message::BoardChoicePortPress{id,label} if *id==src&&label=="Остаться")),"actual choice row socket");
+            assert!(pressed.iter().any(|m|matches!(m.graph_gesture_intent(),Message::BoardChoicePortPress{id,label} if *id==src&&label=="Остаться")),"actual choice row socket");
             mouse_event(&mut a,&mut tree,end,mouse::Event::CursorMoved{position:end});
             let released=mouse_event(&mut a,&mut tree,end,mouse::Event::ButtonReleased(mouse::Button::Left));
-            assert!(released.iter().any(|m|matches!(m,Message::GraphDrop{..})));
+            assert!(released.iter().any(|m|matches!(m.graph_gesture_intent(),Message::GraphDrop{..})));
             let menu=a.board_cable_menu.expect("empty drop opens actual cable popup");
             assert_eq!(menu.target_anchor,"left");
             assert!((menu.drop.x-requested.x).abs()<0.001 && (menu.drop.y-requested.y).abs()<0.001);
@@ -548,6 +575,25 @@ mod tests {
                 hits
             };
             let hits=painted(&a,&mut tree,"preview");assert_eq!(hits.len(),1,"actual popup final label");
+            if inject_ignored_edge {
+                let db=&a.project.as_ref().unwrap().db;
+                db.connection().execute_batch("CREATE TRIGGER ignore_story_edge BEFORE INSERT ON board_connections BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+                let selection=(a.selected,a.board_multi.clone(),a.selected_edge);
+                mouse_event(&mut a,&mut tree,hits[0],mouse::Event::ButtonPressed(mouse::Button::Left));
+                let rejected=mouse_event(&mut a,&mut tree,hits[0],mouse::Event::ButtonReleased(mouse::Button::Left));
+                assert!(rejected.iter().any(|m|matches!(m,Message::GraphCableSpawn("ending"))));
+                painted(&a,&mut tree,"ignored-edge");
+                let db=&a.project.as_ref().unwrap().db;
+                let rows=db.list_board_cards(b).unwrap();let edges=db.list_board_connections(b).unwrap();
+                eprintln!("ignored edge: cards {}, edges {}, status {}",rows.len(),edges.len(),a.status);
+                assert_eq!(rows,original,"must roll back new card if connection creation silently fails");
+                assert!(edges.is_empty());assert_eq!(a.graph_cards,original);assert!(a.graph_edges.is_empty());
+                assert_eq!((a.selected,a.board_multi.clone(),a.selected_edge),selection);
+                assert_eq!((a.board_zoom,a.graph_offset),(z,offset));
+                assert!(a.status.starts_with("Не удалось добавить продолжение:"));
+                assert!(a.board_cable_menu.is_some(),"retain actual popup for retry");
+                db.connection().execute_batch("DROP TRIGGER ignore_story_edge;").unwrap();
+            }
             mouse_event(&mut a,&mut tree,hits[0],mouse::Event::ButtonPressed(mouse::Button::Left));
             let result=mouse_event(&mut a,&mut tree,hits[0],mouse::Event::ButtonReleased(mouse::Button::Left));
             assert!(result.iter().any(|m|matches!(m,Message::GraphCableSpawn("ending"))));
@@ -962,7 +1008,7 @@ mod tests {
         a.refresh_pages();
         a.show_tab(TabKind::Board);
         assert_eq!(a.graph_edges[0].source_anchor, "right");
-        a.graph_press(unrelated, 15., 15.);
+        a.graph_press(unrelated, 15., 15.,None);
         run(&mut a, Message::GraphRelease);
         run(&mut a, Message::CtxOpen(CtxMenu::BoardEdge(edge)));
         let delete = a.context_entries().unwrap().into_iter()
@@ -986,10 +1032,10 @@ mod tests {
         let right = db.create_board_card(board, "Третья", "scene", 840., 0.).unwrap();
         let edge = db.create_board_connection(board, left, middle, &ConnectionSpec::default()).unwrap();
         a.load_graph();
-        a.graph_press(left, 15., 15.);
+        a.graph_press(left, 15., 15.,None);
         run(&mut a, Message::GraphRelease);
         a.modifiers = Modifiers::CTRL;
-        a.graph_press(middle, 15., 15.);
+        a.graph_press(middle, 15., 15.,None);
         a.modifiers = Modifiers::empty();
         run(&mut a, Message::CtxOpen(CtxMenu::BoardCard(middle)));
         assert_eq!(a.board_multi, HashSet::from([left, middle]));
@@ -1003,10 +1049,10 @@ mod tests {
         assert_eq!(a.graph_cards.iter().map(|c| c.id).collect::<Vec<_>>(), [left, middle]);
         assert_eq!(a.graph_edges[0].id, edge);
 
-        a.graph_press(left, 15., 15.);
+        a.graph_press(left, 15., 15.,None);
         run(&mut a, Message::GraphRelease);
         a.modifiers = Modifiers::CTRL;
-        a.graph_press(middle, 15., 15.);
+        a.graph_press(middle, 15., 15.,None);
         a.modifiers = Modifiers::empty();
         a.on_key(Key::Named(Named::Delete), Modifiers::empty(), None);
         assert_eq!(a.graph_cards.len(), 2);
@@ -1067,11 +1113,11 @@ mod tests {
             assert!(!node_contains(&original[1],model));
             assert_eq!(board_target_at(&original,model,a.board_zoom,src),snap.then_some((dst,"top")));
             let pressed=mouse_event(&mut a,&mut tree,start,mouse::Event::ButtonPressed(mouse::Button::Left));
-            assert!(pressed.iter().any(|m|matches!(m,Message::GraphPortPress{id,anchor:"bottom"} if *id==src)),"actual bottom socket: {pressed:?}");
+            assert!(pressed.iter().any(|m|matches!(m.graph_gesture_intent(),Message::GraphPortPress{id,anchor:"bottom"} if *id==src)),"actual bottom socket: {pressed:?}");
             mouse_event(&mut a,&mut tree,at,mouse::Event::CursorMoved{position:at});
             frame(&a,&mut tree,at,tag);
             let released=mouse_event(&mut a,&mut tree,at,mouse::Event::ButtonReleased(mouse::Button::Left));
-            assert!(released.iter().any(|m|matches!(m,Message::GraphDrop{..})),"actual release: {released:?}");
+            assert!(released.iter().any(|m|matches!(m.graph_gesture_intent(),Message::GraphDrop{..})),"actual release: {released:?}");
             assert_eq!(a.graph_edges.len(),usize::from(snap));
             assert_eq!(a.graph_cards,original);
             assert_eq!((a.board_zoom,a.graph_offset),(2.,(-80.,31.)));
@@ -1089,7 +1135,7 @@ mod tests {
         let e=&a.graph_edges[0]; assert_eq!((e.source_card_id,e.target_card_id,e.source_anchor.as_str(),e.target_anchor.as_str()),(src,dst,"bottom","top"));
         a.connect_board_cards(src,dst,None,None);
         assert!(a.status.contains("уже есть")); assert_eq!(a.graph_edges.len(),1);
-        run(&mut a,Message::Tool(Tool::Link)); a.graph_press(src,0.,0.); a.graph_press(src,0.,0.);
+        run(&mut a,Message::Tool(Tool::Link)); a.graph_press(src,0.,0.,None); a.graph_press(src,0.,0.,None);
         assert_eq!(a.link_from,Some(src)); assert!(a.status.contains("собой"));
         a.on_key(Key::Named(Named::Escape),Modifiers::empty(),None);
         assert!(!a.link_mode && a.link_from.is_none());

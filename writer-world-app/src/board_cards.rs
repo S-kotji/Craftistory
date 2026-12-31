@@ -1211,7 +1211,15 @@ fn draw_special_card(frame:&mut Frame,p:&CardPaint,card:&BoardCard,outline:Color
                 }
             }else{
                 let distinct_label=label.is_some_and(|name|name.trim()!=card.title.trim());
-                let reserve=if label.is_some() && height-reserved>=34. && detailed&&((!portrait&&key!="location")||distinct_label) {if participant{12.}else{17.}}else{0.};
+                // In an assigned portrait/location with no picture, the
+                // wrapped text passage below already identifies the snapshot.
+                // Keep that full label, not a second identical bottom caption.
+                // With a picture the distinct reference still has its own
+                // caption; participant and other context slots are unchanged.
+                // Suppress it only when the text fallback can paint at
+                // least one row (the passage uses 5px inset and 17px rows).
+                let text_only_atlas=fallback&&img.is_none()&&detailed&&width>10.&&height-reserved>=22.;
+                let reserve=if !text_only_atlas&&label.is_some() && height-reserved>=34. && detailed&&((!portrait&&key!="location")||distinct_label) {if participant{12.}else{17.}}else{0.};
                 if let Some(img)=img{
                     let iw=width-2.;let ih=height-2.-reserve-reserved;
                     let cover=detailed&&matches!(s.target,BoardFieldTarget::SceneImage|BoardFieldTarget::TransitionFrom|BoardFieldTarget::TransitionTo|BoardFieldTarget::HubContext|BoardFieldTarget::LocationImage);

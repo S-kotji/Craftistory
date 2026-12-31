@@ -111,6 +111,45 @@ pub(super) fn preserves_card_prose(kind:&str)->bool {
 pub(super) fn card_content_text(kind:&str,content:&text_editor::Content)->String {
     if preserves_card_prose(kind){plain_text(content)}else{content.text()}
 }
+/// Participant removal must identify the same stable ID used by the speaker
+/// picker. Qualify only names that really collide in the painted list; keep
+/// unique labels and card artwork unchanged. Retain the last word of a long
+/// name when it fits with the ID, rather than lose the distinguishing surname.
+fn participant_labels(participants:&[writer_world_core::board_fields::Participant],available:f32,size:f32)->Vec<String>{
+    let shown:Vec<_>=participants.iter().map(|p|board_cards::clipped_label(&p.object.name,available,size,false)).collect();
+    let width=|s:&str|board_cards::label_width(s,size,false);
+    let mut qualify:Vec<_>=shown.iter().map(|name|shown.iter().filter(|n|*n==name).count()>1).collect();
+    let labelled=|p:&writer_world_core::board_fields::Participant|{
+        let suffix=format!(" #{}",p.id);
+        let room=(available-width(&suffix)).max(0.);
+        let prefix=board_cards::clipped_label(&p.object.name,room,size,false);
+        let tail=p.object.name.split_whitespace().last().unwrap_or("");
+        let compact=if prefix.ends_with('…') && !tail.is_empty() && tail.chars().take(65).count()<=64 && width(&format!("… {tail}"))<=room {
+            let start=board_cards::clipped_label(&p.object.name,(room-width(&format!(" {tail}"))).max(0.),size,false);
+            let candidate=format!("{start} {tail}");
+            if width(&candidate)<=room {candidate}else{prefix}
+        }else{prefix};
+        let result=format!("{compact}{suffix}");
+        if width(&result)<=available {result}else{format!("#{}",p.id)}
+    };
+    // Authored text can itself resemble an ID-qualified label. In that case
+    // disambiguate the other row as well, never use display text as an ID.
+    loop {
+        let labels:Vec<_>=participants.iter().enumerate().map(|(i,p)|if qualify[i]{labelled(p)}else{shown[i].clone()}).collect();
+        let mut changed=false;
+        for (i,label) in labels.iter().enumerate(){
+            if !qualify[i]&&labels.iter().filter(|other|*other==label).count()>1{qualify[i]=true;changed=true;}
+        }
+        if !changed{return labels;}
+    }
+}
+fn participant_remove_hint(label:&str,participant:&writer_world_core::board_fields::Participant,scene:bool)->Element<'static,Message>{
+    let action=if scene{"Удалить участника сцены"}else{"Удалить участника"};
+    let hint=if label.ends_with(&format!(" #{}",participant.id))||label==format!("#{}",participant.id){
+        format!("{action} #{}\n{}",participant.id,participant.object.name)
+    }else{action.to_owned()};
+    container(text(hint).size(FONT_SMALL).wrapping(iced::widget::text::Wrapping::WordOrGlyph)).max_width(340.).into()
+}
 fn action_message(scope:Scope,action:Action)->Message { Message::BoardDialogueEdit{scope,action} }
 
 impl App {
@@ -197,11 +236,11 @@ impl App {
         if fields.scene_participants.len()>8{
             panel=panel.push(text("На доске видны первые восемь портретов. Здесь доступен полный список.").size(FONT_SMALL).color(pal_muted()));
         }
-        for participant in &fields.scene_participants{
-            let name=board_cards::clipped_label(&participant.object.name,315.,FONT_UI,false);
+        for (participant,name) in fields.scene_participants.iter().zip(participant_labels(&fields.scene_participants,315.,FONT_UI)){
             let remove=text_btn("×",action_message(scope,Action::RemoveSceneParticipant(participant.id)));
+            let hint=participant_remove_hint(&name,participant,true);
             panel=panel.push(row![text(name).size(FONT_UI).width(Length::Fill),
-                tooltip(remove,text("Удалить участника сцены").size(FONT_SMALL),tooltip::Position::Top)]
+                tooltip(remove,hint,tooltip::Position::Top)]
                 .spacing(4).align_y(iced::Alignment::Center));
         }
         panel.into()
@@ -221,11 +260,11 @@ impl App {
         if !speakers.is_empty(){
             let participant_list=|label:&str,participants:&[writer_world_core::board_fields::Participant]|{
                 let mut group=column![text(label.to_owned()).size(FONT_SMALL).color(pal_muted())].spacing(3);
-                for p in participants {
-                    let name=board_cards::clipped_label(&p.object.name,145.,FONT_SMALL,false);
+                for (p,name) in participants.iter().zip(participant_labels(participants,145.,FONT_SMALL)) {
                     let remove=text_btn("×",action_message(scope,Action::RemoveParticipant(p.id)));
+                    let hint=participant_remove_hint(&name,p,false);
                     group=group.push(row![text(name).size(FONT_SMALL).width(Length::Fill),
-                        tooltip(remove,text("Удалить участника").size(FONT_SMALL),tooltip::Position::Top)].spacing(4).align_y(iced::Alignment::Center));
+                        tooltip(remove,hint,tooltip::Position::Top)].spacing(4).align_y(iced::Alignment::Center));
                 }
                 group.width(Length::Fill)
             };
@@ -250,8 +289,8 @@ impl App {
                 up,down,
                 text_btn("Удалить",action_message(scope,Action::Delete(index))),
             ].spacing(4).align_y(iced::Alignment::Center))
-            .push(text_editor(&edit.typed.editors[index]).height(Length::Fixed(62.))
-                .on_action(move |action|action_message(scope,Action::Text(index,action))));
+            .push(world_form::board_keyboard_field(text_editor(&edit.typed.editors[index]).height(Length::Fixed(62.))
+                .on_action(move |action|action_message(scope,Action::Text(index,action))).into()));
         }
         panel.push(button(text("+ Реплика").size(FONT_UI)).padding([5.,10.]).style(ui_btn_style(false))
             .on_press_maybe((fields.dialogue_lines.len()<MAX_LINES).then(||action_message(scope,Action::AddLine)))).into()

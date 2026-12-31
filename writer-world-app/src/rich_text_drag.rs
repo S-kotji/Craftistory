@@ -8,6 +8,7 @@ const MOVE_THRESHOLD: f32 = 5.0;
 pub(super) struct PointerState {
     pub(super) selecting: bool,
     pub(super) ink_grab:bool,
+    pub(super) ink_intent:Option<(ink_annotations::Scope,u64)>,
     drag: Option<SelectionDrag>,
 }
 
@@ -37,7 +38,9 @@ impl PointerState {
     }
 
     pub(super) fn synchronize(&mut self, revision: u64, program: &PageCanvas<'_>) {
-        if !program.ink.is_some_and(|ink|ink.drawing()){self.ink_grab=false;}
+        if !program.ink.is_some_and(|ink|ink.drawing())||self.ink_intent.is_some_and(|(scope,_)|program.ink.is_none_or(|ink|ink.scope()!=scope)){
+            self.ink_grab=false;self.ink_intent=None;
+        }
         // Switching to ink via toolbar may rebuild the view before the canvas
         // receives another pointer event. Cancel normal captures on that diff,
         // otherwise toggling back could resume a stale selection or rich drag.
@@ -614,16 +617,16 @@ mod tests {
         w.toggle_ink();
         let a=w.at(pos(1,2));let b=w.at(pos(1,8));
         let msgs=w.sweep(a,b);
-        assert!(msgs.iter().any(|m|matches!(m,Message::Ink(ink_annotations::Action::Begin(_)))));
-        assert!(msgs.iter().any(|m|matches!(m,Message::Ink(ink_annotations::Action::Move(_)))));
-        assert!(msgs.iter().any(|m|matches!(m,Message::Ink(ink_annotations::Action::Finish(_)))));
+        assert!(msgs.iter().any(|m|matches!(m.ink_intent(),Some(ink_annotations::Action::Begin(_)))));
+        assert!(msgs.iter().any(|m|matches!(m.ink_intent(),Some(ink_annotations::Action::Move(_)))));
+        assert!(msgs.iter().any(|m|matches!(m.ink_intent(),Some(ink_annotations::Action::Finish(_)))));
         assert!(msgs.iter().all(|m|!matches!(m,Message::Click{..}|Message::DragSelect{..}|Message::MoveRichSelection{..})));
         assert_eq!(w.app.editor.document(),&original);
         assert!(ProjectDatabase::open(&path).unwrap().get_page_ink_raw(page).unwrap().is_some());
         // A held ink gesture is canceled when leaving the mode without release.
         w.down(a);assert_eq!(w.grabs(),(false,true,false));
         w.toggle_ink();assert_eq!(w.grabs(),(false,false,false));assert!(!w.app.ink.mode());
-        let msgs=w.mv(b);assert!(msgs.iter().all(|m|!matches!(m,Message::Ink(ink_annotations::Action::Move(_))|Message::DragSelect{..})));
+        let msgs=w.mv(b);assert!(msgs.iter().all(|m|!matches!(m.ink_intent(),Some(ink_annotations::Action::Move(_)))&&!matches!(m,Message::DragSelect{..})));
         w.up(b);
         let a=w.at(pos(0,2));let b=w.at(pos(0,11));
         let msgs=w.sweep(a,b);

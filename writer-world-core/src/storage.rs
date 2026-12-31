@@ -17,6 +17,8 @@ use crate::models::*;
 use crate::story_graph::Utterance;
 
 pub const DEFAULT_CATEGORIES: [&str; 5] = ["Персонажи", "Локации", "Предметы", "Организации", "Крафты"];
+/// The painted card set is no longer the set that would receive this drop.
+pub const BOARD_DROP_CHANGED: &str = "Доска изменилась. Повторите перетаскивание.";
 const SPACE_FILE_PREFIX: &str = "ww:space:";
 const OWNED_SPACE_BOARD_PREFIX: &str = "ww_owned_space_board:";
 
@@ -91,8 +93,33 @@ fn page_kind_snapshot(conn: &Connection, id: i64) -> Result<Option<PageKindSnaps
     Ok(Some(PageKindSnapshot{page,ink,format}))
 }
 
-/// Metadata of an exact subtree offered for a user's deletion confirmation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct PageNameIdentity{
+    pub id:i64,pub parent_id:Option<i64>,pub node_type:String,pub title:String,
+    pub marker:Option<String>,pub created_at:String,
+}
+fn page_name_identity(conn:&Connection,id:i64)->Result<Option<PageNameIdentity>>{
+    Ok(conn.query_row("SELECT id,parent_id,node_type,title,CASE WHEN substr(content,1,3)='ww:' THEN content END,created_at FROM pages WHERE id=?1",[id],|r|
+        Ok(PageNameIdentity{id:r.get(0)?,parent_id:r.get(1)?,node_type:r.get(2)?,title:r.get(3)?,marker:r.get(4)?,created_at:r.get(5)?})).optional()?)
+}
+
+/// The name editor is tied to the exact visible World object's identity
+/// and position, not merely a reused ID and name. Other authored fields
+/// may be edited externally; name-only saves must preserve them.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct WorldObjectNameIdentity {
+    pub id:i64,pub category_id:i64,pub name:String,pub sort_order:i64,pub created_at:String,
+}
+impl WorldObjectNameIdentity {
+    pub fn from_object(object:&WorldObject)->Self {
+        Self{id:object.id,category_id:object.category_id,name:object.name.clone(),sort_order:object.sort_order,created_at:object.created_at.clone()}
+    }
+}
+
+/// Exact saved subtree and its dependent payloads offered for deletion.
+/// Only an actually collectable owned board is included; shared/legacy
+/// graphs remain independent records, as in the deletion transaction.
+#[derive(Debug, Clone, PartialEq)]
 pub struct PageDeleteEntry {
     pub id: i64,
     pub parent_id: Option<i64>,
@@ -100,30 +127,157 @@ pub struct PageDeleteEntry {
     pub title: String,
     pub marker: Option<String>,
     pub created_at: String,
+    pub content: String,
+    pub sort_order: i64,
+    pub updated_at: String,
+    pub ink: Option<String>,
+    pub format: Option<i64>,
+    pub map_raw: Option<String>,
+    pub owned_board: Option<OwnedSpaceDeleteSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnedSpaceDeleteSnapshot {
+    pub board: Board,
+    pub owner_raw: String,
+    pub cards: Vec<BoardCard>,
+    pub connections: Vec<BoardConnection>,
+    pub variables: Vec<StoryVariable>,
+}
+
+// The same ownership/cross-board guard is used before and during deletion.
+// Before deleting pages, origins in the confirmed subtree count as removed.
+fn owned_space_board_candidate(conn:&Connection,board_id:i64,removed:&HashSet<i64>,earlier_boards:&HashSet<i64>)
+    ->Result<Option<(Board,String,String)>> {
+    let default: Option<i64> = conn.query_row("SELECT MIN(id) FROM boards", [], |r| r.get(0))?;
+    if default == Some(board_id) { return Ok(None); }
+    let key=owned_space_board_key(board_id);
+    let raw:Option<String>=conn.query_row("SELECT value FROM project_meta WHERE key = ?1",[&key],|r|r.get(0)).optional()?;
+    let Some(raw)=raw else{return Ok(None);};
+    let Some(board)=conn.query_row("SELECT * FROM boards WHERE id = ?1",[board_id],board_from_row).optional()? else{return Ok(None);};
+    let Ok(owner)=serde_json::from_str::<serde_json::Value>(&raw) else{return Ok(None);};
+    let Some(origin)=owner.get("page_id").and_then(|v|v.as_i64()).filter(|id|*id>0) else{return Ok(None);};
+    if owner!=owned_space_board_record(&board,origin){return Ok(None);}
+    let origin_remains:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM pages WHERE id = ?1)",[origin],|r|r.get(0))?;
+    if origin_remains&&!removed.contains(&origin){return Ok(None);}
+    // Actual deletion runs in ascending board-id order. During planning
+    // ignore only records belonging to boards already proven collectable
+    // earlier in that same order, exactly as if their rows had been removed.
+    // A surviving cross-board edge remains a blocker (including legacy
+    // dangling endpoints); likewise a non-World legacy link on any board
+    // not in the earlier deletion plan. No writes or simulated DB mutation.
+    let cross_edges={
+        let mut stmt=conn.prepare(
+            "SELECT DISTINCT e.board_id FROM board_connections e
+             LEFT JOIN board_cards s ON s.id=e.source_card_id
+             LEFT JOIN board_cards t ON t.id=e.target_card_id
+             WHERE (e.board_id=?1 AND (s.board_id IS NOT ?1 OR t.board_id IS NOT ?1))
+                OR (e.board_id<>?1 AND (s.board_id=?1 OR t.board_id=?1))")?;
+        let rows=stmt.query_map([board_id],|r|r.get::<_,i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().any(|id|!earlier_boards.contains(&id))
+    };
+    if cross_edges{return Ok(None);}
+    let cross_links={
+        let mut stmt=conn.prepare(
+            "SELECT DISTINCT c.board_id FROM board_cards c WHERE c.board_id<>?1
+             AND c.linked_object_type NOT IN ('','world')
+             AND (c.linked_object_id=?1 OR c.linked_object_id IN
+                 (SELECT id FROM board_cards WHERE board_id=?1))")?;
+        let rows=stmt.query_map([board_id],|r|r.get::<_,i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().any(|id|!earlier_boards.contains(&id))
+    };
+    if cross_links{return Ok(None);}
+    Ok(Some((board,key,raw)))
+}
+
+fn owned_space_delete_snapshot(conn:&Connection,board:Board,owner_raw:String)->Result<OwnedSpaceDeleteSnapshot>{
+    let id=board.id;
+    let cards={let mut stmt=conn.prepare("SELECT * FROM board_cards WHERE board_id=?1 ORDER BY id")?;
+        let rows=stmt.query_map([id],card_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;rows};
+    let connections={let mut stmt=conn.prepare("SELECT * FROM board_connections WHERE board_id=?1 ORDER BY id")?;
+        let rows=stmt.query_map([id],connection_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;rows};
+    let variables={let mut stmt=conn.prepare("SELECT * FROM story_variables WHERE board_id=?1 ORDER BY id")?;
+        let rows=stmt.query_map([id],variable_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;rows};
+    Ok(OwnedSpaceDeleteSnapshot{board,owner_raw,cards,connections,variables})
 }
 
 fn page_delete_scope(conn: &Connection, page_id: i64) -> Result<Vec<PageDeleteEntry>> {
-    let mut stmt = conn.prepare(
+    let mut rows = {
+        let mut stmt=conn.prepare(
         "WITH RECURSIVE removed(id) AS (
             SELECT id FROM pages WHERE id = ?1
             UNION SELECT p.id FROM pages p JOIN removed r ON p.parent_id = r.id
-         ) SELECT p.id,p.parent_id,p.node_type,p.title,
-             CASE WHEN substr(p.content,1,3)='ww:' THEN p.content END,p.created_at
-           FROM pages p JOIN removed r ON p.id = r.id ORDER BY p.id")?;
-    let rows = stmt.query_map([page_id], |r| Ok(PageDeleteEntry {
-        id: r.get(0)?, parent_id: r.get(1)?, node_type: r.get(2)?,
-        title: r.get(3)?, marker: r.get(4)?, created_at: r.get(5)?,
-    }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+         ) SELECT p.id,p.parent_id,p.node_type,p.title,p.content,p.created_at,
+                  p.sort_order,p.updated_at,i.layer,f.format_index
+           FROM pages p JOIN removed r ON p.id = r.id
+           LEFT JOIN manuscript_ink i ON i.page_id=p.id
+           LEFT JOIN page_formats f ON f.page_id=p.id ORDER BY p.id")?;
+        let rows=stmt.query_map([page_id],|r|{
+            let content:String=r.get(4)?;
+            Ok(PageDeleteEntry{id:r.get(0)?,parent_id:r.get(1)?,node_type:r.get(2)?,title:r.get(3)?,
+                marker:content.starts_with("ww:").then(||content.clone()),created_at:r.get(5)?,
+                content,sort_order:r.get(6)?,updated_at:r.get(7)?,ink:r.get(8)?,format:r.get(9)?,
+                map_raw:None,owned_board:None})
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let removed:HashSet<_>=rows.iter().map(|r|r.id).collect();
+    // A map's actual raw JSON may live outside its page; losing the
+    // accessible file after a concurrent atlas edit is also data loss.
+    for entry in &mut rows{
+        if let Some(suffix)=entry.marker.as_deref().and_then(|s|s.strip_prefix("ww:map:")){
+            let key=format!("{}{}",crate::map_model::SETTING_KEY,suffix);
+            entry.map_raw=conn.query_row("SELECT value FROM project_meta WHERE key=?1",[key],|r|r.get(0)).optional()?;
+        }
+    }
+    // Only the same last-owned-alias candidates can be collected by the
+    // cascade. If an external alias/ownership/dependency edit changes
+    // eligibility, Some/None changes and invalidates confirmation too.
+    if rows.iter().any(|r|r.marker.as_deref().and_then(space_file_board).is_some()){
+        let surviving={
+            let mut stmt=conn.prepare("SELECT id,content FROM pages WHERE substr(content,1,9)='ww:space:'")?;
+            let aliases=stmt.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            aliases.into_iter().filter(|(id,_)|!removed.contains(id)).map(|(_,raw)|raw).collect::<Vec<_>>()
+        };
+        if surviving.iter().all(|raw|space_file_board(raw).is_some()){
+            let referenced:HashSet<_>=surviving.iter().filter_map(|raw|space_file_board(raw)).collect();
+            let mut candidates=rows.iter().enumerate().filter_map(|(i,r)|r.marker.as_deref().and_then(space_file_board).map(|id|(id,i))).collect::<Vec<_>>();
+            candidates.sort_unstable();candidates.dedup_by_key(|(id,_)|*id);
+            let mut earlier_boards=HashSet::new();
+            for (id,index) in candidates{
+                if referenced.contains(&id){continue;}
+                if let Some((board,_,raw))=owned_space_board_candidate(conn,id,&removed,&earlier_boards)?{
+                    rows[index].owned_board=Some(owned_space_delete_snapshot(conn,board,raw)?);
+                    earlier_boards.insert(id);
+                }
+            }
+        }
+    }
     Ok(rows)
 }
 
-/// Identity metadata for a World object offered for deletion.
+/// Exact raw row snapshot of a World object offered for deletion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorldDeleteObject {
     pub id: i64,
     pub category_id: i64,
     pub name: String,
+    pub short_description: String,
+    pub description: String,
+    pub image_path: String,
+    pub extra_json: String,
+    pub sort_order: i64,
     pub created_at: String,
+    pub updated_at: String,
+}
+
+impl From<&WorldObject> for WorldDeleteObject {
+    fn from(row: &WorldObject) -> Self {
+        Self { id: row.id, category_id: row.category_id, name: row.name.clone(),
+            short_description: row.short_description.clone(), description: row.description.clone(),
+            image_path: row.image_path.clone(), extra_json: row.extra_json.clone(), sort_order: row.sort_order,
+            created_at: row.created_at.clone(), updated_at: row.updated_at.clone() }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,7 +442,7 @@ fn require_no_world_dependencies(conn:&Connection,scope:&WorldDeleteScope)->Resu
 }
 
 fn world_delete_entry(row: &Row<'_>) -> rusqlite::Result<WorldDeleteObject> {
-    Ok(WorldDeleteObject { id: row.get(0)?, category_id: row.get(1)?, name: row.get(2)?, created_at: row.get(3)? })
+    Ok(WorldDeleteObject::from(&world_object_from_row(row)?))
 }
 
 fn world_delete_scope(conn: &Connection, id: i64, category: bool) -> Result<Option<WorldDeleteScope>> {
@@ -296,13 +450,13 @@ fn world_delete_scope(conn: &Connection, id: i64, category: bool) -> Result<Opti
         let row: Option<(String, i64)> = conn.query_row("SELECT name,is_default FROM world_categories WHERE id=?1",[id],
             |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         let Some((name,is_default)) = row else { return Ok(None); };
-        let mut stmt=conn.prepare("SELECT id,category_id,name,created_at FROM world_objects WHERE category_id=?1 ORDER BY id")?;
+        let mut stmt=conn.prepare("SELECT * FROM world_objects WHERE category_id=?1 ORDER BY id")?;
         let objects=stmt.query_map([id],world_delete_entry)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(Some(WorldDeleteScope::Category { id,name,is_default:is_default!=0,objects }))
     } else {
         Ok(conn.query_row(
-            "SELECT o.id,o.category_id,o.name,o.created_at,c.name FROM world_objects o JOIN world_categories c ON c.id=o.category_id WHERE o.id=?1",
-            [id],|r|Ok(WorldDeleteScope::Object { entry:world_delete_entry(r)?,category_name:r.get(4)? })
+            "SELECT o.*,c.name AS category_name FROM world_objects o JOIN world_categories c ON c.id=o.category_id WHERE o.id=?1",
+            [id],|r|Ok(WorldDeleteScope::Object { entry:world_delete_entry(r)?,category_name:r.get("category_name")? })
         ).optional()?)
     }
 }
@@ -710,6 +864,20 @@ impl ProjectDatabase {
     pub fn open_existing_manuscript(path: impl AsRef<Path>) -> Result<Self> {
         let path = absolute_path(path.as_ref())?;
         existing_manuscript_preflight(&path)?;
+        Self::open_preflighted_manuscript(path)
+    }
+
+    /// Validate the candidate read-only before asking the caller to flush the
+    /// currently open project. Cancellation leaves the candidate unmigrated.
+    /// The actual open repeats validation inside its migration transaction.
+    pub fn open_existing_manuscript_if(path: impl AsRef<Path>, proceed: impl FnOnce() -> bool) -> Result<Option<Self>> {
+        let path = absolute_path(path.as_ref())?;
+        existing_manuscript_preflight(&path)?;
+        if !proceed() { return Ok(None); }
+        Self::open_preflighted_manuscript(path).map(Some)
+    }
+
+    fn open_preflighted_manuscript(path: PathBuf) -> Result<Self> {
         let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let db = ProjectDatabase { path, conn, active_board: Default::default(), active_map: Default::default() };
         db.conn.execute_batch("PRAGMA foreign_keys = ON;")?;
@@ -838,9 +1006,12 @@ impl ProjectDatabase {
         Ok(id)
     }
 
+    pub fn page_format_raw(&self,page_id:i64)->Result<Option<i64>>{
+        Ok(self.conn.query_row("SELECT format_index FROM page_formats WHERE page_id=?1",[page_id],|r|r.get(0)).optional()?)
+    }
+
     pub fn page_format_override(&self, page_id: i64) -> Result<Option<usize>> {
-        let value: Option<i64> = self.conn.query_row("SELECT format_index FROM page_formats WHERE page_id=?1", [page_id], |r| r.get(0)).optional()?;
-        Ok(value.filter(|v| (0..=6).contains(v)).map(|v| v as usize))
+        Ok(self.page_format_raw(page_id)?.filter(|v| (0..=6).contains(v)).map(|v| v as usize))
     }
 
     /// Inserts the copy and its content atomically. Folders are copied without children.
@@ -903,6 +1074,35 @@ impl ProjectDatabase {
             return Err(Error::validation("Страница не обновлена: запись отсутствует или изменение отклонено"));
         }
         Ok(())
+    }
+
+    /// Read the exact name/identity of a row without loading manuscript bodies.
+    pub fn page_name_identity(&self,id:i64)->Result<Option<PageNameIdentity>>{
+        page_name_identity(&self.conn,id)
+    }
+
+    /// Rename only the exact row from the painted draft. Concurrent body
+    /// edits are preserved; an external move/rename/repurpose is not consent.
+    pub fn rename_page_verified(&self,expected:&PageNameIdentity,proposed:&str)->Result<(Page,bool)>{
+        let title=proposed.trim();
+        if title.is_empty(){return Err(Error::validation("Введите новое название"));}
+        let tx=rusqlite::Transaction::new_unchecked(&self.conn,rusqlite::TransactionBehavior::Immediate)?;
+        if page_name_identity(&tx,expected.id)?.as_ref()!=Some(expected){
+            return Err(Error::validation("Название или положение страницы изменилось. Откройте форму заново."));
+        }
+        let mut row=tx.query_row("SELECT * FROM pages WHERE id=?1",[expected.id],page_from_row)?;
+        if row.title==title{tx.commit()?;return Ok((row,false));}
+        let now:String=tx.query_row("SELECT CURRENT_TIMESTAMP",[],|r|r.get(0))?;
+        let before=tx.total_changes();
+        if tx.execute("UPDATE pages SET title=?1,updated_at=?2 WHERE id=?3",params![title,&now,row.id])?!=1
+            ||tx.total_changes().checked_sub(before)!=Some(1){
+            return Err(Error::validation("Не удалось подтвердить переименование только выбранной строки."));
+        }
+        row.title=title.into();row.updated_at=now;
+        if tx.query_row("SELECT * FROM pages WHERE id=?1",[row.id],page_from_row)?!=row{
+            return Err(Error::validation("Не удалось подтвердить точное переименование страницы."));
+        }
+        tx.commit()?;Ok((row,true))
     }
 
     pub fn page_kind_snapshot(&self,id:i64)->Result<Option<PageKindSnapshot>> {
@@ -1071,9 +1271,11 @@ impl ProjectDatabase {
         self.delete_page_preserving_editor_impl(page_id, active_id, None)
     }
 
-    /// Read only metadata, not manuscript bodies, when proposing a deletion.
+    /// Read exact saved payloads in one consistent, non-writing snapshot.
     pub fn page_delete_scope(&self, page_id: i64) -> Result<Vec<PageDeleteEntry>> {
-        page_delete_scope(&self.conn, page_id)
+        let tx=self.conn.unchecked_transaction()?;
+        let scope=page_delete_scope(&tx,page_id)?;
+        tx.commit()?;Ok(scope)
     }
 
     /// Check the exact confirmed subtree inside the same transaction as the
@@ -1182,6 +1384,7 @@ impl ProjectDatabase {
         candidates.sort_unstable();
         candidates.dedup();
         let mut deleted_boards = Vec::new();
+        let confirmed_boards=expected.map(|scope|scope.iter().filter_map(|entry|entry.owned_board.as_ref().map(|s|s.board.id)).collect::<HashSet<_>>());
         if !candidates.is_empty() {
             let surviving = {
                 let mut stmt = tx.prepare("SELECT content FROM pages WHERE substr(content, 1, 9) = 'ww:space:'")?;
@@ -1194,10 +1397,16 @@ impl ProjectDatabase {
                 let referenced: HashSet<_> = surviving.iter().filter_map(|raw| space_file_board(raw)).collect();
                 for board_id in candidates {
                     if !referenced.contains(&board_id) && Self::delete_owned_space_board(&tx, board_id)? {
+                        if confirmed_boards.as_ref().is_some_and(|ids|!ids.contains(&board_id)){
+                            return Err(Error::validation("Состав удаляемых пространств изменился. Подтвердите удаление заново."));
+                        }
                         deleted_boards.push(board_id);
                     }
                 }
             }
+        }
+        if confirmed_boards.as_ref().is_some_and(|ids|deleted_boards.iter().copied().collect::<HashSet<_>>()!=*ids){
+            return Err(Error::validation("Состав удаляемых пространств изменился. Подтвердите удаление заново."));
         }
         tx.commit()?;
         if self.active_board.get().is_some_and(|id| deleted_boards.contains(&id)) {
@@ -1209,40 +1418,7 @@ impl ProjectDatabase {
     /// The caller holds the tree-deletion transaction and has checked surviving
     /// page aliases. Never guess which pre-existing board belongs to a page.
     fn delete_owned_space_board(tx: &Connection, board_id: i64) -> Result<bool> {
-        let default: Option<i64> = tx.query_row("SELECT MIN(id) FROM boards", [], |r| r.get(0))?;
-        if default == Some(board_id) { return Ok(false); }
-        let key = owned_space_board_key(board_id);
-        let raw: Option<String> = tx.query_row("SELECT value FROM project_meta WHERE key = ?1", [&key], |r| r.get(0)).optional()?;
-        let Some(raw) = raw else { return Ok(false); };
-        let Some(board) = tx.query_row("SELECT * FROM boards WHERE id = ?1", [board_id], board_from_row).optional()? else {
-            return Ok(false);
-        };
-        let Ok(owner) = serde_json::from_str::<serde_json::Value>(&raw) else { return Ok(false); };
-        let Some(origin) = owner.get("page_id").and_then(|v| v.as_i64()).filter(|id| *id > 0) else {
-            return Ok(false);
-        };
-        if owner != owned_space_board_record(&board, origin) { return Ok(false); }
-        // If the original owner still exists, but no longer points here, an
-        // externally repurposed row makes this alias's ownership uncertain.
-        // A genuine last alias after the original page was deleted is fine.
-        let origin_remains: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pages WHERE id = ?1)",
-            [origin], |r| r.get(0))?;
-        if origin_remains { return Ok(false); }
-        // The current UI disallows cross-board edges, but old/imported records
-        // and direct storage clients may have them. Never cascade into another
-        // board or remove a graph that has an uncertain externally linked row.
-        let cross_board: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM board_connections e
-                LEFT JOIN board_cards s ON s.id = e.source_card_id
-                LEFT JOIN board_cards t ON t.id = e.target_card_id
-                WHERE (e.board_id = ?1 AND (s.board_id IS NOT ?1 OR t.board_id IS NOT ?1))
-                   OR (e.board_id <> ?1 AND (s.board_id = ?1 OR t.board_id = ?1)))
-             OR EXISTS(SELECT 1 FROM board_cards c WHERE c.board_id <> ?1
-                   AND c.linked_object_type NOT IN ('', 'world')
-                   AND (c.linked_object_id = ?1 OR c.linked_object_id IN
-                       (SELECT id FROM board_cards WHERE board_id = ?1)))",
-            [board_id], |r| r.get(0))?;
-        if cross_board { return Ok(false); }
+        let Some((_board,key,raw))=owned_space_board_candidate(tx,board_id,&HashSet::new(),&HashSet::new())? else{return Ok(false);};
 
         let before = tx.total_changes();
         let mut expected = 0u64;
@@ -1275,75 +1451,100 @@ impl ProjectDatabase {
         Ok(true)
     }
 
-    fn sibling_ids(&self, parent: Option<i64>) -> Result<Vec<i64>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id FROM pages WHERE parent_id IS ?1 ORDER BY sort_order, title COLLATE NOCASE, id",
-        )?;
-        let ids = stmt
-            .query_map(params![parent], |r| r.get::<_, i64>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(ids)
+    fn tree_siblings(conn:&Connection,parent:Option<i64>)->Result<Vec<Page>>{
+        let mut stmt=conn.prepare("SELECT * FROM pages WHERE parent_id IS ?1 ORDER BY sort_order,title COLLATE NOCASE,id")?;
+        let rows=stmt.query_map([parent],page_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
-    /// Переносит страницу или папку в папку либо меняет порядок среди соседей.
-    /// `index` — итоговая позиция в списке соседей (`None` — в конец). Циклы папок запрещены.
-    pub fn move_page(&self, page_id: i64, parent_id: Option<i64>, index: Option<usize>) -> Result<()> {
-        let source = self
-            .get_page(page_id)?
-            .ok_or_else(|| Error::validation("Элемент для перемещения не найден."))?;
+    /// The original move/reorder API retains its final-index semantics.
+    pub fn move_page(&self,page_id:i64,parent_id:Option<i64>,index:Option<usize>)->Result<()> {
+        let tx=rusqlite::Transaction::new_unchecked(&self.conn,rusqlite::TransactionBehavior::Immediate)?;
+        Self::move_page_in_transaction(&tx,page_id,parent_id,index)?;
+        tx.commit()?;Ok(())
+    }
 
-        if let Some(destination) = parent_id {
-            match self.get_page(destination)? {
-                Some(folder) if folder.node_type == "folder" => {}
-                _ => return Err(Error::validation("Перемещать элементы можно только внутрь существующей папки.")),
-            }
-            let mut seen: HashSet<i64> = HashSet::new();
-            let mut ancestor = Some(destination);
-            while let Some(ancestor_id) = ancestor {
-                if ancestor_id == page_id {
-                    return Err(Error::validation("Нельзя переместить папку внутрь самой себя или её потомка."));
-                }
-                if !seen.insert(ancestor_id) {
-                    break; // защита от цикла в повреждённых данных
-                }
-                ancestor = self.get_page(ancestor_id)?.and_then(|a| a.parent_id);
-            }
+    /// Resolve the actual painted drop target and its parent inside the
+    /// same locked transaction as validation/ordering. The version belongs
+    /// to this exact app connection when the pointer gesture started.
+    pub fn move_page_drop_verified(&self,page_id:i64,target:Option<i64>,data_version:i64,total_changes:u64)->Result<bool>{
+        let tx=rusqlite::Transaction::new_unchecked(&self.conn,rusqlite::TransactionBehavior::Immediate)?;
+        let version:i64=tx.query_row("PRAGMA data_version",[],|row|row.get(0))?;
+        if version!=data_version||tx.total_changes()!=total_changes{
+            return Err(Error::validation("Список страниц изменился. Повторите перетаскивание."));
         }
-
-        let old_parent_id = source.parent_id;
-        let old_siblings = self.sibling_ids(old_parent_id)?;
-        let mut new_siblings = if old_parent_id == parent_id {
-            old_siblings.clone()
-        } else {
-            self.sibling_ids(parent_id)?
+        let parent=match target{
+            Some(id)=>{
+                if id==page_id{return Ok(false);}
+                let row=tx.query_row("SELECT * FROM pages WHERE id=?1",[id],page_from_row).optional()?
+                    .ok_or_else(||Error::validation("Целевой элемент больше не существует."))?;
+                if row.node_type=="folder"{Some(id)}else{row.parent_id}
+            }
+            None=>None,
         };
-        new_siblings.retain(|id| *id != page_id);
-        let destination_index = index.map_or(new_siblings.len(), |i| i.min(new_siblings.len()));
-        new_siblings.insert(destination_index, page_id);
+        let changed=Self::move_page_in_transaction(&tx,page_id,parent,None)?;
+        tx.commit()?;Ok(changed)
+    }
 
-        let tx = self.conn.unchecked_transaction()?;
-        if old_parent_id != parent_id {
-            tx.execute(
-                "UPDATE pages SET parent_id = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2",
-                params![parent_id, page_id],
-            )?;
-            for (order, sibling_id) in old_siblings.iter().enumerate() {
-                if *sibling_id != page_id {
-                    tx.execute(
-                        "UPDATE pages SET sort_order = ?1 WHERE id = ?2",
-                        params![order as i64, sibling_id],
-                    )?;
-                }
+    fn move_page_in_transaction(tx:&Connection,page_id:i64,parent_id:Option<i64>,index:Option<usize>)->Result<bool>{
+        let source=tx.query_row("SELECT * FROM pages WHERE id=?1",[page_id],page_from_row).optional()?
+            .ok_or_else(||Error::validation("Элемент для перемещения не найден."))?;
+        if let Some(destination)=parent_id{
+            let folder=tx.query_row("SELECT * FROM pages WHERE id=?1",[destination],page_from_row).optional()?;
+            if !folder.is_some_and(|p|p.node_type=="folder"){
+                return Err(Error::validation("Перемещать элементы можно только внутрь существующей папки."));
+            }
+            let mut seen=HashSet::new();let mut ancestor=Some(destination);
+            while let Some(id)=ancestor{
+                if id==page_id{return Err(Error::validation("Нельзя переместить папку внутрь самой себя или её потомка."));}
+                if !seen.insert(id){return Err(Error::validation("Цепочка родительских папок содержит цикл."));}
+                ancestor=tx.query_row("SELECT parent_id FROM pages WHERE id=?1",[id],|r|r.get::<_,Option<i64>>(0)).optional()?.flatten();
             }
         }
-        for (order, sibling_id) in new_siblings.iter().enumerate() {
-            tx.execute(
-                "UPDATE pages SET sort_order = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2",
-                params![order as i64, sibling_id],
-            )?;
+        let old_parent=source.parent_id;
+        let old=Self::tree_siblings(tx,old_parent)?;
+        let mut destination=if old_parent==parent_id{old.clone()}else{Self::tree_siblings(tx,parent_id)?};
+        destination.retain(|p|p.id!=page_id);
+        let at=index.map_or(destination.len(),|i|i.min(destination.len()));destination.insert(at,source.clone());
+        // A genuine unchanged ordering should not touch timestamps or
+        // normalize legacy gaps as a side effect of dropping the same row.
+        if old_parent==parent_id&&old.iter().map(|p|p.id).eq(destination.iter().map(|p|p.id)){return Ok(false);}
+        let now:String=tx.query_row("SELECT CURRENT_TIMESTAMP",[],|r|r.get(0))?;
+        let before=tx.total_changes();let mut writes=0u64;let mut expected=Vec::new();
+        if old_parent!=parent_id{
+            for (order,mut row) in old.into_iter().filter(|p|p.id!=page_id).enumerate(){
+                if row.sort_order!=order as i64{
+                    if tx.execute("UPDATE pages SET sort_order=?1 WHERE id=?2",params![order as i64,row.id])?!=1{
+                        return Err(Error::validation("Порядок исходной папки не сохранён."));
+                    }
+                    row.sort_order=order as i64;writes+=1;
+                }
+                expected.push(row);
+            }
         }
-        tx.commit()?;
-        Ok(())
+        for (order,mut row) in destination.into_iter().enumerate(){
+            let moved=row.id==page_id&&row.parent_id!=parent_id;
+            if moved||row.sort_order!=order as i64{
+                let affected=if moved{
+                    tx.execute("UPDATE pages SET parent_id=?1,sort_order=?2,updated_at=?3 WHERE id=?4",params![parent_id,order as i64,&now,row.id])?
+                }else{
+                    tx.execute("UPDATE pages SET sort_order=?1,updated_at=?2 WHERE id=?3",params![order as i64,&now,row.id])?
+                };
+                if affected!=1{return Err(Error::validation("Перемещение страницы отклонено."));}
+                row.parent_id=parent_id;row.sort_order=order as i64;row.updated_at=now.clone();writes+=1;
+            }
+            expected.push(row);
+        }
+        if tx.total_changes().checked_sub(before)!=Some(writes){
+            return Err(Error::validation("Перемещение изменило непредусмотренные записи."));
+        }
+        // Check complete intended sibling rows and exact ordering, not only
+        // UPDATE's return value; opaque manuscript and other fields untouched.
+        let mut actual=Self::tree_siblings(tx,parent_id)?;
+        if old_parent!=parent_id{actual.extend(Self::tree_siblings(tx,old_parent)?);}
+        actual.sort_by_key(|r|r.id);expected.sort_by_key(|r|r.id);
+        if actual!=expected{return Err(Error::validation("Не удалось подтвердить точное перемещение страницы."));}
+        Ok(writes!=0)
     }
 
     pub fn delete_page(&self, page_id: i64) -> Result<()> {
@@ -1397,6 +1598,33 @@ impl ProjectDatabase {
         Ok(())
     }
 
+    /// Rename only an exact user category and publish the application's
+    /// verified atlas-mirror writes inside the same transaction. The
+    /// callback must validate its own precise write scope.
+    pub fn rename_category_verified_with<T,F>(&self,expected:&Category,proposed:&str,sync:F)->Result<(Category,bool,T)>
+    where F:FnOnce(&Category,bool)->Result<T>{
+        let tx=rusqlite::Transaction::new_unchecked(&self.conn,rusqlite::TransactionBehavior::Immediate)?;
+        let mut row=tx.query_row("SELECT * FROM world_categories WHERE id=?1",[expected.id],category_from_row).optional()?
+            .ok_or_else(||Error::validation("Категория больше не существует."))?;
+        if &row!=expected||row.is_default{return Err(Error::validation("Категория изменилась. Откройте переименование заново."));}
+        let clean=proposed.trim();
+        if clean.is_empty()&&proposed!=row.name{return Err(Error::validation("Название категории не может быть пустым"));}
+        let changed=proposed!=row.name&&clean!=row.name;
+        if changed{
+            let before=tx.total_changes();
+            if tx.execute("UPDATE world_categories SET name=?1 WHERE id=?2 AND is_default=0",params![clean,row.id]).map_err(category_write_error)?!=1
+                ||tx.total_changes().checked_sub(before)!=Some(1){
+                return Err(Error::validation("Не удалось подтвердить переименование только выбранной категории."));
+            }
+            row.name=clean.into();
+            if tx.query_row("SELECT * FROM world_categories WHERE id=?1",[row.id],category_from_row)?!=row{
+                return Err(Error::validation("Не удалось подтвердить точное переименование категории."));
+            }
+        }
+        let mirrors=sync(&row,changed)?;
+        tx.commit()?;Ok((row,changed,mirrors))
+    }
+
     /// Возвращает `false`, если категории нет или она встроенная.
     pub fn delete_category(&self, category_id: i64) -> Result<bool> {
         let is_default: Option<i64> = self
@@ -1413,7 +1641,7 @@ impl ProjectDatabase {
         }
     }
 
-    /// Read only the identity and membership of the proposed World deletion.
+    /// Read exact object payloads and membership of the proposed World deletion.
     pub fn world_delete_scope(&self, id: i64, category: bool) -> Result<Option<WorldDeleteScope>> {
         world_delete_scope(&self.conn,id,category)
     }
@@ -1620,41 +1848,51 @@ impl ProjectDatabase {
     /// never overwrite a newer name or report success for a deleted object.
     /// The remaining world-object fields, including raw JSON, stay untouched.
     pub fn rename_world_object_verified(&self, object_id: i64, expected_name: &str, proposed_name: &str) -> Result<(WorldObject, bool)> {
-        let tx = self.conn.unchecked_transaction()?;
-        let original = tx.query_row("SELECT * FROM world_objects WHERE id = ?1", [object_id], world_object_from_row)
-            .optional()?.ok_or_else(|| Error::validation("Объект больше не существует"))?;
-        if original.name != expected_name {
-            return Err(Error::validation("Название объекта уже изменилось. Откройте переименование заново."));
+        let tx=rusqlite::Transaction::new_unchecked(&self.conn,rusqlite::TransactionBehavior::Immediate)?;
+        let original=tx.query_row("SELECT * FROM world_objects WHERE id=?1",[object_id],world_object_from_row).optional()?
+            .ok_or_else(||Error::validation("Объект больше не существует"))?;
+        if original.name!=expected_name{return Err(Error::validation("Название объекта уже изменилось. Откройте переименование заново."));}
+        let result=Self::rename_world_object_name_tx(&tx,original,proposed_name)?;
+        tx.commit()?;Ok(result)
+    }
+
+    /// The GUI's name-only draft additionally guards category membership,
+    /// ordering, source identity and exact category. The verified linked
+    /// atlas updates must succeed in this transaction or the name is not
+    /// committed. A callback which returns an error rolls everything back.
+    pub fn rename_world_object_verified_with<T,F>(&self,expected:&WorldObjectNameIdentity,category:&Category,proposed_name:&str,sync:F)->Result<(WorldObject,bool,T)>
+    where F:FnOnce(&WorldObject,bool)->Result<T>{
+        let tx=rusqlite::Transaction::new_unchecked(&self.conn,rusqlite::TransactionBehavior::Immediate)?;
+        let original=tx.query_row("SELECT * FROM world_objects WHERE id=?1",[expected.id],world_object_from_row).optional()?
+            .ok_or_else(||Error::validation("Объект больше не существует"))?;
+        if original.name!=expected.name{return Err(Error::validation("Название объекта уже изменилось. Откройте переименование заново."));}
+        let current_category=tx.query_row("SELECT * FROM world_categories WHERE id=?1",[category.id],category_from_row).optional()?;
+        if &WorldObjectNameIdentity::from_object(&original)!=expected || category.id!=expected.category_id || current_category.as_ref()!=Some(category){
+            return Err(Error::validation("Объект или категория изменились. Откройте переименование заново."));
         }
+        let (updated,changed)=Self::rename_world_object_name_tx(&tx,original,proposed_name)?;
+        let mirrors=sync(&updated,changed)?;
+        tx.commit()?;Ok((updated,changed,mirrors))
+    }
+
+    fn rename_world_object_name_tx(tx:&Connection,original:WorldObject,proposed_name:&str)->Result<(WorldObject,bool)>{
         // The untouched imported spelling is not rewritten just by pressing Save.
-        if proposed_name == expected_name {
-            tx.commit()?;
-            return Ok((original, false));
-        }
-        let name = proposed_name.trim();
-        if name.is_empty() {
-            return Err(Error::validation("Введите название объекта"));
-        }
-        if name == original.name {
-            tx.commit()?;
-            return Ok((original, false));
-        }
-        let before = tx.total_changes();
-        if tx.execute("UPDATE world_objects SET name = ?2, updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
-            params![object_id, name])? != 1
-        {
+        if proposed_name==original.name{return Ok((original,false));}
+        let name=proposed_name.trim();
+        if name.is_empty(){return Err(Error::validation("Введите название объекта"));}
+        if name==original.name{return Ok((original,false));}
+        let now:String=tx.query_row("SELECT CURRENT_TIMESTAMP",[],|r|r.get(0))?;
+        let before=tx.total_changes();
+        if tx.execute("UPDATE world_objects SET name=?2,updated_at=?3 WHERE id=?1",params![original.id,name,&now])?!=1{
             return Err(Error::validation("Переименование объекта отклонено"));
         }
-        let updated = tx.query_row("SELECT * FROM world_objects WHERE id = ?1", [object_id], world_object_from_row)
-            .optional()?.ok_or_else(|| Error::validation("Объект исчез во время переименования"))?;
-        let mut expected = original;
-        expected.name = name.to_string();
-        expected.updated_at = updated.updated_at.clone();
-        if updated != expected || tx.total_changes().checked_sub(before) != Some(1) {
+        let updated=tx.query_row("SELECT * FROM world_objects WHERE id=?1",[original.id],world_object_from_row).optional()?
+            .ok_or_else(||Error::validation("Объект исчез во время переименования"))?;
+        let mut expected=original;expected.name=name.into();expected.updated_at=now;
+        if updated!=expected||tx.total_changes().checked_sub(before)!=Some(1){
             return Err(Error::validation("Не удалось проверить сохранение названия объекта"));
         }
-        tx.commit()?;
-        Ok((updated, true))
+        Ok((updated,true))
     }
 
     pub fn delete_world_object(&self, object_id: i64) -> Result<()> {
@@ -2289,8 +2527,26 @@ impl ProjectDatabase {
         Ok(updated)
     }
 
+    /// Verify the actual painted card set inside the insertion transaction.
+    /// A newly committed row can occupy what looked like blank canvas.
+    fn verify_board_drop_cards(tx:&Connection,board_id:i64,expected:&[BoardCard])->Result<()>{
+        let mut stmt=tx.prepare("SELECT * FROM board_cards WHERE board_id=?1 ORDER BY id")?;
+        let actual=stmt.query_map([board_id],card_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        if actual!=expected{return Err(Error::validation(BOARD_DROP_CHANGED));}
+        Ok(())
+    }
+
     /// Create an in-world plain text page with its content in one transaction.
     pub fn create_page_card_from_text_verified(&self,space_id:i64,board_id:i64,title:&str,text:&str,x:f64,y:f64)->Result<i64>{
+        self.create_page_card_from_text_inner(space_id,board_id,title,text,x,y,None)
+    }
+
+    /// A visible blank-canvas drop additionally binds the actual card rows.
+    pub fn create_page_card_from_text_snapshot_verified(&self,space_id:i64,board_id:i64,title:&str,text:&str,x:f64,y:f64,expected:&[BoardCard])->Result<i64>{
+        self.create_page_card_from_text_inner(space_id,board_id,title,text,x,y,Some(expected))
+    }
+
+    fn create_page_card_from_text_inner(&self,space_id:i64,board_id:i64,title:&str,text:&str,x:f64,y:f64,expected:Option<&[BoardCard]>)->Result<i64>{
         use crate::board_fields::{BoardFields,MAX_TEXT_BYTES};
         if !x.is_finite()||!y.is_finite()||title.trim().is_empty()||title.len()>1024||title.contains('\0'){
             return Err(Error::validation("Некорректные данные страницы."));
@@ -2301,6 +2557,7 @@ impl ProjectDatabase {
         let raw=fields.write("{}").map_err(|e|Error::validation(e.to_string()))?;
         let tx=self.conn.unchecked_transaction()?;
         Self::verify_board_scope(&tx,space_id,board_id)?;
+        if let Some(expected)=expected{Self::verify_board_drop_cards(&tx,board_id,expected)?;}
         let before=tx.total_changes();
         let count=tx.execute("INSERT INTO board_cards(board_id,card_type,title,content,x,y,width,height,extra_json) VALUES(?1,'page',?2,?3,?4,?5,360,230,?6)",
             params![board_id,title,text,x,y,raw])?;
@@ -2324,6 +2581,16 @@ impl ProjectDatabase {
         let id = Self::create_world_linked_card_in_transaction(&tx, space, board, object, category, kind, x, y, content, extra_json)?;
         tx.commit()?;
         Ok(id)
+    }
+
+    /// A World drag to blank canvas uses the same painted-row guard as a
+    /// document drop; other explicit insertion paths retain their semantics.
+    pub fn create_world_linked_card_snapshot_verified(&self,space:i64,board:i64,object:&WorldObject,category:&str,kind:&str,x:f64,y:f64,content:&str,extra_json:&str,expected:&[BoardCard])->Result<i64>{
+        let tx=self.conn.unchecked_transaction()?;
+        Self::verify_board_scope(&tx,space,board)?;
+        Self::verify_board_drop_cards(&tx,board,expected)?;
+        let id=Self::create_world_linked_card_in_transaction(&tx,space,board,object,category,kind,x,y,content,extra_json)?;
+        tx.commit()?;Ok(id)
     }
 
     /// Context-menu insertion shares the drag/drop transaction. If no space

@@ -288,3 +288,162 @@ fn actual_tamagotchi_about_toggle_paint_pointer_passthrough_and_persistence(){
         send(&mut app,Message::ShortcutsClose);send(&mut app,Message::PetCursor(win,Some(c)));assert!(app.pet_motion.bounds().is_none());
     });
 }
+
+
+#[test]
+fn actual_settings_save_failure_about_toggle_and_close_never_silently_discard_preferences() {
+    use settings::ToolbarAlignment;
+    let td=tempfile::tempdir().unwrap();
+    let settings_path=td.path().join("settings.json");
+    settings::with_test_file(settings_path.clone(),||{
+        // A genuine filesystem replacement error in a private synthetic profile.
+        let mut initial=Settings::load();
+        initial.dark=true;initial.toolbar_alignment=ToolbarAlignment::Center;initial.tamagotchi=false;initial.save();
+        let initial_bytes=std::fs::read(&settings_path).unwrap();
+        let saved=td.path().join("settings-original.json");
+        let(mut app,_)=App::new();
+        let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));
+        let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));
+        assert!(app.settings.dark&&!app.settings.tamagotchi);
+        let mut tree=Tree::empty();
+        let click_label=|app:&App,tree:&mut Tree,name:&str,accept:fn(&Message)->bool|{
+            let p=painted(app,tree,size,mouse::Cursor::Unavailable);let at=p.labels.iter().rev().find(|(s,_)|s==name).unwrap_or_else(||panic!("missing {name}: {:?}",p.labels)).1.center();
+            toolbar_dropdown::tests::click(app,tree,size,at).into_iter().find(accept).unwrap_or_else(||panic!("no real click: {name}"))
+        };
+        let open_menu=|app:&mut App,tree:&mut Tree,name:&str,menu:Menu|{
+            let p=painted(app,tree,size,mouse::Cursor::Unavailable);let at=p.labels.iter().find(|(s,b)|s==name&&b.center().y<MENU_BAR_H).expect("top menu label").1.center();
+            let m=toolbar_dropdown::tests::click(app,tree,size,at).into_iter().find(|m|matches!(m,Message::ToggleMenu(v) if *v==menu)).unwrap();send(app,m);send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+        };
+        // Block replacement only after initial load, keeping original bytes intact.
+        std::fs::rename(&settings_path,&saved).unwrap();std::fs::create_dir(&settings_path).unwrap();
+        open_menu(&mut app,&mut tree,"Справка",Menu::Help);
+        let m=click_label(&app,&mut tree,"О программе",|m|matches!(m,Message::MenuItem(Tool::About)));send(&mut app,m);
+        let m=click_label(&app,&mut tree,"Тамагочи: выкл.",|m|matches!(m,Message::ToggleTamagotchi));send(&mut app,m);
+        assert!(app.settings.tamagotchi);assert_eq!(std::fs::read(&saved).unwrap(),initial_bytes);
+        let visible=painted(&app,&mut tree,size,mouse::Cursor::Unavailable);
+        let immediate_warning=visible.labels.iter().any(|(s,_)|s.contains("Настройки не сохранены"));
+        toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,"settings-about-write-failed");
+        let m=click_label(&app,&mut tree,"Закрыть",|m|matches!(m,Message::ShortcutsClose));send(&mut app,m);send(&mut app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+        open_menu(&mut app,&mut tree,"Вид",Menu::View);
+        let m=click_label(&app,&mut tree,"Справа",|m|matches!(m,Message::SetToolbarAlignment(ToolbarAlignment::Right)));send(&mut app,m);
+        assert_eq!(app.settings.toolbar_alignment,ToolbarAlignment::Right);
+        // An ordinary native menu action; same handler as native window X.
+        send(&mut app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+        open_menu(&mut app,&mut tree,"Файл",Menu::File);
+        let m=click_label(&app,&mut tree,"Выход",|m|matches!(m,Message::MenuItem(Tool::Quit)));send(&mut app,m);
+        let exited=app.shutdown!=ShutdownState::Running;
+        eprintln!("settings real directory obstruction: immediate About warning={immediate_warning}, shutdown={:?}, status={}",app.shutdown,app.status);
+        toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,"settings-failed-exit");
+        assert_eq!(std::fs::read(&saved).unwrap(),initial_bytes);
+        assert!(!exited,"explicit close silently discards newest preferences after real write failure");
+        assert!(immediate_warning,"About toggle offers no immediate failed-write notice");
+        let request=app.settings_exit_prompt.unwrap();
+        let cancel=click_label(&app,&mut tree,"Отмена",|m|matches!(m,Message::SettingsExit(_,SettingsExitChoice::Cancel)));send(&mut app,cancel);
+        assert!(app.settings_exit_prompt.is_none());assert_eq!(app.shutdown,ShutdownState::Running);
+        // Current warning stays visible, despite later navigation status.
+        let visible=painted(&app,&mut tree,size,mouse::Cursor::Unavailable);
+        assert!(visible.labels.iter().any(|(s,_)|s=="Настройки не сохранены. Повторим автоматически."));
+        // Native window X uses the same cancellable shutdown gate.
+        send(&mut app,Message::WindowCloseRequested(win));assert_eq!(app.shutdown,ShutdownState::Running);
+        let newer=app.settings_exit_prompt.unwrap();assert_ne!(request,newer);
+        send(&mut app,Message::SettingsExit(request,SettingsExitChoice::WithoutSettings));assert_eq!(app.settings_exit_prompt,Some(newer));
+        let retry=click_label(&app,&mut tree,"Повторить и выйти",|m|matches!(m,Message::SettingsExit(_,SettingsExitChoice::Retry)));send(&mut app,retry);
+        assert_eq!(app.shutdown,ShutdownState::Running);assert_eq!(std::fs::read(&saved).unwrap(),initial_bytes);
+        std::fs::remove_dir(&settings_path).unwrap();std::fs::rename(&saved,&settings_path).unwrap();
+        send(&mut app,Message::AutosaveTick(Instant::now()+Duration::from_secs(4)));
+        assert!(Settings::load().tamagotchi);assert_eq!(Settings::load().toolbar_alignment,ToolbarAlignment::Right);
+        toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,"settings-retry-recovered");
+        let retry=click_label(&app,&mut tree,"Выйти",|m|matches!(m,Message::SettingsExit(_,SettingsExitChoice::Retry)));send(&mut app,retry);
+        assert_eq!(app.shutdown,ShutdownState::ExitDispatched);
+        let(fresh,_)=App::new();assert!(fresh.settings.dark&&fresh.settings.tamagotchi);assert_eq!(fresh.settings.toolbar_alignment,ToolbarAlignment::Right);
+    });
+}
+
+
+#[test]
+fn actual_exit_without_preferences_preserves_project_gate_and_prior_profile() {
+    use settings::ToolbarAlignment;
+    let td=tempfile::tempdir().unwrap();
+    let settings_path=td.path().join("settings.json");let saved=td.path().join("settings-good.json");
+    settings::with_test_file(settings_path.clone(),||{
+        let path=td.path().join("QA Settings Exit.nw");let db=ProjectDatabase::open(&path).unwrap();
+        let chapter=db.create_page("Глава",PageKind::Page,None).unwrap();
+        db.update_page(chapter,&PagePatch{content:Some("<p>Исходный текст</p>".into()),..Default::default()}).unwrap();
+        let other=db.create_page("Не менять",PageKind::Page,None).unwrap();db.update_page(other,&PagePatch{content:Some("<p>Нет изменений</p>".into()),..Default::default()}).unwrap();
+        let other_row=db.page_kind_snapshot(other).unwrap().unwrap();drop(db);
+        let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));app.open_path(path.clone());
+        let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));assert_eq!(app.settings.toolbar_alignment,ToolbarAlignment::Center);
+        let prior=std::fs::read(&settings_path).unwrap();let mut tree=Tree::empty();
+        let click=|app:&App,tree:&mut Tree,name:&str,accept:fn(&Message)->bool|{
+            let p=painted(app,tree,size,mouse::Cursor::Unavailable);let at=p.labels.iter().rev().find(|(s,_)|s==name).unwrap_or_else(||panic!("missing {name}: {:?}",p.labels)).1.center();
+            toolbar_dropdown::tests::click(app,tree,size,at).into_iter().find(accept).unwrap_or_else(||panic!("no real click: {name}"))
+        };
+        std::fs::rename(&settings_path,&saved).unwrap();std::fs::create_dir(&settings_path).unwrap();
+        let m=click(&app,&mut tree,"Вид",|m|matches!(m,Message::ToggleMenu(Menu::View)));send(&mut app,m);send(&mut app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+        let m=click(&app,&mut tree,"Справа",|m|matches!(m,Message::SetToolbarAlignment(ToolbarAlignment::Right)));send(&mut app,m);
+        assert!(app.settings.pending_error().is_some());assert_eq!(std::fs::read(&saved).unwrap(),prior);
+        // Current manuscript dirty before a failed project-save attempt.
+        let req=app.begin_paste_request().unwrap();send(&mut app,Message::EditorPasteText(req,Some("Черновик перед выходом ".into())));
+        let draft=app.editor.document().to_html();
+        app.project.as_ref().unwrap().db.connection().execute_batch("CREATE TRIGGER blocked_exit BEFORE UPDATE OF content ON pages BEGIN SELECT RAISE(ABORT,'QA-project-save-failed'); END;").unwrap();
+        send(&mut app,Message::WindowCloseRequested(win));assert_eq!(app.shutdown,ShutdownState::Running);assert!(app.settings_exit_prompt.is_none());
+        assert!(app.status.contains("QA-project-save-failed"),"{}",app.status);assert_eq!(app.editor.document().to_html(),draft);
+        app.project.as_ref().unwrap().db.connection().execute_batch("DROP TRIGGER blocked_exit").unwrap();
+        send(&mut app,Message::WindowCloseRequested(win));assert_eq!(app.shutdown,ShutdownState::Running);assert!(app.settings_exit_prompt.is_some());
+        // Project's ordinary save gate succeeded before offering preferences-only discard.
+        assert_eq!(app.project.as_ref().unwrap().db.get_page(chapter).unwrap().unwrap().content,draft);
+        toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,"settings-project-safe-discard");
+        let m=click(&app,&mut tree,"Выйти без настроек",|m|matches!(m,Message::SettingsExit(_,SettingsExitChoice::WithoutSettings)));send(&mut app,m);
+        assert_eq!(app.shutdown,ShutdownState::ExitDispatched);assert_eq!(std::fs::read(&saved).unwrap(),prior);
+        drop(app);
+        std::fs::remove_dir(&settings_path).unwrap();std::fs::rename(&saved,&settings_path).unwrap();
+        assert_eq!(std::fs::read(&settings_path).unwrap(),prior);
+        let(fresh,_)=App::new();assert_eq!(fresh.settings.toolbar_alignment,ToolbarAlignment::Center);
+        let reopened=ProjectDatabase::open_read_only(&path).unwrap();
+        assert_eq!(reopened.get_page(chapter).unwrap().unwrap().content,draft);assert_eq!(reopened.page_kind_snapshot(other).unwrap().unwrap(),other_row);
+    });
+}
+
+#[test]
+fn actual_preferences_exit_prompt_owns_controls_over_open_export_and_cancel_restores_export() {
+    use settings::ToolbarAlignment;
+    use writer_world_core::manuscript_export::ManuscriptFormat;
+    let td=tempfile::tempdir().unwrap();
+    let settings_path=td.path().join("settings.json");let saved=td.path().join("settings-good.json");
+    settings::with_test_file(settings_path.clone(),||{
+        let path=td.path().join("QA Settings Export.nw");let db=ProjectDatabase::open(&path).unwrap();
+        let chapter=db.create_page("Глава",PageKind::Page,None).unwrap();
+        db.update_page(chapter,&PagePatch{content:Some("<p>Не менять</p>".into()),..Default::default()}).unwrap();
+        let before=db.page_kind_snapshot(chapter).unwrap().unwrap();drop(db);
+        let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));app.open_path(path.clone());
+        let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));let mut tree=Tree::empty();
+        let prior=std::fs::read(&settings_path).unwrap();std::fs::rename(&settings_path,&saved).unwrap();std::fs::create_dir(&settings_path).unwrap();
+        use crate::toolbar_dropdown::tests::locate;
+        let(_,m)=locate(&app,&mut tree,size,false,|r|r.y<MENU_BAR_H,|m|matches!(m,Message::ToggleMenu(Menu::View)));send(&mut app,m);
+        let(_,m)=locate(&app,&mut tree,size,false,|r|r.y>=MENU_BAR_H&&r.height>15.,|m|matches!(m,Message::SetToolbarAlignment(ToolbarAlignment::Right)));send(&mut app,m);
+        assert!(app.settings.pending_error().is_some());
+        let(_,m)=locate(&app,&mut tree,size,false,|r|r.y<34.&&r.x>size.width-220.&&r.height>12.,|m|matches!(m,Message::ToggleMenu(Menu::Export)));send(&mut app,m);
+        let(_,m)=locate(&app,&mut tree,size,true,|r|r.height>10.&&r.width>20.,|m|matches!(m,Message::ManuscriptExport(manuscript_export_ui::Action::Open(ManuscriptFormat::Txt,_))));send(&mut app,m);
+        let export=app.manuscript_export.request().unwrap();
+        send(&mut app,Message::WindowCloseRequested(win));assert_eq!(app.shutdown,ShutdownState::Running);
+        let request=app.settings_exit_prompt.unwrap();assert_eq!(app.manuscript_export.request(),Some(export));
+        toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,"settings-exit-over-open-export");
+        let p=painted(&app,&mut tree,size,mouse::Cursor::Unavailable);
+        let at=p.labels.iter().rev().find(|(s,_)|s=="Выйти без настроек").unwrap().1.center();
+        let offered=toolbar_dropdown::tests::click(&app,&mut tree,size,at);
+        eprintln!("settings exit over modal: native discard control messages={offered:?}");
+        assert!(offered.iter().any(|m|matches!(m,Message::SettingsExit(id,SettingsExitChoice::WithoutSettings) if *id==request)),"existing export modal steals exit prompt button");
+        // Cancel instead; same export scope must remain and restore actual controls.
+        let(_,cancel)=locate(&app,&mut tree,size,false,|r|r.height>14.&&r.width>20.,|m|matches!(m,Message::SettingsExit(id,SettingsExitChoice::Cancel)if *id==request));send(&mut app,cancel);
+        assert!(app.settings_exit_prompt.is_none(),"existing export modal swallowed cancel message");assert_eq!(app.manuscript_export.request(),Some(export));assert_eq!(app.shutdown,ShutdownState::Running);
+        send(&mut app,Message::WindowCloseRequested(win));assert!(app.settings_exit_prompt.is_some());
+        // Escape is a native window keyboard-subscription message, not a
+        // fabricated export cancel action. It must leave the export open.
+        send(&mut app,Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None));
+        assert!(app.settings_exit_prompt.is_none());assert_eq!(app.manuscript_export.request(),Some(export));
+        let p=painted(&app,&mut tree,size,mouse::Cursor::Unavailable);let at=p.labels.iter().rev().find(|(s,_)|s=="Отмена").unwrap().1.center();
+        let cancel=toolbar_dropdown::tests::click(&app,&mut tree,size,at).into_iter().find(|m|matches!(m,Message::ManuscriptExport(manuscript_export_ui::Action::Cancel(id))if *id==export)).expect("native restored export cancel");send(&mut app,cancel);
+        assert!(!app.manuscript_export.open());assert_eq!(app.project.as_ref().unwrap().db.page_kind_snapshot(chapter).unwrap().unwrap(),before);
+        assert_eq!(std::fs::read(&saved).unwrap(),prior);
+    });
+}

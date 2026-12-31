@@ -23,3 +23,11 @@ point and the logical translation (S * G), instead of leaving the Canvas
 origin in logical pixels (G * S). Live and cached groups now use the same
 physical-coordinate convention as pre-transformed images/quads. Existing
 clip masks, damage, layout and WGPU stay unchanged.
+
+Additional WorldWriter correction: src/raster.rs composes the exact
+logical destination translation before source scaling and draws the
+pixmap at source origin (0, 0). Truncating the logical origin in source
+pixels displaced magnified rasters into neighboring labels and shifted
+map backgrounds. Existing rotation/DPI transform, clip masks, filtering,
+opacity, source pixels and cache semantics are preserved. WGPU's raster
+path already uses the destination bounds; it is unchanged.

@@ -1353,6 +1353,44 @@ fn existing_manuscript_rejects_empty_foreign_future_and_no_page_without_writes()
 }
 
 #[test]
+fn existing_manuscript_gate_validates_before_flush_and_revalidates_before_migration() {
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("Gate # legacy.nw");
+    let page={
+        let db=ProjectDatabase::open(&path).unwrap();
+        let id=db.create_page("Unchanged",PageKind::Page,None).unwrap();
+        db.update_page(id,&PagePatch{content:Some("<p>Exact legacy</p>".into()),..Default::default()}).unwrap();
+        db.connection().execute("UPDATE project_meta SET value='1' WHERE key='schema_version'",[]).unwrap();
+        db.close().unwrap();id
+    };
+    let bytes=std::fs::read(&path).unwrap();
+    let mut called=0;
+    let cancelled=ProjectDatabase::open_existing_manuscript_if(&path,||{called+=1;false}).unwrap();
+    assert!(cancelled.is_none());assert_eq!(called,1);assert_eq!(std::fs::read(&path).unwrap(),bytes);
+    for suffix in ["-wal","-shm","-journal"] {
+        let mut sidecar=path.as_os_str().to_os_string();sidecar.push(suffix);assert!(!std::path::PathBuf::from(sidecar).exists());
+    }
+    let corrupt=dir.path().join("foreign.nw");std::fs::write(&corrupt,b"not sqlite").unwrap();
+    assert!(ProjectDatabase::open_existing_manuscript_if(&corrupt,||{called+=1;true}).is_err());
+    assert_eq!(called,1);assert_eq!(std::fs::read(&corrupt).unwrap(),b"not sqlite");
+    let raced=ProjectDatabase::open_existing_manuscript_if(&path,||{
+        called+=1;
+        let db=rusqlite::Connection::open(&path).unwrap();
+        db.execute("UPDATE project_meta SET value='99' WHERE key='schema_version'",[]).unwrap();db.close().unwrap();
+        true
+    }).unwrap_err();
+    assert!(raced.to_string().contains("99"));assert_eq!(called,2);
+    let db=rusqlite::Connection::open(&path).unwrap();
+    let ver:String=db.query_row("SELECT value FROM project_meta WHERE key='schema_version'",[],|row|row.get(0)).unwrap();
+    assert_eq!(ver,"99");
+    db.execute("UPDATE project_meta SET value='1' WHERE key='schema_version'",[]).unwrap();db.close().unwrap();
+    let db=ProjectDatabase::open_existing_manuscript_if(&path,||{called+=1;true}).unwrap().unwrap();
+    assert_eq!(called,3);assert_eq!(db.get_page(page).unwrap().unwrap().content,"<p>Exact legacy</p>");
+    let ver:String=db.connection().query_row("SELECT value FROM project_meta WHERE key='schema_version'",[],|row|row.get(0)).unwrap();assert_eq!(ver,"2");
+    db.close().unwrap();
+}
+
+#[test]
 fn existing_manuscript_preserves_legacy_migration_and_reads_live_wal() {
     let dir=tempfile::tempdir().unwrap();
     // Hash and unicode in a path exercise URI escaping on every OS.
@@ -1764,4 +1802,300 @@ fn legacy_board_card_create_rejects_ignored_insert_without_reusing_previous_id()
     let next=db.create_board_card(board,"После","ending",0.,0.).unwrap();
     assert_ne!(prior,next);
     assert_eq!(db.list_board_cards(board).unwrap().len(),2);
+}
+
+#[test]
+fn confirmed_world_delete_rejects_same_name_external_payload_and_category_member_edits(){
+    let (_dir,db)=setup();let other=ProjectDatabase::open(db.path()).unwrap();
+    let category=db.create_category("QA content").unwrap();let a=db.create_world_object(category,"Same name").unwrap();
+    let b=db.create_world_object(category,"Sibling").unwrap();let sibling=db.get_world_object(b).unwrap().unwrap();
+    let item_scope=db.world_delete_scope(a,false).unwrap().unwrap();let category_scope=db.world_delete_scope(category,true).unwrap().unwrap();
+    other.update_world_object(a,&WorldObjectPatch{description:Some("External raw description".into()),extra_json:Some(r#"{ "opaque": [7,true] }"#.into()),..Default::default()}).unwrap();
+    let rows=db.list_world_objects(category).unwrap();let changes=db.connection().total_changes();
+    for scope in [&item_scope,&category_scope]{
+        assert!(db.check_world_delete(scope).is_err());
+        assert!(db.delete_world_confirmed(scope).is_err());
+        assert_eq!(db.list_world_objects(category).unwrap(),rows);
+        assert_eq!(db.connection().total_changes(),changes);
+    }
+    let fresh=db.world_delete_scope(a,false).unwrap().unwrap();db.delete_world_confirmed(&fresh).unwrap();
+    assert!(db.get_world_object(a).unwrap().is_none());assert_eq!(db.get_world_object(b).unwrap().unwrap(),sibling);
+}
+
+#[test]
+fn confirmed_page_delete_rejects_exact_body_ink_format_and_map_payload_changes(){
+    let (_td,db)=setup();let other=ProjectDatabase::open(db.path()).unwrap();
+    let survivor=db.create_page("Survivor",PageKind::Page,None).unwrap();
+    let folder=db.create_page("Folder",PageKind::Folder,None).unwrap();
+    let page=db.create_page("Chapter",PageKind::Page,Some(folder)).unwrap();
+    db.update_page(page,&PagePatch{content:Some("<p>Old</p>".into()),..Default::default()}).unwrap();
+    let scope=db.page_delete_scope(folder).unwrap();
+    // Raw direct edits need not update a second-resolution timestamp.
+    other.connection().execute("UPDATE pages SET content=?2 WHERE id=?1",rusqlite::params![page,"<p>New</p>"]).unwrap();
+    let rows=db.list_pages().unwrap();let writes=db.connection().total_changes();
+    assert!(db.delete_page_confirmed(folder,survivor,&scope).is_err());
+    assert_eq!(db.list_pages().unwrap(),rows);assert_eq!(db.connection().total_changes(),writes);
+    let scope=db.page_delete_scope(folder).unwrap();
+    let ink=r#"{"strokes":[{"points":[[12.25,15.5],[20.75,50.25]],"opaque":{"keep":true}}]}"#;
+    other.save_page_ink_verified(page,None,ink).unwrap();
+    let writes=db.connection().total_changes();
+    assert!(db.delete_page_confirmed(folder,survivor,&scope).is_err());
+    assert_eq!(db.get_page_ink_raw(page).unwrap().as_deref(),Some(ink));assert_eq!(db.connection().total_changes(),writes);
+    let scope=db.page_delete_scope(folder).unwrap();
+    other.connection().execute("INSERT INTO page_formats(page_id,format_index) VALUES(?1,4)",[page]).unwrap();
+    let writes=db.connection().total_changes();
+    assert!(db.delete_page_confirmed(folder,survivor,&scope).is_err());
+    assert_eq!(db.page_format_override(page).unwrap(),Some(4));assert_eq!(db.list_pages().unwrap(),rows);assert_eq!(db.connection().total_changes(),writes);
+    let fresh=db.page_delete_scope(folder).unwrap();db.delete_page_confirmed(folder,survivor,&fresh).unwrap();
+    assert!(!db.page_exists(page).unwrap()&&!db.page_exists(folder).unwrap());
+    assert!(db.get_page_ink_raw(page).unwrap().is_none()&&db.page_format_override(page).unwrap().is_none());assert!(db.page_exists(survivor).unwrap());
+    // Map pointer cannot be removed after unseen external raw atlas edits.
+    let map=db.create_map_file_verified(None,Some(json!({"markers":[],"opaque":{"keep":true}}))).unwrap();
+    let key=format!("map_workspace{}",map.1);
+    let second=db.create_map_file_verified(None,None).unwrap();let key2=format!("map_workspace{}",second.1);
+    db.set_project_setting(&key2,&json!({"markers":[],"opaque":17})).unwrap();
+    let scope=db.page_delete_scope(map.0).unwrap();
+    let raw=r#"{ "markers":[], "opaque":{"keep":["new",true]} }"#;
+    other.connection().execute("UPDATE project_meta SET value=?2 WHERE key=?1",rusqlite::params![key,raw]).unwrap();
+    let saved=db.list_pages().unwrap();let writes=db.connection().total_changes();
+    assert!(db.delete_page_confirmed(map.0,survivor,&scope).is_err());
+    assert_eq!(db.list_pages().unwrap(),saved);assert_eq!(db.get_project_setting_raw(&key).unwrap().as_deref(),Some(raw));assert_eq!(db.connection().total_changes(),writes);
+    let fresh=db.page_delete_scope(map.0).unwrap();db.delete_page_confirmed(map.0,survivor,&fresh).unwrap();
+    assert!(!db.page_exists(map.0).unwrap());assert_eq!(db.get_project_setting_raw(&key).unwrap().as_deref(),Some(raw));
+    assert!(db.page_exists(second.0).unwrap());assert_eq!(db.get_project_setting(&key2).unwrap(),Some(json!({"markers":[],"opaque":17})));
+}
+
+#[test]
+fn confirmed_space_delete_never_widens_to_newly_owned_graph_or_changed_variables(){
+    let (_td,db)=setup();let other=ProjectDatabase::open(db.path()).unwrap();
+    let survivor=db.create_page("Survivor",PageKind::Page,None).unwrap();
+    let first=db.create_space_file_verified(None).unwrap();let default=space_test_board(&db,first);
+    let control=db.create_board_card(default,"Keep","note",5.,6.).unwrap();let default_cards=db.list_board_cards(default).unwrap();
+    let space=db.create_space_file_verified(None).unwrap();let board=space_test_board(&db,space);
+    let card=db.create_board_card(board,"Chapter","scene",0.,0.).unwrap();let end=db.create_board_card(board,"End","ending",100.,0.).unwrap();
+    db.create_board_connection(board,card,end,&ConnectionSpec::default()).unwrap();
+    let variable=db.create_story_variable(board,"flag","boolean","false","old").unwrap();
+    let alias=db.duplicate_page(space,"External alias").unwrap();
+    let old=db.page_delete_scope(space).unwrap();assert!(old[0].owned_board.is_none());
+    // Removing a surviving alias would widen the old deletion into a graph cascade.
+    other.delete_page(alias).unwrap();let rows=space_test_snapshot(&db);let writes=db.connection().total_changes();
+    assert!(db.delete_page_confirmed(space,survivor,&old).is_err());
+    assert_eq!(space_test_snapshot(&db),rows);assert_eq!(db.connection().total_changes(),writes);
+    let scope=db.page_delete_scope(space).unwrap();assert!(scope[0].owned_board.is_some());
+    other.update_story_variable(variable,&StoryVariablePatch{description:Some("externally changed".into()),..Default::default()}).unwrap();
+    let rows=space_test_snapshot(&db);let writes=db.connection().total_changes();
+    assert!(db.delete_page_confirmed(space,survivor,&scope).is_err());
+    assert_eq!(space_test_snapshot(&db),rows);assert_eq!(db.connection().total_changes(),writes);
+    let fresh=db.page_delete_scope(space).unwrap();db.delete_page_confirmed(space,survivor,&fresh).unwrap();
+    assert!(!db.page_exists(space).unwrap());
+    assert!(db.list_board_cards(board).unwrap().is_empty()&&db.list_board_connections(board).unwrap().is_empty()&&db.list_story_variables(board).unwrap().is_empty());
+    assert_eq!(db.list_board_cards(default).unwrap(),default_cards);assert_eq!(default_cards[0].id,control);assert!(db.page_exists(first).unwrap()&&db.page_exists(survivor).unwrap());
+}
+
+#[test]
+fn confirmed_folder_cascade_includes_later_owned_board_unblocked_by_earlier_legacy_link(){
+    // The historical cleanup is deterministic by board id. A non-World
+    // link on the earlier doomed board can be the sole blocker for a later
+    // owned board; deleting A first makes B collectable in the same cascade.
+    for target_board_id in [true,false]{
+        let (_td,db)=setup();let other=ProjectDatabase::open(db.path()).unwrap();
+        let survivor=db.create_page("Survivor",PageKind::Page,None).unwrap();
+        let first=db.create_space_file_verified(None).unwrap();let default=space_test_board(&db,first);
+        let control=db.create_board_card(default,"Keep","note",5.,6.).unwrap();
+        db.create_board_card(default,"Different card and board ids","note",8.,9.).unwrap();
+        let default_cards=db.list_board_cards(default).unwrap();
+        let folder=db.create_page("Folder",PageKind::Folder,None).unwrap();
+        let a=db.create_space_file_verified(Some(folder)).unwrap();let board_a=space_test_board(&db,a);
+        let b=db.create_space_file_verified(Some(folder)).unwrap();let board_b=space_test_board(&db,b);
+        assert!(board_a<board_b);
+        let source=db.create_board_card(board_a,"Legacy link","note",0.,0.).unwrap();
+        let target=db.create_board_card(board_b,"External target","note",30.,40.).unwrap();
+        assert_ne!(board_b,target,"exercise distinct legacy board-id and card-id links");
+        let end=db.create_board_card(board_b,"End","ending",400.,0.).unwrap();
+        let edge=db.create_board_connection(board_b,target,end,&ConnectionSpec::default()).unwrap();
+        let variable=db.create_story_variable(board_b,"flag","boolean","false","old").unwrap();
+        let link=if target_board_id{board_b}else{target};
+        db.update_board_card(source,&BoardCardPatch{linked_object_id:Some(Some(link)),linked_object_type:Some("legacy-space".into()),..Default::default()}).unwrap();
+        let scope=db.page_delete_scope(folder).unwrap();
+        let captured=scope.iter().filter_map(|r|r.owned_board.as_ref().map(|s|s.board.id)).collect::<Vec<_>>();
+        other.update_board_card(target,&BoardCardPatch{content:Some("externally changed payload".into()),extra_json:Some(r#"{ "opaque": [99,true] }"#.into()),..Default::default()}).unwrap();
+        other.update_story_variable(variable,&StoryVariablePatch{description:Some("external variable".into()),..Default::default()}).unwrap();
+        let rows=space_test_snapshot(&db);let writes=db.connection().total_changes();
+        let result=db.delete_page_confirmed(folder,survivor,&scope);
+        eprintln!("legacy link target board id={target_board_id}; confirmed boards={captured:?}; result={result:?}; A present={}, B cards={:?}",db.page_exists(a).unwrap(),db.list_board_cards(board_b).unwrap().iter().map(|c|c.id).collect::<Vec<_>>());
+        assert!(result.is_err(),"externally changed later board must prevent the whole cascade");
+        assert_eq!(space_test_snapshot(&db),rows);assert_eq!(db.connection().total_changes(),writes);
+        assert_eq!(captured,vec![board_a,board_b]);
+        let fresh=db.page_delete_scope(folder).unwrap();db.delete_page_confirmed(folder,survivor,&fresh).unwrap();
+        assert!(!db.page_exists(folder).unwrap()&&!db.page_exists(a).unwrap()&&!db.page_exists(b).unwrap());
+        for board in [board_a,board_b]{assert!(db.list_board_cards(board).unwrap().is_empty()&&db.list_board_connections(board).unwrap().is_empty()&&db.list_story_variables(board).unwrap().is_empty());}
+        assert_eq!(db.list_board_cards(default).unwrap(),default_cards);assert_eq!(default_cards[0].id,control);assert!(db.page_exists(first).unwrap()&&db.page_exists(survivor).unwrap());
+        assert!(db.list_board_connections(board_b).unwrap().iter().all(|e|e.id!=edge));
+    }
+}
+
+#[test]
+fn verified_tree_drop_rejects_stale_version_and_rolls_back_trigger_and_keeps_exact_subtree(){
+    let (_td,db)=setup();let other=ProjectDatabase::open(db.path()).unwrap();
+    let control=db.create_page("Unrelated manuscript",PageKind::Page,None).unwrap();
+    db.update_page(control,&PagePatch{content:Some("<p>Keep exact</p>".into()),..Default::default()}).unwrap();
+    let old=db.create_page("Old folder",PageKind::Folder,None).unwrap();
+    let first=db.create_page("First",PageKind::Page,Some(old)).unwrap();
+    let source=db.create_page("Folder to move",PageKind::Folder,Some(old)).unwrap();
+    let last=db.create_page("Last",PageKind::Page,Some(old)).unwrap();
+    let child=db.create_page("Nested",PageKind::Page,Some(source)).unwrap();
+    db.update_page(child,&PagePatch{content:Some("<p>Exact opaque text</p>".into()),..Default::default()}).unwrap();
+    let ink=r#"{"version":1,"pages":[{"index":0,"strokes":[{"rgb":16711680,"width":8.0,"opacity":1.0,"points":[[0.2,0.2],[0.8,0.3]]}]}]}"#;
+    db.save_page_ink_verified(child,None,ink).unwrap();
+    db.connection().execute("INSERT INTO page_formats(page_id,format_index) VALUES(?1,4)",[child]).unwrap();
+    let dest=db.create_page("Destination",PageKind::Folder,None).unwrap();
+    let existing=db.create_page("Existing",PageKind::Page,Some(dest)).unwrap();
+    let version=|db:&ProjectDatabase|->(i64,u64){(db.connection().query_row("PRAGMA data_version",[],|r|r.get(0)).unwrap(),db.connection().total_changes())};
+    let (v,c)=version(&db);
+    other.update_page(dest,&PagePatch{node_type:Some(PageKind::Page),..Default::default()}).unwrap();
+    let rows=db.list_pages().unwrap();let writes=db.connection().total_changes();
+    assert!(db.move_page_drop_verified(source,Some(dest),v,c).is_err());
+    assert_eq!(db.list_pages().unwrap(),rows);assert_eq!(db.connection().total_changes(),writes);
+    other.update_page(dest,&PagePatch{node_type:Some(PageKind::Folder),..Default::default()}).unwrap();
+    let before=db.list_pages().unwrap();
+    for body in [
+        format!("CREATE TRIGGER reject_move BEFORE UPDATE OF parent_id ON pages WHEN OLD.id={source} BEGIN SELECT RAISE(IGNORE); END;"),
+        format!("CREATE TRIGGER reject_move AFTER UPDATE OF parent_id ON pages WHEN OLD.id={source} BEGIN UPDATE pages SET content='<p>WRONG</p>' WHERE id={control}; END;"),
+        format!("CREATE TRIGGER reject_move AFTER UPDATE OF parent_id ON pages WHEN OLD.id={source} BEGIN UPDATE pages SET parent_id=NULL WHERE id={source}; END;"),
+    ]{
+        db.connection().execute_batch(&body).unwrap();let (v,c)=version(&db);
+        assert!(db.move_page_drop_verified(source,Some(dest),v,c).is_err());assert_eq!(db.list_pages().unwrap(),before);
+        db.connection().execute_batch("DROP TRIGGER reject_move").unwrap();
+    }
+    let child_before=db.get_page(child).unwrap().unwrap();let control_before=db.get_page(control).unwrap().unwrap();
+    let (v,c)=version(&db);assert!(db.move_page_drop_verified(source,Some(dest),v,c).unwrap());
+    assert_eq!(db.get_page(source).unwrap().unwrap().parent_id,Some(dest));
+    assert_eq!(db.get_page(first).unwrap().unwrap().sort_order,0);assert_eq!(db.get_page(last).unwrap().unwrap().sort_order,1);
+    assert_eq!(db.get_page(existing).unwrap().unwrap().sort_order,0);assert_eq!(db.get_page(source).unwrap().unwrap().sort_order,1);
+    assert_eq!(db.get_page(child).unwrap().unwrap(),child_before);assert_eq!(db.get_page(control).unwrap().unwrap(),control_before);
+    assert_eq!(db.get_page_ink_raw(child).unwrap().as_deref(),Some(ink));assert_eq!(db.page_format_override(child).unwrap(),Some(4));
+    let before=db.list_pages().unwrap();let (v,c)=version(&db);assert!(!db.move_page_drop_verified(source,Some(dest),v,c).unwrap());
+    assert_eq!(db.list_pages().unwrap(),before);assert_eq!(db.connection().total_changes(),c);
+}
+
+#[test]
+fn verified_page_rename_rejects_moved_identity_and_trigger_side_effects_preserves_raw_body(){
+    let (_td,db)=setup();let other=ProjectDatabase::open(db.path()).unwrap();
+    let a=db.create_page("Old name",PageKind::Page,None).unwrap();let b=db.create_page("Keep",PageKind::Page,None).unwrap();
+    let folder=db.create_page("Folder",PageKind::Folder,None).unwrap();
+    let identity=db.page_name_identity(a).unwrap().unwrap();
+    other.move_page(a,Some(folder),None).unwrap();
+    let rows=db.list_pages().unwrap();let writes=db.connection().total_changes();
+    assert!(db.rename_page_verified(&identity,"Local name").is_err());assert_eq!(db.list_pages().unwrap(),rows);assert_eq!(db.connection().total_changes(),writes);
+    let identity=db.page_name_identity(a).unwrap().unwrap();
+    other.update_page(a,&PagePatch{content:Some("<p>Remote raw body</p>".into()),..Default::default()}).unwrap();
+    let expected=db.get_page(a).unwrap().unwrap();let other_row=db.get_page(b).unwrap().unwrap();
+    for body in [
+        format!("CREATE TRIGGER reject_page_name BEFORE UPDATE OF title ON pages WHEN OLD.id={a} BEGIN SELECT RAISE(IGNORE); END;"),
+        format!("CREATE TRIGGER reject_page_name AFTER UPDATE OF title ON pages WHEN OLD.id={a} BEGIN UPDATE pages SET content='WRONG' WHERE id={b}; END;"),
+        format!("CREATE TRIGGER reject_page_name AFTER UPDATE OF title ON pages WHEN OLD.id={a} BEGIN UPDATE pages SET content='WRONG' WHERE id={a}; END;"),
+    ]{
+        db.connection().execute_batch(&body).unwrap();assert!(db.rename_page_verified(&identity,"Local name").is_err());
+        assert_eq!(db.get_page(a).unwrap().unwrap(),expected);assert_eq!(db.get_page(b).unwrap().unwrap(),other_row);
+        db.connection().execute_batch("DROP TRIGGER reject_page_name").unwrap();
+    }
+    let (mut saved,changed)=db.rename_page_verified(&identity,"  Local name ").unwrap();assert!(changed);assert_eq!(saved.title,"Local name");
+    saved.title=expected.title.clone();saved.updated_at=expected.updated_at.clone();assert_eq!(saved,expected);assert_eq!(db.get_page(b).unwrap().unwrap(),other_row);
+    let identity=db.page_name_identity(a).unwrap().unwrap();let writes=db.connection().total_changes();
+    assert!(!db.rename_page_verified(&identity,"Local name").unwrap().1);assert_eq!(db.connection().total_changes(),writes);
+}
+
+#[test]
+fn verified_world_category_rename_checks_exact_identity_noops_and_rolls_back_mirrors() {
+    let(_dir,db)=setup();
+    let cat=db.create_category("Категория QA").unwrap();
+    let other=db.create_category("Другой QA").unwrap();
+    let a=db.create_world_object(cat,"Объект QA").unwrap();
+    let b=db.create_world_object(other,"Контроль QA").unwrap();
+    let board=db.get_default_board().unwrap().unwrap().id;
+    let card=db.create_board_card(board,"Карточка QA","note",12.,14.).unwrap();
+    db.update_board_card(card,&BoardCardPatch{linked_object_id:Some(Some(a)),linked_object_type:Some("world".into()),extra_json:Some(r#" { "opaque": [1,true] } "#.into()),..Default::default()}).unwrap();
+    let objects=(db.get_world_object(a).unwrap().unwrap(),db.get_world_object(b).unwrap().unwrap());
+    let saved=db.list_categories().unwrap();let expected=saved.iter().find(|c|c.id==cat).unwrap().clone();
+    let before_cards=db.list_board_cards(board).unwrap();
+    let writes=db.connection().total_changes();
+    for same in ["Категория QA","  Категория QA  "] {
+        let (row,changed,())=db.rename_category_verified_with(&expected,same,|_,changed|{assert!(!changed);Ok(())}).unwrap();
+        assert_eq!(row,expected);assert!(!changed);
+    }
+    assert_eq!(db.connection().total_changes(),writes);
+    assert!(db.rename_category_verified_with(&expected,"Другой QA",|_,_|Ok(())).is_err());
+    let other_db=ProjectDatabase::open(db.path()).unwrap();
+    other_db.connection().execute("UPDATE world_categories SET sort_order=sort_order+10 WHERE id=?1",[cat]).unwrap();
+    let changed=other_db.list_categories().unwrap();
+    let writes=db.connection().total_changes();
+    assert!(db.rename_category_verified_with(&expected,"Новое QA",|_,_|Ok(())).is_err());
+    assert_eq!(db.connection().total_changes(),writes);assert_eq!(db.list_categories().unwrap(),changed);
+    other_db.connection().execute("UPDATE world_categories SET sort_order=?1 WHERE id=?2",[expected.sort_order,cat]).unwrap();
+    for sql in [
+        format!("CREATE TRIGGER reject_cat BEFORE UPDATE OF name ON world_categories WHEN OLD.id={cat} BEGIN SELECT RAISE(IGNORE); END;"),
+        format!("CREATE TRIGGER reject_cat AFTER UPDATE OF name ON world_categories WHEN OLD.id={cat} BEGIN UPDATE world_objects SET description='TRIGGER' WHERE id={b}; END;"),
+    ]{
+        db.connection().execute_batch(&sql).unwrap();
+        assert!(db.rename_category_verified_with(&expected,"Новое QA",|_,_|Ok(())).is_err());
+        assert_eq!(db.list_categories().unwrap(),saved);
+        assert_eq!(db.get_world_object(a).unwrap().unwrap(),objects.0);
+        assert_eq!(db.get_world_object(b).unwrap().unwrap(),objects.1);
+        db.connection().execute_batch("DROP TRIGGER reject_cat").unwrap();
+    }
+    let failure=db.rename_category_verified_with(&expected,"Новое QA",|_,changed|->writer_world_core::Result<()>{
+        assert!(changed);
+        db.update_board_card(card,&BoardCardPatch{title:Some("Пробная запись".into()),..Default::default()})?;
+        Err(Error::Validation("Проверка зеркала отклонена".into()))
+    });
+    assert!(failure.is_err());assert_eq!(db.list_categories().unwrap(),saved);assert_eq!(db.list_board_cards(board).unwrap(),before_cards);
+    let (row,changed,())=db.rename_category_verified_with(&expected," Новое QA ",|category,changed|{
+        assert!(changed);assert_eq!(category.name,"Новое QA");
+        db.update_board_card(card,&BoardCardPatch{title:Some("Новая категория".into()),..Default::default()})
+    }).unwrap();
+    assert!(changed);let mut categories=saved;categories.iter_mut().find(|c|c.id==cat).unwrap().name="Новое QA".into();
+    assert_eq!(db.list_categories().unwrap(),categories);assert_eq!(row.name,"Новое QA");
+    let mut exact_cards=before_cards;exact_cards[0].title="Новая категория".into();assert_eq!(db.list_board_cards(board).unwrap(),exact_cards);
+    assert_eq!(db.get_world_object(a).unwrap().unwrap(),objects.0);assert_eq!(db.get_world_object(b).unwrap().unwrap(),objects.1);
+    let reopened=ProjectDatabase::open(db.path()).unwrap();assert_eq!(reopened.list_categories().unwrap(),categories);assert_eq!(reopened.list_board_cards(board).unwrap(),exact_cards);
+}
+
+#[test]
+fn verified_world_name_with_mirrors_guards_move_category_and_exact_rollback_preserves_remote_payload() {
+    use writer_world_core::storage::WorldObjectNameIdentity;
+    let(_dir,db)=setup();let cat=db.create_category("Изначально").unwrap();let other=db.create_category("Переезд").unwrap();
+    let a=db.create_world_object(cat,"Старое").unwrap();let b=db.create_world_object(other,"Другой").unwrap();
+    db.update_world_object(a,&WorldObjectPatch{extra_json:Some(r#" { "opaque": [7,true] } "#.into()),image_path:Some("assets/qa.png".into()),description:Some("Текст QA".into()),..Default::default()}).unwrap();
+    let source=db.get_world_object(a).unwrap().unwrap();let safe=db.get_world_object(b).unwrap().unwrap();
+    let identity=WorldObjectNameIdentity::from_object(&source);
+    let category=db.list_categories().unwrap().into_iter().find(|c|c.id==cat).unwrap();
+    let board=db.get_default_board().unwrap().unwrap().id;let card=db.create_board_card(board,"Старое","note",10.,20.).unwrap();
+    let before_cards=db.list_board_cards(board).unwrap();
+    let remote=ProjectDatabase::open(db.path()).unwrap();
+    remote.connection().execute("UPDATE world_objects SET category_id=?1 WHERE id=?2",[other,a]).unwrap();
+    let moved=remote.get_world_object(a).unwrap().unwrap();let writes=db.connection().total_changes();
+    assert!(db.rename_world_object_verified_with(&identity,&category,"Новое",|_,_|Ok(())).is_err());
+    assert_eq!(db.connection().total_changes(),writes);assert_eq!(db.get_world_object(a).unwrap().unwrap(),moved);assert_eq!(db.list_board_cards(board).unwrap(),before_cards);
+    remote.connection().execute("UPDATE world_objects SET category_id=?1 WHERE id=?2",[cat,a]).unwrap();
+    remote.rename_category(cat,"Внешняя").unwrap();
+    assert!(db.rename_world_object_verified_with(&identity,&category,"Новое",|_,_|Ok(())).is_err());
+    remote.rename_category(cat,"Изначально").unwrap();
+    remote.update_world_object(a,&WorldObjectPatch{description:Some("Чужая версия тела".into()),..Default::default()}).unwrap();
+    let changed_body=remote.get_world_object(a).unwrap().unwrap();
+    let writes=db.connection().total_changes();
+    let (same,changed,())=db.rename_world_object_verified_with(&identity,&category,"Старое",|_,changed|{assert!(!changed);Ok(())}).unwrap();
+    assert_eq!(same,changed_body);assert!(!changed);assert_eq!(db.connection().total_changes(),writes);
+    let result=db.rename_world_object_verified_with(&identity,&category,"Новое",|object,changed|->writer_world_core::Result<()>{
+        assert!(changed);assert_eq!(object.description,"Чужая версия тела");
+        db.update_board_card(card,&BoardCardPatch{title:Some(object.name.clone()),..Default::default()})?;
+        Err(Error::Validation("Зеркало отклонено".into()))
+    });
+    assert!(result.is_err());assert_eq!(db.get_world_object(a).unwrap().unwrap(),changed_body);assert_eq!(db.list_board_cards(board).unwrap(),before_cards);
+    let (updated,changed,())=db.rename_world_object_verified_with(&identity,&category,"Новое",|object,changed|{
+        assert!(changed);db.update_board_card(card,&BoardCardPatch{title:Some(object.name.clone()),..Default::default()})
+    }).unwrap();
+    assert!(changed);let mut expected=changed_body;expected.name="Новое".into();expected.updated_at=updated.updated_at.clone();assert_eq!(updated,expected);
+    let mut exact_card=before_cards;exact_card[0].title="Новое".into();assert_eq!(db.list_board_cards(board).unwrap(),exact_card);
+    assert_eq!(db.get_world_object(b).unwrap().unwrap(),safe);
+    let reopened=ProjectDatabase::open(db.path()).unwrap();assert_eq!(reopened.get_world_object(a).unwrap().unwrap(),updated);assert_eq!(reopened.list_board_cards(board).unwrap(),exact_card);
 }

@@ -715,7 +715,7 @@ mod tests {
         let element=app.main_view();
         tree.diff(element.as_widget());
         let node=element.as_widget().layout(tree,renderer,&layout::Limits::new(size,size));
-        floating_header_row(Layout::new(&node),app.table_window_pos).expect("actual table popup title and close button")
+        floating_header_row(Layout::new(&node),app.measured_float_origin(FloatKind::Table)).expect("actual table popup title and close button")
     }
     fn start_float_drag(app:&mut App,tree:&mut Tree,renderer:&Renderer,size:Size)->Point {
         let (heading,_)=actual_float_targets(app,tree,renderer,size);
@@ -737,7 +737,7 @@ mod tests {
         let renderer=renderer();
         for case in 0..5 {
             app.table_window=true;
-            app.table_window_pos=(360.,160.);
+            app.table_window_pos=Some((360.,160.));
             let mut tree=Tree::empty();
             let position=start_float_drag(&mut app,&mut tree,&renderer,size);
             match case {

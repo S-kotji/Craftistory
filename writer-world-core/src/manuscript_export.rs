@@ -79,24 +79,32 @@ fn txt_marker(kind:ListKind,n:usize)->String{
 // CommonMark punctuation escapes prevent authored text from becoming links,
 // raw HTML, headings, lists, emphasis, code fences or GFM table delimiters.
 // Actual line breaks are represented by our own safe markup, not raw input.
-fn md_text(out:&mut String,text:&str){
-    for c in text.chars(){
+// Native saved manuscripts retain ASCII spaces exactly; GFM readers collapse
+// ordinary repeated spaces and trim paragraph/heading/list/cell boundaries.
+// Encode only runs and edge spaces as literal U+0020 character references,
+// including either side of a line break. Keep one interior space readable,
+// and leave structural Markdown separators to their respective writers.
+fn md_literal(out:&mut String,text:&str){
+    let mut chars=text.chars().peekable();
+    let mut previous=None;
+    while let Some(c)=chars.next(){
         match c{
+            ' '=>{
+                let mut count=1usize;
+                while chars.peek()==Some(&' '){chars.next();count+=1;}
+                let edge=matches!(previous,None|Some('\n'|'\r'))
+                    ||matches!(chars.peek().copied(),None|Some('\n'|'\r'));
+                if count>1||edge{
+                    for _ in 0..count{out.push_str("&#32;");}
+                }else{out.push(' ');}
+            }
             '&'=>out.push_str("&amp;"),'<'=>out.push_str("&lt;"),'>'=>out.push_str("&gt;"),
             '\n'=>out.push_str("<br>"),'\r'=>out.push_str("&#13;"),'\t'=>out.push_str("&#9;"),
-            // Entities preserve authored leading spaces without starting a
-            // Markdown indented code block or changing a list's nesting.
-            ' '=>out.push(' '),
             '\\'|'!'|'"'|'#'|'$'|'%'|'\''|'('|')'|'*'|'+'|','|'-'|'.'|'/'|':'|';'|'='|'?'|'@'|'['|']'|'^'|'_'|'`'|'{'|'|'|'}'|'~'=>{out.push('\\');out.push(c);}
             _=>out.push(c),
         }
+        previous=Some(c);
     }
-}
-fn md_literal(out:&mut String,text:&str){
-    // Retain leading spaces, including titles and separate paragraphs.
-    let leading=text.bytes().take_while(|&b|b==b' ').count();
-    for _ in 0..leading{out.push_str("&#32;");}
-    md_text(out,&text[leading..]);
 }
 fn inline_plain(out:&mut String,p:&Paragraph){
     for inline in &p.inlines {

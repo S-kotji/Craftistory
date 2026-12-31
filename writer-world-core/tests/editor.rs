@@ -196,6 +196,32 @@ fn page_break_starts_a_new_page_at_the_cursor() {
 }
 
 #[test]
+fn clipboard_structural_guard_checks_exact_selected_atoms_and_no_history() {
+    use writer_world_core::editor::CellPos;
+    let mut ed=editor("<p>ab<img src='asset.png' width='40' height='30'>cd</p><table><tr><td><p>KEEP TABLE</p></td></tr></table><p><a href='writerworld-page://7'><b>ef</b></a><br>gh</p><p>tail</p>");
+    let original=ed.document().clone();let revision=ed.document_revision();
+    assert_eq!(paragraph_len(paragraph(&ed,0)),5);
+    for (from,to,objects) in [
+        (pos(0,0),pos(0,2),false),(pos(0,2),pos(0,3),true),(pos(0,3),pos(0,5),false),
+        (pos(0,5),pos(2,0),true),(pos(2,0),pos(2,2),false),(pos(2,0),pos(2,5),false),
+    ] {
+        select(&mut ed,from,to);
+        assert_eq!(ed.selection_has_clipboard_objects(),objects,"selection {from:?}..{to:?}");
+        assert_eq!(ed.document(),&original);assert_eq!(ed.document_revision(),revision);assert!(!ed.can_undo());
+    }
+    ed.enter_cell(CellPos{block:1,row:0,col:0,offset:2});assert!(!ed.selection_has_clipboard_objects());
+    let mut break_doc=original.clone();
+    let Block::Paragraph(p)=&mut break_doc.blocks[3] else{panic!("paragraph")};p.style.page_break_before=true;
+    let mut ed=Editor::new(break_doc.clone());
+    select(&mut ed,pos(2,1),pos(3,0));assert!(ed.selection_has_clipboard_objects(),"later manual break would be drained");
+    select(&mut ed,pos(3,0),pos(3,2));assert!(!ed.selection_has_clipboard_objects(),"same-paragraph text cut retains its boundary");
+    assert_eq!(ed.document(),&break_doc);assert!(!ed.can_undo());
+    break_doc.blocks.insert(3,Block::PageBreak);
+    let mut ed=Editor::new(break_doc.clone());select(&mut ed,pos(2,1),pos(4,0));assert!(ed.selection_has_clipboard_objects());
+    assert_eq!(ed.document(),&break_doc);assert!(!ed.can_undo());
+}
+
+#[test]
 fn table_is_inserted_after_the_current_paragraph() {
     let mut ed = Editor::new(Document::empty());
     ed.insert_table(2, 3);
@@ -672,6 +698,34 @@ fn recovery_image_replacement_is_single_undo_without_adjacent_changes() {
 }
 
 #[test]
+fn cell_image_replacement_preserves_exact_target_history_links_siblings_and_dimensions() {
+    use writer_world_core::editor::{CellPos,VisualCaret,CaretAffinity};
+    let mut ed=editor(r#"<p><img src="outside.png" width="12" height="14"/></p><table><tr><td><p><a href="writerworld-page://7">А</a><img src="first.png" width="40" height="30"/><i>Б🌍</i></p><p><img src="second-paragraph.png" width="20" height="20"/></p></td><td><p><img src="sibling.png" width="40" height="30"/></p></td></tr></table><p>Keep</p>"#);
+    let at=VisualCaret{position:CellPos{block:1,row:0,col:0,offset:2},affinity:CaretAffinity::Upstream};
+    ed.enter_visual_cell(at);
+    let before=ed.document().clone();let rev=ed.document_revision();
+    assert_eq!(ed.image_before_cursor(),Some(("first.png".into(),Some(40.),Some(30.))));
+    assert!(!ed.replace_image_before_cursor("first.png"));assert_eq!(ed.document_revision(),rev);assert!(!ed.can_undo());
+    assert!(ed.replace_image_before_cursor("replacement.png"));
+    assert_eq!(ed.visual_cell(),Some(at));assert_eq!(ed.image_before_cursor(),Some(("replacement.png".into(),Some(40.),Some(30.))));
+    let mut expected=before.clone();
+    let Block::Table(table)=&mut expected.blocks[1] else{panic!("table")};
+    let Block::Paragraph(p)=&mut table.rows[0][0].blocks[0] else{panic!("paragraph")};
+    for inline in &mut p.inlines{if let Inline::Image{src,..}=inline{*src="replacement.png".into();}}
+    assert_eq!(ed.document(),&expected);
+    assert!(ed.undo());assert_eq!(ed.document(),&before);assert_eq!(ed.visual_cell(),Some(at));assert!(ed.can_redo());assert!(!ed.can_undo());
+    assert!(!ed.replace_image_before_cursor("first.png"));assert!(ed.can_redo());
+    assert!(ed.redo());assert_eq!(ed.document(),&expected);assert_eq!(ed.visual_cell(),Some(at));
+    // The caret after the link but before the image cannot replace either
+    // image, including an image elsewhere in the cell or sibling.
+    ed.enter_cell(CellPos{block:1,row:0,col:0,offset:1});
+    let rev=ed.document_revision();assert_eq!(ed.image_before_cursor(),None);
+    assert!(!ed.replace_image_before_cursor("wrong.png"));assert_eq!(ed.document_revision(),rev);assert_eq!(ed.document(),&expected);
+    ed.enter_cell(CellPos{block:1,row:0,col:1,offset:1});
+    assert_eq!(ed.image_before_cursor(),Some(("sibling.png".into(),Some(40.),Some(30.))));
+}
+
+#[test]
 fn cell_word_link_and_unsupported_commands_preserve_other_blocks_and_history() {
     use writer_world_core::editor::CellPos;
     let mut ed = editor("<p>KEEP THIS</p><table><tr><td><p>one two three</p></td><td><p>KEEP SIBLING</p></td></tr></table><p>KEEP BOTTOM</p>");
@@ -753,4 +807,37 @@ fn cell_word_link_and_unsupported_commands_preserve_other_blocks_and_history() {
     ed.delete_word(false);
     assert_eq!(ed.document_revision(), revision);
     assert_eq!(ed.document(), &initial);
+}
+
+#[test]
+fn toolbar_format_summary_respects_pending_typing_and_exact_mixed_selection_boundaries() {
+    let mut ed=editor("<h2 style='text-align:right;'><span style='font-family:Georgia;font-size:24pt;'>Первый</span></h2><ul><li style='text-align:center;'><span style='font-family:Tahoma;font-size:18pt;'>Второй</span></li></ul>");
+    let before=ed.document().clone();let rev=ed.document_revision();
+    ed.set_cursor(pos(0,2),false);ed.set_font_family(Some("Consolas"));ed.set_font_size(13.5);
+    let format=ed.format_summary();assert_eq!(format.font_family.as_deref(),Some("Consolas"));assert_eq!(format.font_size_pt,Some(13.5));assert_eq!(ed.cursor_font_family(),"Consolas");assert_eq!(ed.cursor_font_size(),13.5);
+    assert_eq!(ed.document(),&before);assert_eq!(ed.document_revision(),rev);assert!(!ed.can_undo());
+    ed.insert_text("X");assert!(paragraph(&ed,0).inlines.iter().any(|i|matches!(i,Inline::Text{text,style}if text=="X"&&style.font_family.as_deref()==Some("Consolas")&&style.font_size_pt==Some(13.5))));assert!(ed.undo());assert_eq!(ed.document(),&before);
+    // Selection ending at the next paragraph's beginning excludes it from
+    // both actual paragraph commands and their toolbar summary.
+    select(&mut ed,pos(0,0),pos(1,0));let format=ed.format_summary();assert_eq!(format.font_family.as_deref(),Some("Georgia"));assert_eq!(format.font_size_pt,Some(24.));assert_eq!(format.heading,Some(Some(2)));assert_eq!(format.align,Some(Align::Right));assert_eq!(format.list,Some(None));
+    select(&mut ed,pos(0,0),pos(1,6));let mixed=ed.format_summary();assert_eq!(mixed.font_family,None);assert_eq!(mixed.font_size_pt,None);assert_eq!(mixed.heading,None);assert_eq!(mixed.align,None);assert_eq!(mixed.list,None);
+    select(&mut ed,pos(1,6),pos(0,0));assert_eq!(ed.format_summary(),mixed);assert_eq!(ed.document(),&before);assert!(!ed.can_undo());assert!(ed.can_redo());
+    let mut same=editor("<p><span style='font-family:Arial;font-size:12pt;'>А</span>Б</p>");select(&mut same,pos(0,0),pos(0,2));let uniform=same.format_summary();assert_eq!(uniform.font_family.as_deref(),Some("Arial"));assert_eq!(uniform.font_size_pt,Some(12.));
+    let mut cell=editor("<p>Body</p><table><tr><td><p>Cell</p></td><td><p>Other</p></td></tr></table><p>End</p>");let old=cell.document().clone();let block=old.blocks.iter().position(|b|matches!(b,Block::Table(_))).unwrap();cell.enter_cell(writer_world_core::editor::CellPos{block,row:0,col:0,offset:2});cell.set_font_family(Some("Georgia"));cell.set_font_size(21.5);assert_eq!(cell.format_summary().font_family.as_deref(),Some("Georgia"));assert_eq!(cell.format_summary().font_size_pt,Some(21.5));assert_eq!(cell.document(),&old);assert!(!cell.can_undo());
+}
+
+
+#[test]
+fn toolbar_color_summary_respects_exact_reverse_and_mixed_text_selection_and_pending_style(){
+    let mut ed=editor("<p><span style='color:#e53935'>A</span><span style='color:#2e7d32'>B</span>C</p><p><span style='color:#3975b7'>D</span></p>");
+    let before=ed.document().clone();let rev=ed.document_revision();
+    for (a,b) in [(pos(0,1),pos(0,2)),(pos(0,2),pos(0,1))]{
+        select(&mut ed,a,b);assert_eq!(ed.format_summary().color,Some(Some("#2e7d32".into())));assert_eq!(ed.cursor_color().as_deref(),Some("#2e7d32"));
+    }
+    select(&mut ed,pos(0,2),pos(1,0));assert_eq!(ed.format_summary().color,Some(None));
+    select(&mut ed,pos(0,0),pos(0,2));assert_eq!(ed.format_summary().color,None);
+    select(&mut ed,pos(0,2),pos(0,0));assert_eq!(ed.format_summary().color,None);
+    ed.set_cursor(pos(0,1),false);ed.set_color(Some("#5e35b1"));assert_eq!(ed.format_summary().color,Some(Some("#5e35b1".into())));
+    ed.set_color(None);assert_eq!(ed.format_summary().color,Some(None));assert_eq!(ed.document(),&before);assert_eq!(ed.document_revision(),rev);assert!(!ed.can_undo());
+    let mut cell=editor("<p>Text</p><table><tr><td><p>Cell</p></td></tr></table>");let block=cell.document().blocks.iter().position(|b|matches!(b,Block::Table(_))).unwrap();let before=cell.document().clone();cell.enter_cell(writer_world_core::editor::CellPos{block,row:0,col:0,offset:2});cell.set_color(Some("#2e7d32"));assert_eq!(cell.format_summary().color,Some(Some("#2e7d32".into())));assert_eq!(cell.document(),&before);assert!(!cell.can_undo());
 }

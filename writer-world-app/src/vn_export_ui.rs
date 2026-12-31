@@ -117,8 +117,37 @@ fn safe_diagnostic_message(value:&str)->String{
     let suffix:String=tail.into_iter().rev().collect();
     format!("{}…{}",prefix.trim_end(),suffix.trim_start())
 }
+// A confirmation must distinguish long authored names, not simply show
+// the common prefix. Keep the scope identity in the compact one-line
+// label and expose the full title in a bounded independently scrollable
+// region. These are display-only strings; the immutable snapshot is unchanged.
+struct PreviewTitle{compact:String,full:Option<String>}
+impl PreviewTitle{
+    fn new(value:&str,id:i64)->Self{
+        let full:String=value.chars().map(safe_display_char).collect();
+        let full=full.trim().to_owned();
+        // 560px modal minus 2 x 14px padding; reserve a little extra.
+        let compact=crate::navigation::page_title(&full,id,520.,true);
+        let full=(compact!=format!("{full} · #{id}")).then_some(full);
+        Self{compact,full}
+    }
+    fn view<'a>(&'a self,kind:&'a str)->Column<'a,Message>{
+        let mut col=iced::widget::column![
+            text(kind).size(FONT_SMALL).color(pal_muted()),
+            text(&self.compact).size(FONT_UI).width(Length::Fill)
+        ].spacing(7);
+        if let Some(full)=&self.full{
+            let details=container(text(full).size(FONT_SMALL).width(Length::Fill)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph))
+                .padding(iced::Padding{top:0.,right:12.,bottom:0.,left:0.});
+            col=col.push(container(scrollable(details).height(Length::Shrink).width(Length::Fill)).max_height(64.));
+        }
+        col
+    }
+}
 struct Dialog{
     request:u64,scope:Scope,snapshot:Snapshot,script:RenpyScript,warning_texts:Vec<String>,picking:bool,
+    board_title:PreviewTitle,start_title:PreviewTitle,
 }
 #[derive(Default)]
 pub(super) struct State{
@@ -169,7 +198,9 @@ impl App{
                 // Format the capped warning list once, on open. Rendering the
                 // preview must not scan a large saved board on every frame.
                 let warning_texts=script.warnings.iter().take(100).map(|d|snapshot.diagnostic_text(scope.board,d)).collect();
-                self.vn_export.dialog=Some(Dialog{request:self.vn_export.next_request,scope,snapshot,script,warning_texts,picking:false});
+                let board_title=PreviewTitle::new(&snapshot.space_title,scope.board);
+                let start_title=PreviewTitle::new(&snapshot.start_title,scope.start);
+                self.vn_export.dialog=Some(Dialog{request:self.vn_export.next_request,scope,snapshot,script,warning_texts,picking:false,board_title,start_title});
                 // Retire stale contextual/drag UI while a modal owns input.
                 self.ctx=None;self.tab_overflow=None;self.font_grid_open=false;self.float_drag=None;self.invalidate_detached_input();
                 self.clear_docked_tree_drag();
@@ -223,10 +254,8 @@ impl App{
             row![text("Визуальная новелла · Ren’Py 8.6.2").size(FONT_UI+2.0),horizontal_space(),
                 text_btn("×",Message::VnExport(Action::Cancel(request)))].align_y(iced::Alignment::Center),
             hline(),
-            text("Доска").size(FONT_SMALL).color(pal_muted()),
-            text(format!("{} · #{}",clip_chars(&d.snapshot.space_title,120),d.scope.board)).size(FONT_UI).width(Length::Fill),
-            text("Начальная карточка").size(FONT_SMALL).color(pal_muted()),
-            text(format!("{} · #{}",clip_chars(&d.snapshot.start_title,120),d.scope.start)).size(FONT_UI).width(Length::Fill),
+            d.board_title.view("Доска"),
+            d.start_title.view("Начальная карточка"),
             text(format!("Карточек сценария: {} · Предупреждений: {}",d.script.exported_cards.len(),d.script.warnings.len())).size(FONT_SMALL),
             hline(),
             text("Будет создан текстовый .rpy: диалоги, развилки, переходы и финалы. Картинки, файлы и несюжетные сведения не включаются. Это сценарий для нового проекта Ren’Py, не готовая игра.").size(FONT_UI).width(Length::Fill),
@@ -292,7 +321,7 @@ mod tests{
         click(app,tree,size,hit.center()).into_iter().find(|m|chosen(m)).unwrap_or_else(||panic!("actual Ren’Py click on {name:?} at {hit:?} failed"))
     }
     fn select_start(app:&mut App,id:i64){
-        send(app,Message::GraphPress{id,dx:0.,dy:0.});send(app,Message::GraphRelease);
+        send(app,Message::GraphPress{id,dx:0.,dy:0.,pointer:None});send(app,Message::GraphRelease);
         assert!(Scope::capture(app).is_some(),"explicit board selection required");
     }
     #[test]
@@ -435,7 +464,7 @@ mod tests{
                 el.as_widget_mut().on_event(tree,Event::Mouse(e),Layout::new(&node),mouse::Cursor::Available(at),&r,&mut cb,&mut shell,&Rectangle::with_size(size));drop(shell);drop(el);msgs
             };
             let messages=actual_pointer(&mut app,&mut tree,mouse::Event::ButtonPressed(mouse::Button::Left));
-            assert!(messages.iter().any(|m|matches!(m,Message::GraphPress{id,..} if *id==card)),"actual canvas click {at:?} messages {messages:?}");
+            assert!(messages.iter().any(|m|matches!(m.graph_gesture_intent(),Message::GraphPress{id,..} if *id==card)),"actual canvas click {at:?} messages {messages:?}");
             for m in messages{send(&mut app,m);}
             for m in actual_pointer(&mut app,&mut tree,mouse::Event::ButtonReleased(mouse::Button::Left)){send(&mut app,m);}
             assert!(app.drag.is_none());assert_eq!(Scope::capture(&app).map(|s|s.start),Some(card));
@@ -660,6 +689,131 @@ mod tests{
         assert!(text.contains("#9007199254741102")&&text.contains("#8")&&text.contains("#9")&&text.contains('…'));
         let embedded=format!("Поле {} остаётся в проекте и не воспроизводится как текст новеллы.","ОЧЕНЬДЛИННОЕ".repeat(900));
         let shown=safe_diagnostic_message(&embedded);assert!(shown.starts_with("Поле ")&&shown.ends_with("остаётся в проекте и не воспроизводится как текст новеллы.")&&shown.chars().count()<=260);
+    }
+
+    #[test]
+    fn actual_long_scope_preview_preserves_distinguishing_titles_and_exact_saved_board(){
+        use crate::toolbar_dropdown::tests::{frame,geometry,raster};
+        use iced::advanced::{layout,renderer,Layout,Shell};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let temp=tempfile::tempdir().unwrap();
+        let db_path=temp.path().join("long-scope.nw");
+        let db=ProjectDatabase::open(&db_path).unwrap();
+        let chapter=db.create_page("Рукопись",PageKind::Page,None).unwrap();
+        let prefix="Одинаковое длинное название ".repeat(24);
+        let mut cases=Vec::new();
+        for (board_tail,card_tail,marker,dark,theme_name) in [("СЕВЕР","ВОСТОК","NORTH_EXACT_ZZ",true,"dark"),("ЮГ","ЗАПАД","SOUTH_EXACT_ZZ",false,"light"),("СЕВЕР","ВОСТОК","DUPLICATE_EXACT_ZZ",true,"duplicate-dark")]{
+            let space=db.create_space_file_verified(None).unwrap();
+            let board:i64=db.get_page(space).unwrap().unwrap().content.strip_prefix(SPACE_MARK).unwrap().parse().unwrap();
+            let board_name=format!("{prefix}{board_tail}");
+            let card_name=format!("{prefix}{card_tail}");
+            db.update_page(space,&PagePatch{title:Some(board_name.clone()),..Default::default()}).unwrap();
+            let start=db.create_board_card(board,&card_name,"ending",40.,50.).unwrap();
+            db.update_board_card(start,&BoardCardPatch{content:Some(marker.into()),..Default::default()}).unwrap();
+            // The other same-prefix card is deliberately unreachable.
+            let duplicate_name=if theme_name=="duplicate-dark"{card_name.clone()}else{format!("{prefix}ДУБЛЬ")};
+            let duplicate=db.create_board_card(board,&duplicate_name,"ending",650.,50.).unwrap();
+            db.update_board_card(duplicate,&BoardCardPatch{content:Some("WRONG_UNREACHABLE_ZZ".into()),..Default::default()}).unwrap();
+            cases.push((space,board,start,board_name,card_name,board_tail,card_tail,marker,dark,theme_name));
+        }
+        let before:Vec<_>=cases.iter().map(|(space,board,..)|(db.get_page(*space).unwrap(),db.list_board_cards(*board).unwrap(),db.list_board_connections(*board).unwrap(),db.list_story_variables(*board).unwrap())).collect();
+        let manuscript=db.get_page(chapter).unwrap();
+        crate::settings::with_test_file(temp.path().join("settings.json"),||{
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));app.open_path(db_path.clone());
+            app.show_pages=true;app.show_world=true;
+            let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));
+            let mut violations=Vec::new();
+            for (space,board,start,board_name,card_name,board_tail,card_tail,marker,dark,theme_name) in &cases{
+                send(&mut app,Message::Tool(if *dark{Tool::SetDark}else{Tool::SetLight}));
+                let mut tree=Tree::empty();
+                let (row_bounds,open)=locate(&app,&mut tree,size,false,
+                    |r|r.x<220.&&r.y>90.&&r.y<600.&&r.width>24.&&r.height>12.,
+                    |m|matches!(m,Message::TreeSelect(id) if id==space));
+                eprintln!("{theme_name}: actual board row page #{space} at {row_bounds:?}");
+                send(&mut app,open);assert_eq!(app.active_space,Some(*space));
+                send(&mut app,Message::TreeMotionTick(Instant::now()+Duration::from_secs(1)));
+                let _=raster(&app,&mut tree,size,1.);
+                let view=app.board_viewport.get().unwrap();
+                let canvas=geometry(&app,&mut tree,size).0.into_iter().find(|r|(r.width-view.width).abs()<0.1&&(r.height-view.height).abs()<0.1).unwrap();
+                let pos=graph_model_to_screen(Point::new(60.,80.),app.board_zoom,app.graph_offset);
+                let at=Point::new(canvas.x+pos.x,canvas.y+pos.y);
+                for e in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{
+                    let mut el=app.main_view();tree.diff(el.as_widget());let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(FONT_UI)));
+                    let node=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));let mut msgs=vec![];let mut shell=Shell::new(&mut msgs);let mut cb=iced::advanced::clipboard::Null;
+                    el.as_widget_mut().on_event(&mut tree,Event::Mouse(e),Layout::new(&node),mouse::Cursor::Available(at),&r,&mut cb,&mut shell,&Rectangle::with_size(size));drop(shell);drop(el);
+                    for m in msgs{send(&mut app,m);}
+                }
+                assert_eq!(Scope::capture(&app).map(|s|(s.board,s.start)),Some((*board,*start)));
+                let changes=app.project.as_ref().unwrap().db.connection().total_changes();
+                let m=dispatch_menu(&mut app,&mut tree,size);send(&mut app,m);
+                let d=app.vn_export.dialog.as_ref().unwrap();
+                assert_eq!((d.scope.board,d.scope.start),(*board,*start));assert_eq!(&d.snapshot.space_title,board_name);assert_eq!(&d.snapshot.start_title,card_name);
+                let expected=renpy::compile_saved_board(&db,*board,*start,EntryMode::Standalone).unwrap();
+                assert_eq!(d.script,expected);
+                let request=d.request;
+                frame(&app,&mut Tree::empty(),size,1.,&format!("vn-long-scope-{theme_name}"));
+                let el=app.main_view();tree.diff(el.as_widget());let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(FONT_UI)));
+                let node=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));let theme=app.theme();let palette=theme.extended_palette();
+                el.as_widget().draw(&tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},Layout::new(&node),mouse::Cursor::Unavailable,&Rectangle::with_size(size));
+                let Renderer::Secondary(mut skia)=r else{panic!()};let mut labels=Vec::new();
+                for layer in skia.layers(){for item in &layer.text{for text in item.as_slice(){
+                    if let RenderedText::Paragraph{paragraph,..}=text{if let Some(p)=paragraph.upgrade(){
+                        let content=p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n");
+                        let Some(bounds)=text.visible_bounds()else{continue;};let bounds=bounds*item.transformation();
+                        if bounds.x>470.&&bounds.x<1030.&&bounds.y>75.&&bounds.y<725.&&content.contains("Одинаковое длинное название"){
+                            labels.push((content,bounds,p.buffer().layout_runs().count()));
+                        }
+                    }}
+                }}}
+                let mut scroll_targets=Vec::new();
+                for (tail,id,full) in [(*board_tail,*board,board_name),(*card_tail,*start,card_name)]{
+                    let needle=format!(" · #{id}");
+                    let Some((label,bounds,lines))=labels.iter().find(|(t,..)|t.ends_with(&needle)&&t.contains(tail))else{
+                        violations.push(format!("{theme_name}: ID #{id} absent in {labels:?}"));continue;
+                    };
+                    eprintln!("{theme_name} scope #{id}: {label:?} {bounds:?} {lines} line(s)");
+                    if !label.contains(tail)||*lines!=1||bounds.x+bounds.width>1016.{
+                        violations.push(format!("{theme_name}: scope #{id} hides {tail} or wraps/overflows: {label:?} {bounds:?} {lines} lines"));
+                    }
+                    // Full title is independently accessible for long compaction.
+                    if !labels.iter().any(|(t,..)|t==full){violations.push(format!("{theme_name}: full title for #{id} unavailable"));}
+                    scroll_targets.push((*bounds,tail));
+                }
+                drop(el);
+                // Independently scroll both actual bounded title areas; the
+                // entire surrounding frame, including save, must stay fixed.
+                for (bounds,tail) in scroll_targets{
+                    let top=bounds.y+bounds.height+7.;
+                    let at=Point::new(bounds.x+200.,top+32.);
+                    let before=raster(&app,&mut tree,size,1.);
+                    let mut view=app.main_view();tree.diff(view.as_widget());let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(FONT_UI)));
+                    let node=view.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));let mut msgs=vec![];let mut sh=Shell::new(&mut msgs);let mut cb=iced::advanced::clipboard::Null;
+                    for e in [mouse::Event::CursorMoved{position:at},mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Pixels{x:0.,y:-10000.}}]{
+                        view.as_widget_mut().on_event(&mut tree,Event::Mouse(e),Layout::new(&node),mouse::Cursor::Available(at),&r,&mut cb,&mut sh,&Rectangle::with_size(size));
+                    }
+                    drop(sh);drop(view);
+                    for m in msgs{send(&mut app,m);}
+                    let after=raster(&app,&mut tree,size,1.);
+                    let(mut min_x,mut min_y,mut max_x,mut max_y,mut count)=(1500,800,0,0,0);
+                    for (i,(a,b)) in before.data().chunks_exact(4).zip(after.data().chunks_exact(4)).enumerate(){
+                        if a!=b{let x=i%1500;let y=i/1500;min_x=min_x.min(x);min_y=min_y.min(y);max_x=max_x.max(x);max_y=max_y.max(y);count+=1;}
+                    }
+                    eprintln!("{theme_name} {tail}: scroll changed {count} pixels within ({min_x},{min_y})-({max_x},{max_y})");
+                    assert!(count>50&&min_x>=480&&max_x<=1017&&min_y as f32>=top-2.&&max_y as f32<=top+66.,"actual title scrolling must not move any other controls");
+                    if let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR"){after.save_png(PathBuf::from(dir).join(format!("vn-long-scope-scroll-{theme_name}-{tail}.png"))).unwrap();}
+                }
+                let m=rendered_click(&app,&mut tree,size,"Сохранить .rpy…",|m|matches!(m,Message::VnExport(Action::Continue(r)) if *r==request));send(&mut app,m);
+                frame(&app,&mut Tree::empty(),size,1.,&format!("vn-long-scope-picking-{theme_name}"));
+                let output=temp.path().join(format!("{theme_name}.rpy"));send(&mut app,Message::VnExport(Action::Picked(request,Some(output.clone()))));
+                let bytes=std::fs::read(&output).unwrap();
+                assert_eq!(bytes,expected.text.as_bytes());assert!(expected.text.contains(marker)&&!expected.text.contains("WRONG_UNREACHABLE_ZZ"));
+                assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),changes,"export must neither save nor mutate project");
+                if let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR"){std::fs::write(PathBuf::from(dir).join(format!("vn-long-scope-{theme_name}.rpy")),bytes).unwrap();}
+            }
+            assert_eq!(cases.iter().map(|(space,board,..)|(db.get_page(*space).unwrap(),db.list_board_cards(*board).unwrap(),db.list_board_connections(*board).unwrap(),db.list_story_variables(*board).unwrap())).collect::<Vec<_>>(),before);
+            assert_eq!(db.get_page(chapter).unwrap(),manuscript);
+            assert!(violations.is_empty(),"actual Ren’Py preview usability defects: {violations:#?}");
+        });
     }
 
     #[test]

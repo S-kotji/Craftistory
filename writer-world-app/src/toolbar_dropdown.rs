@@ -158,7 +158,7 @@ pub(crate) mod tests {
         if let Some(mut o)=el.as_widget_mut().overlay(tree,Layout::new(&n),&r,Vector::ZERO){let n=o.layout(&r,size);rects(Layout::new(&n),&mut over);}
         (base,over)
     }
-    fn event_at(app:&App,tree:&mut Tree,size:Size,point:Point,e:Event)->(event::Status,Vec<Message>){
+    pub(crate) fn event_at(app:&App,tree:&mut Tree,size:Size,point:Point,e:Event)->(event::Status,Vec<Message>){
         let mut el=app.main_view();tree.diff(el.as_widget());let r=software();let n=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
         let mut msgs=vec![];let mut shell=Shell::new(&mut msgs);let mut cb=iced::advanced::clipboard::Null;
         let status=if let Some(mut o)=el.as_widget_mut().overlay(tree,Layout::new(&n),&r,Vector::ZERO){let n=o.layout(&r,size);o.on_event(e.clone(),Layout::new(&n),mouse::Cursor::Available(point),&r,&mut cb,&mut shell)}else{event::Status::Ignored};
@@ -202,10 +202,162 @@ pub(crate) mod tests {
         let Renderer::Secondary(mut skia)=r else{panic!()};let(w,h)=((size.width as f64*scale)as u32,(size.height as f64*scale)as u32);let mut p=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),scale);
         skia.draw::<&str>(&mut p.as_mut(),&mut mask,&physical,&[v],palette.background.base.color,&[]);p
     }
+    /// Test-only PNG evidence from the TinySkia surface. The actual
+    /// production compositor presents native BGRA u32 pixels and its own
+    /// screenshot path extracts the RGBA masks. Keep raw raster comparisons
+    /// native; swap red/blue only on the copy encoded as a PNG.
+    pub(crate) fn save_software_evidence(native:&tiny_skia::Pixmap,path:impl AsRef<std::path::Path>){
+        let mut rgba=native.clone();
+        for pixel in rgba.data_mut().chunks_exact_mut(4){pixel.swap(0,2);}
+        rgba.save_png(path).unwrap();
+    }
     pub(crate) fn frame(app:&App,tree:&mut Tree,size:Size,scale:f64,name:&str){
         let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR")else{return;};
-        raster(app,tree,size,scale).save_png(PathBuf::from(dir).join(format!("{name}.png"))).unwrap();
+        save_software_evidence(&raster(app,tree,size,scale),PathBuf::from(dir).join(format!("{name}.png")));
     }
+    pub(crate) fn format_labels(app:&App,tree:&mut Tree,size:Size)->Vec<(String,Rectangle)> {
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let mut el=app.main_view();tree.diff(el.as_widget());let mut r=software();let n=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let theme=app.theme();let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};let v=Rectangle::with_size(size);
+        el.as_widget().draw(tree,&mut r,&theme,&style,Layout::new(&n),mouse::Cursor::Unavailable,&v);
+        if let Some(mut o)=el.as_widget_mut().overlay(tree,Layout::new(&n),&r,Vector::ZERO){let n=o.layout(&r,size);let l=Layout::new(&n);r.with_layer(l.bounds(),|r|o.draw(r,&theme,&style,l,mouse::Cursor::Unavailable));}
+        let Renderer::Secondary(mut skia)=r else{panic!()};let mut labels=Vec::new();for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+            let name=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};if let (Some(name),Some(bounds))=(name,t.visible_bounds()){labels.push((name,bounds*item.transformation()));}
+        }}}labels
+    }
+    fn format_at(app:&App,tree:&mut Tree,size:Size,name:&str,area:impl Fn(Rectangle)->bool)->Point {
+        let labels=format_labels(app,tree,size);labels.iter().find(|(t,r)|t==name&&r.x.is_finite()&&r.y.is_finite()&&r.width.is_finite()&&r.height.is_finite()&&area(*r)).unwrap_or_else(||panic!("format actual label {name:?}: {labels:?}")).1.center()
+    }
+    fn format_size_pick(app:&App,tree:&mut Tree,size:Size,current:&str,chosen:&str)->Message {
+        let at=format_at(app,tree,size,current,|r|r.y>100.&&r.y<145.&&r.x>400.);let msgs=click(app,tree,size,at);assert!(msgs.is_empty(),"native pick opens locally: {msgs:?}");
+        let at=format_at(app,tree,size,chosen,|r|r.y>145.&&r.x>400.);
+        let mut messages=event_at(app,tree,size,at,Event::Mouse(mouse::Event::CursorMoved{position:at})).1;messages.extend(click(app,tree,size,at));
+        messages.into_iter().find(|m|matches!(m,Message::ScopedCharacter(_,CharacterPick::Size(value))if value==chosen)).unwrap_or_else(||panic!("no native size choice {chosen}"))
+    }
+    fn format_font_open(app:&mut App,tree:&mut Tree,size:Size){
+        let(_,m)=locate(app,tree,size,false,|r|(r.width-(toolbar_slots(4)-32.)).abs()<0.5&&r.height>20.,|m|matches!(m,Message::ToggleFontGrid));send(app,m);assert!(app.font_grid_open);
+        send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+    }
+    fn format_font_option(app:&App,tree:&mut Tree,size:Size,name:&str)->(Point,Message){
+        let at=format_at(app,tree,size,name,|r|r.y>145.&&r.x>400.);let mut m=Vec::new();m.extend(click(app,tree,size,at));let selected=m.into_iter().find(|m|matches!(m,Message::FontGridAction(_,FontGridAction::Pick(value))if value==name)).unwrap_or_else(||panic!("no native font choice {name}"));(at,selected)
+    }
+    fn format_native_escape(app:&mut App,tree:&mut Tree,size:Size,win:iced::window::Id,at:Point)->Vec<Message>{
+        let key=Key::Named(Named::Escape);let event=Event::Keyboard(keyboard::Event::KeyPressed{key:key.clone(),modified_key:key,physical_key:keyboard::key::Physical::Code(keyboard::key::Code::Escape),location:keyboard::Location::Standard,modifiers:Modifiers::empty(),text:None});
+        let (st,msgs)=event_at(app,tree,size,at,event.clone());let captured=msgs.clone();for m in msgs{send(app,m);}if let Some(m)=App::keyboard_message(&event,st,win){send(app,m);}
+        send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));assert!(!app.font_grid_open);captured
+    }
+    fn format_open_page(app:&mut App,tree:&mut Tree,size:Size,id:i64,title:&str){
+        let at=format_at(app,tree,size,title,|r|r.x<225.&&r.y>65.);let m=click(app,tree,size,at).into_iter().find(|m|matches!(m,Message::TreeSelect(clicked)if *clicked==id)).expect("actual page row click");send(app,m);assert_eq!(app.active_file(),Some(id));
+    }
+    fn format_native_key(app:&mut App,tree:&mut Tree,size:Size,win:iced::window::Id,code:keyboard::key::Code,letter:&str,mods:Modifiers,typed:Option<&str>){
+        let key=Key::Character(letter.into());let event=Event::Keyboard(keyboard::Event::KeyPressed{key:key.clone(),modified_key:key,physical_key:keyboard::key::Physical::Code(code),location:keyboard::Location::Standard,modifiers:mods,text:typed.map(Into::into)});
+        let(st,msgs)=event_at(app,tree,size,Point::new(size.width*0.5,size.height*0.5),event.clone());assert_eq!(st,event::Status::Ignored);
+        assert!(msgs.iter().all(|m|matches!(m,Message::LeavePage(..)|Message::HoverPage(..)|Message::HoverItem(..)|Message::HoverPages(..)|Message::Noop)),"only harmless mouse hover fallout before native key: {msgs:?}");for m in msgs{send(app,m);}send(app,App::keyboard_message(&event,st,win).unwrap());
+    }
+    fn format_type(app:&mut App,tree:&mut Tree,size:Size,win:iced::window::Id,text:&str){
+        for ch in text.chars(){let c=ch.to_string();format_native_key(app,tree,size,win,keyboard::key::Code::KeyQ,&c,Modifiers::empty(),Some(&c));}
+    }
+
+    #[test]
+    fn actual_collapsed_font_and_size_selector_show_next_typing_format_before_text_changes() {
+        let td=tempfile::tempdir().unwrap();settings::with_test_file(td.path().join("settings.json"),||{
+            let path=td.path().join("format-caret.nw");let db=ProjectDatabase::open(&path).unwrap();let page=db.create_page("Рукопись",PageKind::Page,None).unwrap();db.update_page(page,&PagePatch{content:Some("<p>Первый текст</p>".into()),..Default::default()}).unwrap();let before=db.get_page(page).unwrap().unwrap();
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));app.open_path(path.clone());app.show_pages=true;app.show_world=true;let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));send(&mut app,Message::SetToolPosition("top".into()));let mut tree=Tree::empty();
+            let labels=format_labels(&app,&mut tree,size);let origin=labels.iter().find(|(t,r)|t=="Первый текст"&&r.x.is_finite()&&r.y.is_finite()).unwrap().1;let at=Point::new(origin.x+15.,origin.y+5.);let m=click(&app,&mut tree,size,at).into_iter().find(|m|matches!(m,Message::Click{..})).expect("actual manuscript caret click");send(&mut app,m);
+            let caret=app.editor.cursor();let doc=app.editor.document().clone();let rev=app.editor.document_revision();assert!(app.editor.selection_range().is_none());let mut issues=Vec::new();
+            for dark in [true,false]{
+                // Move caret through native arrows, then choose a new typing
+                // format without changing the existing document.
+                send(&mut app,Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));
+                let size_current=format!("{:.0}",app.editor.cursor_font_size());let chosen=if dark{"24"}else{"32"};let m=format_size_pick(&app,&mut tree,size,&size_current,chosen);send(&mut app,m);
+                format_font_open(&mut app,&mut tree,size);let font=if dark{"Georgia"}else{"Tahoma"};let(_,m)=format_font_option(&app,&mut tree,size,font);send(&mut app,m);send(&mut app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                let labels=format_labels(&app,&mut tree,size);let painted=labels.iter().filter(|(_,r)|r.y>100.&&r.y<145.&&r.x>400.&&r.x<1000.).map(|(s,_)|s.clone()).collect::<Vec<_>>();
+                eprintln!("FORMAT collapsed dark={dark} requested {font}/{chosen}, actual toolbar {painted:?}, reported {}/{}",app.editor.cursor_font_family(),app.editor.cursor_font_size());
+                if !painted.iter().any(|s|s==font)||!painted.iter().any(|s|s==chosen){issues.push(format!("dark={dark}: next typing format not visible: {painted:?}"));}
+                assert_eq!(app.editor.document(),&doc);assert_eq!(app.editor.document_revision(),rev);assert_eq!(app.editor.cursor(),caret);assert!(!app.editor.can_undo());assert_eq!(db.get_page(page).unwrap().unwrap(),before);
+                frame(&app,&mut tree,size,1.,&format!("collapsed-format-dark{dark}"));
+            }
+            // Actual native typing uses the final picked values, proving the
+            // misleading earlier toolbar is not simply a rejected choice.
+            format_type(&mut app,&mut tree,size,win,"Q");let expected={let mut e=Editor::new(doc.clone());e.set_cursor(caret,false);e.set_font_family(Some("Tahoma"));e.set_font_size(32.);e.insert_text("Q");e.document().clone()};assert_eq!(app.editor.document(),&expected);
+            format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyZ,"я",Modifiers::CTRL,None);assert_eq!(app.editor.document(),&doc);
+            format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyY,"н",Modifiers::CTRL,None);assert_eq!(app.editor.document(),&expected);send(&mut app,Message::Tool(Tool::Save));assert_eq!(db.get_page(page).unwrap().unwrap().content,expected.to_html());
+            let(mut reopened,_)=App::new();reopened.open_path(path);assert_eq!(reopened.editor.document(),&expected);
+            assert!(issues.is_empty(),"collapsed current typing format must be accurate: {issues:?}");
+        });
+    }
+
+    #[test]
+    fn actual_font_preview_and_delayed_format_actions_cannot_retarget_new_document() {
+        let td=tempfile::tempdir().unwrap();settings::with_test_file(td.path().join("settings.json"),||{
+            let path=td.path().join("format-stale.nw");let db=ProjectDatabase::open(&path).unwrap();let a=db.create_page("Глава А",PageKind::Page,None).unwrap();let b=db.create_page("Глава Б",PageKind::Page,None).unwrap();
+            for (id,txt) in [(a,"Уникальный текст А"),(b,"Совершенно другой текст Б")]{db.update_page(id,&PagePatch{content:Some(format!("<p>{txt}</p>")),..Default::default()}).unwrap();}
+            let original=db.list_pages().unwrap();let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));app.open_path(path);app.show_pages=true;app.show_world=true;let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));send(&mut app,Message::SetToolPosition("top".into()));let mut tree=Tree::empty();
+            format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyA,"ф",Modifiers::CTRL,None);let doc_a=app.editor.document().clone();let selection=app.editor.selection_range();assert!(selection.is_some());
+            format_font_open(&mut app,&mut tree,size);let at=format_at(&app,&mut tree,size,"Georgia",|r|r.y>145.&&r.x>400.);
+            let(st,msgs)=event_at(&app,&mut tree,size,at,Event::Mouse(mouse::Event::CursorMoved{position:at}));assert_eq!(st,event::Status::Captured);assert!(msgs.iter().any(|m|matches!(m,Message::FontGridAction(_,FontGridAction::Preview(s))if s=="Georgia")));for m in msgs{send(&mut app,m);}
+            assert!(app.font_preview.as_ref().is_some_and(|p|p.0.plain_text().contains("Уникальный текст А")));assert_eq!(app.editor.document(),&doc_a);assert_eq!(app.editor.selection_range(),selection);
+            let(_,old_font)=format_font_option(&app,&mut tree,size,"Georgia");let old_close=format_native_escape(&mut app,&mut tree,size,win,at).into_iter().find(|m|matches!(m,Message::FontGridAction(_,FontGridAction::Close))).expect("actual old Escape close callback");
+            let mut issues=Vec::new();if app.font_preview.is_some(){issues.push("preview retained after native Escape");}
+            format_open_page(&mut app,&mut tree,size,b,"Глава Б");let doc_b=app.editor.document().clone();format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyA,"ф",Modifiers::CTRL,None);
+            format_font_open(&mut app,&mut tree,size);frame(&app,&mut tree,size,1.,"font-preview-reopen-B");
+            if app.font_preview.as_ref().is_some_and(|p|p.0.plain_text()!=doc_b.plain_text()){issues.push("old A preview displayed while B open");}
+            let current_selection=app.editor.selection_range();send(&mut app,old_font);
+            if app.editor.document()!=&doc_b||!app.font_grid_open{issues.push("old native A font action mutated B or closed its newer grid");}
+            // Actual fresh B hover and choice still work; replaying the old
+            // native Escape close must not consume the new live popup.
+            let at_b=format_at(&app,&mut tree,size,"Tahoma",|r|r.y>145.&&r.x>400.);let(_,msgs)=event_at(&app,&mut tree,size,at_b,Event::Mouse(mouse::Event::CursorMoved{position:at_b}));assert!(msgs.iter().any(|m|matches!(m,Message::FontGridAction(_,FontGridAction::Preview(s))if s=="Tahoma")));for m in msgs{send(&mut app,m);}
+            assert!(app.font_preview.as_ref().is_some_and(|p|p.0.plain_text()==doc_b.plain_text()));send(&mut app,old_close);assert!(app.font_grid_open);assert!(app.font_preview.as_ref().is_some_and(|p|p.0.plain_text()==doc_b.plain_text()));
+            let(_,current)=format_font_option(&app,&mut tree,size,"Tahoma");send(&mut app,current);assert!(!app.font_grid_open&&app.font_preview.is_none());assert_ne!(app.editor.document(),&doc_b);send(&mut app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+            format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyZ,"я",Modifiers::CTRL,None);assert_eq!(app.editor.document(),&doc_b);
+            format_open_page(&mut app,&mut tree,size,a,"Глава А");format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyA,"ф",Modifiers::CTRL,None);let current=format!("{:.0}",app.editor.cursor_font_size());let old_size=format_size_pick(&app,&mut tree,size,&current,"24");
+            format_open_page(&mut app,&mut tree,size,b,"Глава Б");format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyA,"ф",Modifiers::CTRL,None);
+            send(&mut app,old_size);if app.editor.document()!=&doc_b{issues.push("old native A size choice mutated B");}
+            if app.editor.document()!=&doc_b{format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyZ,"я",Modifiers::CTRL,None);}assert_eq!(app.editor.document(),&doc_b);
+            format_open_page(&mut app,&mut tree,size,a,"Глава А");format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyA,"ф",Modifiers::CTRL,None);let(_,old_bold)=locate(&app,&mut tree,size,false,|r|(r.width-TOOL_BTN).abs()<0.5&&(r.height-TOOL_BTN).abs()<0.5,|m|matches!(m,Message::ScopedCharacter(_,CharacterPick::Bold)));
+            format_open_page(&mut app,&mut tree,size,b,"Глава Б");format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyA,"ф",Modifiers::CTRL,None);send(&mut app,old_bold);if app.editor.document()!=&doc_b{issues.push("old native A bold button mutated B");}
+            eprintln!("FORMAT stale actual issues: {issues:?}, B selection {current_selection:?}");
+            if app.editor.document()!=&doc_b{format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyZ,"я",Modifiers::CTRL,None);}assert_eq!(app.editor.document(),&doc_b);assert_eq!(db.list_pages().unwrap(),original);
+            assert!(issues.is_empty(),"stale native formatting issues: {issues:?}");
+        });
+    }
+
+    #[test]
+    fn actual_mixed_formatting_selection_does_not_claim_one_style_and_bulk_picks_preserve_content() {
+        let td=tempfile::tempdir().unwrap();settings::with_test_file(td.path().join("settings.json"),||{
+            let path=td.path().join("format-mixed.nw");let db=ProjectDatabase::open(&path).unwrap();let page=db.create_page("Рукопись",PageKind::Page,None).unwrap();
+            let html="<h2 style='text-align:right;'><span style='font-family:Georgia;font-size:24pt;'>Первый</span></h2><ul><li style='text-align:center;'><span style='font-family:Tahoma;font-size:18pt;'>Второй</span></li></ul>";
+            db.update_page(page,&PagePatch{content:Some(html.into()),..Default::default()}).unwrap();let raw=db.get_page(page).unwrap().unwrap();let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));app.open_path(path.clone());app.show_pages=true;app.show_world=true;let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));send(&mut app,Message::SetToolPosition("top".into()));let mut tree=Tree::empty();
+            let doc=app.editor.document().clone();let original_text=doc.plain_text();let ps=doc.blocks.iter().filter_map(|b|if let Block::Paragraph(p)=b{Some(p)}else{None}).collect::<Vec<_>>();assert_eq!(ps.len(),2);assert_ne!(ps[0].heading,ps[1].heading);assert_ne!(ps[0].list,ps[1].list);assert_ne!(ps[0].style.align,ps[1].style.align);eprintln!("MIXED fixture {ps:?}");
+            format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyA,"ф",Modifiers::CTRL,None);let selection=app.editor.selection_range().unwrap();assert_eq!(selection.0,EditorPosition{block:0,offset:0});let rev=app.editor.document_revision();
+            let base=geometry(&app,&mut tree,size).0;
+            for dark in [true,false]{
+                send(&mut app,Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));let labels=format_labels(&app,&mut tree,size);let toolbar=labels.iter().filter(|(_,r)|r.y>100.&&r.y<145.&&r.x>300.&&r.x<1000.).map(|(s,_)|s.clone()).collect::<Vec<_>>();eprintln!("MIXED actual dark={dark} toolbar {toolbar:?}");
+                let mixed=toolbar.iter().filter(|s|s.as_str()=="Разные").count();let issue=mixed!=3||!toolbar.iter().any(|s|s=="Разн.")||!toolbar.iter().any(|s|s=="—");frame(&app,&mut tree,size,1.,&format!("mixed-format-dark{dark}"));assert_eq!(app.editor.document_revision(),rev);assert_eq!(db.get_page(page).unwrap().unwrap(),raw);
+                assert!(!issue,"mixed selection toolbar claimed one current formatting rather than mixed: {toolbar:?}");
+                for (text,bounds) in labels.iter().filter(|(t,r)|matches!(t.as_str(),"Разные"|"Разн."|"—")&&r.y>100.&&r.y<145.){assert!(board_cards::label_width(text,FONT_UI,false)<=bounds.width+0.5,"mixed label must fit actual painted bounds {text:?} {bounds:?}");}
+                assert_eq!(geometry(&app,&mut tree,size).0,base,"mixed indicator must preserve fixed native geometry across themes");
+            }
+            // Locate each actual PickList trigger by its laid-out label region,
+            // independent of whether the current value is mixed or uniform.
+            let pick=|app:&App,tree:&mut Tree,range:(f32,f32),value:&str,which:usize|{
+                let labels=format_labels(app,tree,size);let at=labels.iter().find(|(t,r)|t!="\u{e800}"&&r.y>100.&&r.y<145.&&r.x>range.0&&r.x<range.1).unwrap_or_else(||panic!("actual pick trigger {range:?}: {labels:?}")).1.center();
+                assert!(click(app,tree,size,at).is_empty());let options=match which{0=>style_options(),1=>align_options(),_=>list_options()};let index=options.iter().position(|v|v==value).unwrap();
+                let (_,over)=geometry(app,tree,size);let menu=over.iter().copied().find(|r|r.x<at.x&&at.x<r.x+r.width&&(r.height/options.len() as f32-27.9).abs()<0.5).unwrap_or_else(||panic!("actual pick menu {value}: {over:?}"));
+                let at=Point::new(menu.center_x(),menu.y+menu.height/options.len() as f32*(index as f32+0.5));let mut out=event_at(app,tree,size,at,Event::Mouse(mouse::Event::CursorMoved{position:at})).1;out.extend(click(app,tree,size,at));
+                out.into_iter().find(|m|matches!((which,m),(0,Message::ScopedParagraph(_,ParagraphPick::Style(v)))if v==value)||matches!((which,m),(1,Message::ScopedParagraph(_,ParagraphPick::Align(v)))if v==value)||matches!((which,m),(2,Message::ScopedParagraph(_,ParagraphPick::List(v)))if v==value)).expect("native scoped paragraph pick")
+            };
+            let mut reference=Editor::new(doc.clone());reference.set_cursor(selection.0,false);reference.set_cursor(selection.1,true);
+            for (range,value,kind) in [((345.,470.),"Заголовок 1",0usize),((760.,852.),"Справа",1),((860.,914.),"Цифры",2)]{
+                let m=pick(&app,&mut tree,range,value,kind);send(&mut app,m);match kind{0=>reference.set_heading(Some(1)),1=>reference.set_alignment(Align::Right),_=>reference.set_list(Some(ListKind::Decimal))};assert_eq!(app.editor.document(),reference.document());assert_eq!(app.editor.selection_range(),reference.selection_range());assert_eq!(app.editor.document().plain_text(),original_text);
+            }
+            // Actual mixed root selection remains active across all three
+            // paragraph pickers and current font/size choices.
+            format_font_open(&mut app,&mut tree,size);let(_,m)=format_font_option(&app,&mut tree,size,"Georgia");send(&mut app,m);send(&mut app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));reference.set_font_family(Some("Georgia"));
+            let current=format!("{:.0}",app.editor.cursor_font_size());let m=format_size_pick(&app,&mut tree,size,&current,"20");send(&mut app,m);reference.set_font_size(20.);assert_eq!(app.editor.document(),reference.document());assert_eq!(app.editor.selection_range(),reference.selection_range());assert_eq!(app.editor.document().plain_text(),original_text);
+            let expected=reference.document().clone();format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyZ,"я",Modifiers::CTRL,None);assert!(reference.undo());assert_eq!(app.editor.document(),reference.document());format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyY,"н",Modifiers::CTRL,None);assert_eq!(app.editor.document(),&expected);send(&mut app,Message::Tool(Tool::Save));assert_eq!(db.get_page(page).unwrap().unwrap().content,expected.to_html());
+        });
+    }
+
     // The full Russian label must be visible, not merely present in the
     // element tree. At minimum window size measure actual shaped runs and
     // visible paint bounds in the same live anchored overlay that receives
@@ -249,14 +401,14 @@ pub(crate) mod tests {
                         let is_editor=surface==TabKind::Editor;
                         let(_,start)=locate(&app,&mut tree,size,false,
                             |b|(b.width-48.).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,
-                            |m|if is_editor{matches!(m,Message::Ink(ink_annotations::Action::PanelToggle))}else{matches!(m,Message::MapBrushPalette)});
+                            |m|if is_editor{matches!(m.ink_intent(),Some(ink_annotations::Action::PanelToggle))}else{matches!(m.map_ink_intent(),Message::MapBrushPalette)});
                         send(&mut app,start);
-                        let finish_action=|m:&Message|if is_editor{matches!(m,Message::Ink(ink_annotations::Action::FinishDrawing))}
-                            else{matches!(m,Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::Tool(Tool::MapSelect)))};
+                        let finish_action=|m:&Message|if is_editor{matches!(m.ink_intent(),Some(ink_annotations::Action::FinishDrawing))}
+                            else{matches!(m.map_ink_intent(),Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::Tool(Tool::MapSelect)))};
                         let (finish,action)=locate(&app,&mut tree,size,true,|b|b.width>=150.&&(b.height-TOOL_BTN).abs()<0.1,finish_action);
                         let (tool,_)=locate(&app,&mut tree,size,true,|b|(b.width-TOOL_BTN).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,
-                            |m|if is_editor{matches!(m,Message::Ink(ink_annotations::Action::AdjacentTool{..}))}
-                                else{matches!(m,Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::MapAdjacentTool(_)))});
+                            |m|if is_editor{matches!(m.ink_intent(),Some(ink_annotations::Action::AdjacentTool{..}))}
+                                else{matches!(m.map_ink_intent(),Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::MapAdjacentTool(_)))});
                         assert!(tool.y+tool.height<=finish.y+0.1);
                         assert!(finish.x>=0.&&finish.y>=0.&&finish.x+finish.width<=size.width&&finish.y+finish.height<=size.height);
                         let result={
@@ -296,6 +448,134 @@ pub(crate) mod tests {
         });
     }
     #[test]
+    fn actual_shared_color_palette_rejects_old_editor_actions_in_new_owners() {
+        let td=tempfile::tempdir().unwrap();settings::with_test_file(td.path().join("settings.json"),||{
+            let path=td.path().join("color-owners.nw");let db=ProjectDatabase::open(&path).unwrap();
+            let a=db.create_page("Первый цвет",PageKind::Page,None).unwrap();let b=db.create_page("Второй цвет",PageKind::Page,None).unwrap();
+            db.update_page(a,&PagePatch{content:Some("<p>Точный текст</p>".into()),..Default::default()}).unwrap();
+            let png=td.path().join("unchanged-color-fixture.png");image::RgbaImage::from_pixel(34,28,image::Rgba([251,17,43,255])).save(&png).unwrap();let asset=db.add_asset(&png).unwrap();let asset_path=db.resolve_asset_path(&asset);let asset_bytes=std::fs::read(&asset_path).unwrap();
+            db.update_page(b,&PagePatch{content:Some(format!("<p>Точный текст <img src='{asset}' width='34' height='28'></p>")),..Default::default()}).unwrap();
+            let raw_a=db.get_page(a).unwrap().unwrap();let raw_b=db.get_page(b).unwrap().unwrap();let settings_path=td.path().join("settings.json");
+            let (mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));app.open_path(path.clone());app.show_pages=true;app.show_world=true;
+            let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));send(&mut app,Message::SetToolPosition("top".into()));let mut tree=Tree::empty();
+            let narrow=|r:Rectangle|(r.width-48.).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2;let swatch=|r:Rectangle|(r.width-24.).abs()<0.2&&(r.height-24.).abs()<0.2;
+            let open=|app:&mut App,tree:&mut Tree|{let(_,m)=locate(app,tree,size,false,narrow,|m|matches!(m,Message::ColorWindow(true)));send(app,m);send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));};
+            let choose=|app:&App,tree:&mut Tree,code:&str|locate(app,tree,size,true,swatch,|m|matches!(m,Message::PaletteAction(_,PaletteAction::Set(Some(s))) if s==code)).1;
+            let close=|app:&mut App,tree:&mut Tree|format_native_escape(app,tree,size,win,Point::new(600.,450.));
+            format_open_page(&mut app,&mut tree,size,a,"Первый цвет");format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyA,"ф",Modifiers::CTRL,None);
+            open(&mut app,&mut tree);let old=choose(&app,&mut tree,"#2e7d32");
+            let(_,old_wheel)=locate(&app,&mut tree,size,true,|r|(r.width-COLOR_WHEEL_SIZE as f32).abs()<0.2&&(r.height-r.width).abs()<0.2,|m|matches!(m,Message::PaletteAction(_,PaletteAction::Wheel(..))));
+            let(_,old_value)=locate(&app,&mut tree,size,true,|r|r.width>100.&&r.height>8.&&r.height<30.,|m|matches!(m,Message::PaletteAction(_,PaletteAction::Value(..))));
+            frame(&app,&mut tree,size,1.,"old-editor-palette");
+            let old_close=close(&mut app,&mut tree).into_iter().find(|m|matches!(m,Message::PaletteAction(_,PaletteAction::Close))).expect("actual palette close");
+            format_open_page(&mut app,&mut tree,size,b,"Второй цвет");format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyA,"ф",Modifiers::CTRL,None);
+            open(&mut app,&mut tree);let before=app.editor.document().clone();let rev=app.editor.document_revision();let selected=app.editor.selection_range();let before_hsv=app.color_hsv;let writes=app.project.as_ref().unwrap().db.connection().query_row("SELECT total_changes()",[],|r|r.get::<_,i64>(0)).unwrap();let current=choose(&app,&mut tree,"#3975b7");
+            send(&mut app,old_wheel.clone());send(&mut app,old_value.clone());assert_eq!(app.color_hsv,before_hsv);send(&mut app,old.clone());let wrong_document=app.editor.document()!=&before||app.editor.document_revision()!=rev;
+            send(&mut app,old_close.clone());let wrong_close=!app.color_window;
+            assert_eq!(app.editor.selection_range(),selected);assert_eq!(app.project.as_ref().unwrap().db.connection().query_row("SELECT total_changes()",[],|r|r.get::<_,i64>(0)).unwrap(),writes);assert_eq!(db.get_page(b).unwrap().unwrap(),raw_b);
+            assert!(app.color_window);send(&mut app,current);assert!(app.editor.document().to_html().contains("#3975b7"));assert!(app.color_window);
+            let blue=app.editor.document().clone();let current=choose(&app,&mut tree,"#5e35b1");send(&mut app,current);
+            let purple=app.editor.document().clone();assert!(purple.to_html().contains("#5e35b1"));assert!(app.color_window);assert_eq!(app.editor.selection_range(),selected);
+            close(&mut app,&mut tree);format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyZ,"я",Modifiers::CTRL,None);assert_eq!(app.editor.document(),&blue);
+            format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyY,"н",Modifiers::CTRL,None);assert_eq!(app.editor.document(),&purple);
+            format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyS,"ы",Modifiers::CTRL,None);
+            assert_eq!(ProjectDatabase::open(&path).unwrap().get_page(b).unwrap().unwrap().content,purple.to_html());assert!(purple.to_html().contains(&asset));assert_eq!(std::fs::read(&asset_path).unwrap(),asset_bytes);
+            assert_eq!(db.get_page(a).unwrap().unwrap(),raw_a);
+            open(&mut app,&mut tree);
+            close(&mut app,&mut tree);
+            send(&mut app,Message::Tab(TabKind::Map));for _ in 0..2{let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m.map_ink_intent(),Message::MapBrushPalette));send(&mut app,m);}
+            let brush=app.map_studio.brush_color().into_owned();let map_before=app.map.to_value();let map_hsv=app.map_studio.brush_hsv;send(&mut app,old_wheel.clone());send(&mut app,old_value.clone());assert_eq!(app.map_studio.brush_hsv,map_hsv);send(&mut app,old.clone());assert_eq!(app.map.to_value(),map_before);let wrong_brush=app.map_studio.brush_color()!=brush;frame(&app,&mut tree,size,1.,"old-editor-over-map");
+            close(&mut app,&mut tree);let(_,m)=locate(&app,&mut tree,size,false,|r|r.y<34.&&r.x<400.&&r.width>=20.&&r.width<140.&&r.height>=14.,|m|matches!(m,Message::ToggleMenu(Menu::View)));send(&mut app,m);
+            let(_,m)=locate(&app,&mut tree,size,false,|r|(r.width-28.).abs()<0.2&&(r.height-28.).abs()<0.2,|m|matches!(m,Message::AccentWindow));send(&mut app,m);
+            let accent=app.settings.active_accent();let settings_before=std::fs::read(&settings_path).ok();let hsv=app.color_hsv;send(&mut app,old_wheel);send(&mut app,old_value);assert_eq!(app.color_hsv,hsv);send(&mut app,old);assert_eq!(std::fs::read(&settings_path).ok(),settings_before);let wrong_accent=app.settings.active_accent()!=accent;frame(&app,&mut tree,size,1.,"old-editor-over-accent");
+            eprintln!("old editor native swatch changed document={wrong_document}, closed new palette={wrong_close}, changed map brush={wrong_brush}, changed accent={wrong_accent}");
+            assert!(!wrong_document&&!wrong_close&&!wrong_brush&&!wrong_accent,"old native palette action escaped its owner");assert_eq!(std::fs::read(&asset_path).unwrap(),asset_bytes);assert_eq!(db.get_page(a).unwrap().unwrap(),raw_a);
+        });
+    }
+    #[test]
+    fn actual_reverse_uniform_selection_reports_selected_color_not_preceding_run() {
+        let td=tempfile::tempdir().unwrap();settings::with_test_file(td.path().join("settings.json"),||{
+            let path=td.path().join("reverse-colors.nw");let db=ProjectDatabase::open(&path).unwrap();let page=db.create_page("Цвет выделения",PageKind::Page,None).unwrap();
+            db.update_page(page,&PagePatch{content:Some("<p><span style=\"color:#e53935\">A</span><span style=\"color:#2e7d32\">B</span></p>".into()),..Default::default()}).unwrap();
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));app.open_path(path);app.show_pages=true;app.show_world=true;
+            let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));send(&mut app,Message::SetToolPosition("top".into()));let mut tree=Tree::empty();
+            let named=|app:&mut App,tree:&mut Tree,named:Named,physical:keyboard::key::Code,mods:Modifiers|{
+                let key=Key::Named(named);let event=Event::Keyboard(keyboard::Event::KeyPressed{key:key.clone(),modified_key:key,physical_key:keyboard::key::Physical::Code(physical),location:keyboard::Location::Standard,modifiers:mods,text:None});
+                let(st,msgs)=event_at(app,tree,size,Point::new(750.,400.),event.clone());assert_eq!(st,event::Status::Ignored);for m in msgs{assert!(matches!(m,Message::LeavePage(..)|Message::HoverPage(..)|Message::HoverItem(..)|Message::HoverPages(..)|Message::Noop));send(app,m);}
+                send(app,App::keyboard_message(&event,st,win).unwrap());
+            };
+            named(&mut app,&mut tree,Named::End,keyboard::key::Code::End,Modifiers::CTRL);assert_eq!(app.editor.cursor().offset,2);
+            named(&mut app,&mut tree,Named::ArrowLeft,keyboard::key::Code::ArrowLeft,Modifiers::SHIFT);
+            let(start,end)=app.editor.selection_range().expect("native reverse selection");assert_eq!((start.offset,end.offset),(1,2));assert_eq!(app.editor.cursor().offset,1);
+            let(anchor,_)=locate(&app,&mut tree,size,false,|r|(r.width-48.).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2,|m|matches!(m,Message::ColorWindow(true)));
+            let(base,_)=geometry(&app,&mut tree,size);let r=base.into_iter().find(|r|(r.width-13.).abs()<0.2&&(r.height-13.).abs()<0.2&&anchor.contains(r.center())).expect("native toolbar swatch");
+            let pix=raster(&app,&mut tree,size,1.);let at=r.center();let c=&pix.data()[((at.y as u32*pix.width()+at.x as u32)*4)as usize..][..4];
+            frame(&app,&mut tree,size,1.,"reverse-selected-swatch");eprintln!("actual reverse selected B green, chip native BGRA {c:?}, reported {:?}",app.editor.cursor_color());
+            assert_eq!(c,&[0x32,0x7d,0x2e,255],"actual selected B is green; adjacent unselected A is red");
+            let selected=app.editor.selection_range();let before=app.editor.document().clone();
+            let(_,m)=locate(&app,&mut tree,size,false,|r|(r.width-48.).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2,|m|matches!(m,Message::ColorWindow(true)));send(&mut app,m);send(&mut app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+            let(_,m)=locate(&app,&mut tree,size,true,|r|(r.width-24.).abs()<0.2&&(r.height-24.).abs()<0.2,|m|matches!(m,Message::PaletteAction(_,PaletteAction::Set(Some(code)))if code=="#5e35b1"));send(&mut app,m);
+            assert!(app.color_window,"valid next swatch keeps native palette open after reverse selection edit");assert_eq!(app.editor.selection_range(),selected);assert_eq!(app.editor.cursor_color().as_deref(),Some("#5e35b1"));
+            format_native_escape(&mut app,&mut tree,size,win,Point::new(600.,450.));format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyZ,"я",Modifiers::CTRL,None);assert_eq!(app.editor.document(),&before);
+            format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyA,"ф",Modifiers::CTRL,None);assert_eq!(app.editor.format_summary().color,None);
+            let(base,_)=geometry(&app,&mut tree,size);let dash=base.into_iter().find(|r|(r.width-7.).abs()<0.2&&(r.height-2.).abs()<0.2&&anchor.contains(r.center())).expect("mixed selection renders a font-independent dash in original chip");
+            let pix=raster(&app,&mut tree,size,1.);let c=pal_text();let expected=[(c.b*255.).round()as u8,(c.g*255.).round()as u8,(c.r*255.).round()as u8,255];
+            let y=dash.center_y().floor()as u32;let x=dash.center_x().floor()as u32;
+            for x in x-2..=x+2{let pixel=&pix.data()[((y*pix.width()+x)*4)as usize..][..4];assert_eq!(pixel,&expected,"native mixed dash interior");}
+            frame(&app,&mut tree,size,1.,"mixed-selected-color");
+
+        });
+    }
+
+    #[test]
+    fn actual_text_palette_current_wheel_slider_apply_auto_and_caret_swatch_preserve_history() {
+        let td=tempfile::tempdir().unwrap();settings::with_test_file(td.path().join("settings.json"),||{
+            let path=td.path().join("text-color-current.nw");let db=ProjectDatabase::open(&path).unwrap();let page=db.create_page("Цвет текста",PageKind::Page,None).unwrap();
+            db.update_page(page,&PagePatch{content:Some("<p>Цвет текста</p>".into()),..Default::default()}).unwrap();let raw=db.get_page(page).unwrap().unwrap();
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));app.open_path(path.clone());app.show_pages=true;app.show_world=true;
+            let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));send(&mut app,Message::SetToolPosition("top".into()));let mut tree=Tree::empty();
+            let narrow=|r:Rectangle|(r.width-48.).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2;
+            let open=|app:&mut App,tree:&mut Tree|{let(_,m)=locate(app,tree,size,false,narrow,|m|matches!(m,Message::ColorWindow(true)));send(app,m);send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));};
+            let chip=|app:&App,tree:&mut Tree,expected:u32|{
+                let(anchor,_)=locate(app,tree,size,false,narrow,|m|matches!(m,Message::ColorWindow(true)));
+                let(base,_)=geometry(app,tree,size);let r=base.into_iter().find(|r|(r.width-13.).abs()<0.2&&(r.height-13.).abs()<0.2&&anchor.contains(r.center())).expect("actual 13 px toolbar swatch");
+                let p=raster(app,tree,size,1.);let at=r.center();let c=&p.data()[((at.y as u32*p.width()+at.x as u32)*4)as usize..][..4];
+                assert_eq!(c,&[(expected&255)as u8,((expected>>8)&255)as u8,((expected>>16)&255)as u8,255],"actual native BGRA swatch {r:?}");
+            };
+            for dark in [true,false]{
+                send(&mut app,Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));
+                let labels=format_labels(&app,&mut tree,size);let r=labels.iter().find(|(t,r)|t=="Цвет текста"&&r.x>350.&&r.y>145.&&r.x.is_finite()&&r.y.is_finite()).unwrap().1;let at=Point::new(r.x+15.,r.y+5.);let m=click(&app,&mut tree,size,at).into_iter().find(|m|matches!(m,Message::Click{..})).expect("native caret");send(&mut app,m);
+                assert!(app.editor.selection_range().is_none());let doc=app.editor.document().clone();let rev=app.editor.document_revision();let undo=app.editor.can_undo();let redo=app.editor.can_redo();
+                open(&mut app,&mut tree);
+                let(wheel,_)=locate(&app,&mut tree,size,true,|r|(r.width-COLOR_WHEEL_SIZE as f32).abs()<0.2&&(r.height-r.width).abs()<0.2,|m|matches!(m,Message::PaletteAction(_,PaletteAction::Wheel(..))));
+                let point=Point::new(wheel.center_x()+60.,wheel.center_y()+25.);
+                let msgs=click(&app,&mut tree,size,point);let m=msgs.into_iter().find(|m|matches!(m,Message::PaletteAction(_,PaletteAction::Wheel(..)))).expect("native noncenter wheel");send(&mut app,m);
+                let(_,over)=geometry(&app,&mut tree,size);let slider=over.into_iter().find(|r|r.width>100.&&r.height>8.&&r.height<30.&&r.y>wheel.y+wheel.height&&r.y<wheel.y+wheel.height+75.).expect("actual brightness track");
+                let point=Point::new(slider.x+slider.width*if dark{0.25}else{0.75},slider.center_y());let m=click(&app,&mut tree,size,point).into_iter().find(|m|matches!(m,Message::PaletteAction(_,PaletteAction::Value(..)))).expect("native brightness at different value");send(&mut app,m);
+                let (h,s,v)=app.color_hsv;assert!(s>0.1&&v>0.1&&v<0.9);let c=hsv_color(h,s,v);let rgb=((c.r*255.).round()as u32)<<16|((c.g*255.).round()as u32)<<8|(c.b*255.).round()as u32;let code=format!("#{rgb:06x}");
+                let(_,m)=locate(&app,&mut tree,size,true,|r|r.width>50.&&r.height>15.&&r.height<40.,|m|matches!(m,Message::PaletteAction(_,PaletteAction::Set(Some(value)))if value==&code));send(&mut app,m);
+                assert_eq!(app.editor.cursor_color().as_deref(),Some(code.as_str()));assert_eq!(app.editor.document(),&doc);assert_eq!(app.editor.document_revision(),rev);assert_eq!(app.editor.can_undo(),undo);assert_eq!(app.editor.can_redo(),redo);assert_eq!(db.get_page(page).unwrap().unwrap(),raw);
+                format_native_escape(&mut app,&mut tree,size,win,Point::new(600.,450.));chip(&app,&mut tree,rgb);frame(&app,&mut tree,size,1.,&format!("caret-custom-dark{dark}"));
+                // Reopen and choose Auto from the actual control. At a
+                // collapsed caret this changes only next typing style.
+                open(&mut app,&mut tree);let(_,m)=locate(&app,&mut tree,size,true,|r|r.width>25.&&r.height>15.&&r.height<40.,|m|matches!(m,Message::PaletteAction(_,PaletteAction::Set(None))));send(&mut app,m);
+                assert_eq!(app.editor.cursor_color(),None);assert_eq!(app.editor.document(),&doc);assert_eq!(app.editor.document_revision(),rev);
+                format_native_escape(&mut app,&mut tree,size,win,Point::new(600.,450.));chip(&app,&mut tree,0x000000);frame(&app,&mut tree,size,1.,&format!("caret-auto-dark{dark}"));
+            }
+            // Native selected-text swatch and reset retain all authored text,
+            // produce two undo steps, and no write until save.
+            format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyA,"ф",Modifiers::CTRL,None);let selected=app.editor.selection_range();let before=app.editor.document().clone();
+            open(&mut app,&mut tree);let(_,m)=locate(&app,&mut tree,size,true,|r|(r.width-24.).abs()<0.2&&(r.height-24.).abs()<0.2,|m|matches!(m,Message::PaletteAction(_,PaletteAction::Set(Some(code)))if code=="#2e7d32"));send(&mut app,m);
+            let colored=app.editor.document().clone();assert!(colored.to_html().contains("#2e7d32"));assert_eq!(app.editor.selection_range(),selected);
+            let(_,m)=locate(&app,&mut tree,size,true,|r|r.width>25.&&r.height>15.&&r.height<40.,|m|matches!(m,Message::PaletteAction(_,PaletteAction::Set(None))));send(&mut app,m);
+            let automatic=app.editor.document().clone();assert!(!automatic.to_html().contains("#2e7d32"));assert_eq!(app.editor.selection_range(),selected);assert_eq!(db.get_page(page).unwrap().unwrap(),raw);
+            format_native_escape(&mut app,&mut tree,size,win,Point::new(600.,450.));format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyZ,"я",Modifiers::CTRL,None);assert_eq!(app.editor.document(),&colored);
+            chip(&app,&mut tree,0x2e7d32);format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyZ,"я",Modifiers::CTRL,None);assert_eq!(app.editor.document(),&before);
+            format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyY,"н",Modifiers::CTRL,None);assert_eq!(app.editor.document(),&colored);format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyY,"н",Modifiers::CTRL,None);assert_eq!(app.editor.document(),&automatic);
+            assert!(app.save_project());let stored=ProjectDatabase::open(&path).unwrap().get_page(page).unwrap().unwrap();if automatic==before{assert_eq!(stored,raw);}else{assert_eq!(stored.content,automatic.to_html());}
+        });
+    }
+    #[test]
     fn actual_quick_selectors_anchor_and_preserve_colors_mouse_dpi_no_clickthrough(){
         let td=tempfile::tempdir().unwrap();settings::with_test_file(td.path().join("settings.json"),||{
             let path=td.path().join("QA dropdown.nw");let db=ProjectDatabase::open(&path).unwrap();let page=db.create_page("Рукопись",PageKind::Page,None).unwrap();db.update_page(page,&PagePatch{content:Some("<p>Проверка цвета</p>".into()),..Default::default()}).unwrap();
@@ -310,38 +590,38 @@ pub(crate) mod tests {
             assert!((pop.y-anchor.y-anchor.height-GAP).abs()<0.2,"top {anchor:?} -> {pop:?}");
             assert_eq!(app.editor.selection_range(),selection);
             for scale in [1.,1.25,2.]{frame(&app,&mut tree,size,scale,&format!("editor-color-{}",(scale*100.)as u32));}
-            let(_,m)=locate(&app,&mut tree,size,true,swatch,|m|matches!(m,Message::ColorSet(Some(s)) if s=="#2e7d32"));send(&mut app,m);
+            let(_,m)=locate(&app,&mut tree,size,true,swatch,|m|matches!(m,Message::PaletteAction(_,PaletteAction::Set(Some(s))) if s=="#2e7d32"));send(&mut app,m);
             assert!(app.editor.document().to_html().to_lowercase().contains("#2e7d32"));
             let outside=Point::new(80.,600.);let(s,ms)=event_at(&app,&mut tree,size,outside,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));assert_eq!(s,event::Status::Captured);assert!(ms.is_empty());
-            let(s,ms)=event_at(&app,&mut tree,size,outside,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));assert_eq!(s,event::Status::Captured);assert!(ms.iter().all(|m|matches!(m,Message::ColorWindow(false))));for m in ms{send(&mut app,m);}assert!(!app.color_window);
+            let(s,ms)=event_at(&app,&mut tree,size,outside,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));assert_eq!(s,event::Status::Captured);assert!(ms.iter().all(|m|matches!(m,Message::PaletteAction(_,PaletteAction::Close))));for m in ms{send(&mut app,m);}assert!(!app.color_window);
             // Same actual text selector at bottom opens upward.
             send(&mut app,Message::SetToolPosition("bottom".into()));let (anchor,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m,Message::ColorWindow(true)));send(&mut app,m);let p=panel(&app,&mut tree,size,240.);
             assert!((p.y+p.height+GAP-anchor.y).abs()<0.2,"bottom {anchor:?} -> {p:?}");frame(&app,&mut tree,size,1.,"editor-color-bottom");
             send(&mut app,Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None));assert!(!app.color_window);
             send(&mut app,Message::SetToolPosition("top".into()));send(&mut app,Message::Tab(TabKind::Map));
-            let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m,Message::MapBrushPalette));send(&mut app,m);assert!(app.map_drawing_mode&&!app.color_window);let before=geometry(&app,&mut tree,size).0;
+            let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m.map_ink_intent(),Message::MapBrushPalette));send(&mut app,m);assert!(app.map_drawing_mode&&!app.color_window);let before=geometry(&app,&mut tree,size).0;
             // Use the actually clicked live drawing trigger, rather than the
             // pre-drawing layout, and require no base geometry change on open.
-            let(anchor,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m,Message::MapBrushPalette));send(&mut app,m);assert!(app.map_studio.brush_palette_open);
+            let(anchor,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m.map_ink_intent(),Message::MapBrushPalette));send(&mut app,m);assert!(app.map_studio.brush_palette_open);
             let p=panel(&app,&mut tree,size,240.);assert!((p.y-anchor.y-anchor.height-GAP).abs()<0.2,"actual map anchor {anchor:?} -> {p:?}");assert_eq!(geometry(&app,&mut tree,size).0,before);
-            frame(&app,&mut tree,size,1.,"map-palette-light");let(_,m)=locate(&app,&mut tree,size,true,swatch,|m|matches!(m,Message::ColorSet(Some(s)) if s=="#3975b7"));send(&mut app,m);assert_eq!(app.map_studio.brush_color(),"#3975b7");
-            let old=app.map.drawings.clone();let outside=Point::new(800.,650.);for m in click(&app,&mut tree,size,outside){assert!(matches!(m,Message::ColorWindow(false)));send(&mut app,m);}assert_eq!(app.map.drawings,old);assert!(app.map_drawing_mode&&!app.color_window);
+            frame(&app,&mut tree,size,1.,"map-palette-light");let(_,m)=locate(&app,&mut tree,size,true,swatch,|m|matches!(m,Message::PaletteAction(_,PaletteAction::Set(Some(s))) if s=="#3975b7"));send(&mut app,m);assert_eq!(app.map_studio.brush_color(),"#3975b7");
+            let old=app.map.drawings.clone();let outside=Point::new(800.,650.);for m in click(&app,&mut tree,size,outside){assert!(matches!(m,Message::PaletteAction(_,PaletteAction::Close)));send(&mut app,m);}assert_eq!(app.map.drawings,old);assert!(app.map_drawing_mode&&!app.color_window);
             let from=Point::new(650.,500.);let to=Point::new(690.,545.);let mut emitted=vec![];
             for (p,e) in [(from,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))),(to,Event::Mouse(mouse::Event::CursorMoved{position:to})),(to,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)))] {
                 for m in event_at(&app,&mut tree,size,p,e).1 {emitted.push(format!("{m:?}"));send(&mut app,m);}
             }
             assert_eq!(app.map.drawings.len(),old.len()+1,"actual map draw {emitted:?}");assert_eq!(app.map.drawings.last().unwrap().get("color").unwrap().as_str(),Some("#3975b7"));
-            send(&mut app,Message::Tool(Tool::SetDark));assert_eq!(app.map_studio.brush_color(),"#3975b7");let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m,Message::MapBrushPalette));send(&mut app,m);frame(&app,&mut tree,size,1.,"map-palette-dark");
+            send(&mut app,Message::Tool(Tool::SetDark));assert_eq!(app.map_studio.brush_color(),"#3975b7");let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m.map_ink_intent(),Message::MapBrushPalette));send(&mut app,m);frame(&app,&mut tree,size,1.,"map-palette-dark");
             let eraser_choice=|b:Rectangle|(b.height-TOOL_BTN).abs()<0.2&&b.width>100.;
-            let(_,stale)=locate(&app,&mut tree,size,true,eraser_choice,|m|matches!(m,Message::MapEraserToggle));
+            let(_,stale)=locate(&app,&mut tree,size,true,eraser_choice,|m|matches!(m.map_ink_intent(),Message::MapEraserToggle));
             let drawings=app.map.drawings.clone();
             send(&mut app,Message::ColorWindow(false));send(&mut app,stale);
             assert!(app.map_drawing_mode&&!app.map_studio.erasing&&!app.color_window,"closed palette action must be inert");
-            let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m,Message::MapBrushPalette));send(&mut app,m);
-            let(_,m)=locate(&app,&mut tree,size,true,eraser_choice,|m|matches!(m,Message::MapEraserToggle));send(&mut app,m);
+            let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m.map_ink_intent(),Message::MapBrushPalette));send(&mut app,m);
+            let(_,m)=locate(&app,&mut tree,size,true,eraser_choice,|m|matches!(m.map_ink_intent(),Message::MapEraserToggle));send(&mut app,m);
             assert!(app.map_studio.erasing&&app.map_drawing_mode&&!app.color_window&&!app.map_studio.brush_palette_open);
             assert_eq!(app.map.drawings,drawings,"selecting eraser is not erasing");
-            let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m,Message::MapBrushPalette));send(&mut app,m);
+            let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m.map_ink_intent(),Message::MapBrushPalette));send(&mut app,m);
             assert!(app.map_drawing_mode&&!app.map_studio.erasing&&!app.color_window);
             assert_eq!(app.map_studio.brush_color(),"#3975b7");
             assert_eq!(app.map.drawings,drawings);
@@ -349,8 +629,8 @@ pub(crate) mod tests {
             let(_,m)=locate(&app,&mut tree,size,false,|b|b.y<34.&&b.x<400.&&b.width>=20.&&b.width<140.&&b.height>=14.,|m|matches!(m,Message::ToggleMenu(Menu::View)));send(&mut app,m);
             let(a,m)=locate(&app,&mut tree,size,false,|b|(b.width-28.).abs()<0.2&&(b.height-28.).abs()<0.2,|m|matches!(m,Message::AccentWindow));send(&mut app,m);assert!(app.color_accent&&app.menu_open==Some(Menu::View));
             let p=panel(&app,&mut tree,size,240.);assert!((p.y-a.y-a.height-GAP).abs()<0.2 || (p.y+p.height+GAP-a.y).abs()<0.2);frame(&app,&mut tree,size,1.,"view-accent-dropdown");
-            let(_,m)=locate(&app,&mut tree,size,true,swatch,|m|matches!(m,Message::ColorSet(Some(s)) if s=="#5e35b1"));send(&mut app,m);assert_eq!(app.settings.active_accent(),0x5e35b1);assert_eq!(app.map_studio.brush_color(),"#3975b7");
-            for m in click(&app,&mut tree,size,Point::new(1400.,700.)){assert!(matches!(m,Message::ColorWindow(false)));send(&mut app,m);}assert!(app.menu_open.is_none()&&!app.color_window);assert_eq!(app.map.drawings.last().unwrap().get("color").unwrap().as_str(),Some("#3975b7"));
+            let(_,m)=locate(&app,&mut tree,size,true,swatch,|m|matches!(m,Message::PaletteAction(_,PaletteAction::Set(Some(s))) if s=="#5e35b1"));send(&mut app,m);assert_eq!(app.settings.active_accent(),0x5e35b1);assert_eq!(app.map_studio.brush_color(),"#3975b7");
+            for m in click(&app,&mut tree,size,Point::new(1400.,700.)){assert!(matches!(m,Message::PaletteAction(_,PaletteAction::Close)));send(&mut app,m);}assert!(app.menu_open.is_none()&&!app.color_window);assert_eq!(app.map.drawings.last().unwrap().get("color").unwrap().as_str(),Some("#3975b7"));
         });
     }
     #[test]
@@ -384,14 +664,14 @@ pub(crate) mod tests {
             assert!(changed(&middle,&final_frame,0.05,0.35)<initial_top/4,"revealed top portion should be normal");
             assert!(changed(&middle,&final_frame,0.65,0.95)>100,"bottom remains in animation");
             let swatch=|b:Rectangle|(b.width-24.).abs()<0.2&&(b.height-24.).abs()<0.2;
-            let(target,m)=locate(&app,&mut tree,size,true,swatch,|m|matches!(m,Message::ColorSet(Some(s)) if s=="#2e7d32"));send(&mut app,m);
+            let(target,m)=locate(&app,&mut tree,size,true,swatch,|m|matches!(m,Message::PaletteAction(_,PaletteAction::Set(Some(s))) if s=="#2e7d32"));send(&mut app,m);
             send(&mut app,Message::PopupMotionTick(start+Duration::from_millis(220)));assert_eq!(geometry(&app,&mut tree,size),full);
             // Real outside click closes the logic immediately, even while the
             // closing ghost is still painted. Old controls have no input.
             for m in click(&app,&mut tree,size,Point::new(80.,600.)){send(&mut app,m);}
             assert!(!app.color_window);
             let ghost=app.popup_motion.quick_paint(popup_motion::Quick::TextColor,false).unwrap();assert!(!ghost.interactive);
-            let msgs=click(&app,&mut tree,size,target.center());assert!(!msgs.iter().any(|m|matches!(m,Message::ColorSet(..))));
+            let msgs=click(&app,&mut tree,size,target.center());assert!(!msgs.iter().any(|m|matches!(m,Message::PaletteAction(_,PaletteAction::Set(..)))));
             frame(&app,&mut tree,size,1.,"quick-closing");
             send(&mut app,Message::PopupMotionTick(Instant::now()+Duration::from_millis(200)));
             assert!(!app.popup_motion.active());assert!(!geometry(&app,&mut tree,size).1.iter().any(|b|(b.width-240.).abs()<0.2&&b.height>100.),"closed palette must be absent; unrelated tooltips may remain");
@@ -439,7 +719,7 @@ fn view_alignment_is_persisted_and_real_editor_controls_move_with_guide() {
             let(_,select)=tests::locate(&app,&mut tree,size,false,|b|b.height>15.&&b.y>=MENU_BAR_H,|m|matches!(m,Message::SetToolbarAlignment(a) if *a==alignment));
             let _=app.update(select);
             assert_eq!(settings::Settings::load().toolbar_alignment,alignment);
-            let (bold,_)=tests::locate(&app,&mut tree,size,false,|b|(b.width-TOOL_BTN).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,|m|matches!(m,Message::Tool(Tool::Bold)));
+            let (bold,_)=tests::locate(&app,&mut tree,size,false,|b|(b.width-TOOL_BTN).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,|m|matches!(m,Message::ScopedCharacter(_,CharacterPick::Bold)));
             let (guide,_)=tests::locate(&app,&mut tree,size,false,|b|(b.width-TOOL_BTN).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,|m|matches!(m,Message::ToolGuideToggle));
             assert!((bold.center_y()-guide.center_y()).abs()<0.1);
             if alignment==Right {assert!(guide.x<bold.x);} else {assert!(guide.x>bold.x);}

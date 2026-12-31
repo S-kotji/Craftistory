@@ -200,7 +200,7 @@ fn empty_materials()->Vec<BoardCard>{
 fn program<'a>(cards:&'a[BoardCard],edges:&'a[BoardConnection],viewport:&'a std::cell::Cell<Option<Size>>,
     thumbs:&'a Thumbnails,images:&'a Images,multi:&'a HashSet<i64>)->GraphCanvas<'a>{
     GraphCanvas{cards,edges,selected:None,zoom:ZOOM,viewport,offset:OFFSET,
-        pan_active:false,image_handles:thumbs,snapshot_images:images,dragged_world_kind:None,port_from:None,port_pointer:None,
+        pan_active:false,native_surface:None,image_handles:thumbs,snapshot_images:images,dragged_world_kind:None,port_from:None,port_pointer:None,
         port_anchor:None,choice_label:None,pending_target_anchor:None,drag_active:false,link_mode:false,
         selected_edge:None,multi,band:None}
 }

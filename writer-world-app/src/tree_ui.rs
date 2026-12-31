@@ -181,6 +181,9 @@ impl Widget<Message,Theme,Renderer> for PageRowWidget<'_>{
             if over && matches!(&event,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))){
                 shell.publish(Message::TreeMotionPause);
             }
+            if over && matches!(&event,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))){
+                shell.publish(Message::TreeNonPageDropHit);
+            }
             return self.child.as_widget_mut().on_event(&mut tree.children[0],event,layout,if over{cursor}else{mouse::Cursor::Unavailable},renderer,clipboard,shell,viewport);
         }
         let state=tree.state.downcast_mut::<RowState>();
@@ -195,7 +198,7 @@ impl Widget<Message,Theme,Renderer> for PageRowWidget<'_>{
         if over && matches!(&event,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))) {
             shell.publish(Message::TreePress(self.id,self.source.clone()));
         }
-        if self.detached && over && matches!(&event,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))) {
+        if over && matches!(&event,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))) {
             // Exactly the painted, clipped row under the release, independent
             // of hover ordering or the main window's cursor cache.
             shell.publish(Message::DetachedRowDropHit(Some(self.id)));
@@ -217,16 +220,27 @@ impl Widget<Message,Theme,Renderer> for PageRowWidget<'_>{
 /// wheel/drag geometry untouched and does not change any other scroller.
 #[derive(Clone,Copy)]
 struct DetachedScroll {scope:DetachedPanelScope,painted_sequence:u64,active:Option<(u64,Point)>}
-struct PagesScroll<'a> { child: Element<'a, Message>, detached:Option<DetachedScroll> }
+#[derive(Clone,Copy)]
+struct DockedScroll {epoch:u64,painted_sequence:u64,active:Option<(u64,Point)>}
+struct PagesScroll<'a> { child: Element<'a, Message>, detached:Option<DetachedScroll>,docked:Option<DockedScroll> }
 
 pub(super) fn pages_scrollable<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
     let child = iced::widget::scrollable(content).height(Length::Fill).into();
-    Element::new(PagesScroll { child,detached:None })
+    Element::new(PagesScroll { child,detached:None,docked:None })
 }
 pub(super) fn detached_pages_scrollable<'a>(content: Element<'a, Message>, scope: DetachedPanelScope,
     painted_sequence:u64, active:Option<(u64,Point)>) -> Element<'a,Message> {
     let child=iced::widget::scrollable(content).height(Length::Fill).into();
-    Element::new(PagesScroll{child,detached:Some(DetachedScroll{scope,painted_sequence,active})})
+    Element::new(PagesScroll{child,detached:Some(DetachedScroll{scope,painted_sequence,active}),docked:None})
+}
+
+// Preserve Iced's current 10px default, but use the same explicit width
+// for real scrollbar geometry and root-drop exclusion.
+const DOCKED_SCROLLBAR_WIDTH:f32=10.;
+pub(super) fn docked_pages_scrollable<'a>(content:Element<'a,Message>,epoch:u64,painted_sequence:u64,active:Option<(u64,Point)>)->Element<'a,Message>{
+    let scrollbar=iced::widget::scrollable::Scrollbar::default().width(DOCKED_SCROLLBAR_WIDTH).scroller_width(DOCKED_SCROLLBAR_WIDTH);
+    let child=iced::widget::scrollable(content).direction(iced::widget::scrollable::Direction::Vertical(scrollbar)).height(Length::Fill).into();
+    Element::new(PagesScroll{child,detached:None,docked:Some(DockedScroll{epoch,painted_sequence,active})})
 }
 
 struct CommitClampedOffset;
@@ -264,6 +278,40 @@ impl Widget<Message, Theme, Renderer> for PagesScroll<'_> {
     }
     fn on_event(&mut self, tree: &mut Tree, event: Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer,
         clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, viewport: &Rectangle) -> event::Status {
+        if let Some(docked)=self.docked{
+            let bounds=layout.bounds();
+            let at=bounds.intersection(viewport).and_then(|visible|cursor.position_over(visible));
+            let released=matches!(&event,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+            // Iced suppresses content hits over an overflowing scrollbar.
+            // That absence is not an empty tree/root target.
+            let over_scrollbar=layout.children().next().is_some_and(|content|content.bounds().height>bounds.height)
+                &&at.is_some_and(|point|point.x>=bounds.x+bounds.width-DOCKED_SCROLLBAR_WIDTH);
+            let mut out=Vec::new();let mut local=Shell::new(&mut out);
+            let status=self.child.as_widget_mut().on_event(tree,event,layout,cursor,renderer,clipboard,&mut local,viewport);
+            let travelled=at.zip(docked.active).is_some_and(|(point,(_,origin))|(point.x-origin.x).abs()+(point.y-origin.y).abs()>8.0);
+            let hit=std::cell::Cell::new(false);
+            shell.merge(local,|message|match message{
+                Message::TreePress(id,source)=>at.map(|at|Message::DockedPagePress{epoch:docked.epoch,painted_sequence:docked.painted_sequence,id,source,at}).unwrap_or(Message::Noop),
+                Message::DetachedRowDropHit(target)=>{
+                    hit.set(true);at.zip(docked.active).map(|(at,(request,_))|Message::DockedPageDrop{epoch:docked.epoch,request,target,at}).unwrap_or(Message::Noop)
+                }
+                Message::TreeNonPageDropHit=>{
+                    hit.set(true);
+                    docked.active.filter(|_|travelled).map(|(request,_)|Message::DockedPageReject{epoch:docked.epoch,request}).unwrap_or(Message::Noop)
+                }
+                Message::TreeSelect(_)|Message::SearchResultSelect(_)|Message::TreeWorkspaceChild(..)|Message::ChapterOpen(..) if travelled=>Message::Noop,
+                other=>other,
+            });
+            // The existing empty area of the docked scroller is the root
+            // drop zone. Do not infer it from old global hover.
+            if released&&travelled&&!hit.get(){
+                if let Some((at,(request,_)))=at.zip(docked.active){
+                    shell.publish(if over_scrollbar{Message::DockedPageReject{epoch:docked.epoch,request}}
+                        else{Message::DockedPageDrop{epoch:docked.epoch,request,target:None,at}});
+                }
+            }
+            return status;
+        }
         let Some(detached)=self.detached else {
             return self.child.as_widget_mut().on_event(tree,event,layout,cursor,renderer,clipboard,shell,viewport);
         };
@@ -279,7 +327,8 @@ impl Widget<Message, Theme, Renderer> for PagesScroll<'_> {
             Message::TreePress(id,_) => at.map(|at|Message::DetachedPagePress{scope:detached.scope,painted_sequence:detached.painted_sequence,id,at}).unwrap_or(Message::Noop),
             Message::DetachedRowDropHit(target) => at.zip(detached.active).map(|(at,(request,_))|Message::DetachedPageDrop{
                 scope:detached.scope,request,target,at}).unwrap_or(Message::Noop),
-            Message::TreeSelect(_) if travelled=>Message::Noop,
+            Message::TreeNonPageDropHit=>Message::Noop,
+            Message::TreeSelect(_)|Message::SearchResultSelect(_)|Message::TreeWorkspaceChild(..)|Message::ChapterOpen(..) if travelled=>Message::Noop,
             other=>other,
         });
         status
@@ -343,7 +392,7 @@ mod tests{
     use crate::{App,RowKind};
     use iced::widget::{button,text,Column};
     fn page(id:i64,parent:Option<i64>,folder:bool)->PageRow {
-        PageRow{id,parent_id:parent,is_folder:folder,kind:if folder{RowKind::Folder}else{RowKind::Page},title:format!("Страница {id}"),headings:Vec::new()}
+        PageRow{id,parent_id:parent,is_folder:folder,kind:if folder{RowKind::Folder}else{RowKind::Page},title:format!("Страница {id}"),headings:Vec::new(),source_marker:None,created_at:String::new()}
     }
     #[test]
     fn tree_index_and_guide_plan_match_existing_order_without_repeated_scans(){

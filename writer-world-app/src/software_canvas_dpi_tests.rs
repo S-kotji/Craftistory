@@ -237,7 +237,7 @@ fn real_map_canvas_ink_and_logical_hitbox_agree_at_pan_and_zoom_after_physical_s
     map.set_marker_color(&marker,"#d11020");
     let multi=HashSet::new();let viewport=std::cell::Cell::new(None);let names=HashMap::new();
     for (zoom,offset) in [(1.,(12.,8.)),(1.5,(-8.,12.))] {for dpi in ALL_DPI {
-        let program=MapCanvas{map:&map,selected:None,multi:&multi,zoom,offset,show_labels:false,name_preview:None,
+        let program=MapCanvas{drawing_scope:None,map:&map,selected:None,multi:&multi,zoom,offset,show_labels:false,name_preview:None,
             placing:false,linking:false,link_from:None,selected_route:None,viewport:&viewport,drawing_mode:false,erasing:false,drawing_preview:&[],eraser_preview:None,drawing_preview_color:writer_world_core::map_model::DRAWING_COLOR,
             image_handles:&images,world_object_names:&names};
         let mut element=clipped_canvas(program);

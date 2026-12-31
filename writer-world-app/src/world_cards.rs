@@ -622,7 +622,7 @@ mod tests {
         // Force a deterministic initial reveal rather than rely on wall time.
         tree.state.downcast_mut::<TransitionState>().start=Some(Instant::now());
         let pressed=dispatch(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),&mut b,&mut tree);
-        assert!(pressed.iter().any(|m|matches!(m,Message::WorldDragStart{object_id:2,epoch,origin} if *epoch==app.image_project_epoch&&*origin==point)),"{pressed:?}");
+        assert!(pressed.iter().any(|m|matches!(m,Message::WorldDragStart{object_id:2,epoch,origin,..} if *epoch==app.image_project_epoch&&*origin==point)),"{pressed:?}");
         let released=dispatch(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),&mut b,&mut tree);
         assert!(released.iter().any(|m|matches!(m,Message::ObjectSelect(2))),"{released:?}");
     }

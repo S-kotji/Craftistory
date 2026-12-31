@@ -3,7 +3,7 @@
 use super::*;
 use writer_world_core::{
     manuscript_export::{ManuscriptFormat,render_manuscript},
-    publication::PublicationSnapshot,
+    publication::{PublicationScope,PublicationSnapshot},
 };
 use super::publication_ui::ScopeChoice;
 
@@ -28,14 +28,79 @@ struct Pending{request:u64,snapshot:PublicationSnapshot}
 struct Dialog{
     id:u64,origin:Origin,format:ManuscriptFormat,scopes:Vec<ScopeChoice>,scope:ScopeChoice,
     picking:Option<Pending>,status:String,
+    full_scope_labels:HashMap<i64,String>,
+    failed_path:Option<PathBuf>,
 }
+struct Success{format:ManuscriptFormat,path:PathBuf,notice:String}
 #[derive(Default)]
-pub(super) struct State{next:u64,dialog:Option<Dialog>}
+pub(super) struct State{next:u64,dialog:Option<Dialog>,success:Option<Success>}
 impl State{
     pub(super) fn open(&self)->bool{self.dialog.is_some()}
     pub(super) fn request(&self)->Option<u64>{self.dialog.as_ref().map(|d|d.id)}
-    pub(super) fn reset(&mut self){self.dialog=None;}
+    pub(super) fn reset(&mut self){self.dialog=None;self.success=None;}
+    fn record_success(&mut self,format:ManuscriptFormat,path:PathBuf)->String{
+        let notice=format!("{} сохранён: {}",format.label(),display_name(path.file_name().unwrap_or_default()));
+        self.success=Some(Success{format,path,notice:notice.clone()});
+        notice
+    }
+    pub(super) fn success_footer(&self,notice:&str,available:impl FnOnce()->f32)->Option<(String,String)>{
+        let success=self.success.as_ref().filter(|s|s.notice==notice)?;
+        let prefix=format!("{} сохранён: ",success.format.label());
+        let name=display_name(success.path.file_name().unwrap_or_default());
+        let visible=compact_success_name(&prefix,&format!("{} сохранён: ",success.format.extension().to_uppercase()),&name,available());
+        let full=display_name(success.path.as_os_str());
+        // The saved path already contains the full basename; don't duplicate
+        // a long filename in the hint. A pathological extended path must not make a passive tooltip taller
+        // than the viewport. Only that rare path display is abbreviated.
+        let mut chars=full.chars();
+        let head:String=chars.by_ref().take(1000).collect();
+        let headline=format!("{} сохранён",success.format.label());
+        let hint=if chars.clone().count()>1000{
+            let tail:String=chars.rev().take(1000).collect::<Vec<_>>().into_iter().rev().collect();
+            format!("{headline}\nПуть (сокращён): {head}…{tail}")
+        }else{format!("{headline}\nПуть: {full}")};
+        Some((visible,hint))
+    }
     fn next_id(&mut self)->u64{self.next=self.next.wrapping_add(1);self.next}
+}
+// Display-only: preserve the actual PathBuf for filesystem operations and
+// make unusual control characters visible instead of inserting fake lines.
+fn display_name(name:&std::ffi::OsStr)->String{
+    let mut out=String::new();
+    for c in name.to_string_lossy().chars(){
+        if c.is_control(){out.extend(c.escape_default());}else{out.push(c);}
+    }
+    out
+}
+fn compact_success_name(prefix:&str,short_prefix:&str,name:&str,budget:f32)->String{
+    let max_width=budget.min(640.).max(0.);
+    let width=|s:&str|board_cards::label_width(s,FONT_UI,false);
+    let full=format!("{prefix}{name}");
+    if full.chars().count()<=160&&width(&full)<=max_width{return full;}
+    let chars:Vec<_>=name.chars().collect();
+    // The distinguishing filename ending and extension must remain visible,
+    // even if the beginning is one long unbroken word. Use measured space in
+    // the actual editor footer, not the width of the whole application.
+    let probe=chars[chars.len().saturating_sub(24)..].iter().collect::<String>();
+    let prefix=if width(prefix)+width(&probe)+width("…")+24.>max_width{short_prefix}else{prefix};
+    let short_full=format!("{prefix}{name}");
+    if short_full.chars().count()<=160&&width(&short_full)<=max_width{return short_full;}
+    let mut tail_len=32.min(chars.len()/2);
+    let available=(max_width-width(prefix)-12.).max(0.);
+    let mut tail=chars[chars.len()-tail_len..].iter().collect::<String>();
+    while tail_len>1&&width(&tail)>available*0.7{
+        tail_len-=1;tail=chars[chars.len()-tail_len..].iter().collect();
+    }
+    let head=chars[..chars.len()-tail_len].iter().take(96).collect::<String>();
+    let room=(available-width(&tail)-width("…")).max(0.);
+    let front=board_cards::clipped_label(&head,room,FONT_UI,false);
+    format!("{prefix}{}…{tail}",front.strip_suffix('…').unwrap_or(&front))
+}
+pub(super) fn success_tooltip<'a>(content:impl Into<Element<'a,Message>>,hint:String)->Element<'a,Message>{
+    let boxed=|value:String|container(text(value).size(FONT_SMALL).width(Length::Fixed(720.))
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)).padding(7).style(popup_box_style);
+    let body=Stack::new().push(boxed(hint.clone())).push(boxed(hint));
+    overlay_guard::Guard::tooltip(tooltip(content,body,tooltip::Position::Top).gap(4)).into()
 }
 impl App{
     fn manuscript_export_blocked(&self)->bool{
@@ -74,28 +139,17 @@ impl App{
                     self.status="Экспорт рукописи не выполнен: сначала завершите открытое редактирование или действие.".into();
                     return Task::none();
                 }
-                let mut scopes=self.publication_scope_choices();
-                // Reuse publication's exact scope IDs; keep long/duplicate
-                // path labels compact and visibly distinguished in this picker.
-                let mut counts=HashMap::<String,usize>::new();
-                for s in &scopes{*counts.entry(s.label.clone()).or_default()+=1;}
-                for s in &mut scopes{
-                    use writer_world_core::publication::PublicationScope;
-                    if let PublicationScope::Chapter(id)|PublicationScope::Folder(id)=s.scope{
-                        let duplicate=counts.get(&s.label).copied().unwrap_or(0)>1;
-                        s.label=navigation::page_title(&s.label,id,440.,duplicate);
-                    }
-                }
+                let (scopes,full_scope_labels)=super::publication_ui::compact_scope_choices(self.publication_scope_choices(),440.);
                 let scope=scopes[0].clone();
                 let id=self.manuscript_export.next_id();
-                self.manuscript_export.dialog=Some(Dialog{id,origin,format,scopes,scope,picking:None,status:String::new()});
+                self.manuscript_export.dialog=Some(Dialog{id,origin,format,scopes,scope,picking:None,status:String::new(),full_scope_labels,failed_path:None});
                 self.ctx=None;self.tab_overflow=None;self.font_grid_open=false;self.float_drag=None;
                 self.invalidate_detached_input();self.clear_docked_tree_drag();self.popup_motion=popup_motion::State::default();
                 if let Some(motion)=&mut self.tree_motion{motion.resume(Instant::now());}
             }
             Action::Scope(id,scope)=>{
                 if let Some(d)=self.manuscript_export.dialog.as_mut().filter(|d|d.id==id&&d.picking.is_none()&&d.scopes.contains(&scope)){
-                    d.scope=scope;d.status.clear();
+                    d.scope=scope;d.status.clear();d.failed_path=None;
                 }
             }
             Action::SaveCurrent(id)=>{
@@ -105,6 +159,7 @@ impl App{
                     let saved=self.save_project();
                     if let Some(d)=&mut self.manuscript_export.dialog{
                         d.status=if saved&&!self.page_conflict_needed&&!self.page_recovery_needed{"Рукопись сохранена".into()}else{self.status.clone()};
+                        d.failed_path=None;
                     }
                 }
             }
@@ -116,12 +171,12 @@ impl App{
                 let format=d.format;
                 let snapshot=match self.manuscript_snapshot(&d.origin,d.scope.scope){
                     Ok(snapshot)=>snapshot,
-                    Err(error)=>{self.manuscript_export.dialog.as_mut().unwrap().status=error;return Task::none();}
+                    Err(error)=>{let d=self.manuscript_export.dialog.as_mut().unwrap();d.status=error;d.failed_path=None;return Task::none();}
                 };
                 let request=self.manuscript_export.next_id();
                 let d=self.manuscript_export.dialog.as_mut().unwrap();
                 d.picking=Some(Pending{request,snapshot});
-                d.status="Выберите новый файл…".into();
+                d.status="Выберите новый файл…".into();d.failed_path=None;
                 let make:fn()->rfd::AsyncFileDialog=match format{
                     ManuscriptFormat::Txt=>||rfd::AsyncFileDialog::new().set_title("Экспорт рукописи · TXT").add_filter("Текст UTF-8",&["txt"]).set_file_name("WorldWriter.txt"),
                     ManuscriptFormat::Markdown=>||rfd::AsyncFileDialog::new().set_title("Экспорт рукописи · Markdown").add_filter("Markdown",&["md"]).set_file_name("WorldWriter.md"),
@@ -143,19 +198,21 @@ impl App{
             self.manuscript_export.reset();self.status="Экспорт рукописи отменён: проект или состояние изменились.".into();return;
         }
         let Some(path)=path else{
-            let d=self.manuscript_export.dialog.as_mut().unwrap();d.picking=None;d.status="Выбор файла отменён".into();return;
+            let d=self.manuscript_export.dialog.as_mut().unwrap();d.picking=None;d.failed_path=None;d.status="Выбор файла отменён".into();return;
         };
         let identity=d.picking.as_ref().unwrap().snapshot.content_identity();
         let same=self.manuscript_snapshot(&d.origin,d.scope.scope).is_ok_and(|s|s.content_identity()==identity);
         if !same{
-            let d=self.manuscript_export.dialog.as_mut().unwrap();d.picking=None;d.status="Рукопись изменилась во время выбора файла. Повторите экспорт.".into();return;
+            let d=self.manuscript_export.dialog.as_mut().unwrap();d.picking=None;d.failed_path=None;d.status="Рукопись изменилась во время выбора файла. Повторите экспорт.".into();return;
         }
         let d=self.manuscript_export.dialog.as_mut().unwrap();
         let pending=d.picking.take().unwrap();let format=d.format;
-        let result=render_manuscript(&pending.snapshot,format).map_err(|e|e.to_string()).and_then(|bytes|write_new_manuscript(path,format,&bytes));
-        match result{
-            Ok(path)=>{self.manuscript_export.reset();self.status=format!("{} сохранён: {}",format.label(),path.file_name().unwrap_or_default().to_string_lossy());}
-            Err(error)=>d.status=error,
+        let bytes=match render_manuscript(&pending.snapshot,format){
+            Ok(bytes)=>bytes,Err(error)=>{d.status=error.to_string();d.failed_path=None;return;}
+        };
+        match write_new_manuscript(path,format,&bytes){
+            Ok(path)=>{self.manuscript_export.reset();self.status=self.manuscript_export.record_success(format,path);}
+            Err(error)=>{d.status=error.message;d.failed_path=Some(error.path);}
         }
     }
     pub(super) fn manuscript_export_window(&self)->Option<Element<'_,Message>>{
@@ -164,20 +221,41 @@ impl App{
             text(d.scope.label.clone()).size(FONT_UI).width(Length::Fill).into()
         }else{
             pick_list(d.scopes.clone(),Some(d.scope.clone()),move|scope|Message::ManuscriptExport(Action::Scope(id,scope)))
-                .width(Length::Fill).style(combo_style).menu_style(combo_menu_style).into()
+                .width(Length::Fill).text_size(FONT_UI).style(combo_style).menu_style(combo_menu_style).into()
         };
         let mut body=iced::widget::column![
             row![text(format!("Экспорт рукописи · {}",d.format.label())).size(FONT_UI+2.),horizontal_space(),text_btn("×",Message::ManuscriptExport(Action::Cancel(id)))].align_y(iced::Alignment::Center),
             hline(),text("Область экспорта").size(FONT_SMALL).color(pal_muted()),scope,
-            text("Включаются только текстовые главы в порядке дерева страниц. Доски, карты и объекты мира остаются в проекте.").size(FONT_UI).width(Length::Fill),
-            text(d.format.limitations()).size(FONT_SMALL).color(pal_muted()).width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
         ].spacing(8);
+        let full_label=match d.scope.scope{
+            PublicationScope::All=>None,
+            PublicationScope::Chapter(id)|PublicationScope::Folder(id)=>d.full_scope_labels.get(&id),
+        };
+        if let Some(full)=full_label{
+            // The compact dropdown keeps its existing one-line geometry.
+            // Verify an arbitrarily long selected path before saving without
+            // allowing it to cover the action buttons or forcing a wide modal.
+            let details=container(text(full.clone()).size(FONT_SMALL).width(Length::Fill)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph))
+                .padding(iced::Padding{top:0.,right:12.,bottom:0.,left:0.});
+            body=body.push(text("Полный путь").size(FONT_SMALL).color(pal_muted()))
+                .push(container(scrollable(details).height(Length::Shrink).width(Length::Fill)).max_height(90.));
+        }
+        body=body.push(text("Включаются только текстовые главы в порядке дерева страниц. Доски, карты и объекты мира остаются в проекте.").size(FONT_UI).width(Length::Fill))
+            .push(text(d.format.limitations()).size(FONT_SMALL).color(pal_muted()).width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
         if dirty{
             body=body.push(text("Сначала сохраните изменения рукописи.").size(FONT_UI))
                 .push(text_btn("Сохранить изменения",Message::ManuscriptExport(Action::SaveCurrent(id))));
         }
         if !d.status.is_empty(){
             body=body.push(text(clip_chars(&d.status,640)).size(FONT_SMALL).width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
+        }
+        if let Some(path)=&d.failed_path{
+            let details=container(text(display_name(path.as_os_str())).size(FONT_SMALL).width(Length::Fill)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph))
+                .padding(iced::Padding{top:0.,right:12.,bottom:0.,left:0.});
+            body=body.push(text("Путь назначения").size(FONT_SMALL).color(pal_muted()))
+                .push(container(scrollable(details).height(Length::Shrink).width(Length::Fill)).max_height(90.));
         }
         let label=if picking{"Выбор файла…".to_owned()}else{format!("Сохранить .{}…",d.format.extension())};
         body=body.push(row![horizontal_space(),text_btn("Отмена",Message::ManuscriptExport(Action::Cancel(id))),
@@ -188,24 +266,48 @@ impl App{
             .width(Length::Fill).height(Length::Fill).center_x(Length::Fill).center_y(Length::Fill).into())
     }
 }
-fn write_new_manuscript(mut path:PathBuf,format:ManuscriptFormat,bytes:&[u8])->Result<PathBuf,String>{
+struct WriteFailure{path:PathBuf,message:String}
+impl WriteFailure{
+    fn new(path:&std::path::Path,message:impl Into<String>)->Self{Self{path:path.to_path_buf(),message:message.into()}}
+    fn io(path:&std::path::Path,error:std::io::Error)->Self{
+        use std::io::ErrorKind::*;
+        // Report the requested destination instead of tempfile's private
+        // intermediate name. The OS kind remains the source of the diagnosis.
+        let reason=match error.kind(){
+            AlreadyExists=>"Файл уже существует. Выберите другое имя.",
+            NotFound=>"Папка назначения не найдена. Выберите существующую папку.",
+            NotADirectory=>"Часть пути не является папкой. Выберите существующую папку.",
+            IsADirectory=>"С таким именем уже есть папка. Выберите новое имя файла.",
+            PermissionDenied|ReadOnlyFilesystem=>"Нет доступа на запись. Выберите доступную папку.",
+            InvalidFilename=>"Имя файла или путь недопустимы либо слишком длинны. Сократите имя или выберите другую папку.",
+            InvalidInput=>"Недопустимый путь или имя файла. Проверьте имя и выберите новый путь.",
+            StorageFull|QuotaExceeded|FileTooLarge=>"Недостаточно места или превышен лимит размера файла. Выберите другую папку или диск.",
+            _=>"Не удалось записать файл. Проверьте путь, доступ к папке и свободное место.",
+        };
+        let message=if let Some(code)=error.raw_os_error(){format!("{reason} (код ОС: {code})")}else{reason.to_owned()};
+        Self::new(path,message)
+    }
+}
+fn write_new_manuscript(mut path:PathBuf,format:ManuscriptFormat,bytes:&[u8])->Result<PathBuf,WriteFailure>{
     use std::io::Write;
-    if !path.is_absolute()||path.file_name().is_none(){return Err("Выберите абсолютный путь к новому файлу.".into());}
+    if !path.is_absolute()||path.file_name().is_none(){return Err(WriteFailure::new(&path,"Выберите абсолютный путь к новому файлу."));}
     if path.extension().is_none(){path.set_extension(format.extension());}
     if !path.extension().is_some_and(|ext|ext.eq_ignore_ascii_case(format.extension())){
-        return Err(format!("Выберите файл с расширением .{}",format.extension()));
+        return Err(WriteFailure::new(&path,format!("Выберите файл с расширением .{}",format.extension())));
     }
     match path.symlink_metadata(){
-        Ok(_)=>return Err("Файл уже существует. Выберите другое имя.".into()),
+        Ok(metadata)=>return Err(WriteFailure::new(&path,if metadata.is_dir(){
+            "С таким именем уже есть папка. Выберите новое имя файла."
+        }else{"Файл уже существует. Выберите другое имя."})),
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
-        Err(e)=>return Err(e.to_string()),
+        Err(e)=>return Err(WriteFailure::io(&path,e)),
     }
-    let parent=path.parent().ok_or("Недопустимый путь")?;
-    let mut temp=tempfile::NamedTempFile::new_in(parent).map_err(|e|e.to_string())?;
-    temp.as_file_mut().write_all(bytes).map_err(|e|e.to_string())?;
-    temp.as_file_mut().flush().map_err(|e|e.to_string())?;
-    temp.as_file().sync_all().map_err(|e|e.to_string())?;
-    temp.persist_noclobber(&path).map_err(|e|e.error.to_string())?;
+    let parent=path.parent().ok_or_else(||WriteFailure::new(&path,"Недопустимый путь"))?;
+    let mut temp=tempfile::NamedTempFile::new_in(parent).map_err(|e|WriteFailure::io(&path,e))?;
+    temp.as_file_mut().write_all(bytes).map_err(|e|WriteFailure::io(&path,e))?;
+    temp.as_file_mut().flush().map_err(|e|WriteFailure::io(&path,e))?;
+    temp.as_file_mut().sync_all().map_err(|e|WriteFailure::io(&path,e))?;
+    temp.persist_noclobber(&path).map_err(|e|WriteFailure::io(&path,e.error))?;
     Ok(path)
 }
 
@@ -219,20 +321,36 @@ mod tests{
     fn send(app:&mut App,m:Message){let _=app.update(m);}
     fn software()->Renderer{Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(FONT_UI)))}
     fn capture(app:&App,tree:&mut Tree,stage:Option<&str>)->Vec<(String,Rectangle)>{
+        capture_cursor(app,tree,stage,mouse::Cursor::Unavailable)
+    }
+    fn capture_cursor(app:&App,tree:&mut Tree,stage:Option<&str>,cursor:mouse::Cursor)->Vec<(String,Rectangle)>{
         use iced::advanced::Renderer as _;
         let mut view=app.main_view();tree.diff(view.as_widget());let mut r=software();
         let n=view.as_widget().layout(tree,&r,&layout::Limits::new(SIZE,SIZE));let viewport=Rectangle::with_size(SIZE);
         let theme=app.theme();let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};
-        view.as_widget().draw(tree,&mut r,&theme,&style,Layout::new(&n),mouse::Cursor::Unavailable,&viewport);
+        view.as_widget().draw(tree,&mut r,&theme,&style,Layout::new(&n),cursor,&viewport);
         if let Some(mut overlay)=view.as_widget_mut().overlay(tree,Layout::new(&n),&r,iced::Vector::ZERO){
             let on=overlay.layout(&r,SIZE);let l=Layout::new(&on);
-            r.with_layer(l.bounds(),|r|overlay.draw(r,&theme,&style,l,mouse::Cursor::Unavailable));
+            r.with_layer(l.bounds(),|r|overlay.draw(r,&theme,&style,l,cursor));
         }
         let Renderer::Secondary(mut skia)=r else{panic!()};let mut labels=Vec::new();
         for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
             let name=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|line|line.text()).collect::<Vec<_>>().join("
 ")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
-            if let(Some(name),Some(bounds))=(name,t.visible_bounds()){if let Some(clipped)=(bounds*item.transformation()).intersection(&layer.bounds){if clipped.width>1.&&clipped.height>1.{labels.push((name,clipped));}}}
+            // Iced's cached menu text has an infinite width and may report
+            // the entire scrolled viewport as its text bounds. For native
+            // menu rows use the actual centered text anchor and one line,
+            // not the midpoint of the inflated visible rectangle (which
+            // would click a different painted row in a long list).
+            let bounds=match t{
+                RenderedText::Cached{content,bounds,clip_bounds,size,vertical_alignment,..}
+                    if *vertical_alignment==iced::alignment::Vertical::Center
+                    && app.manuscript_export.dialog.as_ref().is_some_and(|d|d.scopes.iter().any(|c|c.label==*content))=>{
+                        Rectangle{x:bounds.x,y:bounds.y-size.0/2.,width:board_cards::label_width(content,size.0,false),height:size.0}.intersection(clip_bounds)
+                    }
+                _=>t.visible_bounds(),
+            };
+            if let(Some(name),Some(bounds))=(name,bounds){if let Some(clipped)=(bounds*item.transformation()).intersection(&layer.bounds){if clipped.width>1.&&clipped.height>1.{labels.push((name,clipped));}}}
         }}}
         if let(Some(stage),Some(dir))=(stage,std::env::var_os("WW_MANUSCRIPT_FRAMES")){
             let mut pix=tiny_skia::Pixmap::new(1500,800).unwrap();let mut mask=tiny_skia::Mask::new(1500,800).unwrap();
@@ -265,7 +383,7 @@ mod tests{
     }
     fn click_label(app:&mut App,tree:&mut Tree,name:&str,expect:impl Fn(&Message)->bool)->Message{
         let at=label(app,tree,name).center();let messages=press(app,tree,at);
-        let m=messages.into_iter().find(|m|expect(m)).unwrap_or_else(||panic!("native click {name:?} at {at:?} did not emit expected action"));eprintln!("actual {name}: {m:?}");m
+        let observed=format!("{messages:?}");let m=messages.into_iter().find(|m|expect(m)).unwrap_or_else(||panic!("native click {name:?} at {at:?} emitted {observed} instead"));eprintln!("actual {name}: {m:?}");m
     }
     fn menu(app:&mut App,tree:&mut Tree,format:ManuscriptFormat){
         use crate::toolbar_dropdown::tests::locate;
@@ -396,4 +514,352 @@ mod tests{
             let reopened=ProjectDatabase::open(&path).unwrap();assert!(reopened.get_page(first).unwrap().unwrap().content.contains("Новое авторское слово"));
         });
     }
+    #[test]
+    fn actual_manuscript_scope_long_paths_have_readable_distinguishing_context(){
+        let td=tempfile::tempdir().unwrap();
+        let path=td.path().join("Много папок.nw");
+        let db=ProjectDatabase::open(&path).unwrap();
+        let current=db.create_page("Текущая глава",PageKind::Page,None).unwrap();
+        let root=db.create_page(&format!("{}Общий корень", "Очень длинное название ".repeat(20)),PageKind::Folder,None).unwrap();
+        let a=db.create_page("СЕВЕРНЫЙ ОТДЕЛ",PageKind::Folder,Some(root)).unwrap();
+        let b=db.create_page("ЮЖНЫЙ ОТДЕЛ",PageKind::Folder,Some(root)).unwrap();
+        let f1=db.create_page("Архив",PageKind::Folder,Some(a)).unwrap();
+        let f2=db.create_page("Архив",PageKind::Folder,Some(b)).unwrap();
+        let n1=db.create_page("Рассказ",PageKind::Page,Some(f1)).unwrap();
+        let n2=db.create_page("Рассказ",PageKind::Page,Some(f2)).unwrap();
+        for (page,body) in [(current,"Текущий текст"),(n1,"Уникальный северный текст"),(n2,"Уникальный южный текст")] {
+            db.update_page(page,&PagePatch{content:Some(format!("<p>{body}</p>")),..Default::default()}).unwrap();
+        }
+        let original=db.list_pages().unwrap();
+        crate::settings::with_test_file(td.path().join("settings.json"),||{
+            let mut app=open(&path);
+            send(&mut app,Message::TreeSelect(current));
+            let changes=app.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get::<_,i64>(0)).unwrap();
+            let mut tree=Tree::empty();
+            for (dark,target,format,tag) in [(true,f1,ManuscriptFormat::Txt,"dark"),(false,f2,ManuscriptFormat::Markdown,"light")]{
+                app.settings.dark=dark;set_dark_mode(dark);
+                menu(&mut app,&mut tree,format);
+                let selected=app.manuscript_export.dialog.as_ref().unwrap().scope.label.clone();
+                let at=label(&app,&mut tree,&selected).center();
+                for m in press(&app,&mut tree,at){send(&mut app,m);}
+                let labels=capture(&app,&mut tree,Some(&format!("scope-context-{tag}")));
+                for id in [f1,f2]{
+                    let c=app.manuscript_export.dialog.as_ref().unwrap().scopes.iter().find(|c|c.scope==PublicationScope::Folder(id)).unwrap();
+                    eprintln!("scope {id}: {:?}; real rendered: {:?}",c.label,labels.iter().filter(|(s,_)|s==&c.label).collect::<Vec<_>>());
+                    assert!(labels.iter().any(|(s,_)|s==&c.label),"scope is absent from actual dropdown");
+                    assert!(c.label.contains(if id==f1{"СЕВЕРНЫЙ"}else{"ЮЖНЫЙ"}),"scope hides distinguishing parent in long path: {}",c.label);
+                    assert!(c.label.ends_with(&format!("#{}",id)));
+                    assert!(board_cards::label_width(&c.label,FONT_UI,false)<=440.);
+                }
+                let desired=app.manuscript_export.dialog.as_ref().unwrap().scopes.iter().find(|s|s.scope==PublicationScope::Folder(target)).unwrap().label.clone();
+                let chosen=click_label(&mut app,&mut tree,&desired,|m|matches!(m,Message::ManuscriptExport(Action::Scope(_,c))if c.scope==PublicationScope::Folder(target)));
+                send(&mut app,chosen);
+                let d=app.manuscript_export.dialog.as_ref().unwrap();
+                assert_eq!(d.scope.scope,PublicationScope::Folder(target));
+                let full=&d.full_scope_labels[&target];
+                assert!(full.starts_with("Папка: Очень длинное название")&&full.ends_with(if target==f1{"СЕВЕРНЫЙ ОТДЕЛ / Архив"}else{"ЮЖНЫЙ ОТДЕЛ / Архив"}));
+                let full=full.clone();
+                let shown=capture(&app,&mut tree,Some(&format!("scope-selected-{tag}")));
+                assert!(shown.iter().any(|(s,_)|s=="Полный путь"));
+                let full_bounds=shown.iter().find(|(s,_)|s.replace('\n'," ")==full).expect("full original breadcrumb rendered").1;
+                eprintln!("full preview viewport {full_bounds:?}");
+                assert!(full_bounds.height<=92.,"full preview exceeds height budget");
+                let save=label(&app,&mut tree,&format!("Сохранить .{}…",format.extension()));
+                assert!(save.y>full_bounds.y+full_bounds.height,"preview overlaps Save");
+                // Scroll the bounded full path itself and verify Save still reachable.
+                for m in event(&app,&mut tree,full_bounds.center(),mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Pixels{x:0.,y:-300.}}){send(&mut app,m);}
+                capture(&app,&mut tree,Some(&format!("scope-full-scroll-{tag}")));
+                let request=pick(&mut app,&mut tree,format);
+                let output=td.path().join(format!("scope-{tag}.{}",format.extension()));
+                file_callback(&mut app,request,Some(output.clone()));
+                assert!(!app.manuscript_export.open());
+                let bytes=std::fs::read(&output).unwrap();
+                assert_eq!(bytes,render_manuscript(&PublicationSnapshot::read(&db,PublicationScope::Folder(target)).unwrap(),format).unwrap());
+                let text=String::from_utf8(bytes).unwrap();
+                assert!(text.contains(if target==f1{"Уникальный северный текст"}else{"Уникальный южный текст"}));
+                assert!(!text.contains(if target==f1{"Уникальный южный текст"}else{"Уникальный северный текст"}));
+                assert_eq!(db.list_pages().unwrap(),original);
+                assert_eq!(app.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get::<_,i64>(0)).unwrap(),changes);
+            }
+        });
+    }
+
+    #[test]
+    fn actual_manuscript_scope_many_options_scroll_to_duplicate_exact_id_and_cancel(){
+        let td=tempfile::tempdir().unwrap();
+        let path=td.path().join("Большая рукопись.nw");
+        let db=ProjectDatabase::open(&path).unwrap();
+        let long_title=format!("{}Последняя глава", "Очень длинная глава ".repeat(24));
+        let current=db.create_page(&long_title,PageKind::Page,None).unwrap();
+        db.update_page(current,&PagePatch{content:Some("<p>Только текущая глава</p>".into()),..Default::default()}).unwrap();
+        for i in 0..44{db.create_page(&format!("Папка {i:02}"),PageKind::Folder,None).unwrap();}
+        let a=db.create_page("Дубликат",PageKind::Folder,None).unwrap();
+        let b=db.create_page("Дубликат",PageKind::Folder,None).unwrap();
+        let empty=db.create_page("Последняя пустая папка",PageKind::Folder,None).unwrap();
+        for (f,body) in [(a,"Первый уникальный дубликат"),(b,"Второй уникальный дубликат")]{
+            let page=db.create_page("Глава",PageKind::Page,Some(f)).unwrap();
+            db.update_page(page,&PagePatch{content:Some(format!("<p>{body}</p>")),..Default::default()}).unwrap();
+        }
+        let original=db.list_pages().unwrap();
+        crate::settings::with_test_file(td.path().join("settings.json"),||{
+            let mut app=open(&path);send(&mut app,Message::TreeSelect(current));
+            let changes=app.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get::<_,i64>(0)).unwrap();
+            let mut tree=Tree::empty();
+            for (dark,target,tag) in [(true,a,"dark"),(false,b,"light")]{
+                app.settings.dark=dark;set_dark_mode(dark);menu(&mut app,&mut tree,ManuscriptFormat::Html);
+                let at=label(&app,&mut tree,"Весь проект").center();
+                for m in press(&app,&mut tree,at){send(&mut app,m);}
+                let d=app.manuscript_export.dialog.as_ref().unwrap();
+                assert_eq!(d.scopes.len(),49);
+                let chapter_label=d.scopes.iter().find(|c|c.scope==PublicationScope::Chapter(current)).unwrap().label.clone();
+                assert!(chapter_label.starts_with("Текущая глава:")&&chapter_label.ends_with(&format!("#{current}")));
+                let desired=d.scopes.iter().find(|c|c.scope==PublicationScope::Folder(target)).unwrap().label.clone();
+                assert_eq!(desired,format!("Папка: Дубликат · #{target}"));
+                let labels=capture(&app,&mut tree,Some(&format!("many-top-{tag}")));
+                assert!(!labels.iter().any(|(s,_)|s==&desired),"expected target initially outside viewport");
+                // Native Iced overlay geometry is bounded by the real viewport;
+                // wheel scroll until the target is painted. Find a visible row
+                // inside the dropdown, not an arbitrary screen coordinate.
+                for _ in 0..12{
+                    let visible=capture(&app,&mut tree,None);
+                    if visible.iter().any(|(s,r)|s==&desired&&r.y>=20.&&r.y+r.height<=790.){break;}
+                    let at=visible.iter().rev().find(|(s,r)|s.starts_with("Папка: Папка ")&&r.y>20.&&r.y+r.height<790.).expect("visible scrollable scope row").1.center();
+                    for m in event(&app,&mut tree,at,mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Pixels{x:0.,y:-230.}}){send(&mut app,m);}
+                }
+                let shown=capture(&app,&mut tree,Some(&format!("many-bottom-{tag}")));
+                for id in [a,b]{assert!(shown.iter().any(|(s,_)|s==&format!("Папка: Дубликат · #{id}")));}
+                let at=shown.iter().rev().find(|(s,_)|s==&desired).expect("scrolled target visible").1.center();
+                let m=press(&app,&mut tree,at).into_iter().find(|m|matches!(m,Message::ManuscriptExport(Action::Scope(_,c))if c.scope==PublicationScope::Folder(target))).expect("real click exact duplicate ID");
+                send(&mut app,m);assert_eq!(app.manuscript_export.dialog.as_ref().unwrap().scope.scope,PublicationScope::Folder(target));
+                let stale=pick(&mut app,&mut tree,ManuscriptFormat::Html);
+                file_callback(&mut app,stale,None);
+                let labels=capture(&app,&mut tree,Some(&format!("many-cancel-{tag}")));
+                assert!(labels.iter().any(|(s,_)|s=="Выбор файла отменён"));
+                let request=pick(&mut app,&mut tree,ManuscriptFormat::Html);
+                let late=td.path().join(format!("late-{tag}.html"));
+                file_callback(&mut app,stale,Some(late.clone()));assert!(!late.exists());
+                let output=td.path().join(format!("many-{tag}.html"));
+                file_callback(&mut app,request,Some(output.clone()));
+                assert!(!app.manuscript_export.open());
+                let bytes=std::fs::read(output).unwrap();
+                assert_eq!(bytes,render_manuscript(&PublicationSnapshot::read(&db,PublicationScope::Folder(target)).unwrap(),ManuscriptFormat::Html).unwrap());
+                // The duplicate names must not choose the other folder.
+                let text=String::from_utf8(bytes).unwrap();
+                assert!(text.contains(if target==a{"Первый уникальный дубликат"}else{"Второй уникальный дубликат"}));
+                assert!(!text.contains(if target==a{"Второй уникальный дубликат"}else{"Первый уникальный дубликат"}));
+                assert_eq!(db.list_pages().unwrap(),original);
+                assert_eq!(app.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get::<_,i64>(0)).unwrap(),changes);
+            }
+            // Existing short-menu regression covers an empty folder and
+            // stale file content. Check it can still be reached after scrolling.
+            menu(&mut app,&mut tree,ManuscriptFormat::Txt);
+            let d=app.manuscript_export.dialog.as_ref().unwrap();
+            assert!(d.scopes.iter().any(|c|c.scope==PublicationScope::Folder(empty)));
+            // Long current chapter is exact and preview remains bounded.
+            let selected=d.scope.label.clone();
+            let desired=d.scopes.iter().find(|c|c.scope==PublicationScope::Chapter(current)).unwrap().label.clone();
+            let at=label(&app,&mut tree,&selected).center();
+            for m in press(&app,&mut tree,at){send(&mut app,m);}
+            let choices=capture(&app,&mut tree,Some("many-chapter-menu-light"));
+            eprintln!("chapter choice actual glyph: {:?}",choices.iter().filter(|(s,_)|s==&desired).collect::<Vec<_>>());
+            let m=click_label(&mut app,&mut tree,&desired,|m|matches!(m,Message::ManuscriptExport(Action::Scope(_,c))if c.scope==PublicationScope::Chapter(current)));
+            send(&mut app,m);
+            let d=app.manuscript_export.dialog.as_ref().unwrap();
+            assert_eq!(d.full_scope_labels[&current],format!("Текущая глава: {long_title}"));
+            capture(&app,&mut tree,Some("many-long-chapter-light"));
+            let req=pick(&mut app,&mut tree,ManuscriptFormat::Txt);
+            let output=td.path().join("chapter.txt");file_callback(&mut app,req,Some(output.clone()));
+            assert_eq!(std::fs::read(output).unwrap(),render_manuscript(&PublicationSnapshot::read(&db,PublicationScope::Chapter(current)).unwrap(),ManuscriptFormat::Txt).unwrap());
+            assert_eq!(ProjectDatabase::open(&path).unwrap().list_pages().unwrap(),original);
+        });
+    }
+
+    #[test]
+    fn actual_manuscript_markdown_preserves_native_editor_spaces_after_explicit_save(){
+        let td=tempfile::tempdir().unwrap();
+        let path=td.path().join("Пробелы.nw");
+        let db=ProjectDatabase::open(&path).unwrap();
+        let chapter=db.create_page("Глава  мира",PageKind::Page,None).unwrap();
+        let original=db.get_page(chapter).unwrap().unwrap();
+        crate::settings::with_test_file(td.path().join("settings.json"),||{
+            let mut app=open(&path);send(&mut app,Message::TreeSelect(chapter));
+            app.settings.dark=true;set_dark_mode(true);
+            let mut tree=Tree::empty();
+            // The same native editor text insertion/save path as the user.
+            // Two paragraphs, leading/repeated/trailing spaces and literal
+            // punctuation; not whitespace collapsed by an HTML import.
+            app.editor.insert_text("  Реплика   два  \nПауза    **[x]** ");
+            app.note_editor_edit(Instant::now());
+            menu(&mut app,&mut tree,ManuscriptFormat::Markdown);
+            capture(&app,&mut tree,Some("native-spaces-dirty-dark"));
+            assert_eq!(db.get_page(chapter).unwrap().unwrap(),original);
+            let disabled=label(&app,&mut tree,"Сохранить .md…").center();
+            assert!(!press(&app,&mut tree,disabled).iter().any(|m|matches!(m,Message::ManuscriptExport(Action::Continue(_)))));
+            let m=click_label(&mut app,&mut tree,"Сохранить изменения",|m|matches!(m,Message::ManuscriptExport(Action::SaveCurrent(_))));
+            send(&mut app,m);assert!(!app.publication_dirty());
+            choose_scope(&mut app,&mut tree,PublicationScope::Chapter(chapter));
+            let saved=db.list_pages().unwrap();
+            let raw=&saved.iter().find(|p|p.id==chapter).unwrap().content;
+            assert!(raw.contains("qrichtext")&&raw.contains("  Реплика   два  ")&&raw.contains("Пауза    **[x]** "));
+            let changes=app.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get::<_,i64>(0)).unwrap();
+            let request=pick(&mut app,&mut tree,ManuscriptFormat::Markdown);
+            let output=td.path().join("native.md");file_callback(&mut app,request,Some(output.clone()));
+            assert!(!app.manuscript_export.open());
+            let bytes=std::fs::read(&output).unwrap();
+            let snapshot=PublicationSnapshot::read(&db,PublicationScope::Chapter(chapter)).unwrap();
+            assert_eq!(bytes,render_manuscript(&snapshot,ManuscriptFormat::Markdown).unwrap());
+            let txt=render_manuscript(&snapshot,ManuscriptFormat::Txt).unwrap();
+            let md=String::from_utf8(bytes).unwrap();
+            eprintln!("actual saved TXT: {:?}; actual exported Markdown: {:?}",String::from_utf8_lossy(&txt),md);
+            if let Some(dir)=std::env::var_os("WW_MANUSCRIPT_CONTENT_PROOF"){
+                let dir=PathBuf::from(dir);
+                std::fs::write(dir.join("app-saved.html"),raw).unwrap();
+                std::fs::write(dir.join("app-export.txt"),&txt).unwrap();
+                std::fs::write(dir.join("app-export.md"),&md).unwrap();
+            }
+            assert!(String::from_utf8_lossy(&txt).contains("  Реплика   два  \nПауза    **[x]** "));
+            assert!(md.contains("# Глава&#32;&#32;мира"));
+            assert!(md.contains("&#32;&#32;Реплика&#32;&#32;&#32;два&#32;&#32;"));
+            assert!(md.contains("Пауза&#32;&#32;&#32;&#32;\\*\\*\\[x\\]\\*\\*&#32;"));
+            assert_eq!(db.list_pages().unwrap(),saved);
+            assert_eq!(app.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get::<_,i64>(0)).unwrap(),changes);
+            assert_eq!(ProjectDatabase::open(&path).unwrap().list_pages().unwrap(),saved);
+        });
+    }
+
+    #[test]
+    fn actual_manuscript_destination_errors_and_long_success_name_are_actionable(){
+        let td=tempfile::tempdir().unwrap();
+        let db_path=td.path().join("Экспорт.nw");
+        let db=ProjectDatabase::open(&db_path).unwrap();
+        let chapter=db.create_page("Глава",PageKind::Page,None).unwrap();
+        db.update_page(chapter,&PagePatch{content:Some("<p>Уникальный экспорт</p>".into()),..Default::default()}).unwrap();
+        let original=db.list_pages().unwrap();
+        let existing=td.path().join("Существующий.txt");std::fs::write(&existing,b"keep").unwrap();
+        let existing_dir=td.path().join("Каталог.txt");std::fs::create_dir(&existing_dir).unwrap();
+        let blocked=td.path().join("Это не папка");std::fs::write(&blocked,b"parent").unwrap();
+        let missing=td.path().join("Нет такой папки").join("W".repeat(170)).join("ОШИБКА-ФИНАЛ.txt");
+        let wrong=td.path().join("Без правки.json");
+        let not_dir=blocked.join("результат.txt");
+        let too_long=td.path().join(format!("{}.txt","W".repeat(300)));
+        let good_name=format!("{}-УНИКАЛЬНЫЙ-ФИНАЛ.txt","W".repeat(185));
+        assert!(good_name.len()<255);
+        let good=td.path().join(&good_name);
+        let missing_path=missing.to_string_lossy().to_string();
+        crate::settings::with_test_file(td.path().join("settings.json"),||{
+            let mut app=open(&db_path);send(&mut app,Message::TreeSelect(chapter));
+            app.settings.dark=true;set_dark_mode(true);let mut tree=Tree::empty();
+            menu(&mut app,&mut tree,ManuscriptFormat::Txt);
+            choose_scope(&mut app,&mut tree,PublicationScope::Chapter(chapter));
+            let original_changes=app.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get::<_,i64>(0)).unwrap();
+            let mut observations=Vec::new();
+            for (dest,stage,reason) in [
+                (&missing,"destination-missing-dark","Папка назначения не найдена"),
+                (&not_dir,"destination-not-dir-dark","не является папкой"),
+                (&existing,"destination-existing-dark","Файл уже существует"),
+                (&existing_dir,"destination-existing-directory-dark","уже есть папка"),
+                (&wrong,"destination-wrong-extension-dark","расширением .txt"),
+                (&PathBuf::from("относительный.txt"),"destination-relative-dark","абсолютный путь"),
+                (&too_long,"destination-long-invalid-dark","слишком длин"),
+            ] {
+                let request=pick(&mut app,&mut tree,ManuscriptFormat::Txt);
+                file_callback(&mut app,request,Some(dest.clone()));
+                let d=app.manuscript_export.dialog.as_ref().expect("failed destination must keep exact export dialog open");
+                assert!(d.picking.is_none());assert_eq!(d.scope.scope,PublicationScope::Chapter(chapter));
+                let status=d.status.clone();
+                let labels=capture(&app,&mut tree,Some(stage));
+                eprintln!("{stage}: status={status:?}; target={dest:?}; actual context={:?}",labels.iter().filter(|(s,r)|r.x>=470.&&r.x<1030.&&(s.contains("путь")||s.contains("file")||s.contains("directory")||s.contains("файл")||s.contains("папк")||s.contains("ФИНАЛ"))).collect::<Vec<_>>());
+                let target=dest.to_string_lossy();
+                let path_label=labels.iter().find(|(s,_)|s.replace('\n',"").contains(target.as_ref()));
+                let shown=path_label.is_some();
+                assert_eq!(d.failed_path.as_ref(),Some(dest));
+                if let Some((_,bounds))=path_label{
+                    assert!(bounds.height<=92.,"target viewport exceeded height budget: {bounds:?}");
+                    assert!(label(&app,&mut tree,"Сохранить .txt…").y>bounds.y+bounds.height);
+                    if stage=="destination-long-invalid-dark"{
+                        for m in event(&app,&mut tree,bounds.center(),mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Pixels{x:0.,y:-300.}}){send(&mut app,m);}
+                        capture(&app,&mut tree,Some("destination-long-invalid-scroll-dark"));
+                    }
+                }
+                observations.push((stage.to_string(),status.contains(reason),shown,status));
+            }
+            // Real permission failure on the synthetic test directory, not
+            // any user data. Restore original mode before asserting results.
+            #[cfg(unix)]{
+                use std::os::unix::fs::PermissionsExt;
+                let deny=td.path().join("Без записи");std::fs::create_dir(&deny).unwrap();
+                std::fs::set_permissions(&deny,std::fs::Permissions::from_mode(0o555)).unwrap();
+                let probe=deny.join("permission-probe");
+                // A privileged test runner can bypass mode bits. Do not claim
+                // a permission-denied case on such a host.
+                if std::fs::write(&probe,b"").is_ok(){
+                    std::fs::remove_file(probe).unwrap();
+                    std::fs::set_permissions(&deny,std::fs::Permissions::from_mode(0o755)).unwrap();
+                    eprintln!("permission fixture skipped: privileged runner");
+                }else{
+                    let dest=deny.join("результат.txt");
+                    let request=pick(&mut app,&mut tree,ManuscriptFormat::Txt);file_callback(&mut app,request,Some(dest.clone()));
+                    std::fs::set_permissions(&deny,std::fs::Permissions::from_mode(0o755)).unwrap();
+                    let d=app.manuscript_export.dialog.as_ref().expect("permission error must allow retry");
+                    let status=d.status.clone();
+                    let labels=capture(&app,&mut tree,Some("destination-denied-dark"));
+                    eprintln!("destination-denied-dark: {status:?}, target {dest:?}");
+                    assert!(!dest.exists());assert_eq!(d.failed_path.as_ref(),Some(&dest));
+                    observations.push(("destination-denied-dark".to_string(),status.contains("Нет доступа на запись"),labels.iter().any(|(s,_)|s.replace('\n',"").contains(dest.to_string_lossy().as_ref())),status));
+                }
+            }
+            assert_eq!(std::fs::read(&existing).unwrap(),b"keep");
+            assert!(existing_dir.is_dir()&&std::fs::read_dir(&existing_dir).unwrap().next().is_none());
+            assert_eq!(std::fs::read(&blocked).unwrap(),b"parent");
+            assert!(!missing.exists()&&!wrong.exists()&&!too_long.exists());
+            // Cancellation after a failure must not retain an obsolete error
+            // or write on a stale callback; retry the same scope normally.
+            let obsolete=pick(&mut app,&mut tree,ManuscriptFormat::Txt);
+            file_callback(&mut app,obsolete,None);
+            let d=app.manuscript_export.dialog.as_ref().unwrap();
+            assert!(d.status.contains("Выбор файла отменён")&&d.picking.is_none()&&d.failed_path.is_none());
+            let labels=capture(&app,&mut tree,Some("destination-cancel-dark"));
+            assert!(!labels.iter().any(|(s,_)|s.contains(&missing_path)||s=="Путь назначения"));
+            app.settings.dark=false;set_dark_mode(false);
+            let light_fail=pick(&mut app,&mut tree,ManuscriptFormat::Txt);
+            file_callback(&mut app,light_fail,Some(missing.clone()));
+            let light_labels=capture(&app,&mut tree,Some("destination-missing-light"));
+            assert!(light_labels.iter().any(|(s,_)|s.contains("Папка назначения не найдена")));
+            assert!(light_labels.iter().any(|(s,_)|s.replace('\n',"").contains(&missing_path)));
+            let request=pick(&mut app,&mut tree,ManuscriptFormat::Txt);
+            assert!(app.manuscript_export.dialog.as_ref().unwrap().failed_path.is_none());
+            file_callback(&mut app,obsolete,Some(td.path().join("устаревший.txt")));
+            assert!(!td.path().join("устаревший.txt").exists());
+            file_callback(&mut app,request,Some(good.clone()));
+            assert!(!app.manuscript_export.open());
+            assert_eq!(std::fs::read(&good).unwrap(),render_manuscript(&PublicationSnapshot::read(&db,PublicationScope::Chapter(chapter)).unwrap(),ManuscriptFormat::Txt).unwrap());
+            let labels=capture(&app,&mut tree,Some("destination-long-success-light"));
+            let footer=labels.iter().filter(|(s,r)|r.y>740.&&s.contains("сохранён:")).collect::<Vec<_>>();
+            eprintln!("actual success footer={footer:?}; actual status={:?}",app.status);
+            assert!(!std::fs::read_dir(td.path()).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".tmp")),
+                "failed or successful export left a private temporary file");
+            assert_eq!(db.list_pages().unwrap(),original);
+            assert_eq!(app.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get::<_,i64>(0)).unwrap(),original_changes);
+            assert_eq!(ProjectDatabase::open(&db_path).unwrap().list_pages().unwrap(),original);
+            let mut failures=Vec::new();
+            for (stage,reason,shown,status) in observations{
+                if !reason||!shown{failures.push(format!("{stage}: readable reason={reason}, actual target shown={shown}, status={status:?}"));}
+            }
+            let footer_row=footer.iter().find(|(s,_)|s.ends_with("УНИКАЛЬНЫЙ-ФИНАЛ.txt"));
+            if let Some((shown,bounds))=footer_row{
+                assert!(board_cards::label_width(shown,FONT_UI,false)<=bounds.width+2.,
+                    "success text glyphs clipped: width {}, bounds {:?}",board_cards::label_width(shown,FONT_UI,false),bounds);
+                let at=bounds.center();
+                for m in event(&app,&mut tree,at,mouse::Event::CursorMoved{position:at}){send(&mut app,m);}
+                let tooltip=capture_cursor(&app,&mut tree,Some("destination-long-success-tooltip-light"),mouse::Cursor::Available(at));
+                let exact=tooltip.iter().find(|(s,r)|r.y<740.&&s.contains(&good_name)&&s.replace('\n',"").contains(good.to_string_lossy().as_ref()));
+                assert!(exact.is_some(),"actual success tooltip did not show full saved destination: {tooltip:?}");
+                eprintln!("actual full success tooltip bounds {:?}",exact.unwrap().1);
+            }else{
+                failures.push("Long success footer lost the distinguishing filename suffix".into());
+            }
+            assert!(failures.is_empty(),"actual path diagnostics defects:\n{}",failures.join("\n"));
+        });
+    }
+
 }

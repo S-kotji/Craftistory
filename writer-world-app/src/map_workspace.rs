@@ -247,6 +247,17 @@ impl RouteLabelOccupancy {
 }
 
 
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(super) struct MapInkScope {
+    epoch:u64,file:Option<i64>,creating:bool,context:u64,generation:u64,
+    drawing:bool,erasing:bool,palette:Option<u64>,
+}
+
+pub(super) fn next_map_ink_gesture()->u64{
+    static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Default, Debug)]
 pub(super) struct MapStudio {
     pub read_error: Option<String>,
@@ -278,8 +289,15 @@ pub(super) struct MapStudio {
     pub save_snapshot: Option<(u64,MapWorkspaceTarget,Option<String>)>,
     pub brush_palette_open: bool,
     pub brush_hsv: Option<(f32,f32,f32)>,
+    pub(super) ink_scope_generation:u64,
+    pub(super) native_ink_gesture:Option<u64>,
+    pub(super) last_native_ink_gesture:u64,
 }
 impl MapStudio {
+    pub(super) fn bump_ink_scope(&mut self){
+        self.ink_scope_generation=self.ink_scope_generation.wrapping_add(1);
+        self.native_ink_gesture=None;
+    }
     pub(super) fn brush_color(&self)->std::borrow::Cow<'_,str> {
         // A selected custom color remains independent of the UI accent.
         self.selected_brush_color.as_deref().map(std::borrow::Cow::Borrowed)
@@ -475,7 +493,9 @@ impl App {
         if self.map_studio.renaming.take().is_some() {
             self.map_rename_text.clear();
             self.map_studio.rename_error = None;
-            self.status = "Название не изменено.".into();
+            self.status = if self.map_studio.save_error.is_some()&&!self.map_reselect_is_current(){
+                "Черновик имени отменён. Обновите карту.".into()
+            }else{"Название не изменено.".into()};
         }
     }
 
@@ -502,7 +522,10 @@ impl App {
                 if let Some(marker) = self.map.markers.iter_mut().find(|marker| marker.id == id) {
                     marker.title = old_title;
                 }
-                self.map_studio.save_error = earlier_save_error;
+                // Keep the existing reload affordance for a stale loaded
+                // map even after Escape clears the inline rename error.
+                // A local retryable failure keeps its previous notice only.
+                self.map_studio.save_error = if !self.map_reselect_is_current(){Some(error.clone())}else{earlier_save_error};
                 self.map_studio.rename_error = Some(format!("Имя не сохранено: {error}"));
                 return false;
             }
@@ -515,6 +538,7 @@ impl App {
     }
 
     pub(super) fn cancel_map_tool(&mut self) {
+        self.map_studio.bump_ink_scope();
         self.map_studio.placing = false;
         self.map_link_mode = false;
         self.map_link_from = None;
@@ -601,6 +625,40 @@ impl App {
         "Тяните пустое поле, чтобы сдвинуть карту. Колесо меняет масштаб.".into()
     }
 
+    pub(super) fn map_ink_scope(&self)->MapInkScope{
+        MapInkScope{epoch:self.image_project_epoch,file:self.active_map_file,creating:self.map_studio.needs_file,
+            context:self.map_studio.context_revision,generation:self.map_studio.ink_scope_generation,
+            drawing:self.map_drawing_mode,erasing:self.map_studio.erasing,
+            palette:self.palette_origin.as_ref().and_then(|(id,_)|self.map_studio.brush_palette_open.then_some(*id))}
+    }
+    pub(super) fn map_ink_action(&self,action:Message)->Message{
+        Message::MapInkScoped{scope:self.map_ink_scope(),gesture:None,action:Box::new(action)}
+    }
+    // A native event may not reach another map, panel, drawing session or
+    // physical gesture. Validate before dirty/rename/recovery gates.
+    pub(super) fn map_native_ink_current(&self,scope:MapInkScope,gesture:Option<u64>,action:&Message)->bool{
+        if scope!=self.map_ink_scope()||!self.map_view||self.project.is_none()||self.pending_map_stroke.is_some()
+            ||self.map_studio.read_error.is_some()||self.map_studio.confirm.is_some()||self.float_kind_open(FloatKind::Object){return false;}
+        if let Some(id)=gesture{
+            if !self.map_drawing_mode||self.map_studio.brush_palette_open{return false;}
+            match action{
+                Message::MapDrawStart{..}=>id>self.map_studio.last_native_ink_gesture,
+                Message::MapDrawMove{..}|Message::MapDrawFinish|Message::MapEraseFinishAt{..}|Message::MapDrawCancel=>self.map_studio.native_ink_gesture==Some(id),
+                _=>false,
+            }
+        }else{
+            match action{
+                Message::MapBrushPalette=>true,
+                Message::MapEraserToggle=>self.map_drawing_mode&&self.map_studio.brush_palette_open&&!self.map_studio.erasing,
+                // Retain the pre-existing stable map context/selection
+                // validation as well as this live drawing-strip guard.
+                Message::MapScopedAction{action,..}=>self.map_drawing_mode&&!self.map_studio.brush_palette_open&&
+                    matches!(action.as_ref(),Message::MapAdjacentTool(_)|Message::Tool(Tool::MapSelect)),
+                _=>false,
+            }
+        }
+    }
+
     pub(super) fn map_context_token(&self)->MapContextToken {
         MapContextToken{epoch:self.image_project_epoch,target:self.current_map_target(),revision:self.map_studio.context_revision}
     }
@@ -672,7 +730,7 @@ impl App {
         self.map_studio.next_removal=self.map_studio.next_removal.wrapping_add(1);
         let request=self.map_studio.next_removal;
         self.map_studio.removal_guard=Some(MapRemovalGuard{request,context:self.map_context_token(),scope,raw});
-        self.map_studio.confirm=Some(removal);self.map_removal_pos=(480.,90.);
+        self.map_studio.confirm=Some(removal);self.map_removal_pos=None;
         if let Some(win)=self.main_window_id{self.dialog_task=Some(iced::window::gain_focus(win));}
     }
     pub(super) fn cancel_map_removal(&mut self,request:u64){
@@ -750,7 +808,7 @@ impl App {
             button(row![toolbar_icon(ICON_ERASER,false),text("Ластик").size(FONT_UI)]
                 .spacing(7).align_y(iced::Alignment::Center))
                 .width(Length::Fill).height(Length::Fixed(TOOL_BTN)).padding([4,8])
-                .style(ui_btn_style(false)).on_press(Message::MapEraserToggle),
+                .style(ui_btn_style(false)).on_press(self.map_ink_action(Message::MapEraserToggle)),
             self.color_form(),
         ].spacing(8).into()
     }
@@ -778,15 +836,15 @@ impl App {
                 }),
         ].spacing(5).align_y(iced::Alignment::Center))
             .width(Length::Fixed(48.)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
-            .style(ui_btn_style(active_drawing)).on_press(Message::MapBrushPalette),
+            .style(ui_btn_style(active_drawing)).on_press(self.map_ink_action(Message::MapBrushPalette)),
             if erasing {"Ластик активен — нажмите, чтобы вернуться к карандашу".to_string()}
             else {format!("{}: {}",if pencil_active { "Палитра цвета и ластик" } else { "Рисовать карандашом" },self.map_studio.brush_color())},tooltip::Position::Bottom).into(),
-            ||self.map_pencil_menu(),240.,Message::ColorWindow(false));
+            ||self.map_pencil_menu(),240.,self.palette_action(PaletteAction::Close));
         let brush_color=if active_drawing&&!self.map_studio.brush_palette_open{
             let quick=|bytes,hint,eraser|tip(button(container(toolbar_icon(bytes,self.map_studio.erasing==eraser)).center(Length::Fill))
                 .width(Length::Fixed(TOOL_BTN)).height(Length::Fixed(TOOL_BTN)).padding(4)
                 .style(ui_btn_style(self.map_studio.erasing==eraser))
-                .on_press_maybe((self.pending_map_stroke.is_none()&&self.map_studio.read_error.is_none()).then(||self.map_scoped_action(None,Message::MapAdjacentTool(eraser)))),
+                .on_press_maybe((self.pending_map_stroke.is_none()&&self.map_studio.read_error.is_none()).then(||self.map_ink_action(self.map_scoped_action(None,Message::MapAdjacentTool(eraser))))),
                 hint,tooltip::Position::Bottom);
             let quick=row![
                 quick(include_bytes!("../assets/icons/map-pencil.svg").as_slice(),"Карандаш",false),
@@ -796,7 +854,7 @@ impl App {
             let finish=button(row![toolbar_icon(ICON_SELECT,true),text("Закончить рисование").size(FONT_UI).wrapping(iced::widget::text::Wrapping::None)].spacing(4).align_y(iced::Alignment::Center))
                 .width(Length::Fixed(DRAW_FINISH_W)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
                 .style(ui_btn_style(true))
-                .on_press_maybe((self.pending_map_stroke.is_none()).then(||self.map_scoped_action(None,Message::Tool(Tool::MapSelect))));
+                .on_press_maybe((self.pending_map_stroke.is_none()).then(||self.map_ink_action(self.map_scoped_action(None,Message::Tool(Tool::MapSelect)))));
             let strip=container(column![quick,finish].spacing(TOOL_GAP)
                 .align_x(iced::Alignment::Center)).padding(4).style(popup_box_style);
             toolbar_dropdown::adjacent_action(brush_color,strip.into())
@@ -881,6 +939,7 @@ impl App {
 
     fn map_canvas(&self, size: Size) -> Element<'_, Message> {
         let canvas = crate::clipped_canvas::ordered_clipped_canvas_with_viewport(MapCanvas {
+            drawing_scope:Some(self.map_ink_scope()),
             map: &self.map, offset: self.map_offset, selected: self.map_selected.as_deref(),
             multi: &self.map_multi, zoom: self.map_zoom, show_labels: self.map_labels_visible,
             name_preview: self.marker_name_preview(),
@@ -914,7 +973,7 @@ impl App {
                 .size(FONT_UI)
                 .padding([6, 8])
                 .style(input_style);
-            let field = Element::new(MarkerNameField { input, id: marker.id.clone() });
+            let field = world_form::local_clipboard_field(Element::new(MarkerNameField { input, id: marker.id.clone() }));
             layers.push(container(field)
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -991,9 +1050,9 @@ impl App {
                 let color_scope=self.map_marker_color_scope();
                 let input_scope=color_scope.clone();
                 fields = fields.push(hint("Цвет метки"))
-                    .push(text_input("#RRGGBB", &self.map_marker_color_input)
+                    .push(world_form::local_clipboard_field(text_input("#RRGGBB", &self.map_marker_color_input)
                         .on_input(move |value|Message::MapMarkerColorInput{value,scope:input_scope.clone()})
-                        .on_submit(Message::MapMarkerColorApply(color_scope.clone())).padding(6).style(input_style))
+                        .on_submit(Message::MapMarkerColorApply(color_scope.clone())).padding(6).style(input_style).into()))
                     .push(row![map_button("Применить",Message::MapMarkerColorApply(color_scope.clone())), map_button("По типу",Message::MapMarkerColorReset(color_scope))].spacing(3).wrap())
                     .push(self.map_swatches(true));
             }
@@ -1016,9 +1075,9 @@ impl App {
             let world_scope=self.map_endpoint_scope();
             let name_scope=self.map_route_name_scope();
             let input_scope=name_scope.clone();
-            fields = fields.push(text_input("Название маршрута", &self.map_connection_title)
+            fields = fields.push(world_form::local_clipboard_field(text_input("Название маршрута", &self.map_connection_title)
                     .on_input(move |value| Message::MapConnectionTitleInput{value,scope:input_scope.clone()})
-                    .on_submit(Message::MapConnectionRename(name_scope.clone())).padding(6).style(input_style));
+                    .on_submit(Message::MapConnectionRename(name_scope.clone())).padding(6).style(input_style).into()));
             if self.route_name_dirty() {
                 fields = fields.push(row![map_button("Сохранить имя", Message::MapConnectionRename(name_scope.clone())),
                     map_button("Отмена", Message::MapConnectionNameCancel(name_scope))].spacing(3).wrap());
@@ -1039,9 +1098,9 @@ impl App {
             if self.map_studio.details {
                 let color_scope=self.map_route_color_scope();
                 let input_scope=color_scope.clone();
-                fields = fields.push(text_input("#RRGGBB", &self.map_connection_color_input)
+                fields = fields.push(world_form::local_clipboard_field(text_input("#RRGGBB", &self.map_connection_color_input)
                     .on_input(move |value|Message::MapConnectionColorInput{value,scope:input_scope.clone()})
-                    .on_submit(Message::MapConnectionColorApply(color_scope.clone())).padding(6).style(input_style))
+                    .on_submit(Message::MapConnectionColorApply(color_scope.clone())).padding(6).style(input_style).into()))
                     .push(row![map_button("Применить",Message::MapConnectionColorApply(color_scope.clone())), map_button("Сбросить",Message::MapConnectionColorReset(color_scope))].spacing(3).wrap())
                     .push(self.map_swatches(false));
             }
@@ -1119,6 +1178,295 @@ mod tests {
         assert_eq!(app.project.as_ref().unwrap().page_id,id);
         app.show_tab(TabKind::Map);
         (dir,app)
+    }
+
+    #[test]
+    fn actual_map_text_fields_own_physical_russian_clipboard_and_save_only_target(){
+        use iced::advanced::{layout,renderer,widget::Tree,Layout,Shell,Clipboard,clipboard::Kind};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        #[derive(Default)]struct LocalClipboard(Option<String>);
+        impl Clipboard for LocalClipboard{
+            fn read(&self,_:Kind)->Option<String>{self.0.clone()}
+            fn write(&mut self,_:Kind,v:String){self.0=Some(v);}
+        }
+        let d=tempfile::tempdir().unwrap();let mut defects=Vec::new();
+        for size in [Size::new(1500.,800.),Size::new(1920.,900.)]{
+            let tag=format!("{}",size.width as u32);
+            settings::with_test_file(d.path().join(format!("settings-{tag}.json")),||{
+                let path=d.path().join(format!("map-{tag}.nw"));let db=ProjectDatabase::open(&path).unwrap();
+                let page=db.create_page("QA Рукопись",PageKind::Page,None).unwrap();
+                db.update_page(page,&PagePatch{content:Some("<p>Не изменять рукопись.</p>".into()),..Default::default()}).unwrap();
+                let mut map=MapData::default();
+                let a=map.add_marker("Башня QA","location",100.,180.);let b=map.add_marker("Порт QA","location",450.,180.);let c=map.add_marker("Лагерь QA","event",300.,410.);
+                assert!(map.set_marker_color(&a,"#123456"));
+                let route=map.add_connection(&a,&b,"Тропа QA").unwrap();let other_route=map.add_connection(&b,&c,"Не трогать").unwrap();
+                assert!(map.set_connection_color(&route,"#112233"));map.connections[0]["future_route"]=json!({"keep":[17,true]});
+                map.add_drawing(&[(12.125,30.125),(44.25,34.75)]);map.drawings[0]["future_ink"]=json!(["keep",17]);
+                let mut expected=map.to_value();expected["future_root"]=json!({"opaque":[false,7]});expected["markers"][2]["future_marker"]=json!({"keep":6});
+                let (file,suffix)=db.create_map_file_verified(None,Some(expected.clone())).unwrap();let key=format!("{}{}",writer_world_core::map_model::SETTING_KEY,suffix);
+                let mut second=expected.clone();second["markers"][0]["title"]=json!("Другая карта");
+                let (other_file,other_suffix)=db.create_map_file_verified(None,None).unwrap();
+                let other_key=format!("{}{}",writer_world_core::map_model::SETTING_KEY,other_suffix);
+                db.set_project_setting(&other_key,&second).unwrap();let other_original=db.get_project_setting_raw(&other_key).unwrap();
+                let original_pages=db.list_pages().unwrap();let original_page=db.get_page(page).unwrap().unwrap();
+                let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();let send=|app:&mut App,m:Message|{let _=app.update(m);};
+                send(&mut app,Message::MainWindowOpened(win));app.open_path(path.clone());send(&mut app,Message::WindowResized(win,size.width,size.height));app.show_pages=true;app.show_world=true;
+                app.settings.detached_panels.clear();app.settings.detached_group_open=false;
+                send(&mut app,Message::SetToolPosition("top".into()));send(&mut app,Message::Tool(if size.width>1500.{Tool::SetDark}else{Tool::SetLight}));send(&mut app,Message::TreeSelect(file));
+                assert_eq!(app.active_map_file,Some(file));assert!(app.map_reselect_is_current());app.map_zoom=1.;app.map_offset=(0.,0.);app.map_labels_visible=true;
+                let viewport=Rectangle::with_size(size);let mut tree=Tree::empty();let mut cb=LocalClipboard::default();
+                let software=||Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                let draw=|app:&App,tree:&mut Tree,stage:Option<&str>|{
+                    let el=app.main_view();tree.diff(el.as_widget());let mut r=software();let node=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let theme=app.theme();let palette=theme.extended_palette();
+                    el.as_widget().draw(tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+                    let Renderer::Secondary(mut skia)=r else{panic!()};let mut labels=Vec::new();
+                    for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+                        let name=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|line|line.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+                        if let(Some(name),Some(bounds))=(name,t.visible_bounds()){labels.push((name,bounds*item.transformation()));}
+                    }}}
+                    if let(Some(stage),Some(dir))=(stage,std::env::var_os("WW_MAP_KEY_FRAMES")){
+                        let(w,h)=(size.width as u32,size.height as u32);let mut pic=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();
+                        let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),1.);
+                        skia.draw::<&str>(&mut pic.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
+                        pic.save_png(PathBuf::from(dir).join(format!("{tag}-{stage}.png"))).unwrap();
+                    }
+                    labels
+                };
+                let native=|app:&mut App,tree:&mut Tree,cb:&mut LocalClipboard,at:Point,event:Event|{
+                    let mut view=app.main_view();tree.diff(view.as_widget());let r=software();let node=view.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+                    let mut out=vec![];let mut sh=Shell::new(&mut out);
+                    let status=view.as_widget_mut().on_event(tree,event.clone(),Layout::new(&node),mouse::Cursor::Available(at),&r,cb,&mut sh,&viewport);
+                    drop(sh);drop(view);
+                    for m in out.iter().cloned(){send(app,m);}
+                    let relay=App::keyboard_message(&event,status,win);if let Some(m)=relay.clone(){send(app,m);}
+                    if let Event::Keyboard(keyboard::Event::ModifiersChanged(mods))=&event {if status==event::Status::Ignored {send(app,Message::ModifiersChanged(win,*mods));}}
+                    eprintln!("MAPKEY {tag} {event:?} status={status:?}, native={out:?}, relay={relay:?}");
+                    (status,out)
+                };
+                let click=|app:&mut App,tree:&mut Tree,cb:&mut LocalClipboard,at:Point|{
+                    let mut messages=vec![];
+                    for ev in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{messages.extend(native(app,tree,cb,at,Event::Mouse(ev)).1);}
+                    send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));messages
+                };
+                let button=|app:&mut App,tree:&mut Tree,cb:&mut LocalClipboard,label:&str|{
+                    let labels=draw(app,tree,None);let at=labels.iter().rev().find(|(t,r)|t==label&&r.x>=0.&&r.x+r.width<=size.width&&r.y>=0.&&r.y+r.height<=size.height).unwrap_or_else(||panic!("actual button {label:?}: {labels:?}")).1.center();
+                    click(app,tree,cb,at)
+                };
+                let key_event=|app:&mut App,tree:&mut Tree,cb:&mut LocalClipboard,at:Point,ch:&str,code:keyboard::key::Code,ctrl:bool|{
+                    let k=Key::Character(ch.into());let mods=if ctrl{Modifiers::CTRL}else{Modifiers::empty()};
+                    native(app,tree,cb,at,Event::Keyboard(keyboard::Event::ModifiersChanged(mods)));
+                    let out=native(app,tree,cb,at,Event::Keyboard(keyboard::Event::KeyPressed{key:k.clone(),modified_key:k.clone(),physical_key:keyboard::key::Physical::Code(code),location:keyboard::Location::Standard,modifiers:mods,text:(!ctrl).then(||ch.into())}));
+                    native(app,tree,cb,at,Event::Keyboard(keyboard::Event::KeyReleased{key:k,location:keyboard::Location::Standard,modifiers:mods}));
+                    native(app,tree,cb,at,Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::empty())));out
+                };
+                let enter=|app:&mut App,tree:&mut Tree,cb:&mut LocalClipboard,at:Point|{
+                    native(app,tree,cb,at,Event::Keyboard(keyboard::Event::KeyPressed{key:Key::Named(Named::Enter),modified_key:Key::Named(Named::Enter),physical_key:keyboard::key::Physical::Code(keyboard::key::Code::Enter),location:keyboard::Location::Standard,modifiers:Modifiers::empty(),text:None})).1
+                };
+                let canvas=|app:&App,tree:&mut Tree|{
+                    let _=draw(app,tree,None);let sz=app.map_viewport_size();let rects=toolbar_dropdown::tests::geometry(app,tree,size).0;
+                    if let Some(r)=rects.iter().copied().find(|r|(r.width-sz.width).abs()<1.&&(r.height-sz.height).abs()<1.&&r.y>90.){return r;}
+                    if let Some(r)=rects.iter().copied().find(|r|(r.width-sz.width-205.).abs()<4.&&(r.height-sz.height).abs()<2.&&r.y>90.){return Rectangle::new(Point::new(r.x+if app.guide_docks_left(){r.width-sz.width}else{0.},r.y),sz);}
+                    Rectangle::new(Point::new(app.pane_width(PaneKind::Pages).unwrap_or(240.)+1.,148.),sz)
+                };
+                let select=|app:&mut App,tree:&mut Tree,cb:&mut LocalClipboard,marker:bool|{
+                    let r=canvas(app,tree);let model=if marker{Point::new(100.,180.)}else{Point::new(275.,180.)};
+                    let at=Point::new(r.x+model.x*app.map_zoom+app.map_offset.0,r.y+model.y*app.map_zoom+app.map_offset.1);
+                    let out=click(app,tree,cb,at);
+                    if marker{assert!(out.iter().any(|m|matches!(m,Message::MapPress{id,..}if id==&a)),"actual marker press {out:?}");assert_eq!(app.map_selected.as_deref(),Some(a.as_str()));}
+                    else{assert!(out.iter().any(|m|matches!(m,Message::MapContextSelectConnection(id)if id==&route)),"actual route click {out:?}");assert_eq!(app.map_connection_selected.as_deref(),Some(route.as_str()));}
+                };
+                let inspector_field=|app:&App,tree:&mut Tree,value:&str|{
+                    let r=canvas(app,tree);let labels=draw(app,tree,None);
+                    let (_,r)=labels.iter().rev().find(|(s,b)|s==value&&!r.contains(b.center())&&b.y>140.&&b.y+b.height<size.height-30.).unwrap_or_else(||panic!("actual value {value:?}: {labels:?}"));
+                    r.center()
+                };
+                let verify=|app:&App,expected:&Value|{
+                    assert_eq!(app.active_map_file,Some(file));assert_eq!(db.get_project_setting_raw(&other_key).unwrap(),other_original);assert_eq!(db.list_pages().unwrap(),original_pages);
+                    assert_eq!(db.get_project_setting(&key).unwrap().as_ref(),Some(expected));
+                    assert_eq!(db.get_project_setting_raw(&key).unwrap().as_deref(),Some(serde_json::to_string(expected).unwrap().as_str()));
+                    assert_eq!(app.map,MapData::from_value(Some(expected.clone())));assert_eq!(db.get_page(page).unwrap().unwrap(),original_page);
+                };
+                let value=|app:&App,kind:u8|match kind{0=>app.map_rename_text.clone(),1=>app.map_marker_color_input.clone(),2=>app.map_connection_title.clone(),3=>app.map_connection_color_input.clone(),_=>app.map_marker_search.clone()};
+                let mut exercise=|app:&mut App,tree:&mut Tree,cb:&mut LocalClipboard,at:Point,kind:u8,original:&str,target:&str,expected:&Value|{
+                    assert_eq!(value(app,kind),original);
+                    let before_raw=db.get_project_setting_raw(&key).unwrap();let before_map=app.map.clone();let camera=(app.map_zoom,app.map_offset);let selection=(app.map_selected.clone(),app.map_connection_selected.clone(),app.map_multi.clone());
+                    let history=format!("{:?}",app.map_studio.ink_history);let writes=app.project.as_ref().unwrap().db.connection().total_changes();
+                    click(app,tree,cb,at);
+                    let select=key_event(app,tree,cb,at,"ф",keyboard::key::Code::KeyA,true).0;
+                    cb.0=None;let copy=key_event(app,tree,cb,at,"с",keyboard::key::Code::KeyC,true).0;let copied=cb.0.as_deref()==Some(original);
+                    let (cut,cut_messages)=key_event(app,tree,cb,at,"ч",keyboard::key::Code::KeyX,true);let cleared=value(app,kind).is_empty();
+                    cb.0=Some(target.into());let paste=key_event(app,tree,cb,at,"м",keyboard::key::Code::KeyV,true).0;let pasted=value(app,kind)==target;
+                    key_event(app,tree,cb,at,"ф",keyboard::key::Code::KeyA,true);key_event(app,tree,cb,at,"!",keyboard::key::Code::Digit1,false);let replaced=value(app,kind)=="!";
+                    let preserved=(app.map_selected.clone(),app.map_connection_selected.clone(),app.map_multi.clone())==selection;
+                    eprintln!("MAPFIELD {tag} kind={kind}: select={select:?} copy={copy:?}/{copied} cut={cut:?}/{cleared} paste={paste:?}/{pasted} replace={replaced} selection={preserved} value={:?}",value(app,kind));
+                    draw(app,tree,Some(&format!("field-{kind}-ru")));
+                    if !(copied&&cleared&&pasted&&replaced&&preserved){defects.push(format!("{tag} map field {kind} local={copied}/{cleared}/{pasted}/{replaced} selection={preserved}"));}
+                    // Existing native focused text fields own Ctrl+Z/Y
+                    // without an isolated local undo stack; don't relay the
+                    // drawing history action while a text input is focused.
+                    let before_undo=value(app,kind);
+                    let (undo,undo_messages)=key_event(app,tree,cb,at,"я",keyboard::key::Code::KeyZ,true);
+                    let (redo,redo_messages)=key_event(app,tree,cb,at,"н",keyboard::key::Code::KeyY,true);
+                    eprintln!("MAPFOCUS {tag} kind={kind}: RU Z={undo:?} Y={redo:?} value unchanged={}",value(app,kind)==before_undo);
+                    assert_eq!((undo,redo),(event::Status::Captured,event::Status::Captured));
+                    assert!(undo_messages.is_empty()&&redo_messages.is_empty());
+                    assert_eq!(value(app,kind),before_undo);
+                    if kind==1||kind==3{
+                        // The intermediate ! is invalid HEX. Actual Enter
+                        // invokes the existing validator; nothing stored.
+                        let messages=enter(app,tree,cb,at);
+                        assert!(messages.iter().any(|m|if kind==1{matches!(m,Message::MapMarkerColorApply(_))}else{matches!(m,Message::MapConnectionColorApply(_))}));
+                        assert!(app.status.contains("#RRGGBB"),"actual invalid HEX feedback {}",app.status);assert_eq!(value(app,kind),before_undo);
+                    }
+                    assert_eq!((app.map_zoom,app.map_offset),camera);assert_eq!(app.map,before_map);assert_eq!(format!("{:?}",app.map_studio.ink_history),history);
+                    assert_eq!(db.get_project_setting_raw(&key).unwrap(),before_raw);assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),writes);
+                    // Latin positive control and fixture recovery, then leave
+                    // the intended final exact clipboard value for real Save.
+                    key_event(app,tree,cb,at,"a",keyboard::key::Code::KeyA,true);cb.0=Some(original.into());key_event(app,tree,cb,at,"v",keyboard::key::Code::KeyV,true);assert_eq!(value(app,kind),original);
+                    key_event(app,tree,cb,at,"ф",keyboard::key::Code::KeyA,true);cb.0=Some(target.into());key_event(app,tree,cb,at,"м",keyboard::key::Code::KeyV,true);
+                    let queued=cut_messages.into_iter().find(|m|matches!(m,Message::MapMarkerColorInput{value,..}|Message::MapConnectionTitleInput{value,..}|Message::MapConnectionColorInput{value,..}if value.is_empty()));
+                    if value(app,kind)!=target {key_event(app,tree,cb,at,"a",keyboard::key::Code::KeyA,true);cb.0=Some(target.into());key_event(app,tree,cb,at,"v",keyboard::key::Code::KeyV,true);}
+                    assert_eq!(value(app,kind),target);verify(app,expected);
+                    assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),writes);
+                    queued
+                };
+
+                select(&mut app,&mut tree,&mut cb,true);assert!(button(&mut app,&mut tree,&mut cb,"Переименовать…").iter().any(|m|matches!(m,Message::MapScopedAction{action,..}if matches!(action.as_ref(),Message::MapBeginRename(id)if id==&a))));
+                let r=canvas(&app,&mut tree);let local=marker_name_bounds(Point::new(100.,180.),r.size());let at=Point::new(r.x+local.center_x(),r.y+local.center_y());
+                exercise(&mut app,&mut tree,&mut cb,at,0,"Башня QA","Башня новая",&expected);
+                assert!(enter(&mut app,&mut tree,&mut cb,at).iter().any(|m|matches!(m,Message::MapFinishRename{id,blur:false}if id==&a)));
+                expected["markers"][0]["title"]=json!("Башня новая");verify(&app,&expected);assert!(app.map_studio.renaming.is_none());
+                assert!(button(&mut app,&mut tree,&mut cb,"Оформление").iter().any(|m|matches!(m,Message::MapToggleDetails)));
+                let at=inspector_field(&app,&mut tree,"#123456");
+                let marker_late=exercise(&mut app,&mut tree,&mut cb,at,1,"#123456","#ABCDEF",&expected);
+                assert!(button(&mut app,&mut tree,&mut cb,"Применить").iter().any(|m|matches!(m,Message::MapMarkerColorApply(_))));
+                expected["markers"][0]["color"]=json!("#ABCDEF");verify(&app,&expected);
+                let m=marker_late.expect("actual native empty marker HEX callback from before Save");send(&mut app,m);assert_eq!(app.map_marker_color_input,"#ABCDEF");assert!(app.status.contains("изменились"));verify(&app,&expected);
+                draw(&app,&mut tree,Some("marker-saved"));
+
+                select(&mut app,&mut tree,&mut cb,false);
+                let at=inspector_field(&app,&mut tree,"Тропа QA");
+                let route_late=exercise(&mut app,&mut tree,&mut cb,at,2,"Тропа QA","Новый путь",&expected);
+                assert!(app.route_name_dirty());
+                assert!(button(&mut app,&mut tree,&mut cb,"Сохранить имя").iter().any(|m|matches!(m,Message::MapConnectionRename(_))));
+                expected["connections"][0]["title"]=json!("Новый путь");verify(&app,&expected);assert!(!app.route_name_dirty());
+                let m=route_late.expect("actual native empty route title callback from before Save");send(&mut app,m);assert_eq!(app.map_connection_title,"Новый путь");assert!(app.status.contains("изменились"));verify(&app,&expected);
+                if !app.map_studio.details {assert!(button(&mut app,&mut tree,&mut cb,"Цвет маршрута").iter().any(|m|matches!(m,Message::MapToggleDetails)));}
+                let at=inspector_field(&app,&mut tree,"#112233");
+                let color_late=exercise(&mut app,&mut tree,&mut cb,at,3,"#112233","#C0FFEE",&expected);
+                assert!(button(&mut app,&mut tree,&mut cb,"Применить").iter().any(|m|matches!(m,Message::MapConnectionColorApply(_))));
+                expected["connections"][0]["color"]=json!("#C0FFEE");verify(&app,&expected);
+                let m=color_late.expect("actual native empty route HEX callback from before Save");send(&mut app,m);assert_eq!(app.map_connection_color_input,"#C0FFEE");assert!(app.status.contains("изменились"));verify(&app,&expected);
+                draw(&app,&mut tree,Some("route-saved"));
+
+                let (_,m)=toolbar_dropdown::tests::locate(&app,&mut tree,size,false,|r|r.width<=TOOL_BTN+2.&&r.height>=TOOL_BTN-1.,|m|matches!(m,Message::MarkerBrowserToggle));send(&mut app,m);assert!(app.browser_open);
+                let at=inspector_field(&app,&mut tree,"Название или тип…");click(&mut app,&mut tree,&mut cb,at);
+                cb.0=Some("Башня".into());key_event(&mut app,&mut tree,&mut cb,at,"v",keyboard::key::Code::KeyV,true);assert_eq!(app.map_marker_search,"Башня");
+                exercise(&mut app,&mut tree,&mut cb,at,4,"Башня","Порт",&expected);assert!(app.browser_open);
+                let area=canvas(&app,&mut tree);let labels=draw(&app,&mut tree,Some("search-filtered"));let at=labels.iter().find(|(s,r)|s=="Порт QA"&&!area.contains(r.center())).unwrap().1.center();
+                assert!(click(&mut app,&mut tree,&mut cb,at).iter().any(|m|matches!(m,Message::MarkerPick{id,..}if id==&b)));
+                assert_eq!(app.map_selected.as_deref(),Some(b.as_str()));assert!(!app.browser_open);verify(&app,&expected);
+                assert_eq!(app.map.connection(&other_route).unwrap()["title"],"Не трогать");
+                send(&mut app,Message::TreeSelect(other_file));assert_eq!(db.get_project_setting_raw(&other_key).unwrap(),other_original);
+                send(&mut app,Message::TreeSelect(file));verify(&app,&expected);
+                draw(&app,&mut tree,Some("reopened"));
+                let reopen=ProjectDatabase::open_read_only(&path).unwrap();assert_eq!(reopen.get_project_setting(&key).unwrap(),Some(expected));assert_eq!(reopen.get_project_setting_raw(&other_key).unwrap(),other_original);
+            });
+        }
+        assert!(defects.is_empty(),"actual map Russian clipboard defects: {defects:#?}");
+    }
+
+    #[test]
+    fn actual_old_map_brush_eraser_and_release_never_retarget_new_atlas(){
+        use crate::toolbar_dropdown::tests::{locate,event_at,frame};
+        use iced::advanced::widget::Tree;
+        let td=tempfile::tempdir().unwrap();settings::with_test_file(td.path().join("settings.json"),||{
+            let path=td.path().join("map-owners.nw");let db=ProjectDatabase::open(&path).unwrap();let chapter=db.create_page("Рукопись",PageKind::Page,None).unwrap();
+            db.update_page(chapter,&PagePatch{content:Some("<p>Не изменять рукопись</p>".into()),..Default::default()}).unwrap();
+            let make_map=|name:&str|{let mut map=MapData::default();let a=map.add_marker(name,"location",100.,100.);let b=map.add_marker("Маршрут","location",200.,150.);map.add_connection(&a,&b,"Сохранить маршрут");map.connections[0]["opaque"]=json!({"keep":[1,2,"данные"]});
+                map.drawings.push(json!({"points":[[0.,250.],[1000.,250.]],"width":4.,"color":"#ce3322","opaque":{"keep":true}}));
+                map.drawings.push(json!({"points":[[0.,400.],[1000.,400.]],"width":2.,"color":"#224477","opaque":"second"}));map};
+            let map_a=make_map("Первая метка");let map_b=make_map("Вторая метка");
+            let(a,sa)=db.create_map_file_verified(None,Some(map_a.to_value())).unwrap();let(b,sb)=db.create_map_file_verified(None,None).unwrap();
+            let key_a=format!("{}{}",writer_world_core::map_model::SETTING_KEY,sa);let key_b=format!("{}{}",writer_world_core::map_model::SETTING_KEY,sb);let mut b_value=map_b.to_value();b_value["root_opaque"]=json!({"keep":[42,true,"данные"]});db.set_project_setting(&key_b,&b_value).unwrap();
+            let original_a=db.get_project_setting_raw(&key_a).unwrap().unwrap();let original_b=db.get_project_setting_raw(&key_b).unwrap().unwrap();let text=db.get_page(chapter).unwrap().unwrap();
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));app.open_path(path.clone());app.show_pages=true;app.show_world=true;
+            let size=Size::new(1500.,800.);let _=app.update(Message::WindowResized(win,size.width,size.height));let _=app.update(Message::SetToolPosition("top".into()));let mut tree=Tree::empty();
+            let deliver=|app:&mut App,m|{let _=app.update(m);};
+            let open_map=|app:&mut App,tree:&mut Tree,id|{let(_,m)=locate(app,tree,size,false,|r|r.x<225.&&r.y>65.&&r.height>18.,|m|matches!(m,Message::TreeSelect(selected)if *selected==id));deliver(app,m);assert_eq!(app.active_map_file,Some(id));assert!(app.map_view);app.map_zoom=1.;app.map_offset=(0.,0.);};
+            let trigger=|app:&App,tree:&mut Tree|locate(app,tree,size,false,|r|(r.width-48.).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2,|m|matches!(m.map_ink_intent(),Message::MapBrushPalette)).1;
+            let open_brush=|app:&mut App,tree:&mut Tree|{let m=trigger(app,tree);deliver(app,m);deliver(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));};
+            let eraser=|app:&App,tree:&mut Tree|locate(app,tree,size,true,|r|(r.height-TOOL_BTN).abs()<0.2&&r.width>100.,|m|matches!(m.map_ink_intent(),Message::MapEraserToggle)).1;
+            let finish=|app:&App,tree:&mut Tree|locate(app,tree,size,true,|r|(r.width-DRAW_FINISH_W).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2,|m|matches!(m.map_ink_intent(),Message::MapScopedAction{action,..}if matches!(action.as_ref(),Message::Tool(Tool::MapSelect)))).1;
+            let gesture=|app:&App,tree:&mut Tree,p:Point,e:mouse::Event|{
+                let(st,msgs)=event_at(app,tree,size,p,Event::Mouse(e));assert_eq!(st,event::Status::Captured,"native atlas gesture {p:?} {msgs:?}");
+                msgs.into_iter().find(|m|matches!(m.map_ink_intent(),Message::MapDrawStart{..}|Message::MapDrawMove{..}|Message::MapEraseFinishAt{..}|Message::MapDrawFinish)).expect("native map ink canvas callback")
+            };
+            open_map(&mut app,&mut tree,a);let old_trigger=trigger(&app,&mut tree);open_brush(&mut app,&mut tree);let old_finish=finish(&app,&mut tree);open_brush(&mut app,&mut tree);
+            let old_eraser=eraser(&app,&mut tree);deliver(&mut app,old_eraser.clone());assert!(app.map_studio.erasing);
+            let p=Point::new(650.,320.);let q=Point::new(650.,430.);let end=Point::new(810.,580.);
+            let m=gesture(&app,&mut tree,p,mouse::Event::ButtonPressed(mouse::Button::Left));let old_begin=m.clone();deliver(&mut app,m);
+            let m=gesture(&app,&mut tree,q,mouse::Event::CursorMoved{position:q});let old_move=m.clone();deliver(&mut app,m);
+            let old_release=gesture(&app,&mut tree,end,mouse::Event::ButtonReleased(mouse::Button::Left));
+            assert_eq!(db.get_project_setting_raw(&key_a).unwrap().as_deref(),Some(original_a.as_str()));
+            open_map(&mut app,&mut tree,b);assert!(!app.map_drawing_mode);
+            deliver(&mut app,old_trigger);let wrong_trigger=app.map_drawing_mode;
+            if !app.map_drawing_mode{open_brush(&mut app,&mut tree);}assert!(app.map_drawing_mode);
+            let old_same_finish=finish(&app,&mut tree);open_brush(&mut app,&mut tree);assert!(app.map_studio.brush_palette_open);
+            deliver(&mut app,old_same_finish);let wrong_same_finish=!app.map_drawing_mode||!app.map_studio.brush_palette_open;
+            if !app.map_drawing_mode{open_brush(&mut app,&mut tree);}if !app.map_studio.brush_palette_open{open_brush(&mut app,&mut tree);}
+            deliver(&mut app,old_eraser);let wrong_eraser=app.map_studio.erasing||!app.map_studio.brush_palette_open;
+            if app.map_studio.brush_palette_open{let m=eraser(&app,&mut tree);deliver(&mut app,m);}
+            assert!(app.map_studio.erasing&&app.map_drawing_mode);
+            deliver(&mut app,old_finish);let wrong_finish=!app.map_drawing_mode;assert!(!wrong_finish,"existing cross-atlas Finish scope");
+            let p=Point::new(700.,325.);let q=Point::new(700.,455.);let end=Point::new(700.,470.);
+            let m=gesture(&app,&mut tree,p,mouse::Event::ButtonPressed(mouse::Button::Left));
+            let Message::MapDrawStart{x,y}=m.map_ink_intent()else{panic!("actual model origin")};let origin=Point::new(p.x-*x as f32,p.y-*y as f32);deliver(&mut app,m);
+            let m=gesture(&app,&mut tree,q,mouse::Event::CursorMoved{position:q});deliver(&mut app,m);
+            let draft=app.map_drawing_points.clone();let preview=app.map_studio.eraser_preview.as_ref().unwrap();
+            let fragments=preview.fragments(0).expect("native sweep intersects only first stroke").to_vec();assert_eq!(fragments.len(),2);assert!(preview.fragments(1).is_none());
+            let mut expected=fragments;expected.push(map_b.drawings[1].clone());
+            let writes=app.project.as_ref().unwrap().db.connection().total_changes();
+            deliver(&mut app,old_begin);deliver(&mut app,old_move);assert_eq!(app.map_drawing_points,draft);
+            deliver(&mut app,old_release);let wrong_release=db.get_project_setting_raw(&key_b).unwrap().as_deref()!=Some(original_b.as_str())||app.map_drawing_points!=draft;
+            assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),writes);
+            frame(&app,&mut tree,size,1.,"old-atlas-release-over-fresh-eraser");
+            if !wrong_release{let m=gesture(&app,&mut tree,end,mouse::Event::ButtonReleased(mouse::Button::Left));deliver(&mut app,m);}
+            assert_eq!(db.get_project_setting_raw(&key_a).unwrap().as_deref(),Some(original_a.as_str()));assert_eq!(db.get_page(chapter).unwrap().unwrap(),text);
+            eprintln!("old atlas native brush trigger retarget={wrong_trigger}, palette eraser retarget={wrong_eraser}, cross-atlas Finish retarget={wrong_finish}, Finish before new palette retarget={wrong_same_finish}, canvas release retarget={wrong_release}");
+            assert!(!wrong_trigger&&!wrong_eraser&&!wrong_finish&&!wrong_same_finish&&!wrong_release,"old map drawing action escaped its original atlas/gesture");
+            assert_eq!(app.map.drawings,expected);let erased=db.get_project_setting_raw(&key_b).unwrap().unwrap();
+            let mut expected_value=b_value.clone();expected_value["drawings"]=json!(expected);assert_eq!(serde_json::from_str::<Value>(&erased).unwrap(),expected_value);
+            frame(&app,&mut tree,size,1.,"native-map-local-erase-committed");
+            crate::toolbar_dropdown::tests::actual_history_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyZ,"я",Modifiers::CTRL);assert_eq!(db.get_project_setting_raw(&key_b).unwrap().as_deref(),Some(original_b.as_str()));
+            crate::toolbar_dropdown::tests::actual_history_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyY,"н",Modifiers::CTRL);assert_eq!(db.get_project_setting_raw(&key_b).unwrap().as_deref(),Some(erased.as_str()));
+            // The currently painted pencil strip and same-atlas new physical
+            // gesture have their own scope; a previous completed release
+            // must not commit the next stroke early.
+            let(_,m)=locate(&app,&mut tree,size,true,|r|(r.width-TOOL_BTN).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2,|m|matches!(m.map_ink_intent(),Message::MapScopedAction{action,..}if matches!(action.as_ref(),Message::MapAdjacentTool(false))));deliver(&mut app,m);assert!(app.map_drawing_mode&&!app.map_studio.erasing);
+            let p=Point::new(550.,500.);let q=Point::new(590.,525.);
+            let m=gesture(&app,&mut tree,p,mouse::Event::ButtonPressed(mouse::Button::Left));deliver(&mut app,m);let m=gesture(&app,&mut tree,q,mouse::Event::CursorMoved{position:q});deliver(&mut app,m);
+            let first_points=app.map_drawing_points.clone();let first_color=app.map_studio.brush_color().into_owned();
+            let m=gesture(&app,&mut tree,q,mouse::Event::ButtonReleased(mouse::Button::Left));let old_pencil_release=m.clone();deliver(&mut app,m);
+            let first_raw=db.get_project_setting_raw(&key_b).unwrap().unwrap();let last=app.map.drawings.last().unwrap();
+            assert_eq!(last["points"],json!(first_points.iter().map(|&(x,y)|[x,y]).collect::<Vec<_>>()));assert_eq!(last["color"],json!(first_color));
+            let p=Point::new(800.,500.);let q=Point::new(840.,535.);
+            let m=gesture(&app,&mut tree,p,mouse::Event::ButtonPressed(mouse::Button::Left));deliver(&mut app,m);let m=gesture(&app,&mut tree,q,mouse::Event::CursorMoved{position:q});deliver(&mut app,m);
+            let points=app.map_drawing_points.clone();deliver(&mut app,old_pencil_release);assert_eq!(app.map_drawing_points,points);assert_eq!(db.get_project_setting_raw(&key_b).unwrap().as_deref(),Some(first_raw.as_str()));
+            let m=gesture(&app,&mut tree,q,mouse::Event::ButtonReleased(mouse::Button::Left));deliver(&mut app,m);assert_eq!(app.map.drawings.last().unwrap()["points"],json!(points.iter().map(|&(x,y)|[x,y]).collect::<Vec<_>>()));
+            let final_raw=db.get_project_setting_raw(&key_b).unwrap().unwrap();let mut persisted:Value=serde_json::from_str(&final_raw).unwrap();let mut expected_root=b_value.clone();persisted.as_object_mut().unwrap().remove("drawings");expected_root.as_object_mut().unwrap().remove("drawings");assert_eq!(persisted,expected_root);
+            let m=finish(&app,&mut tree);deliver(&mut app,m);assert!(!app.map_drawing_mode);
+            // Real map selection still wins over drawing after Finish;
+            // current marker and route remain usable and untouched.
+            let marker=&map_b.markers[0];let mp=Point::new(origin.x+marker.x as f32,origin.y+marker.y as f32);
+            let(_,msgs)=event_at(&app,&mut tree,size,mp,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));let m=msgs.into_iter().find(|m|matches!(m,Message::MapPress{id,..}if id==&marker.id)).expect("native current marker selection");deliver(&mut app,m);
+            let(_,msgs)=event_at(&app,&mut tree,size,mp,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));for m in msgs{deliver(&mut app,m);}assert_eq!(app.map_selected.as_deref(),Some(marker.id.as_str()));
+            let rp=Point::new(origin.x+150.,origin.y+125.);let(_,msgs)=event_at(&app,&mut tree,size,rp,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));let m=msgs.into_iter().find(|m|matches!(m,Message::MapContextSelectConnection(_))).expect("native current route selection");deliver(&mut app,m);assert_eq!(app.map_connection_selected.as_deref(),map_b.connections[0]["id"].as_str());
+            assert_eq!(db.get_project_setting_raw(&key_b).unwrap().as_deref(),Some(final_raw.as_str()));
+            frame(&app,&mut tree,size,1.,"native-map-marker-route-after-finish");
+            open_map(&mut app,&mut tree,a);open_map(&mut app,&mut tree,b);assert!(!app.map_drawing_mode);
+            let reopened=ProjectDatabase::open(&path).unwrap();assert_eq!(reopened.get_project_setting_raw(&key_a).unwrap().as_deref(),Some(original_a.as_str()));assert_eq!(reopened.get_project_setting_raw(&key_b).unwrap().as_deref(),Some(final_raw.as_str()));assert_eq!(reopened.get_page(chapter).unwrap().unwrap(),text);
+        });
     }
 
     #[test]
@@ -1371,6 +1719,193 @@ mod tests {
         enter(&mut app,&mut tree,Point::new(241.+local.center_x(),148.+local.center_y()),"QA",true,&b);
         let mut expected=original.clone();expected.rename_marker(&b,"QA");assert_eq!(app.map,expected);assert_eq!(MapData::load(&app.project.as_ref().unwrap().db).unwrap(),expected);assert_eq!(expected.connection(&route),original.connection(&route));
         let reopened=ProjectDatabase::open(app.project.as_ref().unwrap().db.path()).unwrap();assert_eq!(MapData::load(&reopened).unwrap(),expected);
+    }
+
+    #[test]
+    fn actual_map_inspector_conflict_cancel_reload_and_retry_keeps_exact_saved_map(){
+        use iced::advanced::{layout,renderer,widget::Tree,Layout,Shell};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let (dir,mut app)=project();
+        let a=app.map.add_marker("Башня QA","location",100.,180.);
+        let b=app.map.add_marker("Порт QA","location",450.,180.);
+        let c=app.map.add_marker("Лагерь QA","event",300.,410.);
+        let route=app.map.add_connection(&a,&b,"Тропа QA").unwrap();
+        let other_route=app.map.add_connection(&b,&c,"Не трогать").unwrap();
+        app.map.connections[0]["future_route"]=json!({"keep":[17,true]});
+        app.map.add_drawing(&[(12.125,30.125),(44.25,34.75)]);
+        let source_bg=dir.path().join("qa-background.png");let source_marker=dir.path().join("qa-marker.png");
+        image::RgbaImage::from_pixel(32,16,image::Rgba([30,60,90,255])).save(&source_bg).unwrap();
+        image::RgbaImage::from_pixel(16,24,image::Rgba([90,20,55,255])).save(&source_marker).unwrap();
+        let db=&app.project.as_ref().unwrap().db;
+        let bg=db.add_asset(&source_bg).unwrap();let portrait=db.add_asset(&source_marker).unwrap();
+        let paths=[db.resolve_asset_path(&bg),db.resolve_asset_path(&portrait)];
+        let asset_bytes=paths.iter().map(|p|std::fs::read(p).unwrap()).collect::<Vec<_>>();
+        app.map.set_background_asset(&bg);assert!(app.map.set_marker_image(&c,&portrait));assert!(app.save_map());
+        let file=app.active_map_file.unwrap();let db_path=app.project.as_ref().unwrap().db.path().to_path_buf();
+        let external=ProjectDatabase::open(&db_path).unwrap();let suffix=app.project.as_ref().unwrap().db.map_suffix();
+        external.set_active_map(&suffix);let key=format!("{}{}",writer_world_core::map_model::SETTING_KEY,suffix);
+        let mut expected=external.get_project_setting(&key).unwrap().unwrap();
+        expected["future_root"]=json!({"opaque":[false,7]});expected["markers"][2]["future_marker"]=json!({"keep":6});
+        external.set_project_setting(&key,&expected).unwrap();
+        let (other_file,other_suffix)=external.create_map_file_verified(None,None).unwrap();
+        let other_key=format!("{}{}",writer_world_core::map_model::SETTING_KEY,other_suffix);
+        external.set_project_setting(&other_key,&expected).unwrap();
+        let other_original=external.get_project_setting_raw(&other_key).unwrap();
+        let pages=external.list_pages().unwrap();
+        let win=app.main_window_opening.unwrap();let size=Size::new(1500.,800.);let viewport=Rectangle::with_size(size);
+        let send=|app:&mut App,m:Message|{let _=app.update(m);};
+        send(&mut app,Message::MainWindowOpened(win));send(&mut app,Message::WindowResized(win,size.width,size.height));
+        app.show_pages=true;app.show_world=true;app.settings.detached_panels.clear();app.settings.detached_group_open=false;
+        send(&mut app,Message::Tool(Tool::SetDark));send(&mut app,Message::MapReload);
+        assert_eq!(app.active_map_file,Some(file));assert_ne!(file,other_file);
+        app.map_zoom=1.;app.map_offset=(0.,0.);app.map_labels_visible=true;
+        let settle=|app:&mut App|{let _=app.update(Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));};
+        let software=||Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+        let mut tree=Tree::empty();
+        let draw=|app:&App,tree:&mut Tree,stage:Option<&str>|{
+            let el=app.main_view();tree.diff(el.as_widget());let mut r=software();let node=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let theme=app.theme();let palette=theme.extended_palette();
+            el.as_widget().draw(tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+            let Renderer::Secondary(mut skia)=r else{panic!()};let mut labels=Vec::new();
+            for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+                let name=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+                if let(Some(name),Some(bounds))=(name,t.visible_bounds()){labels.push((name,bounds*item.transformation()));}
+            }}}
+            if let(Some(stage),Some(dir))=(stage,std::env::var_os("WW_DROPDOWN_FRAME_DIR")){
+                let mut pix=tiny_skia::Pixmap::new(1500,800).unwrap();let mut mask=tiny_skia::Mask::new(1500,800).unwrap();
+                let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(1500,800),1.);
+                skia.draw::<&str>(&mut pix.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
+                pix.save_png(PathBuf::from(dir).join(format!("{stage}.png"))).unwrap();
+            }
+            labels
+        };
+        let dispatch=|app:&App,tree:&mut Tree,at:Point,event:Event|{
+            let mut el=app.main_view();tree.diff(el.as_widget());let r=software();let node=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let mut msgs=Vec::new();let mut cb=iced::advanced::clipboard::Null;let mut sh=Shell::new(&mut msgs);
+            let status=el.as_widget_mut().on_event(tree,event,Layout::new(&node),mouse::Cursor::Available(at),&r,&mut cb,&mut sh,&viewport);drop(sh);(status,msgs)
+        };
+        let apply=|app:&mut App,msgs:Vec<Message>|{for m in msgs{send(app,m);}settle(app);};
+        let click=|app:&mut App,tree:&mut Tree,at:Point|{let msgs=toolbar_dropdown::tests::click(app,tree,size,at);apply(app,msgs.clone());msgs};
+        let canvas=|app:&App,tree:&mut Tree|{
+            let _=draw(app,tree,None);let s=app.map_viewport_size();
+            let rects=toolbar_dropdown::tests::geometry(app,tree,size).0;
+            if let Some(r)=rects.iter().copied().find(|r|(r.width-s.width).abs()<1.&&(r.height-s.height).abs()<1.&&r.y>90.){return r;}
+            // Responsive's outer layout is returned by geometry; the nested
+            // canvas reports its actual paint viewport from the renderer.
+            if let Some(r)=rects.iter().copied().find(|r|(r.width-s.width-205.).abs()<4.&&(r.height-s.height).abs()<2.&&r.y>90.){
+                return Rectangle::new(Point::new(r.x+if app.guide_docks_left(){r.width-s.width}else{0.},r.y),s);
+            }
+            // Same docked minimum layout used by the prior real inspector
+            // gesture regression. The click itself must emit the exact ID.
+            let origin=Point::new(app.pane_width(PaneKind::Pages).unwrap_or(240.)+1.,148.);
+            eprintln!("responsive viewport {s:?}, using docked origin {origin:?}");
+            Rectangle::new(origin,s)
+        };
+        let select=|app:&mut App,tree:&mut Tree,marker:bool|{
+            let r=canvas(app,tree);let model=if marker{Point::new(100.,180.)}else{Point::new(275.,180.)};
+            let at=Point::new(r.x+model.x*app.map_zoom+app.map_offset.0,r.y+model.y*app.map_zoom+app.map_offset.1);
+            let msgs=click(app,tree,at);
+            if marker{assert!(msgs.iter().any(|m|matches!(m,Message::MapPress{id,..}if id==&a)),"actual marker press {msgs:?}");assert_eq!(app.map_selected.as_deref(),Some(a.as_str()));}
+            else{assert!(msgs.iter().any(|m|matches!(m,Message::MapContextSelectConnection(id)if id==&route)),"actual route click {msgs:?}");assert_eq!(app.map_connection_selected.as_deref(),Some(route.as_str()));}
+        };
+        let button=|app:&mut App,tree:&mut Tree,name:&str|{
+            let labels=draw(app,tree,None);let (_,r)=labels.iter().rev().find(|(t,r)|t==name&&r.x>=0.&&r.x+r.width<=size.width&&r.y>=0.&&r.y+r.height<=size.height).unwrap_or_else(||panic!("actual button {name:?} not found: {labels:?}"));click(app,tree,r.center())
+        };
+        let key_event=|key:Key,code:keyboard::key::Code,mods:Modifiers,typed:Option<&str>|Event::Keyboard(keyboard::Event::KeyPressed{
+            key:key.clone(),modified_key:key,physical_key:keyboard::key::Physical::Code(code),location:keyboard::Location::Standard,modifiers:mods,text:typed.map(Into::into)});
+        let edit_input=|app:&mut App,tree:&mut Tree,at:Point,value:&str,kind:u8|{
+            click(app,tree,at);
+            apply(app,dispatch(app,tree,at,Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::CTRL))).1);
+            apply(app,dispatch(app,tree,at,key_event(Key::Character("a".into()),keyboard::key::Code::KeyA,Modifiers::CTRL,None)).1);
+            apply(app,dispatch(app,tree,at,Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::empty()))).1);
+            for ch in value.chars(){let v=ch.to_string();let (_,msgs)=dispatch(app,tree,at,key_event(Key::Character(v.clone().into()),keyboard::key::Code::KeyU,Modifiers::empty(),Some(&v)));
+                assert!(msgs.iter().any(|m|match kind{0=>matches!(m,Message::MapRenameInput{id,..}if id==&a),1=>matches!(m,Message::MapConnectionTitleInput{..}),_=>matches!(m,Message::MapConnectionColorInput{..})}),"actual title/color native input {msgs:?}");apply(app,msgs);
+            }
+        };
+        let inspect_input=|app:&App,tree:&mut Tree,value:&str|{
+            let labels=draw(app,tree,None);let (_,r)=labels.iter().rev().find(|(s,r)|s==value&&r.x>900.&&r.x<1134.&&r.y>140.&&r.y<720.).unwrap_or_else(||panic!("actual inspector value {value:?}: {labels:?}"));Point::new(r.x+10.,r.center_y())
+        };
+        let verify=|app:&App,expected:&Value,stored:bool|{
+            assert_eq!(app.active_map_file,Some(file));assert_eq!(external.get_project_setting_raw(&other_key).unwrap(),other_original);assert_eq!(external.list_pages().unwrap(),pages);
+            assert_eq!(external.get_project_setting(&key).unwrap().as_ref(),Some(expected));
+            assert_eq!(external.get_project_setting_raw(&key).unwrap().as_deref(),Some(serde_json::to_string(expected).unwrap().as_str()));
+            assert_eq!(paths.iter().map(|p|std::fs::read(p).unwrap()).collect::<Vec<_>>(),asset_bytes);
+            if stored{assert_eq!(app.map,MapData::from_value(Some(expected.clone())));assert!(app.map_image_handles.contains_key(&bg)&&app.map_image_handles.contains_key(&portrait));}
+        };
+        let mut violations=Vec::new();
+        // Real marker name edit, then exact concurrent saved map change.
+        select(&mut app,&mut tree,true);
+        let msgs=button(&mut app,&mut tree,"Переименовать…");assert!(msgs.iter().any(|m|matches!(m,Message::MapScopedAction{action,..}if matches!(action.as_ref(),Message::MapBeginRename(id)if id==&a))));
+        assert_eq!(app.map_studio.renaming.as_deref(),Some(a.as_str()));
+        let r=canvas(&app,&mut tree);let local=marker_name_bounds(Point::new(100.,180.),r.size());
+        let at=Point::new(r.x+local.center_x(),r.y+local.center_y());
+        edit_input(&mut app,&mut tree,at,"Мой",0);assert_eq!(app.map_rename_text,"Мой");
+        let before=app.map.clone();
+        expected["markers"][0]["title"]=json!("Внешняя башня");expected["markers"][1]["title"]=json!("Внешний порт");
+        external.set_project_setting(&key,&expected).unwrap();let writes=app.project.as_ref().unwrap().db.connection().total_changes();
+        let (_,msgs)=dispatch(&app,&mut tree,at,key_event(Key::Named(Named::Enter),keyboard::key::Code::Enter,Modifiers::empty(),None));
+        assert!(msgs.iter().any(|m|matches!(m,Message::MapFinishRename{id,blur:false}if id==&a)));apply(&mut app,msgs);
+        assert_eq!(app.map,before);assert_eq!(app.map_rename_text,"Мой");assert!(app.map_studio.rename_error.is_some());verify(&app,&expected,false);
+        draw(&app,&mut tree,Some("map-marker-conflict-dark"));
+        // Escape is routed by the same native keyboard subscription as the application.
+        let escape=key_event(Key::Named(Named::Escape),keyboard::key::Code::Escape,Modifiers::empty(),None);
+        let (status,msgs)=dispatch(&app,&mut tree,at,escape.clone());apply(&mut app,msgs);send(&mut app,App::keyboard_message(&escape,status,win).expect("native Escape relay"));
+        assert!(app.map_studio.renaming.is_none());assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),writes);
+        let labels=draw(&app,&mut tree,Some("map-marker-cancel-dark"));
+        if labels.iter().any(|(t,_)|t=="Обновить карту"){
+            let msgs=button(&mut app,&mut tree,"Обновить карту");assert!(msgs.iter().any(|m|matches!(m,Message::MapReload)));
+        }else{violations.push("marker conflict cancellation loses the actual reload button".to_owned());send(&mut app,Message::MapReload);}
+        verify(&app,&expected,true);
+        let labels=draw(&app,&mut tree,Some("map-marker-reload-dark"));
+        if !labels.iter().any(|(t,..)|t=="· Карта обновлена"){violations.push(format!("marker reload leaves misleading status {:?}",app.footer_notice()));}
+        select(&mut app,&mut tree,true);button(&mut app,&mut tree,"Переименовать…");
+        let r=canvas(&app,&mut tree);let local=marker_name_bounds(Point::new(100.,180.),r.size());let at=Point::new(r.x+local.center_x(),r.y+local.center_y());
+        assert_eq!(app.map_rename_text,"Внешняя башня");edit_input(&mut app,&mut tree,at,"Готово",0);
+        let (_,msgs)=dispatch(&app,&mut tree,at,key_event(Key::Named(Named::Enter),keyboard::key::Code::Enter,Modifiers::empty(),None));apply(&mut app,msgs);
+        expected["markers"][0]["title"]=json!("Готово");verify(&app,&expected,true);assert_eq!(app.status,"Название места сохранено.");
+        draw(&app,&mut tree,Some("map-marker-retry-dark"));
+
+        // Route color uses the same workspace guard, but a stale current
+        // inspector should expose the existing explicit reload affordance.
+        send(&mut app,Message::Tool(Tool::SetLight));select(&mut app,&mut tree,false);
+        let msgs=button(&mut app,&mut tree,"Цвет маршрута");assert!(msgs.iter().any(|m|matches!(m,Message::MapToggleDetails)));
+        let color=app.map_connection_color_input.clone();let at=inspect_input(&app,&mut tree,&color);
+        edit_input(&mut app,&mut tree,at,"#ABCDEF",2);assert_eq!(app.map_connection_color_input,"#ABCDEF");
+        let before=app.map.clone();
+        expected["connections"][0]["title"]=json!("Внешний маршрут");expected["connections"][0]["color"]=json!("#102030");
+        external.set_project_setting(&key,&expected).unwrap();let writes=app.project.as_ref().unwrap().db.connection().total_changes();
+        let msgs=button(&mut app,&mut tree,"Применить");
+        assert!(msgs.iter().any(|m|matches!(m,Message::MapConnectionColorApply(_))));assert_eq!(app.map,before);assert_eq!(app.map_connection_color_input,"#ABCDEF");assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),writes);
+        verify(&app,&expected,false);
+        let labels=draw(&app,&mut tree,Some("map-route-color-conflict-light"));
+        if labels.iter().any(|(t,_)|t=="Обновить карту"){
+            let msgs=button(&mut app,&mut tree,"Обновить карту");assert!(msgs.iter().any(|m|matches!(m,Message::MapReload)));
+        }else{violations.push("stale route color has no actual reload button".to_owned());send(&mut app,Message::MapReload);}
+        verify(&app,&expected,true);
+        let labels=draw(&app,&mut tree,Some("map-route-color-reload-light"));
+        if !labels.iter().any(|(t,..)|t=="· Карта обновлена"){violations.push(format!("route color reload leaves misleading status {:?}",app.footer_notice()));}
+        select(&mut app,&mut tree,false);button(&mut app,&mut tree,"Цвет маршрута");
+        assert_eq!(app.map_connection_color_input,"#102030");assert_eq!(app.map_connection_title,"Внешний маршрут");
+        let at=inspect_input(&app,&mut tree,"#102030");edit_input(&mut app,&mut tree,at,"#C0FFEE",2);button(&mut app,&mut tree,"Применить");
+        expected["connections"][0]["color"]=json!("#C0FFEE");verify(&app,&expected,true);assert_eq!(app.status,"Цвет связи изменён");
+        draw(&app,&mut tree,Some("map-route-color-retry-light"));
+
+        // Existing route-name cancellation/reload guard must still preserve
+        // external state and tell the user when the reload actually finished.
+        let title=app.map_connection_title.clone();let at=inspect_input(&app,&mut tree,&title);edit_input(&mut app,&mut tree,at,"Черновик",1);
+        assert!(app.route_name_dirty());expected["connections"][0]["title"]=json!("Сохранённое имя");
+        external.set_project_setting(&key,&expected).unwrap();let writes=app.project.as_ref().unwrap().db.connection().total_changes();
+        button(&mut app,&mut tree,"Сохранить имя");assert!(app.route_name_dirty());assert_eq!(app.map_connection_title,"Черновик");verify(&app,&expected,false);
+        draw(&app,&mut tree,Some("map-route-name-conflict-light"));
+        button(&mut app,&mut tree,"Отмена");assert!(!app.route_name_dirty());assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),writes);
+        let msgs=button(&mut app,&mut tree,"Обновить карту");assert!(msgs.iter().any(|m|matches!(m,Message::MapReload)));
+        verify(&app,&expected,true);let labels=draw(&app,&mut tree,Some("map-route-name-reload-light"));
+        if !labels.iter().any(|(t,..)|t=="· Карта обновлена"){violations.push(format!("route name reload leaves misleading status {:?}",app.footer_notice()));}
+        select(&mut app,&mut tree,false);assert_eq!(app.map_connection_title,"Сохранённое имя");
+        let at=inspect_input(&app,&mut tree,"Сохранённое имя");edit_input(&mut app,&mut tree,at,"Новый путь",1);button(&mut app,&mut tree,"Сохранить имя");
+        expected["connections"][0]["title"]=json!("Новый путь");verify(&app,&expected,true);assert_eq!(app.status,"Подпись связи обновлена");
+        draw(&app,&mut tree,Some("map-route-name-retry-light"));
+        assert_eq!(app.map.connection(&other_route).unwrap()["title"],"Не трогать");
+        let reopen=ProjectDatabase::open(&db_path).unwrap();reopen.set_active_map(&suffix);assert_eq!(MapData::load(&reopen).unwrap(),app.map);
+        assert!(violations.is_empty(),"actual map inspector recovery defects: {violations:#?}");
     }
 
     #[test]
@@ -1766,7 +2301,8 @@ mod tests {
         let before=raw(&app);let before_writes=writes(&app);
         let bounds=Rectangle{x:30.,y:40.,width:500.,height:360.};
         let event=|app:&App,state:&mut MapCanvasState,at:Point,event:canvas::Event| {
-            let canvas=MapCanvas {
+            let canvas=MapCanvas{
+                drawing_scope:None,
                 map:&app.map, selected:app.map_selected.as_deref(), multi:&app.map_multi,
                 zoom:app.map_zoom, offset:app.map_offset, show_labels:false, name_preview:None,
                 placing:false, linking:app.map_link_mode, link_from:app.map_link_from.as_deref(),
@@ -2417,7 +2953,7 @@ mod tests {
         let size=Size::new(1500.,800.);let viewport=Rectangle::with_size(size);
         let _=app.update(Message::WindowResized(win,size.width,size.height));
         app.settings.detached_panels.clear();app.settings.detached_group_open=false;
-        fn canvas(a:&App)->MapCanvas<'_>{MapCanvas{map:&a.map,selected:a.map_selected.as_deref(),multi:&a.map_multi,
+        fn canvas(a:&App)->MapCanvas<'_>{MapCanvas{drawing_scope:None,map:&a.map,selected:a.map_selected.as_deref(),multi:&a.map_multi,
             zoom:a.map_zoom,offset:a.map_offset,show_labels:a.map_labels_visible,name_preview:None,placing:false,linking:false,link_from:None,
             selected_route:a.map_connection_selected.as_deref(),viewport:&a.map_studio.viewport,drawing_mode:false,erasing:false,
             drawing_preview:&[],eraser_preview:None,drawing_preview_color:writer_world_core::map_model::DRAWING_COLOR,
@@ -2657,7 +3193,7 @@ mod beta9_map_perf_tests {
     fn program<'a>(map:&'a MapData,selected:Option<&'a str>,selected_route:Option<&'a str>,
         viewport:&'a std::cell::Cell<Option<Size>>,images:&'a HashMap<String,ImageHandle>,multi:&'a HashSet<String>,
         names:&'a HashMap<i64,String>,preview:&'a [(f64,f64)],zoom:f32,offset:(f32,f32),show_labels:bool)->MapCanvas<'a>{
-        MapCanvas{map,selected,multi,zoom,offset,show_labels,name_preview:None,placing:false,linking:false,
+        MapCanvas{drawing_scope:None,map,selected,multi,zoom,offset,show_labels,name_preview:None,placing:false,linking:false,
             link_from:None,selected_route,viewport,drawing_mode:false,erasing:false,drawing_preview:preview,eraser_preview:None,drawing_preview_color:writer_world_core::map_model::DRAWING_COLOR,image_handles:images,world_object_names:names}
     }
 
@@ -2702,12 +3238,12 @@ mod beta9_map_perf_tests {
         // Select the real palette entry through its painted control.
         let _=app.update(Message::MapBrushPalette);let _=app.update(Message::MapBrushPalette);
         let mut tree=Tree::empty();let (_,m)=toolbar_dropdown::tests::locate(&app,&mut tree,Size::new(1500.,800.),true,
-            |b|(b.height-TOOL_BTN).abs()<0.2&&b.width>100.,|m|matches!(m,Message::MapEraserToggle));
+            |b|(b.height-TOOL_BTN).abs()<0.2&&b.width>100.,|m|matches!(m.map_ink_intent(),Message::MapEraserToggle));
         let _=app.update(m);assert!(app.map_studio.erasing&&app.map_drawing_mode);
         let bounds=Rectangle::new(Point::new(31.,37.),Size::new(900.,720.));
         let center=Point::new(bounds.x+450.,bounds.y+320.);
         fn current(app:&App)->MapCanvas<'_>{
-            MapCanvas{map:&app.map,selected:None,multi:&app.map_multi,zoom:app.map_zoom,offset:app.map_offset,
+            MapCanvas{drawing_scope:None,map:&app.map,selected:None,multi:&app.map_multi,zoom:app.map_zoom,offset:app.map_offset,
                 show_labels:false,name_preview:None,placing:false,linking:false,link_from:None,selected_route:None,
                 viewport:&app.map_studio.viewport,drawing_mode:app.map_drawing_mode,erasing:app.map_studio.erasing,
                 drawing_preview:&app.map_drawing_points,eraser_preview:app.map_studio.eraser_preview.as_ref(),
@@ -2895,8 +3431,8 @@ fn exposed_map_pencil_and_eraser_are_real_scoped_strip_controls() {
             let _=app.update(Message::MapBrushPalette);assert!(app.map_drawing_mode);
             let mut tree=iced::advanced::widget::Tree::empty();
             let color=app.map_studio.brush_color().into_owned();
-            let find=|m:&Message,eraser:bool|matches!(m,Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::MapAdjacentTool(value) if *value==eraser));
-            let finish_message=|m:&Message|matches!(m,Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::Tool(Tool::MapSelect)));
+            let find=|m:&Message,eraser:bool|matches!(m.map_ink_intent(),Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::MapAdjacentTool(value) if *value==eraser));
+            let finish_message=|m:&Message|matches!(m.map_ink_intent(),Message::MapScopedAction{action,..} if matches!(action.as_ref(),Message::Tool(Tool::MapSelect)));
             let (finish,_)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,
                 |b|(b.width-DRAW_FINISH_W).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,finish_message);
             let (b,erase)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,pen_rect,|m|find(m,true));

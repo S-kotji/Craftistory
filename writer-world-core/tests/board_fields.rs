@@ -98,6 +98,42 @@ fn page_text_is_plain_bounded_and_transactional(){
 }
 
 #[test]
+fn blank_canvas_document_and_world_drop_bind_visible_rows_and_space_in_same_transaction(){
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("drop-snapshot.nw");let db=ProjectDatabase::open(&path).unwrap();
+    let(space,board)=fixture(&db);let hidden=db.create_board("Hidden").unwrap();
+    let category=db.list_categories().unwrap().into_iter().find(|c|c.name=="Персонажи").unwrap();
+    let id=db.create_world_object(category.id,"Ада").unwrap();let object=db.get_world_object(id).unwrap().unwrap();
+    let original=db.create_board_card(board,"Видимый","note",10.,10.).unwrap();
+    db.update_board_card(original,&BoardCardPatch{extra_json:Some(r#"{"opaque":{"keep":7}}"#.into()),..Default::default()}).unwrap();
+    db.create_board_card(hidden,"Не менять","note",20.,20.).unwrap();
+    let hidden_before=db.list_board_cards(hidden).unwrap();
+    let painted=db.list_board_cards(board).unwrap();
+    let peer=ProjectDatabase::open(&path).unwrap();peer.create_board_card(board,"Внешний","note",900.,900.).unwrap();
+    let actual=db.list_board_cards(board).unwrap();let changes=db.connection().total_changes();
+    let text="Абзац
+
+Точный текст  
+";
+    assert_eq!(db.create_page_card_from_text_snapshot_verified(space,board,"Записка",text,905.,905.,&painted).unwrap_err().to_string(),writer_world_core::storage::BOARD_DROP_CHANGED);
+    assert_eq!(db.create_world_linked_card_snapshot_verified(space,board,&object,&category.name,"character",905.,905.,"Описание","{}",&painted).unwrap_err().to_string(),writer_world_core::storage::BOARD_DROP_CHANGED);
+    assert_eq!(db.connection().total_changes(),changes);assert_eq!(db.list_board_cards(board).unwrap(),actual);
+    let doc=db.create_page_card_from_text_snapshot_verified(space,board,"Записка",text,450.,480.,&actual).unwrap();
+    let with_doc=db.list_board_cards(board).unwrap();assert_eq!(&with_doc[..actual.len()],actual.as_slice());
+    let imported=with_doc.iter().find(|c|c.id==doc).unwrap();assert_eq!(imported.content,text);
+    assert_eq!(BoardFields::read(&imported.extra_json).unwrap().page_text.as_deref(),Some(text));
+    let linked=db.create_world_linked_card_snapshot_verified(space,board,&object,&category.name,"character",500.,620.,"Описание","{}",&with_doc).unwrap();
+    let saved=db.list_board_cards(board).unwrap();let linked_row=saved.iter().find(|c|c.id==linked).unwrap();assert_eq!(linked_row.linked_object_id,Some(id));assert_eq!((linked_row.x,linked_row.y),(500.,620.));
+    peer.update_page(space,&writer_world_core::models::PagePatch{content:Some(format!("ww:space:{hidden}")),..Default::default()}).unwrap();
+    let changes=db.connection().total_changes();
+    assert!(db.create_page_card_from_text_snapshot_verified(space,board,"Записка",text,1.,2.,&saved).is_err());
+    assert!(db.create_world_linked_card_snapshot_verified(space,board,&object,&category.name,"character",1.,2.,"Описание","{}",&saved).is_err());
+    assert_eq!(db.connection().total_changes(),changes);assert_eq!(db.list_board_cards(board).unwrap(),saved);assert_eq!(db.list_board_cards(hidden).unwrap(),hidden_before);
+    assert_eq!(db.get_world_object(id).unwrap().unwrap(),object);drop(peer);drop(db);
+    let reopened=ProjectDatabase::open_read_only(&path).unwrap();assert_eq!(reopened.list_board_cards(board).unwrap(),saved);assert_eq!(reopened.list_board_cards(hidden).unwrap(),hidden_before);
+}
+
+#[test]
 fn rehearsal_shows_ordered_typed_lines_and_legacy_narration(){
     use writer_world_core::{story_play::PlaySession,models::{BoardCard,BoardConnection}};
     let mut fields=BoardFields::default();

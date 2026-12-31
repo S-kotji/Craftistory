@@ -1,7 +1,8 @@
 use super::*;
 
 fn canvas_click(app: &App, bounds: Rectangle, screen: Point, key: mouse::Button) -> Message {
-    let board = MapCanvas {
+    let board = MapCanvas{
+        drawing_scope:None,
         map: &app.map,
         selected: None,
         multi: &app.map_multi,

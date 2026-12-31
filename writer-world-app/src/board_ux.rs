@@ -26,24 +26,32 @@ pub(super) enum VarsAction {
 pub(super) struct BoardUx {
     editor_guide_hidden: bool,
     pub board_guide_hidden: bool,
-    pub card_pos: (f32,f32),
-    pub edge_pos: (f32,f32),
-    pub dialogue_pos: (f32,f32),
-    pub vars_pos: (f32,f32),
+    pub card_pos: Option<(f32,f32)>,
+    pub edge_pos: Option<(f32,f32)>,
+    pub dialogue_pos: Option<(f32,f32)>,
+    pub vars_pos: Option<(f32,f32)>,
     pub vars_request: u64,
     pub vars_origin: Option<VarsOrigin>,
-    pub report_pos: (f32,f32),
+    pub report_pos: Option<(f32,f32)>,
     pub field_picker: Option<board_field_ui::Picker>,
     pub field_picker_request: u64,
     pub card_edit_request:u64,
+    pub edge_selection_revision:u64,
+    pub loaded_file_scope:Option<world_drag::FileScope>,
+    pub loaded_layout_revision:u64,
+    pub context_create_origin:Option<(GraphSurface,Point)>,
+    pub native_graph_gesture:Option<GraphNativeGesture>,
+    pub last_graph_gesture:u64,
     pub document_drop_request:u64,
     pub document_drop_error_scope:Option<world_drag::FileScope>,
+    pub world_drop_notice_request:u64,
+    pub world_drop_error:Option<(world_drag::FileScope,String)>,
 }
 impl Default for BoardUx {
     fn default() -> Self {
         Self { editor_guide_hidden:false, board_guide_hidden:false,
-            card_pos:(320.,110.), edge_pos:(375.,135.), dialogue_pos:(360.,125.),
-            vars_pos:(390.,150.), vars_request:0, vars_origin:None, report_pos:(340.,115.),field_picker:None,field_picker_request:0,card_edit_request:0,document_drop_request:0,document_drop_error_scope:None }
+            card_pos:None, edge_pos:None, dialogue_pos:None,
+            vars_pos:None, vars_request:0, vars_origin:None, report_pos:None,field_picker:None,field_picker_request:0,card_edit_request:0,edge_selection_revision:0,loaded_file_scope:None,loaded_layout_revision:0,context_create_origin:None,native_graph_gesture:None,last_graph_gesture:0,document_drop_request:0,document_drop_error_scope:None,world_drop_notice_request:0,world_drop_error:None }
     }
 }
 impl BoardUx {

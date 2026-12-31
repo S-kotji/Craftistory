@@ -101,11 +101,31 @@ fn calculation(app:&App,epoch:u64,id:i64,raw:String)->Result<Calculation,String>
     *state.cache.borrow_mut()=key.map(|key|(key,result.clone()));
     result
 }
+/// The structured ingredient editor may contain incomplete JSON between
+/// keystrokes. Keep its draft separate from the last valid recipe JSON and
+/// prevent a stale calculation/save until the same field is repaired.
+pub(super) fn structured_ingredients_pending(app:&App)->bool{
+    let Some(shown)=app.object_typed_values.get("ingredients")else{return false;};
+    if shown.trim().is_empty(){return false;}
+    let raw=app.object_extra_json.text();
+    let Ok(value)=serde_json::from_str::<Value>(&raw)else{return false;};
+    match value.get("ingredients"){
+        Some(Value::Array(_))=>!serde_json::from_str::<Value>(shown.trim()).ok().is_some_and(|v|v.is_array()),
+        Some(Value::Object(_))=>!serde_json::from_str::<Value>(shown.trim()).ok().is_some_and(|v|v.is_object()),
+        _=>false,
+    }
+}
+pub(super) fn can_keep_structured_ingredient_draft(raw:&str,key:&str,value:&str)->bool{
+    key=="ingredients" && !value.trim().is_empty()
+        && serde_json::from_str::<Value>(raw).ok().is_some_and(|v|matches!(v.get("ingredients"),Some(Value::Array(_)|Value::Object(_))))
+}
+pub(super) const INGREDIENTS_DRAFT_NOTICE:&str="Закончите редактирование поля «Ингредиенты»: нужен корректный JSON прежнего типа.";
 pub(super) fn body(app:&App)->Element<'_,Message>{
     let epoch=app.image_project_epoch;let id=app.selected_object.unwrap_or_default();
     let raw=app.object_extra_json.text();
     let wanted=&app.world_crafting.wanted;let per=&app.world_crafting.per_batch;
-    let result=calculation(app,epoch,id,raw);
+    let incomplete=structured_ingredients_pending(app);
+    let result=if incomplete{Err(INGREDIENTS_DRAFT_NOTICE.into())}else{calculation(app,epoch,id,raw)};
     let mut form=iced::widget::column![
         text("Материалы на нужное число изделий").size(FONT_UI).color(pal_text()),
         row![
@@ -118,7 +138,9 @@ pub(super) fn body(app:&App)->Element<'_,Message>{
     // than steering the user toward editing their saved ingredients.
     let wanted_invalid=amount(wanted).is_err();
     let batch_invalid=amount(per).is_err();
-    if wanted_invalid || batch_invalid {
+    if incomplete {
+        form=form.push(text(INGREDIENTS_DRAFT_NOTICE).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
+    }else if wanted_invalid || batch_invalid {
         if wanted_invalid {form=form.push(text("«Нужно изделий»: введите положительное целое число.").size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph));}
         if batch_invalid {form=form.push(text("«Выход за изготовление»: введите положительное целое число.").size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph));}
     }else{match result {

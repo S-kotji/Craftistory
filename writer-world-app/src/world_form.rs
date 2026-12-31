@@ -78,9 +78,17 @@ impl State {
 pub(super) enum EditTarget { Name, Short, Description, Typed(String), Raw, CraftWanted, CraftBatch }
 
 pub(super) fn keyboard_field<'a>(child:Element<'a,Message>,target:EditTarget)->Element<'a,Message>{
-    world_clipped_control(Element::new(KeyboardField{child,target}))
+    world_clipped_control(Element::new(KeyboardField{child,target:Some(target)}))
 }
-struct KeyboardField<'a>{child:Element<'a,Message>,target:EditTarget}
+/// Local non-World fields use the same focused native physical clipboard
+/// keys, without claiming the World form's own undo history.
+pub(super) fn local_clipboard_field<'a>(child:Element<'a,Message>)->Element<'a,Message>{
+    Element::new(KeyboardField{child,target:None})
+}
+pub(super) fn board_keyboard_field<'a>(child:Element<'a,Message>)->Element<'a,Message>{
+    local_clipboard_field(child)
+}
+struct KeyboardField<'a>{child:Element<'a,Message>,target:Option<EditTarget>}
 impl iced::advanced::Widget<Message,Theme,Renderer> for KeyboardField<'_>{
     fn tag(&self)->iced::advanced::widget::tree::Tag{self.child.as_widget().tag()}
     fn state(&self)->iced::advanced::widget::tree::State{self.child.as_widget().state()}
@@ -112,6 +120,7 @@ impl iced::advanced::Widget<Message,Theme,Renderer> for KeyboardField<'_>{
         if matches!(&e,Event::Keyboard(keyboard::Event::KeyPressed{..}|keyboard::Event::KeyReleased{..})){
             self.child.as_widget().operate(t,l,r,&mut focus);
         }
+        let mut local_clipboard_shortcut=false;
         if focus.0 {
             match &mut e{
                 Event::Keyboard(keyboard::Event::KeyPressed{key,modified_key,physical_key,modifiers,text,..})
@@ -120,11 +129,12 @@ impl iced::advanced::Widget<Message,Theme,Renderer> for KeyboardField<'_>{
                         Key::Character("a")=>Some("a"),Key::Character("c")=>Some("c"),Key::Character("x")=>Some("x"),
                         Key::Character("v")=>Some("v"),Key::Character("z")=>Some("z"),Key::Character("y")=>Some("y"),_=>None,
                     });
-                    if let Some("z"|"y")=latin{
-                        shell.publish(Message::WorldFormHistory{target:self.target.clone(),redo:modifiers.shift()||latin==Some("y")});
+                    if let (Some("z"|"y"),Some(target))=(latin,self.target.as_ref()){
+                        shell.publish(Message::WorldFormHistory{target:target.clone(),redo:modifiers.shift()||latin==Some("y")});
                         return event::Status::Captured;
                     }
                     if let Some(latin @ ("a"|"c"|"x"|"v"))=latin{
+                        local_clipboard_shortcut=true;
                         *key=Key::Character(latin.into());*modified_key=key.clone();*text=None;
                     }
                 }
@@ -136,7 +146,10 @@ impl iced::advanced::Widget<Message,Theme,Renderer> for KeyboardField<'_>{
                 _=>{}
             }
         }
-        self.child.as_widget_mut().on_event(t,e,l,c,r,clip,shell,v)
+        let status=self.child.as_widget_mut().on_event(t,e,l,c,r,clip,shell,v);
+        // A no-op clipboard operation (empty clipboard/no selection) is
+        // still owned by the focused card field, never by the canvas.
+        if self.target.is_none()&&local_clipboard_shortcut{event::Status::Captured}else{status}
     }
     fn overlay<'b>(&'b mut self,t:&'b mut iced::advanced::widget::Tree,l:iced::advanced::Layout<'_>,r:&Renderer,tr:iced::Vector)
         ->Option<iced::advanced::overlay::Element<'b,Message,Theme,Renderer>>{
@@ -353,6 +366,9 @@ pub(super) fn body(app:&App)->Element<'_,Message>{
                     .style(input_style).padding([6.,8.]).width(Length::Fill).into(),EditTarget::Typed(key.into()))
             };
             content=content.push(labeled(label,editor));
+            if key=="ingredients" && world_crafting::structured_ingredients_pending(app){
+                content=content.push(text(world_crafting::INGREDIENTS_DRAFT_NOTICE).size(FONT_SMALL).color(pal_muted()).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
+            }
         }
         form=form.push(section(heading,content));
         if heading=="Рецепт"{
@@ -808,10 +824,10 @@ mod tests{
             assert!(app.float_kind_open(which));
             // Position the existing editor float where the World footer is
             // going to be. This is equivalent to dragging its title bar.
-            app.object_window_pos=(360.,90.);
-            match which{FloatKind::Format=>app.format_window_pos=(660.,690.),
-                FloatKind::Link=>app.link_window_pos=(660.,690.),
-                FloatKind::Table=>app.table_window_pos=(660.,690.),_=>{}}
+            app.object_window_pos=Some((360.,90.));
+            match which{FloatKind::Format=>app.format_window_pos=Some((660.,690.)),
+                FloatKind::Link=>app.link_window_pos=Some((660.,690.)),
+                FloatKind::Table=>app.table_window_pos=Some((660.,690.)),_=>{}}
             let mut tree=iced::advanced::widget::Tree::new(app.main_view().as_widget());
             let tile=overlap_label(&app,&mut tree,"Башня QA",None);
             let mut clipboard=iced::advanced::clipboard::Null;

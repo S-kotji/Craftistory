@@ -495,6 +495,35 @@ impl Editor {
         out
     }
 
+    /// The system clipboard path is deliberately plain text. A root
+    /// selection may also span images, complete tables or manual page breaks;
+    /// deleting that range after copying only its text would silently lose
+    /// content that cannot be pasted back. Inspect exact selected atoms.
+    pub fn selection_has_clipboard_objects(&self) -> bool {
+        let Some((start,end))=self.selection_range() else{return false;};
+        for block in start.block..=end.block {
+            match self.doc.blocks.get(block) {
+                Some(Block::Paragraph(p))=>{
+                    // Multi-paragraph deletion drains the later paragraph
+                    // blocks, including an explicit page break on their
+                    // boundary. The first paragraph's style itself survives.
+                    if block>start.block&&p.style.page_break_before{return true;}
+                    let from=if block==start.block{start.offset}else{0};
+                    let to=if block==end.block{end.offset}else{paragraph_len(p)};
+                    let mut offset=0;
+                    for inline in &p.inlines {
+                        if matches!(inline,Inline::Image{..})&&offset>=from&&offset<to{return true;}
+                        offset+=inline_len(inline);
+                        if offset>=to{break;}
+                    }
+                }
+                Some(Block::Table(_)|Block::PageBreak)=>return true,
+                None=>{}
+            }
+        }
+        false
+    }
+
     // ---- внутренние помощники ----
 
     fn paragraph(&self, block: usize) -> Option<&Paragraph> {
@@ -1578,6 +1607,9 @@ impl Editor {
 impl Editor {
     /// Размер шрифта в месте курсора (для кнопок «A+» и «A−»).
     pub fn cursor_font_size(&self) -> f32 {
+        if let Some(style)=self.typing_style.as_ref().filter(|_|self.selection_range().is_none()) {
+            return style.font_size_pt.unwrap_or(DEFAULT_FONT_SIZE_PT);
+        }
         self.style_at_cursor().font_size_pt.unwrap_or(DEFAULT_FONT_SIZE_PT)
     }
 }
@@ -1900,12 +1932,55 @@ impl Editor {
 
 // ---- Значения для выпадающих списков панели форматирования ------------------------
 
+/// The toolbar describes the exact selected material or next typing style.
+/// None means mixed; nested Some(None) is ordinary text/no list.
+#[derive(Debug,Clone,PartialEq)]
+pub struct FormatSummary {
+    pub font_family:Option<String>,
+    pub font_size_pt:Option<f32>,
+    pub color:Option<Option<String>>,
+    pub heading:Option<Option<u8>>,
+    pub align:Option<Align>,
+    pub list:Option<Option<ListKind>>,
+}
+
 impl Editor {
+    pub fn format_summary(&self)->FormatSummary {
+        let mut result=FormatSummary{font_family:Some(self.cursor_font_family()),font_size_pt:Some(self.cursor_font_size()),color:Some(self.caret_color()),heading:Some(self.cursor_heading()),align:Some(self.cursor_align()),list:Some(self.cursor_list())};
+        let Some((start,end))=self.selection_range() else{return result;};
+        // Effective font/size defaults match the existing native renderer.
+        // Ignore images and table blocks, which aren't selected text runs.
+        let mut seen_text=false;let mut seen_paragraph=false;
+        let last=if end.block>start.block&&end.offset==0{end.block-1}else{end.block};
+        for block in start.block..=last {
+            let Some(p)=self.paragraph(block) else{continue;};
+            let heading=Some(p.heading);let align=Some(p.style.align.unwrap_or(Align::Left));let list=Some(p.list.map(|l|l.kind));
+            if !seen_paragraph{result.heading=heading;result.align=align;result.list=list;seen_paragraph=true;}
+            else {if result.heading!=heading{result.heading=None;}if result.align!=align{result.align=None;}if result.list!=list{result.list=None;}}
+            let from=if block==start.block{start.offset}else{0};let to=if block==end.block{end.offset}else{paragraph_len(p)};
+            if from>=to{continue;}
+            let mut at=0usize;
+            for inline in &p.inlines {
+                let len=inline_len(inline);
+                if at<to&&at+len>from&&len>0 {
+                    if let Inline::Text{style,..}=inline {
+                        let name=style.font_family.as_deref().unwrap_or(DEFAULT_FONT_FAMILY);let size=style.font_size_pt.unwrap_or(DEFAULT_FONT_SIZE_PT);
+                        if !seen_text{result.font_family=Some(name.to_owned());result.font_size_pt=Some(size);result.color=Some(style.color.clone());seen_text=true;}
+                        else {if result.font_family.as_deref()!=Some(name){result.font_family=None;}if result.font_size_pt!=Some(size){result.font_size_pt=None;}if result.color.as_ref()!=Some(&style.color){result.color=None;}}
+                    }
+                }
+                at+=len;
+            }
+        }
+        result
+    }
+
     /// Название шрифта у курсора (по умолчанию — Arial).
     pub fn cursor_font_family(&self) -> String {
-        self.style_at_cursor()
-            .font_family
-            .unwrap_or_else(|| DEFAULT_FONT_FAMILY.to_string())
+        if let Some(style)=self.typing_style.as_ref().filter(|_|self.selection_range().is_none()) {
+            return style.font_family.clone().unwrap_or_else(||DEFAULT_FONT_FAMILY.to_string());
+        }
+        self.style_at_cursor().font_family.unwrap_or_else(|| DEFAULT_FONT_FAMILY.to_string())
     }
 
     /// Выравнивание абзаца с курсором.
@@ -1922,6 +1997,11 @@ impl Editor {
 
     /// Текущий цвет выделенного текста или следующего символа при вводе.
     pub fn cursor_color(&self) -> Option<String> {
+        if self.selection_range().is_some(){return self.format_summary().color.flatten();}
+        self.caret_color()
+    }
+
+    fn caret_color(&self)->Option<String>{
         if let Some(typing) = self.typing_style.as_ref().filter(|_| self.selection_range().is_none()) {
             return typing.color.clone();
         }
@@ -2056,11 +2136,16 @@ fn restyle_heading(p: &mut Paragraph, level: Option<u8>) {
 
 impl Editor {
     // Replacement is an explicit single inline edit, never a Delete+Insert.
-    // Refuse ambiguous selections/cell cursors; use the actual paragraph caret.
+    // The existing cell cursor addresses its first paragraph only.
+    fn image_paragraph_before_cursor(&self)->Option<(&Paragraph,usize)> {
+        if self.selection_range().is_some(){return None;}
+        if let Some(cell)=self.cell {Some((self.cell_paragraph()?,cell.offset))}
+        else {Some((self.paragraph(self.cursor.block)?,self.cursor.offset))}
+    }
+
     fn image_index_before_cursor(&self) -> Option<usize> {
-        if self.cell.is_some() || self.selection_range().is_some() { return None; }
-        let p = self.paragraph(self.cursor.block)?;
-        let target = self.cursor.offset.checked_sub(1)?;
+        let (p,offset)=self.image_paragraph_before_cursor()?;
+        let target = offset.checked_sub(1)?;
         let mut pos = 0usize;
         for (index, inline) in p.inlines.iter().enumerate() {
             let len = inline_len(inline);
@@ -2075,7 +2160,7 @@ impl Editor {
     /// Картинка сразу перед курсором: адрес и размер; `None`, если цель неоднозначна.
     pub fn image_before_cursor(&self) -> Option<(String, Option<f32>, Option<f32>)> {
         let index = self.image_index_before_cursor()?;
-        match self.paragraph(self.cursor.block)?.inlines.get(index)? {
+        match self.image_paragraph_before_cursor()?.0.inlines.get(index)? {
             Inline::Image { src, width, height } => Some((src.clone(), *width, *height)),
             _ => None,
         }
@@ -2085,17 +2170,18 @@ impl Editor {
     /// A no-op or missing image does not create history or clear Redo.
     pub fn replace_image_before_cursor(&mut self, src: &str) -> bool {
         let Some(index) = self.image_index_before_cursor() else { return false; };
-        let block = self.cursor.block;
-        let Some(Inline::Image { src: old, .. }) = self.paragraph(block).and_then(|p| p.inlines.get(index)) else { return false; };
+        let Some(Inline::Image { src: old, .. }) = self.image_paragraph_before_cursor().and_then(|(p,_)|p.inlines.get(index)) else { return false; };
         if old == src { return false; }
         let affinity = self.affinity;
         self.begin_edit(EditKind::Other);
         self.affinity = affinity;
-        if let Some(Inline::Image { src: old, .. }) = self.paragraph_mut(block).and_then(|p| p.inlines.get_mut(index)) {
+        let paragraph=if self.cell.is_some(){self.cell_paragraph_mut()}else{self.paragraph_mut(self.cursor.block)};
+        if let Some(Inline::Image { src: old, .. }) = paragraph.and_then(|p| p.inlines.get_mut(index)) {
             *old = src.to_owned();
             true
         } else { unreachable!("begin_edit does not change the document") }
     }
+
 }
 
 #[cfg(test)]

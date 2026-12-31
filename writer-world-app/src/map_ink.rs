@@ -307,6 +307,7 @@ impl App {
         true
     }
     pub(super) fn cancel_map_drawing_gesture(&mut self){
+        self.map_studio.native_ink_gesture=None;
         self.map_studio.eraser_preview=None;
         if self.pending_map_stroke.is_none(){self.map_drawing_points.clear();}
     }
@@ -315,6 +316,7 @@ impl App {
             let change=Change::Added(self.map.drawings.iter().enumerate().skip(before).map(|(i,v)|(i,v.clone())).collect());
             let target=self.current_map_target();
             self.map_studio.ink_history.normal(target,change);
+            self.map_studio.bump_ink_scope();
         }
     }
     fn commit_map_ink_change(&mut self,change:&Change,undo:bool)->bool{

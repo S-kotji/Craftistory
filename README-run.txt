@@ -1,4 +1,4 @@
-WorldWriter 0.82 Beta 5 — Windows x64
+WorldWriter 0.82 Beta 6 — Windows x64
 
 1. Скачайте отдельный WriterWorld.exe или распакуйте весь компактный ZIP в отдельную папку (не запускайте EXE из архиватора). Оба варианта содержат одинаковый редактор; ZIP дополнительно включает документацию и уведомления о лицензиях.
 2. Откройте WriterWorld.exe. Установка Rust и Visual Studio не нужна; на Windows требуется системный Microsoft Visual C++ Runtime x64.

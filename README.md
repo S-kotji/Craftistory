@@ -1,27 +1,30 @@
 <div align="center">
-  <img src="docs/showcase/worldwriter-logo.png" alt="Мэйдочка — маскот WorldWriter" width="144">
-  <h1>WorldWriter</h1>
+  <img src="docs/showcase/worldwriter-logo.png" alt="Мэйдочка — маскот Craftistory" width="144">
+  <h1>Craftistory</h1>
   <p><strong>Истории, миры и сюжетные развилки — в одном рабочем пространстве.</strong></p>
-  <p>Локальный редактор для писателей, сценаристов и разработчиков игр.</p>
+  <p>Локальный редактор для писателей, сценаристов и разработчиков игр.<br><sub>Ранее WorldWriter.</sub></p>
   <p>
-    <a href="https://github.com/S-kotji/World-Writer/releases/download/v0.82/WorldWriter-Windows-x64-v0.82.zip"><strong>Скачать 0.82 · компактный ZIP</strong></a> ·
-    <a href="https://github.com/S-kotji/World-Writer/releases/download/v0.82/WriterWorld.exe"><strong>Отдельный EXE · Windows x64</strong></a>
+    <a href="https://github.com/S-kotji/Craftistory/releases/download/v0.82/WorldWriter-Windows-x64-v0.82.zip"><strong>Скачать стабильную 0.82 · ZIP</strong></a> ·
+    <a href="https://github.com/S-kotji/Craftistory/releases/download/v0.82/WriterWorld.exe"><strong>Скачать EXE · Windows x64</strong></a>
     <br>
-    <a href="https://github.com/S-kotji/World-Writer/releases">Все версии</a> ·
+    <a href="https://github.com/S-kotji/Craftistory/releases/tag/v0.83-beta.2">0.83 Beta 2 (тестовая)</a> ·
+    <a href="https://github.com/S-kotji/Craftistory/releases">Все версии</a> ·
     <a href="CHANGELOG-RU.md">Список изменений</a>
   </p>
-  <p><a href="docs/README-EN.md">English</a></p>
+  <p><a href="docs/README-EN.md">English</a> · <a href="https://x.com/Craftistory">X · @Craftistory</a></p>
   <p><strong>Без установки&nbsp; · &nbsp;Локальные проекты&nbsp; · &nbsp;MCP по желанию</strong></p>
 </div>
 
 ---
 
-<p align="center"><strong>WorldWriter 0.82 — один проект, целый мир</strong><br>
-<sub>Реальные кадры приложения на демонстрационном проекте «Lantern Coast» (Linux/Iced/TinySkia, 1920 × 1080), не макеты.</sub></p>
+> **Craftistory — новое название WorldWriter.** Стабильная 0.82 и тестовая 0.83 Beta 2 уже доступны под прежним названием. Переименованная сборка готовится; существующие ссылки и файлы релизов остаются доступными.
+
+<p align="center"><strong>Один проект, целый мир</strong><br>
+<sub>Реальные кадры версии 0.82 на демонстрационном проекте «Lantern Coast» (Linux/Iced/TinySkia, 1920 × 1080), не макеты.</sub></p>
 
 **Рукопись — текст, иллюстрации и энциклопедия мира**
 
-![Редактор рукописи WorldWriter 0.82](docs/showcase/v082-stable/03-manuscript.webp)
+![Редактор рукописи Craftistory — версия 0.82](docs/showcase/v082-stable/03-manuscript.webp)
 
 **Сюжетная доска — гибкие карточки и развилки**
 
@@ -85,7 +88,7 @@
 - Защита удаления связанных страниц, папок, категорий, меток и маршрутов; восстановление черновика в предусмотренных случаях конфликта.
 - Восстановление активной главы, порядка вкладок и раскрытых папок отдельно для каждого проекта.
 
-## Новое в 0.82
+## Возможности стабильной версии 0.82
 
 - Гибкие поля карточек, обновлённые композиции и порты связей, автоматическое вписывание доски при открытии.
 - Первая настройка, пять языков, запоминание закрытого руководства карты.
@@ -103,11 +106,11 @@
 | Готовая сборка | Без установки Rust или Visual Studio |
 | Основа приложения | Rust · iced · SQLite |
 
-Для больших проектов оптимизированы подготовка текста и геометрии, отрисовка видимой части доски и карты, сохранение и навигация. Результаты проверок и ограничения текущей сборки: [WorldWriter 0.82](https://github.com/S-kotji/World-Writer/releases/tag/v0.82).
+Для больших проектов оптимизированы подготовка текста и геометрии, отрисовка видимой части доски и карты, сохранение и навигация. Результаты проверок и ограничения текущей сборки: [стабильная версия 0.82](https://github.com/S-kotji/Craftistory/releases/tag/v0.82).
 
 ## MCP: подключение ИИ к своему проекту
 
-MCP встроен в `WriterWorld.exe`: режим `--mcp --project <абсолютный путь>` запускает локальный сервер, не открывая окно редактора. Он позволяет совместимому MCP-клиенту читать сохранённые главы, объекты мира, доски, сюжетные связи, переменные и карту через **13 локальных инструментов**.
+В доступных релизах MCP встроен в `WriterWorld.exe`: режим `--mcp --project <абсолютный путь>` запускает локальный сервер, не открывая окно редактора. Он позволяет совместимому MCP-клиенту читать сохранённые главы, объекты мира, доски, сюжетные связи, переменные и карту через **13 локальных инструментов**.
 
 - Включается только по вашему решению; не запускается вместе с редактором.
 - Вы сами указываете один существующий проект. Сервер работает через stdio; не требует API-ключа, сетевого порта или фонового сетевого сервиса.
@@ -118,7 +121,7 @@ MCP встроен в `WriterWorld.exe`: режим `--mcp --project <абсол
 
 ## Как начать
 
-1. Скачайте [WorldWriter 0.82](https://github.com/S-kotji/World-Writer/releases/tag/v0.82): компактный ZIP со всем комплектом или отдельный `WriterWorld.exe`.
+1. Скачайте [WorldWriter 0.82](https://github.com/S-kotji/Craftistory/releases/tag/v0.82): компактный ZIP со всем комплектом или отдельный `WriterWorld.exe`.
 2. Если выбрали ZIP, распакуйте его в отдельную папку. Установщик не нужен. Документация и уведомления о лицензиях находятся в ZIP.
 3. Откройте `WriterWorld.exe`, создайте проект и начните писать. Rust и Visual Studio не нужны; на Windows требуется Microsoft Visual C++ Runtime x64.
 
@@ -127,7 +130,7 @@ MCP встроен в `WriterWorld.exe`: режим `--mcp --project <абсол
 <details>
 <summary>Сборка из исходников</summary>
 
-Для Windows нужны [Rust](https://rustup.rs/) и Visual Studio C++ Build Tools (MSVC). Запустите [run.bat](run.bat) либо выполните:
+Для сборки текущих опубликованных исходников Windows нужны [Rust](https://rustup.rs/) и Visual Studio C++ Build Tools (MSVC). Запустите [run.bat](run.bat) либо выполните:
 
 ~~~powershell
 cd writer-world-app
@@ -140,4 +143,4 @@ cargo build --locked --release --bin writer-world-app
 
 ---
 
-Нашли ошибку или не хватает функции? [Откройте Issue](https://github.com/S-kotji/World-Writer/issues/new) и приложите версию программы, шаги воспроизведения и, если возможно, снимок экрана.
+Нашли ошибку или не хватает функции? [Откройте Issue](https://github.com/S-kotji/Craftistory/issues/new) и приложите версию программы, шаги воспроизведения и, если возможно, снимок экрана.

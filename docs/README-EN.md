@@ -1,8 +1,12 @@
-# WorldWriter
+# Craftistory
 
 **Write stories, build worlds, and design branching narratives in one local workspace.**
 
-WorldWriter is a Windows desktop editor for writers, narrative designers, and game developers. Your projects remain local. No installer is required.
+Craftistory (formerly WorldWriter) is a Windows desktop editor for writers, narrative designers, and game developers. Your projects remain local. No installer is required.
+
+[Follow @Craftistory on X](https://x.com/Craftistory)
+
+> The project has a new name. The currently available stable and beta builds still use their original WorldWriter filenames; the renamed build is in preparation.
 
 ## Workspaces
 
@@ -16,7 +20,9 @@ The interface is available in Russian, English, Simplified Chinese, Japanese, an
 
 ## Download
 
-[Latest stable Windows release](https://github.com/S-kotji/World-Writer/releases/latest) · [All releases](https://github.com/S-kotji/World-Writer/releases)
+[Stable 0.82 — ZIP](https://github.com/S-kotji/Craftistory/releases/download/v0.82/WorldWriter-Windows-x64-v0.82.zip) · [Standalone Windows x64 EXE](https://github.com/S-kotji/Craftistory/releases/download/v0.82/WriterWorld.exe)
+
+[0.83 Beta 2 (pre-release)](https://github.com/S-kotji/Craftistory/releases/tag/v0.83-beta.2) · [All releases](https://github.com/S-kotji/Craftistory/releases)
 
 Portable ZIP or standalone EXE. Back up your existing projects before updating.
 

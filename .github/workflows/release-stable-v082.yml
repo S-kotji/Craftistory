@@ -1,0 +1,174 @@
+name: Publish verified WorldWriter 0.82 stable
+on:
+  push:
+    branches:
+      - release/v0.82
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EXPECTED_REPO: S-kotji/World-Writer
+      EXPECTED_REF: refs/heads/release/v0.82
+      EXPECTED_MAIN: f8d34e10ba4008480341de174a68306be1cac0c1
+      EXPECTED_BETA6: 739e3e4a20020d756fc1027def7f1d0a409caec9
+      TAG: v0.82
+      BUILD_BRANCH: stable/v0.82-rc.1
+      BUILD_COMMIT: "2074b77e8246c44422e4e4aa999bea68725dc3bc"
+      RUN: "53051275922"
+      ARTIFACT: "18366415133"
+      ARTIFACT_SHA: "0a2f0e961784c351255bec2aa2aee565556209dd6d616807b811ea7a407b3927"
+      ARTIFACT_NAME: WorldWriter-v0.82-Windows-x64-candidate
+      SOURCE_MANIFEST_SHA: "7631219a04cf0e26dcc07a3010f8db46d0f499e3db0bf93d26ebe9ca962c1e7c"
+      SOURCE_FILES: "353"
+      EXE_SHA: "f562729ab061ff863d345068646fc7e44145720daa3d1a9d2a3353104de90998"
+      ZIP_SHA: "ba177a3baa1385429672d70383fbfddc86de262255fd6996b37684c3c68c4626"
+      EXE_SIZE: "32605696"
+      ZIP_SIZE: "12956071"
+      CHECKSUM_SHA: "0c8016f0bbc3da4a2c04789bfee9088ec7cac024c47327f96b3b7bf43cd2860d"
+      CHECKSUM_SIZE: "182"
+      MCP_ASSERTIONS: "106"
+    steps:
+      - name: Fetch and verify the exact successful build
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "$EXPECTED_REPO"
+          test "$GITHUB_REF" = "$EXPECTED_REF"
+          for v in BUILD_COMMIT ARTIFACT_SHA SOURCE_MANIFEST_SHA EXE_SHA ZIP_SHA CHECKSUM_SHA; do
+            if [ "$v" = BUILD_COMMIT ]; then [[ "${!v}" =~ ^[0-9a-f]{40}$ ]]; else [[ "${!v}" =~ ^[0-9a-f]{64}$ ]]; fi
+          done
+          for v in RUN ARTIFACT SOURCE_FILES EXE_SIZE ZIP_SIZE CHECKSUM_SIZE MCP_ASSERTIONS; do [[ "${!v}" =~ ^[1-9][0-9]*$ ]]; done
+          test "$MCP_ASSERTIONS" -ge 102
+          REPO="$EXPECTED_REPO"
+          gh api "repos/$REPO/actions/runs/$RUN" > run.json
+          jq -e --arg sha "$BUILD_COMMIT" --arg branch "$BUILD_BRANCH" --argjson id "$RUN" --arg repo "$REPO" '
+            .id==$id and .status=="completed" and .conclusion=="success" and .head_sha==$sha and
+            .head_branch==$branch and .repository.full_name==$repo and .head_repository.full_name==$repo
+          ' run.json >/dev/null
+          gh api "repos/$REPO/actions/artifacts/$ARTIFACT" > artifact.json
+          jq -e --arg sha "$BUILD_COMMIT" --arg name "$ARTIFACT_NAME" --arg digest "sha256:$ARTIFACT_SHA" --argjson id "$ARTIFACT" --argjson run "$RUN" '
+            .id==$id and .name==$name and .expired==false and .digest==$digest and
+            .workflow_run.id==$run and .workflow_run.head_sha==$sha
+          ' artifact.json >/dev/null
+          mkdir assets
+          gh run download "$RUN" --repo "$REPO" --name "$ARTIFACT_NAME" --dir assets
+          # Only read the CI report/logs, never execute anything downloaded.
+          python - <<'PY'
+          import hashlib, json, os, re, struct, zipfile
+          from pathlib import Path
+          a=Path("assets")
+          def sha(p): 
+              with p.open("rb") as f: return hashlib.file_digest(f,"sha256").hexdigest()
+          def read(name): return (a/name).read_text(encoding="utf-8",errors="strict")
+          e=os.environ
+          r=json.loads(read("BUILD-CHECK.json"))
+          names={"actual_five_languages_layout_and_glyphs_min_large_both_themes","actual_board_five_locale_types_cjk_glyphs_and_stable_hits","actual_adaptive_multilingual_canvas_form_and_confirmation_preserve_data","actual_world_five_locale_aliases_photo_action_and_linked_drop_keep_storage_identity","actual_tamagotchi_about_toggle_paint_pointer_passthrough_and_persistence"}
+          assert r["version"]=="v0.82" and r["commit"]==e["BUILD_COMMIT"] and r["locked"] is True
+          assert r["source_files"]==int(e["SOURCE_FILES"]) and r["source_manifest_sha256"]==e["SOURCE_MANIFEST_SHA"]
+          assert r["native_mcp_assertions"]==int(e["MCP_ASSERTIONS"])>=102
+          assert f'PASS: {r["native_mcp_assertions"]} assertions across 13 tools' in read("MCP-NATIVE-SMOKE.log")
+          assert r["native_gui_startup"]=="responsive_main_window_and_graceful_close"
+          assert "PASS: packaged EXE input-idle" in read("NATIVE-STARTUP.log")
+          assert r["native_gui_manual"] is False
+          ui=r["native_targeted_ui"]
+          assert ui["renderer"]=="Windows native test executable / Iced TinySkia software renderer"
+          assert ui["passed"]==len(ui["tests"])==5 and ui["physical_mouse"] is False
+          assert {n.split("::")[-1] for n in ui["tests"]}==names
+          assert re.fullmatch(r"[a-f0-9]{64}",ui["test_binary_sha256"])
+          assert read("NATIVE-FONTS.log").strip()
+          for n in ui["tests"]:
+              log=read("NATIVE-UI-"+n.split("::")[-1]+".log")
+              assert f"test {n} ..." in log and "test result: ok. 1 passed; 0 failed; 0 ignored" in log,n
+          for k,n,sh,sz in [("exe","WriterWorld.exe","EXE_SHA","EXE_SIZE"),("portable","WorldWriter-Windows-x64-v0.82.zip","ZIP_SHA","ZIP_SIZE")]:
+              p=a/n
+              assert p.is_file() and not p.is_symlink() and r[k]["name"]==n
+              assert sha(p)==r[k]["sha256"]==e[sh]
+              assert p.stat().st_size==r[k]["size"]==int(e[sz])
+          assert r["exe"]["architecture"]=="AMD64" and r["exe"]["subsystem"]=="Windows GUI (2)"
+          b=(a/"WriterWorld.exe").read_bytes()
+          pe=struct.unpack_from("<I",b,0x3c)[0]
+          assert b[:2]==b"MZ" and b[pe:pe+4]==b"PE\0\0"
+          assert struct.unpack_from("<H",b,pe+4)[0]==0x8664
+          assert struct.unpack_from("<H",b,pe+24)[0]==0x20b and struct.unpack_from("<H",b,pe+24+68)[0]==2
+          with zipfile.ZipFile(a/"WorldWriter-Windows-x64-v0.82.zip") as z:
+              assert z.testzip() is None
+              paths=z.namelist()
+              assert len(paths)==len(set(paths))==r["portable"]["entries"]
+              assert z.read("WriterWorld.exe")==b and z.read("BUILD_VERSION.txt").strip()==b"v0.82"
+              assert all(x in paths for x in ["README-run.txt","CHANGELOG-RU.md","RuntimeNotices/README.md"])
+              assert all(not name.startswith("/") and "\\" not in name and ".." not in name.split("/") for name in paths)
+          print("Exact approved candidate, Windows startup, five native software UI tests, MCP, PE, and ZIP verified.")
+          PY
+          printf '%s  %s\n' "$EXE_SHA" WriterWorld.exe "$ZIP_SHA" WorldWriter-Windows-x64-v0.82.zip > assets/SHA256SUMS
+          test "$(sha256sum assets/SHA256SUMS | cut -d' ' -f1)" = "$CHECKSUM_SHA"
+          test "$(stat -c %s assets/SHA256SUMS)" -eq "$CHECKSUM_SIZE"
+          (cd assets; sha256sum --strict -c SHA256SUMS)
+      - name: Publish only the exact independently approved stable build
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO="$EXPECTED_REPO"
+          test "$GITHUB_REPOSITORY" = "$REPO"
+          test "$GITHUB_REF" = "$EXPECTED_REF"
+          test "$(gh api "repos/$REPO/git/ref/heads/main" --jq '.object.sha')" = "$EXPECTED_MAIN"
+          test "$(gh api "repos/$REPO/git/ref/tags/v0.82-beta.6" --jq '.object.sha')" = "$EXPECTED_BETA6"
+          test "$(gh api "repos/$REPO/releases/latest" --jq '.tag_name')" = v0.81
+          stable81="$(gh api "repos/$REPO/git/ref/tags/v0.81" --jq '.object.sha')"
+          test -n "$stable81"
+          # The verified build must descend from the current main. Never use force.
+          gh api "repos/$REPO/compare/$EXPECTED_MAIN...${BUILD_COMMIT}" |
+            jq -e --arg base "$EXPECTED_MAIN" --arg sha "$BUILD_COMMIT" '.status=="ahead" and .merge_base_commit.sha==$base and .behind_by==0 and .ahead_by>0 and .commits[-1].sha==$sha' >/dev/null
+          test "$(gh api --paginate "repos/$REPO/releases?per_page=100" --jq '.[]|select(.tag_name=="v0.82")|.id')" = ""
+          test "$(gh api "repos/$REPO/git/matching-refs/tags/$TAG" --jq '.[]|select(.ref=="refs/tags/v0.82")|.ref')" = ""
+          cat > notes.md <<'NOTES'
+          # WorldWriter 0.82
+          
+          - **Карточки:** обновлены контуры и компоновки; страницы, заметки, предметы, организации, крафт, финалы и хабы получили отдельные визуальные решения. Тип снаружи, имя автора внутри. Гибкие текстовые поля и ссылки на объекты Мира можно добавлять и редактировать.
+          - **Доска:** первый вход вписывает существующие объекты в вид; связи и их наконечники согласованы, ближайшие допустимые порты показываются при наведении. Выбор стартовой сцены для прохождения истории переработан.
+          - **Интерфейс:** начальная настройка с пропуском, тема, акцент, папка проектов и язык. Русский, английский, упрощённый китайский, японский и испанский; авторские данные не переводятся. Карта запоминает закрытие руководства.
+          - **Рисование:** доступная очистка штрихов, пять быстрых цветов, выбор параметров через цветовое кольцо; история отмены сохраняет штрихи. Обновлённые заглушки изображений; необязательная анимированная Мэйдочка бежит за курсором и засыпает при долгой паузе.
+          - **Экспорт:** понятный выбор формата, TXT, Markdown, HTML, PDF, игровые данные JSON и текстовый сценарий Ren’Py. Сохраняются ограничения форматов; Ren’Py не упаковывает игру и изображения.
+          - **Надёжность:** исправлены сценарии редактирования, сохранения, выбора, перетаскивания, масштабирования, локализации уведомлений и устаревших действий. Перед обновлением сделайте резервную копию проекта и ресурсов.
+          
+          **Windows x64.** Портативный ZIP (12,4 МиБ) или EXE (31,1 МиБ); установщик не нужен. SHA256SUMS содержит контрольные суммы обоих файлов.
+          
+          **Проверка:** автоматический запуск Windows, 5 целевых тестов интерфейса и 106 проверок MCP прошли. Отдельная ручная проверка мышью на Windows не выполнялась. Независимая проверка исправлений и сценариев работы в Linux завершена.
+          
+          [Новые реальные скриншоты рабочих областей](https://github.com/S-kotji/World-Writer/tree/v0.82/docs/showcase/v082-stable).
+          NOTES
+          if grep -Eq '^__[A-Z_]+__$' notes.md; then echo 'Missing approved notes'; exit 1; fi
+          # Exact immutable tag; an unexpected existing ref is a hard failure.
+          gh api --method POST "repos/$REPO/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$BUILD_COMMIT" > tag.json
+          jq -e --arg sha "$BUILD_COMMIT" '.ref=="refs/tags/v0.82" and .object.type=="commit" and .object.sha==$sha' tag.json >/dev/null
+          # Keep the draft and latest stable untouched until assets are verified.
+          gh release create "$TAG" --repo "$REPO" --verify-tag --target "$BUILD_COMMIT" --draft --latest=false --title "WorldWriter 0.82" --notes-file notes.md assets/WriterWorld.exe assets/WorldWriter-Windows-x64-v0.82.zip assets/SHA256SUMS
+          release_id="$(gh api --paginate "repos/$REPO/releases?per_page=100" --jq '.[]|select(.tag_name=="v0.82" and .draft and (.prerelease|not))|.id')"
+          [[ "$release_id" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$REPO/releases/$release_id/assets" > draft-assets.json
+          verify_asset_metadata() {
+            jq -e --arg e "sha256:$EXE_SHA" --arg z "sha256:$ZIP_SHA" --arg s "sha256:$CHECKSUM_SHA" --argjson es "$EXE_SIZE" --argjson zs "$ZIP_SIZE" --argjson ss "$CHECKSUM_SIZE" '
+              length==3 and ([.[]|{name,size,digest}]|sort_by(.name)) == ([{"name":"WriterWorld.exe","size":$es,"digest":$e},{"name":"WorldWriter-Windows-x64-v0.82.zip","size":$zs,"digest":$z},{"name":"SHA256SUMS","size":$ss,"digest":$s}]|sort_by(.name))
+            ' "$1" >/dev/null
+          }
+          verify_asset_metadata draft-assets.json
+          # Exact main fast-forward, not a merge commit or independent rebuild.
+          # Recheck expected old ref immediately before non-force update.
+          test "$(gh api "repos/$REPO/git/ref/heads/main" --jq '.object.sha')" = "$EXPECTED_MAIN"
+          gh api --method PATCH "repos/$REPO/git/refs/heads/main" -f "sha=$BUILD_COMMIT" -F force=false > main.json
+          jq -e --arg sha "$BUILD_COMMIT" '.ref=="refs/heads/main" and .object.type=="commit" and .object.sha==$sha' main.json >/dev/null
+          gh release edit "$TAG" --repo "$REPO" --draft=false --prerelease=false --latest=true
+          gh api "repos/$REPO/releases/tags/$TAG" > published.json
+          jq -e '.tag_name=="v0.82" and .draft==false and .prerelease==false and (.assets|length)==3' published.json >/dev/null
+          jq '.assets' published.json > published-assets.json
+          verify_asset_metadata published-assets.json
+          test "$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq '.object.sha')" = "$BUILD_COMMIT"
+          test "$(gh api "repos/$REPO/git/ref/heads/main" --jq '.object.sha')" = "$BUILD_COMMIT"
+          test "$(gh api "repos/$REPO/git/ref/tags/v0.81" --jq '.object.sha')" = "$stable81"
+          test "$(gh api "repos/$REPO/git/ref/tags/v0.82-beta.6" --jq '.object.sha')" = "$EXPECTED_BETA6"
+          test "$(gh api "repos/$REPO/releases/latest" --jq '.tag_name')" = "$TAG"
+          jq '{tag_name,draft,prerelease,html_url,assets:[.assets[]|{name,size,digest,browser_download_url}]}' published.json

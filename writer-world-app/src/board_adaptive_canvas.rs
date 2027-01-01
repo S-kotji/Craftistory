@@ -213,6 +213,11 @@ impl DropFailure{
     fn replacement_notice(&self)->String{self.replacement_arg().render(crate::i18n_catalog::current_locale())}
 }
 
+/// The target identity is captured from the exact displayed slot, not a
+/// mutable ordinal/name looked up when the confirmation is later painted.
+enum PriorContent { World{id:i64,name:Option<String>}, Text(String) }
+struct ReplacementTarget { ordinal:usize, label:String, prior:PriorContent }
+
 /// Captures exact displayed card and World source before replacement. No DB
 /// write happens until the matching request is deliberately confirmed.
 pub(super) struct Confirm {
@@ -222,6 +227,7 @@ pub(super) struct Confirm {
     source:WorldObject,
     category:Category,
     slot:u64,
+    target:ReplacementTarget,
     notice:Option<DropFailure>,
 }
 impl Confirm {
@@ -237,8 +243,21 @@ impl App {
         if let Some(id)=slot{
             let row=f.get(id).ok_or_else(||NoticeArg::catalog(UiKey::AdaptiveFieldMissing,vec![]))?;
             if row.value!=AdaptiveValue::Empty&&row.value!=(AdaptiveValue::World{world_object_id:source.id}){
+                let ordinal=f.slots.iter().position(|row|row.slot_id==id).expect("exact existing slot")+1;
+                let prior=match &row.value{
+                    AdaptiveValue::World{world_object_id}=>PriorContent::World{id:*world_object_id,name:self.graph_adaptive_displays.get(world_object_id).map(|d|d.name.clone())},
+                    AdaptiveValue::Text{text}=>{
+                        // A preview is sufficient for identifying replaced text;
+                        // preserve the full authored payload untouched in expected.
+                        let mut chars=text.chars();let mut preview=chars.by_ref().take(120).collect::<String>();
+                        if chars.next().is_some(){preview.push('…');}
+                        PriorContent::Text(preview)
+                    }
+                    AdaptiveValue::Empty=>unreachable!("empty slot does not require confirmation"),
+                };
+                let target=ReplacementTarget{ordinal,label:row.label.clone(),prior};
                 self.board_ux.adaptive_request=self.board_ux.adaptive_request.wrapping_add(1).max(1);
-                self.board_ux.adaptive_confirm=Some(Confirm{request:self.board_ux.adaptive_request,scope,expected,source,category,slot:id,notice:None});
+                self.board_ux.adaptive_confirm=Some(Confirm{request:self.board_ux.adaptive_request,scope,expected,source,category,slot:id,target,notice:None});
                 self.ctx=None;
                 return Ok(());
             }
@@ -273,10 +292,42 @@ impl App {
     }
     pub(super) fn adaptive_confirm_panel<'a>(&'a self,pending:&'a Confirm)->Element<'a,Message>{
         let action=|accept|Message::AdaptiveDropConfirm{request:pending.request,scope:pending.scope,accept};
-        let info=if let Some(notice)=&pending.notice{notice.replacement_notice()}else{f(UiKey::AdaptiveReplaceQuestion,&[("p0",&pending.source.name),("p1",world_form::category_label(&pending.category))])};
+        let wrap=|value:String|localized_text(value).size(FONT_UI).wrapping(iced::widget::text::Wrapping::WordOrGlyph).width(Length::Fill);
+        let details=if let Some(notice)=&pending.notice{
+            iced::widget::column![wrap(notice.replacement_notice())].spacing(6)
+        }else{
+            let target=&pending.target;
+            let number=target.ordinal.to_string();
+            let field=if target.label.trim().is_empty(){f(UiKey::AdaptiveReplaceField,&[("p0",&number)])}
+                else{f(UiKey::AdaptiveReplaceNamedField,&[("p0",&number),("p1",&target.label)])};
+            let previous=match &target.prior{
+                PriorContent::World{id,name}=>{
+                    let identity=match name{
+                        Some(name)=>format!("[#{}] {}",id,name),
+                        None=>f(UiKey::AdaptiveObjectUnavailable,&[("world_object_id",&id.to_string())]),
+                    };
+                    f(UiKey::AdaptiveReplaceCurrentObject,&[("p0",&identity)])
+                }
+                PriorContent::Text(text)=>f(UiKey::AdaptiveReplaceCurrentText,&[("p0",text)]),
+            };
+            // Put IDs before long authored names so the identifying portion
+            // remains visible even when the wrapped context needs scrolling.
+            let incoming=format!("[#{}] {}",pending.source.id,pending.source.name);
+            let question=f(UiKey::AdaptiveReplaceQuestion,&[("p0",&incoming),("p1",world_form::category_label(&pending.category))]);
+            iced::widget::column![wrap(field),wrap(previous),wrap(question)].spacing(6)
+        };
         let mut actions=row![horizontal_space(),board_adaptive_ui::adaptive_button(if pending.notice.is_some(){UiKey::BoardClose}else{UiKey::BoardCancel},action(false))].spacing(6);
         if pending.notice.is_none(){actions=actions.push(board_adaptive_ui::adaptive_button(UiKey::BoardReplace,action(true)).style(ui_btn_style(true)));}
-        container(iced::widget::column![localized_text(info).size(FONT_UI).wrapping(iced::widget::text::Wrapping::WordOrGlyph),actions].spacing(10)).padding(6).width(Length::Fill).into()
+        // Let normal confirmations size to content, but keep the actions
+        // visible for very long authored labels/names; the full identity
+        // context remains accessible by scrolling instead of truncation.
+        // Iced's default scrollbar floats over content; keep a right
+        // inset so even wrapped long names are not covered by its thumb.
+        // Unlike an embedded scrollbar this does not force a rail in
+        // ordinary short confirmations.
+        let details=container(scrollable(container(details).padding(iced::Padding{right:14.,..iced::Padding::ZERO}).width(Length::Fill)).height(Length::Shrink))
+            .max_height(240.).width(Length::Fill);
+        container(iced::widget::column![details,actions].spacing(10)).padding(6).width(Length::Fill).into()
     }
 }
 

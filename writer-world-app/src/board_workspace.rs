@@ -401,6 +401,37 @@ impl App {
             let padding=board_cards::title_padding(zoom);
             self.graph_offset=((w-(r-l)*zoom)*0.5-l*zoom,(h-(b-t)*zoom+padding)*0.5-t*zoom);
         }
+        // At the existing minimum zoom a very sparse board may span many
+        // viewports. Centering its enclosing rectangle can land in a
+        // completely empty gap, even though its actual cards are usable.
+        // Preserve the overview whenever at least one complete card fits;
+        // otherwise center an authored card, preferring the current
+        // selection (explicit Fit) and then the stable first card on entry.
+        if zoom==BOARD_ZOOM_MIN {
+            let footprint=|card:&BoardCard|->Option<Rectangle>{
+                let size=board_adaptive_canvas::footprint(card);
+                let(mut left,mut top)=(card.x as f32*zoom,card.y as f32*zoom);
+                let(mut right,mut bottom)=(left+size.width*zoom,top+size.height*zoom);
+                if let Some(title)=board_cards::external_title(card,zoom){
+                    let rect=title.rect;
+                    if [rect.x,rect.y,rect.width,rect.height].into_iter().all(f32::is_finite){
+                        left=left.min(rect.x);top=top.min(rect.y);right=right.max(rect.x+rect.width);bottom=bottom.max(rect.y+rect.height);
+                    }
+                }
+                [left,top,right,bottom].into_iter().all(f32::is_finite).then(||Rectangle::new(Point::new(left,top),Size::new(right-left,bottom-top)))
+            };
+            let visible=self.graph_cards.iter().filter_map(footprint).any(|rect|{
+                let x=rect.x+self.graph_offset.0;let y=rect.y+self.graph_offset.1;
+                x>=0.&&y>=0.&&x+rect.width<=w&&y+rect.height<=h
+            });
+            if !visible{
+                let target=self.selected.and_then(|id|self.graph_cards.iter().find(|c|c.id==id)).and_then(footprint)
+                    .or_else(||self.graph_cards.iter().filter_map(|c|footprint(c).map(|rect|(c.id,rect))).min_by_key(|(id,_)|*id).map(|(_,rect)|rect));
+                if let Some(rect)=target{
+                    self.graph_offset=((w-rect.width)*0.5-rect.x,(h-rect.height)*0.5-rect.y);
+                }
+            }
+        }
     }
     pub(super) fn board_card_fully_visible(&self,id:i64)->bool {
         let Some(view)=self.board_viewport.get() else{return false;};

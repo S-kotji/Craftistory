@@ -53,6 +53,33 @@ impl App {
         self.tree_workspace.board_loaded=self.active_space;
         if let Some(id)=self.active_space{self.tree_workspace.inactive.remove(&id);}
     }
+    /// Read the exact file's child records without switching the connection's
+    /// active board/map, opening a tab, saving a draft, or changing selection.
+    pub(super) fn tree_read_workspace_children(&mut self,id:i64,kind:RowKind)->bool{
+        if (kind==RowKind::Map&&self.tree_workspace.map_loaded==Some(id))
+            ||(kind==RowKind::Space&&self.tree_workspace.board_loaded==Some(id)){return true;}
+        let Some(project)=&self.project else{return false;};
+        let Ok(Some(page))=project.db.get_page(id)else{return false;};
+        if page.node_type!="page"{return false;}
+        let rows=match kind{
+            RowKind::Space=>{
+                let Some(board)=page.content.strip_prefix(SPACE_MARK).and_then(|v|v.parse::<i64>().ok()).filter(|v|*v>0)else{return false;};
+                let Ok(cards)=project.db.list_board_cards(board)else{return false;};
+                cards.into_iter().map(|c|Child{id:ChildId::Card(c.id),title:c.title}).collect()
+            }
+            RowKind::Map=>{
+                let Some(suffix)=page.content.strip_prefix(MAP_MARK)else{return false;};
+                let key=format!("{}{}",writer_world_core::map_model::SETTING_KEY,suffix);
+                let Ok(raw)=project.db.get_project_setting_raw(&key)else{return false;};
+                let value=raw.as_ref().map(|raw|serde_json::from_str(raw).unwrap_or_else(|_|Value::String(raw.clone())));
+                if !map_workspace::readable(value.as_ref()){return false;}
+                MapData::from_value(value).markers.into_iter().map(|m|Child{id:ChildId::Marker(m.id),title:m.title}).collect()
+            }
+            _=>return false,
+        };
+        self.tree_workspace.inactive.insert(id,rows);
+        true
+    }
     pub(super) fn tree_file_children(&self,id:i64,kind:RowKind)->Vec<Child>{
         match kind{
             RowKind::Map if self.tree_workspace.map_loaded==Some(id)=>self.map_tree_rows(),

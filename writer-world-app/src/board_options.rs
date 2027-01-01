@@ -51,7 +51,7 @@ impl App {
                 old.clone()
             } else {
                 can_grow(card,&cards,&edges)?;
-                let label=(1..).map(|i|format!("Ответ {i}")).find(|name|!entries.iter().any(|(s,_)|s.eq_ignore_ascii_case(name) || s.to_lowercase()==name.to_lowercase())).unwrap();
+                let label=(1..).map(|i|f(UiKey::BoardAnswerI,&[("i",&i.to_string())])).find(|name|!entries.iter().any(|(s,_)|s.eq_ignore_ascii_case(name) || s.to_lowercase()==name.to_lowercase())).unwrap();
                 // Validate legacy representation, without persisting the result.
                 append_option_fields(card,&label)?;
                 label

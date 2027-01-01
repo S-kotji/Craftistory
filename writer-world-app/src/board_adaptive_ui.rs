@@ -255,7 +255,8 @@ mod localization_tests{
                 // saved source and target; no mutation until explicit choice.
                 let scope=app.board_file_drop_scope().unwrap();
                 with_locale(locale,||app.attach_adaptive_drop(scope,saved.clone(),replacement_source.clone(),category.clone(),board_adaptive_canvas::DropTarget::Slot(1))).unwrap();
-                let expected=with_locale(locale,||format(locale,UiKey::AdaptiveReplaceQuestion,&[("p0",replacement),("p1",world_form::category_label(&category))]).unwrap());
+                let incoming=format!("[#{}] {}",other,replacement);
+                let expected=with_locale(locale,||format(locale,UiKey::AdaptiveReplaceQuestion,&[("p0",&incoming),("p1",world_form::category_label(&category))]).unwrap());
                 let labels=toolbar_dropdown::tests::format_labels(&app,&mut tree,SIZE);
                 assert!(labels.iter().any(|(label,_)|label==&expected),"localized confirmation/user name missing {locale:?}");
                 let cancel=labels.iter().find(|(label,_)|label==tr(locale,UiKey::BoardCancel)).expect("localized cancel button").1.center();

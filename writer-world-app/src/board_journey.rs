@@ -507,10 +507,10 @@ impl App {
             Some((menu,pos))
         } else { None };
         let title = match (from, kind) {
-            (None, _) => "Первая сцена",
-            (_, "scene") => "Новая сцена",
-            (_, "choice") => "Новый выбор",
-            _ => "Новый финал",
+            (None, _) => t(UiKey::BoardFirstScene),
+            (_, "scene") => t(UiKey::BoardNewScene),
+            (_, "choice") => t(UiKey::BoardNewChoice),
+            _ => t(UiKey::BoardNewEnding),
         };
         let mut transition = None;
         let mut prompt_for_answer = false;
@@ -542,9 +542,9 @@ impl App {
                     if let Err(e)=board_options::can_grow(card,&self.graph_cards,&self.graph_edges) {
                         self.status=e; return Task::none();
                     }
-                    label = (1..).map(|i| format!("Ответ {i}")).find(|name| {
+                    label = (1..).map(|i|f(UiKey::BoardAnswerI,&[("i",&i.to_string())])).find(|name| {
                         !answer_taken(name) && !options.iter().any(|o| same_answer(o,name))
-                    }).unwrap_or_else(|| "Ответ".into());
+                    }).unwrap_or_else(||t(UiKey::BoardAnswer).into());
                     // Do not impose a list on edge-only projects. If the author was already
                     // using a list, add the new named choice to the same list atomically.
                     if !options.is_empty() && revise_declared_answer(&mut values, None, &label) {

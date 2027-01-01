@@ -10,6 +10,171 @@ const ICON_MAP_INSPECTOR: &[u8] = include_bytes!("../assets/icons/map-inspector.
 const ICON_MAP_FIT: &[u8] = include_bytes!("../assets/icons/map-fit.svg");
 
 
+
+// For large projects, shape only the selected object and one visible page.
+// A narrow ordered SQL stream reads full authored names (not compact labels)
+// and holds at most PAGE_SIZE complete rows. No persistent search cache.
+const WORLD_SEARCH_THRESHOLD:usize=128;
+#[derive(Debug,Clone)]
+pub(super) enum WorldSearchAction { Open,Close,Query(String),Page(usize),Choose(Option<i64>) }
+#[derive(Debug,Clone)]
+pub(super) struct WorldSearchScope {
+    endpoint:MapEndpointScope,generation:u64,filter_revision:u64,total_changes:Option<u64>,locale:crate::i18n::Locale,
+}
+#[derive(Default)]
+pub(super) struct WorldSearchState {
+    endpoint:Option<MapEndpointScope>,generation:u64,filter_revision:u64,query:String,page:usize,
+}
+impl WorldSearchState{
+    pub(super) fn close(&mut self){
+        self.endpoint=None;self.query.clear();self.page=0;self.generation=self.generation.wrapping_add(1);self.filter_revision=0;
+    }
+}
+use writer_world_core::storage::{WorldSearchRow,WORLD_SEARCH_PAGE_SIZE};
+fn world_search_compact(row:&WorldSearchRow)->String{
+    let style=MapPickerStyle::new(board_cards::contains_cjk(&row.category)||board_cards::contains_cjk(&row.name));
+    let o=WorldObject{id:row.id,name:row.name.clone(),..Default::default()};
+    App::map_world_object_compact_label(Some(&row.category),&o,style)
+}
+fn world_search_full(row:&WorldSearchRow)->String{format!("{} / {} [#{}]",row.category,row.name,row.id)}
+fn world_search_same_context(a:&MapEndpointScope,b:&MapEndpointScope)->bool{
+    a.project_epoch==b.project_epoch&&a.workspace==b.workspace&&a.route_id==b.route_id&&a.context_revision==b.context_revision
+}
+impl App{
+    pub(super) fn map_world_search_large(&self)->Result<bool,()>{
+        let db=&self.project.as_ref().ok_or(())?.db;
+        db.world_search_large(WORLD_SEARCH_THRESHOLD).map_err(|_|())
+    }
+    fn map_world_search_row(&self,id:i64)->Result<Option<WorldSearchRow>,()>{
+        self.project.as_ref().ok_or(())?.db.world_search_row(id).map_err(|_|())
+    }
+    pub(super) fn map_world_search_caption(&self,id:Option<i64>)->String{
+        match id{
+            None=>t(UiKey::MapUnlinked).into(),
+            Some(id)=>match self.map_world_search_row(id){
+                Ok(Some(row))=>world_search_compact(&row),
+                _=>format!("{} [#{}]",t(UiKey::MapObjectNotFound),id),
+            }
+        }
+    }
+    fn map_world_search_scope(&self)->WorldSearchScope{
+        WorldSearchScope{endpoint:self.map_endpoint_scope(),generation:self.map_world_search.generation,
+            filter_revision:self.map_world_search.filter_revision,total_changes:self.project.as_ref().map(|p|p.db.connection().total_changes()),locale:self.settings.language}
+    }
+    pub(super) fn map_world_search_open(&self)->bool{
+        self.map_view && self.map_world_search_large().unwrap_or(true) && self.map_world_search.endpoint.as_ref().is_some_and(|opened|world_search_same_context(opened,&self.map_endpoint_scope()))
+    }
+    fn map_world_search_scope_current(&self,scope:&WorldSearchScope,filter:bool)->bool{
+        let now=self.map_world_search_scope();
+        scope.endpoint==now.endpoint&&scope.endpoint.data_version.is_some()
+            &&scope.total_changes.is_some()&&scope.total_changes==now.total_changes
+            &&scope.generation==now.generation&&scope.locale==now.locale&&(!filter||scope.filter_revision==now.filter_revision)
+            &&self.map_view && self.map_connection_selected.is_some()
+    }
+    pub(super) fn map_world_search_action(&mut self,scope:WorldSearchScope,action:WorldSearchAction){
+        // Close is always non-mutating and remains available after DB change.
+        if matches!(action,WorldSearchAction::Close){
+            if self.map_world_search_open() && scope.generation==self.map_world_search.generation
+                &&world_search_same_context(&scope.endpoint,&self.map_endpoint_scope()){self.map_world_search.close();}
+            return;
+        }
+        let filter=!matches!(action,WorldSearchAction::Query(_));
+        if !self.map_world_search_scope_current(&scope,filter)||!self.map_world_search_large().unwrap_or(true){
+            self.set_notice_label(NoticeKind::General,UiKey::MapWorldSearchStale);return;
+        }
+        if matches!(action,WorldSearchAction::Open){
+            if !self.map_endpoint_context_current(&scope.endpoint){return;}
+            self.map_world_search.close();
+            self.map_world_search.endpoint=Some(scope.endpoint);
+            return;
+        }
+        if !self.map_world_search_open(){return;}
+        match action{
+            WorldSearchAction::Query(query)=>{
+                if query!=self.map_world_search.query{
+                    self.map_world_search.query=query;self.map_world_search.page=0;
+                    self.map_world_search.filter_revision=self.map_world_search.filter_revision.wrapping_add(1);
+                }
+            }
+            WorldSearchAction::Page(page)=>{
+                self.map_world_search.page=page;
+                self.map_world_search.filter_revision=self.map_world_search.filter_revision.wrapping_add(1);
+            }
+            WorldSearchAction::Choose(id)=>{
+                if !self.map_endpoint_context_current(&scope.endpoint){return;}
+                let Some(project)=&self.project else{return;};
+                if let Some(id)=id{
+                    let Ok(page)=project.db.world_search_page(&self.map_world_search.query,self.map_world_search.page) else{
+                        self.set_notice_label(NoticeKind::General,UiKey::MapWorldSearchFailed);return;
+                    };
+                    if !page.rows.iter().any(|r|r.id==id)||!self.map_world_search_scope_current(&scope,true){
+                        self.set_notice_label(NoticeKind::General,UiKey::MapWorldSearchStale);return;
+                    }
+                }
+                self.set_map_connection_world_object(id);
+                let actual=self.map_connection_selected.as_deref().and_then(|r|self.map.connection(r)).and_then(|r|r.get("world_object_id")).and_then(Value::as_i64);
+                if actual==id&&self.map_studio.save_error.is_none(){self.map_world_search.close();}
+            }
+            _=>{}
+        }
+    }
+    fn map_world_search_tip<'a>(&self,child:Element<'a,Message>,full:String)->Element<'a,Message>{
+        let boxed=||container(localized_text(full.clone()).size(FONT_SMALL).wrapping(iced::widget::text::Wrapping::WordOrGlyph)).max_width(360.).padding(7).style(popup_box_style);
+        let body=Stack::new().push(boxed()).push(boxed());
+        overlay_guard::Guard::tooltip(tooltip(child,body,if self.guide_docks_left(){tooltip::Position::Right}else{tooltip::Position::Left}).gap(4)).into()
+    }
+    fn map_world_search_view(&self,selected:Option<i64>)->Element<'_,Message>{
+        let scope=self.map_world_search_scope();
+        let event=|action|Message::MapWorldSearch{scope:scope.clone(),action};
+        let selected_row=selected.map(|id|self.map_world_search_row(id));
+        let selected_label=match &selected_row{
+            None=>t(UiKey::MapUnlinked).to_owned(),
+            Some(Ok(Some(row)))=>world_search_compact(&row),
+            _=>format!("{} [#{}]",t(UiKey::MapObjectNotFound),selected.unwrap()),
+        };
+        let label=container(localized_text(selected_label).size(FONT_SMALL).wrapping(iced::widget::text::Wrapping::None)).width(Length::Fill).clip(true);
+        let selected_child:Element<'_,Message>=match selected_row{
+            Some(Ok(Some(row)))=>self.map_world_search_tip(label.into(),world_search_full(&row)),
+            _=>label.into(),
+        };
+        let mut body=column![selected_child].spacing(3);
+        if !self.map_world_search_open(){
+            body=body.push(map_button(t(UiKey::MapWorldSearchOpen),event(WorldSearchAction::Open)).width(Length::Fill));
+            if self.map_world_search_large().is_err(){body=body.push(hint(t(UiKey::MapWorldSearchFailed)));}
+            return body.into();
+        }
+        let input_scope=scope.clone();
+        body=body.push(world_form::local_clipboard_field_with_escape(text_input(t(UiKey::MapWorldSearchHint),&self.map_world_search.query)
+            .font(world_form::form_font()).size(FONT_SMALL).padding(5).style(input_style)
+            .on_input(move |query|Message::MapWorldSearch{scope:input_scope.clone(),action:WorldSearchAction::Query(query)}).into(),event(WorldSearchAction::Close)));
+        let mut actions=Row::new().spacing(3).push(map_button(t(UiKey::MapCancel),event(WorldSearchAction::Close)));
+        if selected.is_some(){actions=actions.push(map_button(t(UiKey::MapWorldSearchUnlink),event(WorldSearchAction::Choose(None))));}
+        body=body.push(actions.wrap());
+        let mut page= self.project.as_ref().ok_or(()).and_then(|p|p.db.world_search_page(&self.map_world_search.query,self.map_world_search.page).map_err(|_|()));
+        if !self.map_world_search_scope_current(&scope,true){page=Err(());}
+        if let Ok(page)=page{
+            if page.total==0{body=body.push(hint(t(UiKey::MapWorldSearchNoResults)));}
+            else{
+                let first=page.page*WORLD_SEARCH_PAGE_SIZE+1;let last=first+page.rows.len()-1;
+                body=body.push(hint(f(UiKey::MapWorldSearchPage,&[("first",&first.to_string()),("last",&last.to_string()),("total",&page.total.to_string())])));
+                let mut nav=Row::new().spacing(3);
+                if page.page>0{nav=nav.push(map_button(t(UiKey::MapWorldSearchPrevious),event(WorldSearchAction::Page(page.page-1))));}
+                if last<page.total{nav=nav.push(map_button(t(UiKey::MapWorldSearchNext),event(WorldSearchAction::Page(page.page+1))));}
+                body=body.push(nav.wrap());
+                for row in page.rows{
+                    let is_selected=selected==Some(row.id);
+                    let button=button(localized_text(world_search_compact(&row)).size(FONT_SMALL).wrapping(iced::widget::text::Wrapping::None))
+                        .width(Length::Fill).height(TOOL_BTN).padding([4,6]).style(ui_btn_style(is_selected))
+                        .on_press(event(WorldSearchAction::Choose(Some(row.id))));
+                    body=body.push(self.map_world_search_tip(button.into(),world_search_full(&row)));
+                }
+
+            }
+        }else{body=body.push(hint(t(UiKey::MapWorldSearchFailed)));}
+        body.into()
+    }
+}
+
 // Background must be drawn as a separate widget layer, not a second geometry in
 // one Canvas: iced_wgpu batches the meshes of a layer before all its images.
 struct MapBackground<'a> {
@@ -573,6 +738,7 @@ impl App {
     }
 
     pub(super) fn cancel_map_tool(&mut self) {
+        self.map_world_search.close();
         self.map_studio.bump_ink_scope();
         self.map_studio.placing = false;
         self.map_link_mode = false;
@@ -871,13 +1037,12 @@ impl App {
         }
         let active = self.map_studio.placing || self.map_drawing_mode || self.map_link_mode;
         let icon = |bytes, label, action, selected| outlined_icon_button(bytes, label, action, selected, TOOL_BTN, TOOL_BTN);
-        // Selection is the default mode. This single drawing control enters
-        // the pencil, then opens its color/eraser palette. In eraser mode clicking
-        // it once returns to the pencil; Escape/Cancel returns to selection.
+        // Selection is the default mode. The drawing control enters drawing
+        // or returns to selection, including from the eraser. Only the ring
+        // opens details; the compact strip selects the pencil and eraser.
         let swatch = parse_color(&self.map_studio.brush_color());
         let active_drawing=self.map_drawing_mode;
         let erasing=self.map_studio.erasing;
-        let pencil_active=active_drawing&&!erasing;
         let brush_icon=if erasing {ICON_ERASER} else {include_bytes!("../assets/icons/map-pencil.svg").as_slice()};
         let brush_color = self.motion_dropdown(popup_motion::Quick::MapColor,self.color_window&&self.map_studio.brush_palette_open,tip(button(row![
             toolbar_icon(brush_icon, active_drawing),
@@ -889,8 +1054,7 @@ impl App {
         ].spacing(5).align_y(iced::Alignment::Center))
             .width(Length::Fixed(48.)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
             .style(ui_btn_style(active_drawing)).on_press(self.map_ink_action(Message::MapBrushPalette)),
-            if erasing {t(UiKey::DrawEraserReturnPencil).to_string()}
-            else {f(UiKey::DrawMapTooltipTemplate,&[("p0",if pencil_active {t(UiKey::DrawMapPaletteTooltip)}else{t(UiKey::DrawMapPencilTooltip)}),("p1",self.map_studio.brush_color().as_ref())])},tooltip::Position::Bottom).into(),
+            f(UiKey::DrawMapTooltipTemplate,&[("p0",if active_drawing {t(UiKey::DrawFinish)}else{t(UiKey::DrawMapPencilTooltip)}),("p1",self.map_studio.brush_color().as_ref())]),tooltip::Position::Bottom).into(),
             ||self.map_pencil_menu(),240.,self.palette_action(PaletteAction::Close));
         let brush_color=if active_drawing&&!self.map_studio.brush_palette_open&&self.map_studio.confirm.is_none(){
             let quick=|bytes,hint,eraser|tip(button(container(toolbar_icon(bytes,self.map_studio.erasing==eraser)).center(Length::Fill))
@@ -991,7 +1155,10 @@ impl App {
         if self.map_studio.read_error.is_some() {
             return container(localized_text(t(UiKey::DrawMapNotEditable))).center(Length::Fill).into();
         }
-        iced::widget::responsive(move |size| self.map_panes(size)).into()
+        // Iced evaluates responsive widgets after main_view's locale guard
+        // has been dropped. Re-enter for this deferred layout only.
+        let locale=self.settings.language;
+        iced::widget::responsive(move |size| crate::i18n_catalog::with_locale(locale,||self.map_panes(size))).into()
     }
 
     fn map_canvas(&self, size: Size) -> Element<'_, Message> {
@@ -1022,7 +1189,7 @@ impl App {
                 marker.y as f32 * self.map_zoom + self.map_offset.1,
             ), size);
             let id = marker.id.clone();
-            let input = text_input(t(UiKey::MapPlaceNameInput), &self.map_rename_text)
+            let input = text_input(t(UiKey::MapPlaceNameInput), &self.map_rename_text).font(board_cards::label_style(&self.map_rename_text,false,false).0)
                 .id(name_input_id(&id))
                 .on_input(move |value| Message::MapRenameInput { id: id.clone(), value })
                 .on_submit(Message::MapFinishRename { id: marker.id.clone(), blur: false })
@@ -1073,7 +1240,10 @@ impl App {
     }
 
     fn map_panes(&self, size: Size) -> Element<'_, Message> {
-        let canvas: Element<'_, Message> = iced::widget::responsive(move |canvas_size| self.map_canvas(canvas_size)).into();
+        // The nested responsive canvas owns the localized marker rename
+        // input and is also laid out later than its parent callback.
+        let locale=self.settings.language;
+        let canvas: Element<'_, Message> = iced::widget::responsive(move |canvas_size| crate::i18n_catalog::with_locale(locale,||self.map_canvas(canvas_size))).into();
         let Some(paint)=self.popup_motion.guide_paint(!self.map_studio.folded) else {return canvas;};
         let mut fields = Column::new().spacing(8).width(Length::Fill).padding(10);
         let marker_ids: HashSet<_> = self.map.markers.iter().map(|m|m.id.as_str()).collect();
@@ -1129,10 +1299,7 @@ impl App {
                     .push(hint(hint_text));
             }
             let marker_options=self.map_marker_options();
-            let world_scope=self.map_endpoint_scope();
-            let object_options=self.map_connection_world_object_options();
             let selected_id=route.get("world_object_id").and_then(Value::as_i64);
-            let selected_object=object_options.iter().find(|o|o.object_id==selected_id).cloned().or_else(||object_options.first().cloned());
             let name_scope=self.map_route_name_scope();
             let input_scope=name_scope.clone();
             fields = fields.push(world_form::local_clipboard_field(text_input(t(UiKey::MapRouteNameInput), &self.map_connection_title)
@@ -1148,9 +1315,16 @@ impl App {
                 .push(self.map_endpoint_picker(marker_options.clone(),true))
                 .push(hint(t(UiKey::MapSecondMarker)))
                 .push(self.map_endpoint_picker(marker_options,false))
-                .push(hint(t(UiKey::MapWorldObject)))
-                .push(pick_list(object_options, selected_object, move |choice| Message::MapConnectionWorldObject {value:choice.object_id,scope:world_scope.clone()})
-                    .font(localized_pick_font()).text_shaping(localized_pick_shaping()).text_size(FONT_SMALL).width(Length::Fill).style(combo_style).menu_style(combo_menu_style));
+                .push(hint(t(UiKey::MapWorldObject)));
+            if self.map_world_search_large().unwrap_or(true) {
+                fields=fields.push(self.map_world_search_view(selected_id));
+            }else{
+                let world_scope=self.map_endpoint_scope();
+                let (object_options,object_style)=self.map_connection_world_object_options_styled();
+                let selected_object=object_options.iter().find(|o|o.object_id==selected_id).cloned().or_else(||object_options.first().cloned());
+                fields=fields.push(pick_list(object_options, selected_object, move |choice| Message::MapConnectionWorldObject {value:choice.object_id,scope:world_scope.clone()})
+                    .font(object_style.font).text_shaping(object_style.shaping).text_size(FONT_SMALL).width(Length::Fill).style(combo_style).menu_style(combo_menu_style));
+            }
             if let Some(id) = route.get("world_object_id").and_then(Value::as_i64) {
                 fields = fields.push(map_button(t(UiKey::MapOpenWorldObject), Message::MapOpenWorldObject(id)));
             }
@@ -1453,9 +1627,9 @@ mod tests {
             let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));app.open_path(path.clone());app.show_pages=true;app.show_world=true;
             let size=Size::new(1500.,800.);let _=app.update(Message::WindowResized(win,size.width,size.height));let _=app.update(Message::SetToolPosition("top".into()));let mut tree=Tree::empty();
             let deliver=|app:&mut App,m|{let _=app.update(m);};
-            let open_map=|app:&mut App,tree:&mut Tree,id|{let(_,m)=locate(app,tree,size,false,|r|r.x<225.&&r.y>65.&&r.height>18.,|m|matches!(m,Message::TreeSelect(selected)if *selected==id));deliver(app,m);assert_eq!(app.active_map_file,Some(id));assert!(app.map_view);app.map_zoom=1.;app.map_offset=(0.,0.);};
+            let open_map=|app:&mut App,tree:&mut Tree,id|{let(_,m)=locate(app,tree,size,false,|r|r.y>65.&&r.width>=26.&&r.height>18.,|m|matches!(m,Message::TreeWorkspaceAction{scope,open:true}if scope.row.id==id));deliver(app,m);assert_eq!(app.active_map_file,Some(id));assert!(app.map_view);app.map_zoom=1.;app.map_offset=(0.,0.);};
             let trigger=|app:&App,tree:&mut Tree|locate(app,tree,size,false,|r|(r.width-48.).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2,|m|matches!(m.map_ink_intent(),Message::MapBrushPalette)).1;
-            let open_brush=|app:&mut App,tree:&mut Tree|{let m=trigger(app,tree);deliver(app,m);deliver(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));};
+            let open_brush=|app:&mut App,tree:&mut Tree|{let m=if app.map_drawing_mode{locate(app,tree,size,true,|r|(r.width-TOOL_BTN).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2,|m|matches!(m.map_ink_intent(),Message::MapPaletteRing)).1}else{trigger(app,tree)};deliver(app,m);deliver(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));};
             let eraser=|app:&App,tree:&mut Tree|locate(app,tree,size,true,|r|(r.height-TOOL_BTN).abs()<0.2&&r.width>100.,|m|matches!(m.map_ink_intent(),Message::MapEraserToggle)).1;
             let finish=|app:&App,tree:&mut Tree|locate(app,tree,size,true,|r|(r.width-DRAW_FINISH_W).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2,|m|matches!(m.map_ink_intent(),Message::MapScopedAction{action,..}if matches!(action.as_ref(),Message::Tool(Tool::MapSelect)))).1;
             let gesture=|app:&App,tree:&mut Tree,p:Point,e:mouse::Event|{
@@ -2945,6 +3119,333 @@ mod tests {
     }
 
     #[test]
+    fn actual_audit43_deferred_map_marker_controls_menu_and_nested_rename_use_selected_locale(){
+        use crate::i18n::Locale;
+        use iced::advanced::{layout,renderer,widget::Tree,Layout,Shell,Renderer as _};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let settings_dir=tempfile::tempdir().unwrap();
+        settings::with_test_file(settings_dir.path().join("settings.json"),||{
+        let(_dir,mut app)=project();
+        let db=ProjectDatabase::open(app.project.as_ref().unwrap().db.path()).unwrap();
+        let authored="原稿 · 港";let id=app.map.add_marker(authored,"location",100.,150.);
+        assert!(app.save_map());assert!(app.map_reselect_is_current());
+        let before=app.map.clone();
+        db.set_active_map(&app.project.as_ref().unwrap().db.map_suffix());
+        let pages=db.list_pages().unwrap();
+        let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));
+        let size=Size::new(1500.,800.);let viewport=Rectangle::with_size(size);
+        let _=app.update(Message::WindowResized(win,size.width,size.height));
+        app.settings.detached_panels.clear();app.settings.detached_group_open=false;
+        app.map_zoom=1.;app.map_offset=(0.,0.);
+        let settle=|a:&mut App|{let _=a.update(Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));};
+        let software=||Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(FONT_UI)));
+        let canvas_event=|app:&App,button:mouse::Button|{
+            let sz=Size::new(900.,600.);let mut el=app.map_canvas(sz);let mut tree=Tree::new(el.as_widget());
+            let r=software();let n=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(sz,sz));
+            let mut messages=vec![];let mut cb=iced::advanced::clipboard::Null;let mut shell=Shell::new(&mut messages);
+            el.as_widget_mut().on_event(&mut tree,Event::Mouse(mouse::Event::ButtonPressed(button)),Layout::new(&n),
+                mouse::Cursor::Available(Point::new(100.,150.)),&r,&mut cb,&mut shell,&Rectangle::with_size(sz));
+            if button==mouse::Button::Left{
+                el.as_widget_mut().on_event(&mut tree,Event::Mouse(mouse::Event::ButtonReleased(button)),Layout::new(&n),
+                    mouse::Cursor::Available(Point::new(100.,150.)),&r,&mut cb,&mut shell,&Rectangle::with_size(sz));
+            }
+            drop(shell);messages
+        };
+        let draw=|app:&App,tree:&mut Tree,stage:&str|{
+            let mut el=app.main_view();tree.diff(el.as_widget());let mut r=software();
+            let n=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let l=Layout::new(&n);
+            let theme=app.theme();let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};
+            el.as_widget().draw(tree,&mut r,&theme,&style,l,mouse::Cursor::Unavailable,&viewport);
+            if let Some(mut o)=el.as_widget_mut().overlay(tree,l,&r,iced::Vector::ZERO){
+                let on=o.layout(&r,size);let ol=Layout::new(&on);
+                r.with_layer(ol.bounds(),|r|o.draw(r,&theme,&style,ol,mouse::Cursor::Unavailable));
+            }
+            let Renderer::Secondary(mut skia)=r else{panic!()};let mut labels=Vec::new();
+            for layer in skia.layers(){for list in &layer.text{for entry in list.as_slice(){
+                let name=match entry{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+                if let(Some(name),Some(bounds))=(name,entry.visible_bounds()){
+                    if let Some(bounds)=(bounds*list.transformation()).intersection(&layer.bounds){if bounds.width>1.&&bounds.height>1.{labels.push((name,bounds));}}
+                }
+            }}}
+            if let Some(dir)=std::env::var_os("WW_AUDIT43_FRAME_DIR"){
+                let mut pix=tiny_skia::Pixmap::new(1500,800).unwrap();let mut mask=tiny_skia::Mask::new(1500,800).unwrap();
+                let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(1500,800),1.);
+                skia.draw::<&str>(&mut pix.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
+                pix.save_png(PathBuf::from(dir).join(format!("{stage}.png"))).unwrap();
+            }
+            labels
+        };
+        let press=canvas_event(&app,mouse::Button::Left);
+        assert!(press.iter().any(|m|matches!(m,Message::MapPress{id:marker,..}if marker==&id)));
+        for m in press{let _=app.update(m);}settle(&mut app);
+        assert_eq!(app.map_selected.as_deref(),Some(id.as_str()));
+        let mut tree=Tree::empty();
+        for (locale,dark) in [(Locale::Ru,true),(Locale::En,false),(Locale::ZhHans,true),(Locale::Ja,false),(Locale::Es,true)]{
+            app.settings.language=locale;let _=app.update(Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));settle(&mut app);
+            let tag=format!("marker-{}-{}",locale.code(),if dark{"dark"}else{"light"});
+            let labels=draw(&app,&mut tree,&format!("{tag}-inspector"));
+            for key in [UiKey::MapSelectedMarkerHeading,UiKey::MapRenameButton,UiKey::MapConnectTo,UiKey::MapMarkerType,UiKey::MapAppearance,UiKey::MapDeleteMarker]{
+                let expected=crate::i18n_catalog::tr(locale,key);
+                assert!(labels.iter().any(|(s,_)|s==expected),"{tag} missing live {key:?}: {expected:?}");
+            }
+            assert_eq!(crate::i18n_catalog::current_locale(),Locale::Ru,"deferred marker locale leaked");
+            let rename_label=crate::i18n_catalog::tr(locale,UiKey::MapRenameButton);
+            let at=labels.iter().find(|(s,_)|s==rename_label).unwrap().1.center();
+            let msg=toolbar_dropdown::tests::click(&app,&mut tree,size,at).into_iter().find(|m|matches!(m,Message::MapScopedAction{action,..}if matches!(action.as_ref(),Message::MapBeginRename(marker)if marker==&id))).expect("actual localized marker rename action");
+            assert!(app.map_reselect_is_current(),"test fixture stale map before localized rename");
+            let _=app.update(msg);assert_eq!(app.map_studio.renaming.as_deref(),Some(id.as_str()),"actual localized rename: {}",app.status);
+            assert_eq!(app.map_rename_text,authored);
+            // Empty draft reveals the nested responsive input placeholder.
+            // No save is attempted; previous native clipboard/rename tests
+            // cover editing keys and exact persisted marker title.
+            let _=app.update(Message::MapRenameInput{id:id.clone(),value:String::new()});
+            let labels=draw(&app,&mut tree,&format!("{tag}-rename"));
+            let placeholder=crate::i18n_catalog::tr(locale,UiKey::MapPlaceNameInput);
+            assert!(labels.iter().any(|(s,_)|s==placeholder),"{tag} actual nested input placeholder missing {placeholder:?}");
+            let _=app.update(Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None));assert!(app.map_studio.renaming.is_none());
+            let menu=canvas_event(&app,mouse::Button::Right).into_iter().find(|m|matches!(m,Message::MapContextAt{menu:CtxMenu::MapMarker(marker),..}if marker==&id)).expect("native context menu hit marker");
+            let _=app.update(menu);settle(&mut app);
+            let labels=draw(&app,&mut tree,&format!("{tag}-menu"));
+            // Both the inspector and the native-painted context menu expose
+            // the locale's actual rename action for the same marker.
+            assert!(labels.iter().filter(|(s,_)|s==rename_label).count()>=2,"{tag} missing localized context rename: {labels:?}");
+            let _=app.update(Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None));settle(&mut app);
+            assert!(app.ctx.is_none());
+            assert_eq!(crate::i18n_catalog::current_locale(),Locale::Ru);
+            assert_eq!(app.map,before);assert_eq!(MapData::load(&db).unwrap(),before);assert_eq!(db.list_pages().unwrap(),pages);
+        }
+        // A caller's non-default synchronous locale is restored as well.
+        crate::i18n_catalog::with_locale(Locale::Es,||{
+            draw(&app,&mut tree,"marker-nested-locale-restored");
+            assert_eq!(crate::i18n_catalog::current_locale(),Locale::Es);
+        });
+        assert_eq!(crate::i18n_catalog::current_locale(),Locale::Ru);
+        });
+    }
+
+    #[test]
+    fn actual_audit43_map_route_mixed_cjk_native_picker_glyphs_and_saved_ids(){
+        use crate::i18n::Locale;
+        use iced::advanced::{layout,renderer,widget::Tree,Layout,Shell,Renderer as _,graphics::text::Paragraph,
+            text::{Paragraph as _,Text as MeasuredText,LineHeight,Wrapping}};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        #[derive(Clone,Copy)]enum Kind{Source,Target,World}
+        let settings_dir=tempfile::tempdir().unwrap();
+        settings::with_test_file(settings_dir.path().join("settings.json"),||{
+        let (_dir,mut app)=project();
+        let db=ProjectDatabase::open(app.project.as_ref().unwrap().db.path()).unwrap();
+        let cat=db.create_category("資料館").unwrap();
+        let latin_cat=db.create_category("Ordinary Latin").unwrap();
+        let oa=db.create_world_object(cat,"同じ記録").unwrap();
+        let ob=db.create_world_object(cat,"同じ記録").unwrap();
+        let oc=db.create_world_object(cat,&format!("{} 北方","共同地域の非常に長い資料名 ".repeat(9))).unwrap();
+        let od=db.create_world_object(cat,&format!("{} 南方","共同地域の非常に長い資料名 ".repeat(9))).unwrap();
+        let ol=db.create_world_object(latin_cat,&format!("{} FinalName","Very long ordinary Latin title ".repeat(8))).unwrap();
+        let saved_objects=[oa,ob,oc,od,ol].map(|id|db.get_world_object(id).unwrap().unwrap());
+        let add=|app:&mut App,title:&str,id:&str,x:f64,y:f64|{
+            app.map.add_marker(title,"location",x,y);
+            app.map.markers.last_mut().unwrap().id=id.into();id.to_owned()
+        };
+        let start=add(&mut app,"Start","start-id",100.,100.);
+        let end=add(&mut app,"End","end-id",400.,100.);
+        let other_a=add(&mut app,"Other start","other-start",100.,300.);
+        let other_b=add(&mut app,"Other end","other-end",400.,300.);
+        let a=add(&mut app,"同じ港","port-a-111111",100.,450.);
+        let b=add(&mut app,"同じ港","port-b-222222",230.,450.);
+        let c=add(&mut app,&format!("{} 北方","共同地域の非常に長い場所名 ".repeat(9)),"port-c-333333",360.,450.);
+        let d=add(&mut app,&format!("{} 北方","共同地域の非常に長い場所名 ".repeat(9)),"port-d-444444",490.,450.);
+        let e=add(&mut app,&format!("{} 南方","共同地域の非常に長い場所名 ".repeat(9)),"port-e-555555",620.,450.);
+        let first=app.map.add_connection(&start,&end,"QA route").unwrap();
+        let other=app.map.add_connection(&other_a,&other_b,"Keep route").unwrap();
+        app.map.connections[0]["legacy"]=json!({"custom":42});
+        app.map.connections[0]["color"]=json!("#4C91C7");
+        assert!(app.save_map());
+        let saved_pages=db.list_pages().unwrap();
+        let original_map=app.map.clone();
+        let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));
+        let size=Size::new(1500.,800.);let viewport=Rectangle::with_size(size);
+        let _=app.update(Message::WindowResized(win,size.width,size.height));
+        app.settings.detached_panels.clear();app.settings.detached_group_open=false;
+        app.map_zoom=1.;app.map_offset=(0.,0.);
+        let settle=|a:&mut App|{let _=a.update(Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));};
+        let software=||Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(FONT_UI)));
+        let labels=|r:&mut Renderer|{
+            let Renderer::Secondary(skia)=r else{panic!()};let mut out=Vec::new();
+            for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+                let name=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+                if let(Some(name),Some(bounds))=(name,t.visible_bounds()){out.push((name,bounds*item.transformation()));}
+            }}}
+            out
+        };
+        let capture=|r:&mut Renderer,stage:&str,theme:&Theme|{
+            if let Some(dir)=std::env::var_os("WW_AUDIT43_FRAME_DIR"){
+                let Renderer::Secondary(skia)=r else{panic!()};
+                let(w,h)=(size.width as u32,size.height as u32);
+                let mut pic=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();
+                let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),1.);
+                skia.draw::<&str>(&mut pic.as_mut(),&mut mask,&physical,&[viewport],theme.extended_palette().background.base.color,&[]);
+                pic.save_png(PathBuf::from(dir).join(format!("{stage}.png"))).unwrap();
+            }
+        };
+        // MapCanvas native click, before a route is retargeted.
+        let route_click={
+            let mut el=app.map_canvas(Size::new(900.,600.));let mut tree=Tree::new(el.as_widget());
+            let r=software();let sz=Size::new(900.,600.);
+            let n=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(sz,sz));
+            let at=Point::new(250.,100.);let mut out=Vec::new();let mut clipboard=iced::advanced::clipboard::Null;
+            let mut shell=Shell::new(&mut out);
+            el.as_widget_mut().on_event(&mut tree,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),Layout::new(&n),mouse::Cursor::Available(at),&r,&mut clipboard,&mut shell,&Rectangle::with_size(sz));
+            drop(shell);out.into_iter().find(|m|matches!(m,Message::MapContextSelectConnection(id)if id==&first)).expect("actual map route click")
+        };
+        let _=app.update(route_click);settle(&mut app);
+        assert_eq!(app.map_connection_selected.as_deref(),Some(first.as_str()));
+        let mut defects=Vec::new();
+        // Inspect the exact cached text style from real Iced paint. The same
+        // text metrics/picker width must cover menu rows and the selected field.
+        let check=|r:&mut Renderer,wanted:&[String],menu:bool,stage:&str,defects:&mut Vec<String>|{
+            let Renderer::Secondary(skia)=r else{panic!()};
+            let mut found=HashSet::new();
+            for layer in skia.layers(){for list in &layer.text{for entry in list.as_slice(){
+                if let RenderedText::Cached{content,font,shaping,size,clip_bounds,bounds,vertical_alignment,..}=entry{
+                    if !wanted.contains(content)||*vertical_alignment!=iced::alignment::Vertical::Center||menu==bounds.width.is_finite(){continue;}
+                    let anchor=Rectangle{x:bounds.x,y:bounds.y-size.0/2.,width:1.,height:size.0};
+                    if anchor.intersection(clip_bounds).is_none()||(anchor*list.transformation()).intersection(&layer.bounds).is_none(){continue;}
+                    let paragraph=Paragraph::with_text(MeasuredText{content,bounds:Size::INFINITY,size:*size,line_height:LineHeight::Relative(1.2),font:*font,
+                        horizontal_alignment:iced::alignment::Horizontal::Left,vertical_alignment:iced::alignment::Vertical::Top,
+                        shaping:*shaping,wrapping:Wrapping::None});
+                    let glyphs=paragraph.buffer().layout_runs().flat_map(|run|run.glyphs.iter()).collect::<Vec<_>>();
+                    let missing=glyphs.iter().filter(|g|g.glyph_id==0).count();
+                    let width=paragraph.min_width();
+                    let available=(clip_bounds.x+clip_bounds.width-bounds.x).min(bounds.width).min(140.);
+                    eprintln!("AUDIT43 {stage} {shaping:?} glyphs={} missing={missing} width={width:.2}/{available:.2}: {content}",glyphs.len());
+                    if missing>0||glyphs.is_empty()||width>available+1.{defects.push(format!("{stage}: missing={missing}, width={width:.2}/{available:.2}, {content}"));}
+                    found.insert(content.clone());
+                }
+            }}}
+            for value in wanted{if !found.contains(value){defects.push(format!("{stage}: missing visible cached row {value}"));}}
+        };
+        let pick=|app:&App,kind:Kind,target_marker:Option<&str>,target_object:Option<i64>,stage:&str,defects:&mut Vec<String>|{
+            let desired_locale=app.settings.language;
+            let heading_key=match kind{Kind::Source=>UiKey::MapFirstMarker,Kind::Target=>UiKey::MapSecondMarker,Kind::World=>UiKey::MapWorldObject};
+            let mut el=app.main_view();let mut tree=Tree::new(el.as_widget());let mut r=software();
+            let n=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));let l=Layout::new(&n);
+            let theme=app.theme();let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};
+            el.as_widget().draw(&tree,&mut r,&theme,&style,l,mouse::Cursor::Unavailable,&viewport);
+            let old=labels(&mut r);
+            let expected_heading=crate::i18n_catalog::tr(desired_locale,heading_key);
+            let locale=if old.iter().any(|(s,_)|s==expected_heading){desired_locale}else{
+                let actual=crate::i18n_catalog::tr(Locale::Ru,heading_key);
+                assert!(old.iter().any(|(s,_)|s==actual),"neither expected nor default heading painted");
+                defects.push(format!("{stage}: expected {expected_heading:?}, actually painted {actual:?}"));
+                eprintln!("AUDIT43 {stage} DEFERRED LOCALE expected {expected_heading:?}, actual {actual:?}");
+                Locale::Ru
+            };
+            let (options,index,selected,heading)=crate::i18n_catalog::with_locale(locale,||match kind{
+                Kind::Source|Kind::Target=>{
+                    let choices=app.map_endpoint_display_options(app.map_marker_options());
+                    let selected_id=if matches!(kind,Kind::Source){&app.map_connection_source}else{&app.map_connection_target};
+                    let selected=choices.iter().find(|o|&o.id==selected_id).unwrap().label.clone();
+                    let index=choices.iter().position(|o|Some(o.id.as_str())==target_marker).unwrap();
+                    for id in [&a,&b,&c,&d]{
+                        let option=choices.iter().find(|o|&o.id==id).unwrap();
+                        let suffix=option.label.rsplit_once(" (").and_then(|(_,tail)|tail.strip_suffix(')')).expect("same-name marker suffix");
+                        assert!(id.ends_with(suffix)&&choices.iter().filter(|o|o.id.ends_with(suffix)).count()==1,"unique actual marker suffix {option:?}");
+                    }
+                    assert_eq!(choices.iter().find(|o|o.id==start).unwrap().label,"Start");
+                    (choices.into_iter().map(|o|o.label).collect::<Vec<_>>(),index,selected,
+                        if matches!(kind,Kind::Source){UiKey::MapFirstMarker}else{UiKey::MapSecondMarker})
+                },
+                Kind::World=>{
+                    let choices=app.map_connection_world_object_options();
+                    let selected_id=app.map.connection(&first).unwrap().get("world_object_id").and_then(Value::as_i64);
+                    let selected=choices.iter().find(|o|o.object_id==selected_id).unwrap().label.clone();
+                    let index=choices.iter().position(|o|o.object_id==target_object).unwrap();
+                    for id in [oa,ob,oc,od,ol]{
+                        let option=choices.iter().find(|o|o.object_id==Some(id)).unwrap();
+                        assert!(option.label.ends_with(&format!("[#{id}]")),"unique actual object ID {option:?}");
+                    }
+                    (choices.into_iter().map(|o|o.label).collect::<Vec<_>>(),index,selected,UiKey::MapWorldObject)
+                }
+            });
+            assert_eq!(options.iter().collect::<HashSet<_>>().len(),options.len());
+            let heading=crate::i18n_catalog::tr(locale,heading);
+            let h=old.iter().find(|(s,_)|s==heading).unwrap_or_else(||panic!("actual heading {heading:?} missing")).1;
+            let at=Point::new(h.x+15.,h.y+h.height+12.);
+            check(&mut r,&[selected.clone()],false,&format!("{stage}-closed"),defects);
+            capture(&mut r,&format!("{stage}-closed"),&theme);
+            let mut messages=vec![];let mut cb=iced::advanced::clipboard::Null;let mut shell=Shell::new(&mut messages);
+            let down=Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+            assert_eq!(el.as_widget_mut().on_event(&mut tree,down.clone(),l,mouse::Cursor::Available(at),&r,&mut cb,&mut shell,&viewport),event::Status::Captured);
+            let mut overlay=el.as_widget_mut().overlay(&mut tree,l,&r,iced::Vector::ZERO).expect("actual inspector picker opened");
+            let menu=overlay.layout(&r,size);let ml=Layout::new(&menu);
+            let mut overlay_renderer=software();
+            overlay_renderer.with_layer(ml.bounds(),|r|overlay.draw(r,&theme,&style,ml,mouse::Cursor::Available(at)));
+            let mut shown=labels(&mut overlay_renderer);
+            shown.sort_by(|x,y|x.1.center_y().total_cmp(&y.1.center_y()));
+            assert_eq!(shown.iter().map(|(s,_)|s).collect::<Vec<_>>(),options.iter().collect::<Vec<_>>(),"actual row labels and ordering");
+            check(&mut overlay_renderer,&options,true,&format!("{stage}-open"),defects);
+            r.with_layer(ml.bounds(),|r|overlay.draw(r,&theme,&style,ml,mouse::Cursor::Available(at)));
+            capture(&mut r,&format!("{stage}-open"),&theme);
+            let rect=shown[index].1;
+            let at=Point::new(rect.x+5.,rect.center_y());let cursor=mouse::Cursor::Available(at);
+            overlay.on_event(Event::Mouse(mouse::Event::CursorMoved{position:at}),ml,cursor,&r,&mut cb,&mut shell);
+            assert_eq!(overlay.on_event(down,ml,cursor,&r,&mut cb,&mut shell),event::Status::Captured);
+            drop(overlay);drop(shell);
+            messages.into_iter().find(|m|match m{
+                Message::MapConnectionSource{marker_id,..}=>matches!(kind,Kind::Source)&&Some(marker_id.as_str())==target_marker,
+                Message::MapConnectionTarget{marker_id,..}=>matches!(kind,Kind::Target)&&Some(marker_id.as_str())==target_marker,
+                Message::MapConnectionWorldObject{value,..}=>matches!(kind,Kind::World)&&*value==target_object,
+                _=>false
+            }).expect("actual native row emitted requested stable ID")
+        };
+        for (locale,dark,src,dst,obj) in [(Locale::Ru,true,&a,&b,oa),(Locale::En,false,&c,&d,ob),(Locale::ZhHans,true,&a,&b,oc),(Locale::Ja,false,&c,&d,od),(Locale::Es,true,&a,&e,ol)]{
+            app.settings.language=locale;let _=app.update(Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));settle(&mut app);
+            for (kind,m,o,tag) in [(Kind::Source,Some(src.as_str()),None,"source"),(Kind::Target,Some(dst.as_str()),None,"target"),(Kind::World,None,Some(obj),"world")]{
+                let stage=format!("{}-{}-{tag}",locale.code(),if dark{"dark"}else{"light"});
+                let before=app.map.clone();let writes=app.project.as_ref().unwrap().db.connection().total_changes();
+                let msg=pick(&app,kind,m,o,&stage,&mut defects);
+                assert_eq!(app.map,before);assert_eq!(app.project.as_ref().unwrap().db.connection().total_changes(),writes);
+                let mut expected=before.clone();
+                let old=before.connection(&first).unwrap();
+                match kind{
+                    Kind::Source=>assert!(expected.retarget_connection(&first,m.unwrap(),old["target_id"].as_str().unwrap())),
+                    Kind::Target=>assert!(expected.retarget_connection(&first,old["source_id"].as_str().unwrap(),m.unwrap())),
+                    Kind::World=>assert!(expected.set_connection_world_object(&first,o)),
+                }
+                let _=app.update(msg);settle(&mut app);
+                assert_eq!(app.map,expected);assert_eq!(app.map.connection(&other),original_map.connection(&other));
+                db.set_active_map(&app.project.as_ref().unwrap().db.map_suffix());
+                assert_eq!(MapData::load(&db).unwrap(),expected);
+                assert_eq!(app.map.markers,original_map.markers);
+            }
+            // Repaint the three *newly selected* values under this locale,
+            // not just the previously selected value observed above.
+            let mut el=app.main_view();let mut tree=Tree::new(el.as_widget());let mut r=software();
+            let n=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));let l=Layout::new(&n);
+            let theme=app.theme();let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};
+            el.as_widget().draw(&tree,&mut r,&theme,&style,l,mouse::Cursor::Unavailable,&viewport);
+            let painted=labels(&mut r);
+            let active=if painted.iter().any(|(s,_)|s==crate::i18n_catalog::tr(locale,UiKey::MapFirstMarker)){locale}else{Locale::Ru};
+            let expected=crate::i18n_catalog::with_locale(active,||{
+                let markers=app.map_endpoint_display_options(app.map_marker_options());
+                let objects=app.map_connection_world_object_options();
+                vec![markers.iter().find(|o|o.id==*src).unwrap().label.clone(),
+                    markers.iter().find(|o|o.id==*dst).unwrap().label.clone(),
+                    objects.iter().find(|o|o.object_id==Some(obj)).unwrap().label.clone()]
+            });
+            let tag=format!("{}-{}-new-selected",locale.code(),if dark{"dark"}else{"light"});
+            check(&mut r,&expected,false,&tag,&mut defects);capture(&mut r,&tag,&theme);
+            assert_eq!(crate::i18n_catalog::current_locale(),Locale::Ru,"deferred callback leaked locale");
+        }
+        let reopen=ProjectDatabase::open(db.path()).unwrap();reopen.set_active_map(&app.project.as_ref().unwrap().db.map_suffix());
+        assert_eq!(MapData::load(&reopen).unwrap(),app.map);
+        for source in &saved_objects{assert_eq!(reopen.get_world_object(source.id).unwrap().unwrap(),*source);}
+        assert_eq!(reopen.list_pages().unwrap(),saved_pages);
+        assert!(defects.is_empty(),"actual map route picker rendering defects: {defects:#?}");
+        });
+    }
+
+    #[test]
     fn actual_route_endpoint_long_marker_labels_fit_and_select_exact_both_ends(){
         use iced::advanced::{layout,renderer,widget::Tree,Layout,Shell};
         use iced_tiny_skia::graphics::text::Text as RenderedText;
@@ -3255,7 +3756,7 @@ mod tests {
         let (_dir,mut app)=project();
         let chapter_before=app.editor.document().to_html();
         app.apply_tool(Tool::MapDraw);
-        let _=app.update(Message::MapBrushPalette);
+        let _=app.update(Message::MapPaletteRing);
         assert!(app.color_window && app.map_studio.brush_palette_open);
         let _=app.update(Message::ColorSet(Some("#3975B7".into())));
         let _=app.update(Message::MapDrawStart{x:10.,y:10.});
@@ -3340,6 +3841,448 @@ mod tests {
         app.load_map(); assert!(app.map_studio.read_error.is_some()); app.save_map();
         assert_eq!(app.project.as_ref().unwrap().db.get_project_setting(&key).unwrap(),Some(invalid));
     }
+    #[test]
+    fn actual_audit48_world_picker_native_frame_latency_and_exact_choices(){
+        use crate::i18n::Locale;
+        use iced::advanced::{layout,renderer,widget::Tree,Layout,Shell,Renderer as _};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        use std::hash::{Hash,Hasher};
+        let profiles=tempfile::tempdir().unwrap();
+        let size=Size::new(1500.,800.);let viewport=Rectangle::with_size(size);
+        let software=||Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(FONT_UI)));
+        let labels=|r:&mut Renderer|{
+            let Renderer::Secondary(skia)=r else{panic!()};let mut out=Vec::new();
+            for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+                let name=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+                if let(Some(name),Some(bounds))=(name,t.visible_bounds()){out.push((name,bounds*item.transformation()));}
+            }}}out
+        };
+        let reset=||MAP_PICKER_AUDIT.with(|c|c.set(MapPickerAuditStats::default()));
+        let stats=||MAP_PICKER_AUDIT.with(|c|c.get());
+        let report=|count:usize,phase:&str,index:usize,elapsed:std::time::Duration,view:std::time::Duration,layout:std::time::Duration,draw:std::time::Duration|{
+            let s=stats();eprintln!("AUDIT48 N={count} phase={phase} sample={index} ms={:.3} view_ms={:.3} layout_ms={:.3} draw_ms={:.3} builds={} sql_queries={} sql_ms={:.3} label_ms={:.3} rows={}",elapsed.as_secs_f64()*1000.,view.as_secs_f64()*1000.,layout.as_secs_f64()*1000.,draw.as_secs_f64()*1000.,s.builds,s.queries,s.sql_ns as f64/1e6,s.label_ns as f64/1e6,s.rows);
+        };
+        // Large worlds now use Audit50's intentionally different searchable
+        // control; this legacy native benchmark retains the unchanged small UI.
+        for count in [100usize]{
+            settings::with_test_file(profiles.path().join(format!("settings-{count}.json")),||{
+                let (_dir,mut app)=project();let db=ProjectDatabase::open(app.project.as_ref().unwrap().db.path()).unwrap();
+                let cats=["Atlas North","資料館","Персонажи QA","Archiv East","物語の地域","World Test"].map(|n|db.create_category(n).unwrap());
+                let tx=db.connection().unchecked_transaction().unwrap();let mut ids=Vec::new();
+                for i in 0..count{
+                    let cat=cats[i%cats.len()];let name=match i%5{
+                        0=>"Same name 同じ記録".to_owned(),1=>format!("Very long ordinary Latin title from a distant northern region {i:05}"),
+                        2=>format!("共同地域の非常に長い資料名 物語の記録 北方 {i:05}"),3=>format!("Объект номер {i:05} длинное название для карты"),
+                        _=>format!("Mixed ｶﾀｶﾅ 資料 World {i:05}"),
+                    };
+                    tx.execute("INSERT INTO world_objects(category_id,name,short_description,description,sort_order) VALUES(?1,?2,?3,?4,?5)",(cat,name,"QA description","Synthetic story context",(i/cats.len()) as i64)).unwrap();ids.push(tx.last_insert_rowid());
+                }tx.commit().unwrap();
+                let add=|app:&mut App,title:&str,id:&str,x:f64,y:f64|{app.map.add_marker(title,"location",x,y);app.map.markers.last_mut().unwrap().id=id.into();id.to_owned()};
+                let a=add(&mut app,"Start","a",100.,100.);let b=add(&mut app,"End","b",400.,100.);let c=add(&mut app,"Other start","c",100.,300.);let d=add(&mut app,"Other end","d",400.,300.);
+                let route=app.map.add_connection(&a,&b,"Picker QA route").unwrap();let other=app.map.add_connection(&c,&d,"Other route").unwrap();
+                assert!(app.map.set_connection_world_object(&route,Some(ids[0])));assert!(app.map.set_connection_world_object(&other,Some(ids[1])));assert!(app.save_map());
+                app.refresh_map_world_object_names();
+                let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));let _=app.update(Message::WindowResized(win,size.width,size.height));
+                app.settings.detached_panels.clear();app.settings.detached_group_open=false;app.settings.language=Locale::En;app.settings.dark=true;set_dark_mode(true);app.show_pages=false;app.show_world=false;app.map_zoom=1.;app.map_offset=(0.,0.);
+                let saved_map=app.map.clone();let saved_pages=db.list_pages().unwrap();
+                let select=|app:&mut App,id:&str,y:f32|{
+                    let msg={let sz=Size::new(900.,600.);let mut el=app.map_canvas(sz);let mut tree=Tree::new(el.as_widget());let r=software();let n=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(sz,sz));
+                        let mut out=Vec::new();let mut cb=iced::advanced::clipboard::Null;let mut shell=Shell::new(&mut out);
+                        el.as_widget_mut().on_event(&mut tree,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),Layout::new(&n),mouse::Cursor::Available(Point::new(250.,y)),&r,&mut cb,&mut shell,&Rectangle::with_size(sz));drop(shell);out.into_iter().find(|m|matches!(m,Message::MapContextSelectConnection(n)if n==id)).expect("native real map route click")};
+                    let _=app.update(msg);let _=app.update(Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));assert_eq!(app.map_connection_selected.as_deref(),Some(id));
+                };
+                reset();let start=Instant::now();select(&mut app,&route,100.);report(count,"cold-select",0,start.elapsed(),Duration::ZERO,Duration::ZERO,Duration::ZERO);
+                let mut tree=Tree::empty();
+                // Persistent actual Iced widget tree; every application view is
+                // rebuilt and laid out/drawn. Include real software raster paint.
+                let frame=|app:&App,tree:&mut Tree,open:bool,phase:&str,index:usize,capture:bool|{
+                    reset();let start=Instant::now();let mut el=app.main_view();tree.diff(el.as_widget());let view_time=start.elapsed();let mut r=software();let ls=Instant::now();
+                    let n=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let l=Layout::new(&n);let layout_time=ls.elapsed();let theme=app.theme();let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};let ds=Instant::now();
+                    el.as_widget().draw(tree,&mut r,&theme,&style,l,mouse::Cursor::Unavailable,&viewport);
+                    let shown=labels(&mut r);let heading=crate::i18n_catalog::tr(app.settings.language,UiKey::MapWorldObject);let h=shown.iter().find(|(t,_)|t==heading).expect("actual World picker heading").1;let at=Point::new(h.x+15.,h.y+h.height+12.);
+                    assert!(shown.iter().any(|(t,_)|t.ends_with(&format!("[#{}]",app.map.connection(app.map_connection_selected.as_deref().unwrap()).unwrap().get("world_object_id").unwrap().as_i64().unwrap()))),"selected native caption");
+                    let mut out=Vec::new();let mut cb=iced::advanced::clipboard::Null;let mut shell=Shell::new(&mut out);let down=Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+                    if open{
+                        assert_eq!(el.as_widget_mut().on_event(tree,down.clone(),l,mouse::Cursor::Available(at),&r,&mut cb,&mut shell,&viewport),event::Status::Captured);
+                        let mut overlay=el.as_widget_mut().overlay(tree,l,&r,iced::Vector::ZERO).expect("native World dropdown opens");let menu=overlay.layout(&r,size);let ml=Layout::new(&menu);
+                        r.with_layer(ml.bounds(),|r|overlay.draw(r,&theme,&style,ml,mouse::Cursor::Available(at)));drop(overlay);
+                        let painted=labels(&mut r);assert!(painted.iter().filter(|(t,_)|t.contains("[#")).count()>1,"actual native popup options visible");
+                        assert_eq!(el.as_widget_mut().on_event(tree,down,l,mouse::Cursor::Available(at),&r,&mut cb,&mut shell,&viewport),event::Status::Captured);
+                        // The main view also contains tooltip overlays, so an
+                        // empty overlay object is not proof of picker state.
+                        if let Some(mut closed)=el.as_widget_mut().overlay(tree,l,&r,iced::Vector::ZERO){
+                            let node=closed.layout(&r,size);let mut cr=software();closed.draw(&mut cr,&theme,&style,Layout::new(&node),mouse::Cursor::Unavailable);
+                            assert!(!labels(&mut cr).iter().any(|(t,_)|t.contains("[#")),"native menu canceled without choice");
+                        }
+                    }
+                    drop(shell);assert!(out.is_empty(),"opening/cancel must not send selection");
+                    let Renderer::Secondary(mut skia)=r else{panic!()};let mut pic=tiny_skia::Pixmap::new(1500,800).unwrap();let mut mask=tiny_skia::Mask::new(1500,800).unwrap();
+                    let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(1500,800),1.);skia.draw::<&str>(&mut pic.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
+                    report(count,phase,index,start.elapsed(),view_time,layout_time,ds.elapsed());
+                    if capture{if let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR"){toolbar_dropdown::tests::save_software_evidence(&pic,PathBuf::from(dir).join(format!("map-picker-{count}-{phase}.png")));}}
+                };
+                frame(&app,&mut tree,false,"cold-frame",0,true);
+                for i in 0..3{frame(&app,&mut tree,false,"closed",i,i==0);}
+                for i in 0..3{frame(&app,&mut tree,true,"reopen",i,i==0);}
+                for (i,(id,y)) in [(&other,300.),(&route,100.),(&other,300.)].into_iter().enumerate(){reset();let start=Instant::now();select(&mut app,id,y);report(count,"warm-select",i,start.elapsed(),Duration::ZERO,Duration::ZERO,Duration::ZERO);}
+                let choices=crate::i18n_catalog::with_locale(Locale::En,||app.map_connection_world_object_options());assert_eq!(choices.len(),count+1);let mut hasher=std::collections::hash_map::DefaultHasher::new();for row in &choices{row.object_id.hash(&mut hasher);row.label.hash(&mut hasher);}
+                eprintln!("AUDIT48 N={count} exact_choice_hash={:016x} count={} first={:?} last={:?}",hasher.finish(),choices.len(),choices.first().unwrap().label,choices.last().unwrap().label);
+                assert_eq!(choices.iter().filter_map(|o|o.object_id).collect::<HashSet<_>>().len(),count);
+                let (cached_rows,charged)={let cache=app.map_world_picker_cache.borrow();let snap=cache.as_ref().expect("bounded snapshot fits fixture");(snap.options.len(),map_world_picker_cache_charge(&snap.options,&snap.key))};
+                assert_eq!(cached_rows,count+1);assert!(charged<=MAP_WORLD_PICKER_CACHE_MAX_BYTES);eprintln!("AUDIT48 N={count} retained_rows={cached_rows} conservative_bytes={charged}");
+                assert_eq!(app.map,saved_map);assert_eq!(MapData::load(&db).unwrap(),saved_map);assert_eq!(db.list_pages().unwrap(),saved_pages);
+            });
+        }
+    }
+
+
+    #[test]
+    fn actual_audit48_picker_cache_version_locale_error_and_project_boundaries(){
+        use crate::i18n::Locale;
+        use std::rc::Rc;
+        let td=tempfile::tempdir().unwrap();settings::with_test_file(td.path().join("settings.json"),||{
+            let(_dir,mut app)=project();let original=app.project.as_ref().unwrap().db.path().to_path_buf();let db=ProjectDatabase::open(&original).unwrap();
+            let cat=db.create_category("OldCat").unwrap();let a=db.create_world_object(cat,"Same port").unwrap();let b=db.create_world_object(cat,"Same port").unwrap();
+            app.map.add_marker("A","location",100.,100.);app.map.add_marker("B","location",400.,100.);let ids=app.map.markers.iter().map(|m|m.id.clone()).collect::<Vec<_>>();let route=app.map.add_connection(&ids[0],&ids[1],"QA route").unwrap();
+            assert!(app.map.set_connection_world_object(&route,Some(a)));assert!(app.save_map());app.refresh_map_world_object_names();
+            let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));let size=Size::new(1500.,800.);let _=app.update(Message::WindowResized(win,size.width,size.height));app.settings.language=Locale::En;app.settings.dark=true;set_dark_mode(true);app.show_pages=false;app.show_world=false;
+            assert!(app.map_context_select_connection(route.clone()));let before_map=app.map.clone();let pages=db.list_pages().unwrap();let mut tree=iced::advanced::widget::Tree::empty();
+            let choices=|app:&App|crate::i18n_catalog::with_locale(app.settings.language,||app.map_connection_world_object_options_styled());
+            let label=|rows:&[MapWorldObjectOption],id:i64|rows.iter().find(|o|o.object_id==Some(id)).unwrap().label.clone();
+            let visible=|app:&App,tree:&mut iced::advanced::widget::Tree,want:&str|assert!(toolbar_dropdown::tests::format_labels(app,tree,size).iter().any(|(s,_)|s==want),"actual selected picker paint missing {want:?}");
+            let (old,style)=choices(&app);assert_eq!(style.shaping,iced::widget::text::Shaping::Basic);assert!(Rc::ptr_eq(&old,&choices(&app).0));visible(&app,&mut tree,&label(&old,a));let old_scope=app.map_endpoint_scope();
+            // Commit by another SQLite connection changes data_version. The
+            // very next actual selected picker paint must show the new name.
+            db.update_world_object(a,&WorldObjectPatch{name:Some("ｶﾀｶﾅ".into()),..Default::default()}).unwrap();
+            let (external,style)=choices(&app);assert!(!Rc::ptr_eq(&old,&external));assert_eq!(style.shaping,iced::widget::text::Shaping::Advanced);assert!(label(&external,a).contains("ｶﾀｶﾅ"));visible(&app,&mut tree,&label(&external,a));assert!(Rc::ptr_eq(&external,&choices(&app).0));
+            let _=app.update(Message::MapConnectionWorldObject{value:Some(b),scope:old_scope});assert_eq!(app.map,before_map,"stale native scope cannot change route");
+            // The identical connection does not increment its data_version,
+            // therefore total_changes must invalidate independently.
+            let v=app.project.as_ref().unwrap().db.connection().query_row("PRAGMA data_version",[],|r|r.get::<_,i64>(0)).unwrap();
+            app.project.as_ref().unwrap().db.update_world_object(a,&WorldObjectPatch{name:Some("Local port".into()),..Default::default()}).unwrap();
+            assert_eq!(app.project.as_ref().unwrap().db.connection().query_row("PRAGMA data_version",[],|r|r.get::<_,i64>(0)).unwrap(),v);
+            let (local,style)=choices(&app);assert!(!Rc::ptr_eq(&external,&local));assert_eq!(style.shaping,iced::widget::text::Shaping::Basic);assert!(label(&local,a).contains("Local port"));visible(&app,&mut tree,&label(&local,a));
+            app.project.as_ref().unwrap().db.rename_category(cat,"NewCat").unwrap();let (renamed,_)=choices(&app);assert!(!Rc::ptr_eq(&local,&renamed));assert!(label(&renamed,a).contains("NewCat"));visible(&app,&mut tree,&label(&renamed,a));
+            app.settings.language=Locale::Ja;let (jp,style)=choices(&app);assert!(!Rc::ptr_eq(&renamed,&jp));assert_eq!(style.shaping,iced::widget::text::Shaping::Advanced);assert_eq!(jp[0].label,crate::i18n_catalog::tr(Locale::Ja,UiKey::MapUnlinked));visible(&app,&mut tree,&label(&jp,a));assert!(Rc::ptr_eq(&jp,&choices(&app).0));
+            app.settings.language=Locale::En;let (en,_)=choices(&app);assert!(!Rc::ptr_eq(&jp,&en));
+            // Rollback must not leave an immutable snapshot of transient rows.
+            let tx=app.project.as_ref().unwrap().db.connection().unchecked_transaction().unwrap();tx.execute("UPDATE world_objects SET name='Uncommitted' WHERE id=?1",[a]).unwrap();
+            let (dirty,_)=choices(&app);assert!(label(&dirty,a).contains("Uncommitted"));assert!(app.map_world_picker_cache.borrow().is_none());tx.rollback().unwrap();
+            let (clean,_)=choices(&app);assert_eq!(label(&clean,a),label(&en,a));assert!(!Rc::ptr_eq(&dirty,&clean));
+            // External removal of a different duplicate invalidates choices
+            // without altering the selected linked ID or any map data.
+            db.delete_world_object(b).unwrap();let (deleted,_)=choices(&app);assert!(!deleted.iter().any(|o|o.object_id==Some(b)));assert_eq!(app.map,before_map);visible(&app,&mut tree,&label(&deleted,a));
+            // Reversible synthetic DB-schema fault: category rows load but the
+            // object query fails. Incomplete/failed snapshots are never reused.
+            db.connection().execute_batch("ALTER TABLE world_objects RENAME TO world_objects_audit48_missing").unwrap();
+            MAP_PICKER_AUDIT.with(|c|c.set(MapPickerAuditStats::default()));let (failure,_)=choices(&app);let (failure2,_)=choices(&app);assert_eq!(failure.len(),1);assert_eq!(failure2.len(),1);assert!(!Rc::ptr_eq(&failure,&failure2));assert!(app.map_world_picker_cache.borrow().is_none());assert_eq!(MAP_PICKER_AUDIT.with(|c|c.get()).builds,2);
+            db.connection().execute_batch("ALTER TABLE world_objects_audit48_missing RENAME TO world_objects").unwrap();let (restored,_)=choices(&app);assert_eq!(label(&restored,a),label(&deleted,a));visible(&app,&mut tree,&label(&restored,a));
+            let check:String=db.connection().query_row("PRAGMA integrity_check",[],|r|r.get(0)).unwrap();assert_eq!(check,"ok");assert_eq!(db.list_pages().unwrap(),pages);assert_eq!(MapData::load(&db).unwrap(),before_map);
+            let snapshot=app.map_world_picker_cache.borrow();let key=&snapshot.as_ref().unwrap().key;let oversized=vec![MapWorldObjectOption{object_id:Some(1),label:"X".repeat(400)};MAP_WORLD_PICKER_CACHE_MAX_ROWS];assert!(map_world_picker_cache_charge(&oversized,key)>MAP_WORLD_PICKER_CACHE_MAX_BYTES);drop(snapshot);
+            // Project switch and reopening (same stable IDs may exist) must
+            // discard the prior snapshot. Existing World refresh can eagerly
+            // populate a NEW snapshot while opening, so verify its key/data.
+            let other=td.path().join("Other.nw");let other_db=ProjectDatabase::open(&other).unwrap();other_db.create_page("Manuscript",PageKind::Page,None).unwrap();let oc=other_db.create_category("New Project").unwrap();let oid=other_db.create_world_object(oc,"SECOND_PROJECT_ONLY").unwrap();
+            let epoch=app.image_project_epoch;app.open_path(other.clone());assert_eq!(app.project.as_ref().unwrap().db.path(),other.as_path(),"{}",app.status);assert_ne!(app.image_project_epoch,epoch);
+            if let Some(new)=app.map_world_picker_cache.borrow().as_ref(){assert_eq!(new.key.path,other);assert!(!Rc::ptr_eq(&restored,&new.options));}
+            let (different,_)=choices(&app);assert_eq!(different.len(),2);assert!(label(&different,oid).contains("SECOND"));
+            let epoch=app.image_project_epoch;app.open_path(original.clone());assert_eq!(app.project.as_ref().unwrap().db.path(),original.as_path(),"{}",app.status);assert_ne!(app.image_project_epoch,epoch);
+            if let Some(new)=app.map_world_picker_cache.borrow().as_ref(){assert_eq!(new.key.path,original);assert!(!Rc::ptr_eq(&different,&new.options));}
+            let (reopened,_)=choices(&app);assert_eq!(label(&reopened,a),label(&restored,a));assert!(!Rc::ptr_eq(&restored,&reopened));assert!(!reopened.iter().any(|o|o.label.contains("SECOND")));
+            eprintln!("AUDIT48 exact version invalidation: external/local writes, locale, rollback, removal, SQL-error bypass, project switch/reopen, bounded payload, native caption and stale scope PASS");
+        });
+    }
+
+    #[test]
+    fn actual_audit49_verified_route_association_rekey_external_interleavings_and_rollback(){
+        use crate::i18n::Locale;
+        use std::rc::Rc;
+        let td=tempfile::tempdir().unwrap();
+        settings::with_test_file(td.path().join("settings.json"),||{
+            let(_dir,mut app)=project();
+            let db=ProjectDatabase::open(app.project.as_ref().unwrap().db.path()).unwrap();
+            let cat=db.create_category("Audit49").unwrap();
+            let a=db.create_world_object(cat,"Same place").unwrap();let b=db.create_world_object(cat,"Same place").unwrap();
+            app.map.add_marker("A","location",100.,100.);app.map.add_marker("B","location",400.,100.);
+            let ids=app.map.markers.iter().map(|m|m.id.clone()).collect::<Vec<_>>();
+            let route=app.map.add_connection(&ids[0],&ids[1],"Audit49 route").unwrap();
+            assert!(app.map.set_connection_world_object(&route,Some(a)));assert!(app.save_map());assert!(!app.map_studio.needs_file);app.refresh_map_world_object_names();
+            let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));let size=Size::new(1500.,800.);let _=app.update(Message::WindowResized(win,size.width,size.height));
+            app.settings.language=Locale::En;app.settings.dark=true;set_dark_mode(true);app.show_pages=false;app.show_world=false;
+            assert!(crate::i18n_catalog::with_locale(Locale::En,||app.map_context_select_connection(route.clone())));
+            let choices=|app:&App|crate::i18n_catalog::with_locale(Locale::En,||app.map_connection_world_object_options_styled().0);
+            let prior=|app:&App|crate::i18n_catalog::with_locale(Locale::En,||app.map_world_picker_prior_route_link());
+            let rekey=|app:&App,key:Option<MapWorldPickerKey>|crate::i18n_catalog::with_locale(Locale::En,||app.map_world_picker_after_verified_route_link(key));
+            let label=|rows:&[MapWorldObjectOption],id:i64|rows.iter().find(|o|o.object_id==Some(id)).unwrap().label.clone();
+            let commit=|app:&mut App,id:i64|{assert!(matches!(app.commit_map_connection(&route,|m|m.set_connection_world_object(&route,Some(id))),MapMutationResult::Saved));assert_eq!(app.map.connection(&route).unwrap().get("world_object_id").unwrap().as_i64(),Some(id));assert_eq!(MapData::load(&db).unwrap(),app.map);};
+            let mut tree=iced::advanced::widget::Tree::empty();
+            let visible=|app:&App,tree:&mut iced::advanced::widget::Tree,want:&str|assert!(toolbar_dropdown::tests::format_labels(app,tree,size).iter().any(|(s,_)|s==want),"actual caption missing {want:?}");
+            let patch=|s:&str|WorldObjectPatch{name:Some(s.into()),..Default::default()};
+            let stable=choices(&app);let before=prior(&app).unwrap();
+            let scope=app.map_endpoint_scope();MAP_PICKER_AUDIT.with(|c|c.set(MapPickerAuditStats::default()));
+            let _=app.update(Message::MapConnectionWorldObject{value:Some(b),scope});
+            let after=prior(&app).expect("native route-only commit rekeys");
+            assert_eq!(after.data_version,before.data_version);assert_eq!(after.total_changes,before.total_changes+1);
+            let still=choices(&app);assert!(Rc::ptr_eq(&stable,&still));assert_eq!(MAP_PICKER_AUDIT.with(|c|c.get()).builds,0);
+            visible(&app,&mut tree,&label(&still,b));
+            // These direct verified commits deterministically interleave a real
+            // second SQLite writer AFTER native scope/prior capture; no mock
+            // version. Stale native scope BEFORE capture is tested in Audit48.
+            let key=prior(&app).unwrap();db.update_world_object(a,&patch("PreExt")).unwrap();commit(&mut app,a);rekey(&app,Some(key));
+            assert!(app.map_world_picker_cache.borrow().is_none());let pre=choices(&app);assert!(!Rc::ptr_eq(&still,&pre));assert!(label(&pre,a).contains("PreExt"));visible(&app,&mut tree,&label(&pre,a));
+            let key=prior(&app).unwrap();commit(&mut app,b);db.update_world_object(b,&patch("PostExt")).unwrap();rekey(&app,Some(key));
+            assert!(app.map_world_picker_cache.borrow().is_none());let post=choices(&app);assert!(!Rc::ptr_eq(&pre,&post));assert!(label(&post,b).contains("PostExt"));visible(&app,&mut tree,&label(&post,b));
+            let key=prior(&app).unwrap();commit(&mut app,a);rekey(&app,Some(key));assert!(Rc::ptr_eq(&post,&choices(&app)));
+            db.update_world_object(a,&patch("LateExt")).unwrap();let late=choices(&app);assert!(!Rc::ptr_eq(&post,&late));assert!(label(&late,a).contains("LateExt"));visible(&app,&mut tree,&label(&late,a));
+            // A same-connection World update is also ineligible for rekey.
+            assert!(app.load_map());assert!(crate::i18n_catalog::with_locale(Locale::En,||app.map_context_select_connection(route.clone())));
+            let refreshed=choices(&app);app.project.as_ref().unwrap().db.update_world_object(b,&patch("Local")).unwrap();
+            assert!(prior(&app).is_none());
+            let scope=app.map_endpoint_scope();let _=app.update(Message::MapConnectionWorldObject{value:Some(b),scope});
+            let fresh=choices(&app);assert!(!Rc::ptr_eq(&refreshed,&fresh));assert!(label(&fresh,b).contains("Local"));assert_eq!(app.map.connection(&route).unwrap().get("world_object_id").unwrap().as_i64(),Some(b));visible(&app,&mut tree,&label(&fresh,b));
+            // Storage explicitly rejects extra rows touched by trigger.
+            let key=format!("{}{}",writer_world_core::map_model::SETTING_KEY,app.project.as_ref().unwrap().db.map_suffix()).replace(char::from(39), "''");
+            db.connection().execute_batch(&format!("CREATE TRIGGER audit49_map_world_side_effect AFTER UPDATE ON project_meta WHEN NEW.key = '{key}' BEGIN UPDATE world_objects SET name='SHOULD ROLLBACK' WHERE id={a}; END;")).unwrap();
+            assert!(app.load_map());assert!(crate::i18n_catalog::with_locale(Locale::En,||app.map_context_select_connection(route.clone())));
+            let old=app.map.clone();let pre_fail=choices(&app);assert!(prior(&app).is_some());
+            let scope=app.map_endpoint_scope();let _=app.update(Message::MapConnectionWorldObject{value:Some(a),scope});
+            assert_eq!(app.map,old);assert_eq!(MapData::load(&db).unwrap(),old);assert_eq!(db.get_world_object(a).unwrap().unwrap().name,"LateExt");
+            assert!(app.map_world_picker_cache.borrow().is_none(),"failed verified write discards snapshot");
+            let rolled=choices(&app);assert!(!Rc::ptr_eq(&pre_fail,&rolled));assert_eq!(label(&rolled,a),label(&pre_fail,a));visible(&app,&mut tree,&label(&rolled,b));
+            db.connection().execute_batch("DROP TRIGGER audit49_map_world_side_effect").unwrap();
+            assert_eq!(db.connection().query_row("PRAGMA integrity_check",[],|row|row.get::<_,String>(0)).unwrap(),"ok");
+            eprintln!("AUDIT49 native rekey, actual SQLite external before commit/after commit/after rekey, same-connection invalidation, trigger rollback, captions and integrity PASS");
+        });
+    }
+
+    #[test]
+    fn actual_audit50_large_world_search_native_input_pagination_and_exact_association(){
+        use crate::i18n::Locale;
+        use iced::advanced::widget::Tree;
+        use keyboard::key::Code;
+        let td=tempfile::tempdir().unwrap();
+        let size=Size::new(1500.,800.);
+        for count in [1000usize,5000]{
+            settings::with_test_file(td.path().join(format!("settings-{count}.json")),||{
+                let (_dir,mut app)=project();
+                let db=ProjectDatabase::open(app.project.as_ref().unwrap().db.path()).unwrap();
+                let cats=["Atlas North","資料館","Персонажи QA","Archiv East","物語の地域","World Test"].map(|n|db.create_category(n).unwrap());
+                let tx=db.connection().unchecked_transaction().unwrap();let mut ids=Vec::new();
+                for i in 0..count{
+                    let cat=cats[i%cats.len()];let name=match i%5{
+                        0=>"Same name 同じ記録".to_owned(),1=>format!("Very long ordinary Latin title from a distant northern region {i:05}"),
+                        2=>format!("共同地域の非常に長い資料名 物語の記録 北方 {i:05}"),3=>format!("Объект номер {i:05} длинное название для карты"),
+                        _=>format!("Mixed ｶﾀｶﾅ 資料 World {i:05}"),
+                    };
+                    tx.execute("INSERT INTO world_objects(category_id,name,short_description,description,sort_order) VALUES(?1,?2,?3,?4,?5)",(cat,name,"QA description","Synthetic story context",(i/cats.len()) as i64)).unwrap();ids.push(tx.last_insert_rowid());
+                }tx.commit().unwrap();
+                let add=|app:&mut App,title:&str,id:&str,x:f64,y:f64|{app.map.add_marker(title,"location",x,y);app.map.markers.last_mut().unwrap().id=id.into();id.to_owned()};
+                let a=add(&mut app,"Start","a",100.,100.);let b=add(&mut app,"End","b",400.,100.);
+                let c=add(&mut app,"Other start","c",100.,300.);let d=add(&mut app,"Other end","d",400.,300.);
+                let route=app.map.add_connection(&a,&b,"Picker QA route").unwrap();let other=app.map.add_connection(&c,&d,"Other route").unwrap();
+                assert!(app.map.set_connection_world_object(&route,Some(ids[0])));assert!(app.map.set_connection_world_object(&other,Some(ids[1])));assert!(app.save_map());app.refresh_map_world_object_names();
+                let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));let _=app.update(Message::WindowResized(win,size.width,size.height));
+                app.settings.detached_panels.clear();app.settings.detached_group_open=false;app.settings.language=Locale::En;app.settings.dark=true;set_dark_mode(true);app.show_pages=false;app.show_world=false;app.map_zoom=1.;app.map_offset=(0.,0.);
+                let saved_map=app.map.clone();let saved_pages=db.list_pages().unwrap();let mut tree=Tree::empty();
+                let select=|app:&mut App,id:&str,y:f32|{
+                    let msg={let sz=Size::new(900.,600.);let mut el=app.map_canvas(sz);let mut tree=Tree::new(el.as_widget());let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(FONT_UI)));
+                        let n=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(sz,sz));let mut out=Vec::new();let mut cb=iced::advanced::clipboard::Null;let mut shell=Shell::new(&mut out);
+                        el.as_widget_mut().on_event(&mut tree,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),Layout::new(&n),mouse::Cursor::Available(Point::new(250.,y)),&r,&mut cb,&mut shell,&Rectangle::with_size(sz));drop(shell);out.into_iter().find(|m|matches!(m,Message::MapContextSelectConnection(n)if n==id)).expect("native route click")};
+                    let _=app.update(msg);let _=app.update(Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));assert_eq!(app.map_connection_selected.as_deref(),Some(id));
+                };
+                let painted=|app:&App,tree:&mut Tree|toolbar_dropdown::tests::format_labels(app,tree,size);
+                let label=|app:&App,tree:&mut Tree,text:&str|painted(app,tree).into_iter().find(|(s,b)|s==text&&b.y>=0.&&b.y+b.height<=size.height&&b.x>=0.&&b.x+b.width<=size.width)
+                    .unwrap_or_else(||panic!("missing visible label {text:?}: {:?}",painted(app,tree))).1.center();
+                let click=|app:&mut App,tree:&mut Tree,p:Point|toolbar_dropdown::tests::click(app,tree,size,p);
+                let control=|app:&mut App,tree:&mut Tree,text:&str,want:&dyn Fn(&WorldSearchAction)->bool|{
+                    let at=label(app,tree,text);
+                    click(app,tree,at).into_iter().find(|m|matches!(m,Message::MapWorldSearch{action,..}if want(action))).unwrap_or_else(||panic!("no native search action {text:?}"))
+                };
+                let localized=|app:&App,key|crate::i18n_catalog::tr(app.settings.language,key);
+                let open=|app:&mut App,tree:&mut Tree|{
+                    let text=localized(app,UiKey::MapWorldSearchOpen);let m=control(app,tree,text,&|a|matches!(a,WorldSearchAction::Open));
+                    let _=app.update(m);assert!(app.map_world_search_open());
+                };
+                let key=|app:&mut App,tree:&mut Tree,at:Point,k:Key,code:Code,mods:Modifiers,typed:Option<&str>|{
+                    let event=Event::Keyboard(keyboard::Event::KeyPressed{key:k.clone(),modified_key:k,physical_key:keyboard::key::Physical::Code(code),location:keyboard::Location::Standard,modifiers:mods,text:typed.map(Into::into)});
+                    let (status,msgs)=toolbar_dropdown::tests::event_at(app,tree,size,at,event.clone());
+                    for m in msgs{let _=app.update(m);}
+                    if let Some(m)=App::keyboard_message(&event,status,win){let _=app.update(m);}
+                    status
+                };
+                let focus=|app:&mut App,tree:&mut Tree|{
+                    let at=label(app,tree,localized(app,UiKey::MapWorldSearchHint));
+                    for m in click(app,tree,at){let _=app.update(m);}at
+                };
+                let typed=|app:&mut App,tree:&mut Tree,at:Point,text:&str|{
+                    for c in text.chars(){let c=c.to_string();assert_eq!(key(app,tree,at,Key::Character(c.clone().into()),Code::KeyQ,Modifiers::empty(),Some(&c)),event::Status::Captured);}
+                    assert_eq!(app.map_world_search.query,text);
+                };
+                let frame=|app:&App,tree:&mut Tree,name:&str|{
+                    let start=Instant::now();let pic=toolbar_dropdown::tests::raster(app,tree,size,1.);
+                    let elapsed=start.elapsed().as_secs_f64()*1000.;
+                    if let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR"){toolbar_dropdown::tests::save_software_evidence(&pic,PathBuf::from(dir).join(format!("a50-{count}-{name}.png")));}
+                    elapsed
+                };
+                let start=Instant::now();select(&mut app,&route,100.);let select_ms=start.elapsed().as_secs_f64()*1000.;let first=frame(&app,&mut tree,"closed");
+                assert!(app.map_world_picker_cache.borrow().is_none(),"no old all-shaped option list");
+                assert!(painted(&app,&mut tree).iter().any(|(s,_)|s.ends_with(&format!("[#{}]",ids[0]))));
+                let start=Instant::now();open(&mut app,&mut tree);let first_open=frame(&app,&mut tree,"open");let open_ms=start.elapsed().as_secs_f64()*1000.;
+                eprintln!("AUDIT50 N={count} select_ms={select_ms:.3} first_frame_ms={first:.3} first_open_frame_ms={first_open:.3} open_gesture_ms={open_ms:.3}");
+                assert!(db.world_search_large(128).unwrap());
+                let all=db.world_search_page("",0).unwrap();assert_eq!(all.total,count);assert_eq!(all.rows.len(),8);
+                let last=db.world_search_page("",usize::MAX).unwrap();assert_eq!(last.page,(count-1)/8);assert_eq!(last.rows.len(),((count-1)%8)+1);
+                let p=focus(&mut app,&mut tree);let start=Instant::now();typed(&mut app,&mut tree,p,"同じ");let query_frame=frame(&app,&mut tree,"duplicate");eprintln!("AUDIT50 N={count} duplicate_query_frame_ms={query_frame:.3} query_gesture_ms={:.3}",start.elapsed().as_secs_f64()*1000.);
+                let results=db.world_search_page("同じ",0).unwrap();assert_eq!(results.total,count/5);assert!(results.rows.iter().any(|r|r.id==ids[30]));
+                let stale=control(&mut app,&mut tree,&world_search_compact(results.rows.iter().find(|r|r.id==ids[30]).unwrap()),&|a|matches!(a,WorldSearchAction::Choose(Some(id))if *id==ids[30]));
+                let text=localized(&app,UiKey::MapWorldSearchNext);let next=control(&mut app,&mut tree,text,&|a|matches!(a,WorldSearchAction::Page(1)));let _=app.update(next);assert_eq!(app.map_world_search.page,1);
+                let _=app.update(stale.clone());assert_eq!(app.map,saved_map,"stale prior result page declined");
+                let text=localized(&app,UiKey::MapWorldSearchPrevious);let previous=control(&mut app,&mut tree,text,&|a|matches!(a,WorldSearchAction::Page(0)));let _=app.update(previous);
+                let m=control(&mut app,&mut tree,&world_search_compact(results.rows.iter().find(|r|r.id==ids[30]).unwrap()),&|a|matches!(a,WorldSearchAction::Choose(Some(id))if *id==ids[30]));
+                let start=Instant::now();let _=app.update(m);eprintln!("AUDIT50 N={count} duplicate_save_ms={:.3}",start.elapsed().as_secs_f64()*1000.);
+                assert!(!app.map_world_search_open());assert_eq!(app.map.connection(&route).unwrap().get("world_object_id").unwrap().as_i64(),Some(ids[30]));assert_eq!(MapData::load(&db).unwrap(),app.map);
+                open(&mut app,&mut tree);let p=focus(&mut app,&mut tree);
+                let late=format!("{:05}",count-3);let start=Instant::now();typed(&mut app,&mut tree,p,&late);let late_frame=frame(&app,&mut tree,"late");eprintln!("AUDIT50 N={count} late_query_frame_ms={late_frame:.3} query_gesture_ms={:.3}",start.elapsed().as_secs_f64()*1000.);
+                let match_rows=db.world_search_page(&late,0).unwrap();assert_eq!(match_rows.total,1);assert_eq!(match_rows.rows[0].id,ids[count-3]);
+                let before=app.map.clone();assert_eq!(key(&mut app,&mut tree,p,Key::Named(Named::Enter),Code::Enter,Modifiers::empty(),None),event::Status::Captured);assert_eq!(app.map,before,"Enter never implicitly links");
+                let m=control(&mut app,&mut tree,&world_search_compact(&match_rows.rows[0]),&|a|matches!(a,WorldSearchAction::Choose(Some(id))if *id==ids[count-3]));let _=app.update(m);
+                assert_eq!(app.map.connection(&route).unwrap().get("world_object_id").unwrap().as_i64(),Some(ids[count-3]));assert_eq!(MapData::load(&db).unwrap(),app.map);
+                open(&mut app,&mut tree);let text=localized(&app,UiKey::MapWorldSearchUnlink);let m=control(&mut app,&mut tree,text,&|a|matches!(a,WorldSearchAction::Choose(None)));let _=app.update(m);
+                assert!(app.map.connection(&route).unwrap().get("world_object_id").and_then(Value::as_i64).is_none());
+                open(&mut app,&mut tree);let p=focus(&mut app,&mut tree);let id_query=format!("#{}",ids[0]);typed(&mut app,&mut tree,p,&id_query);
+                let restored=db.world_search_page(&id_query,0).unwrap();assert_eq!(restored.total,1);
+                let m=control(&mut app,&mut tree,&world_search_compact(&restored.rows[0]),&|a|matches!(a,WorldSearchAction::Choose(Some(id))if *id==ids[0]));let _=app.update(m);
+                assert_eq!(app.map,saved_map);assert_eq!(MapData::load(&db).unwrap(),saved_map);assert_eq!(db.list_pages().unwrap(),saved_pages);
+                // Actual focused Russian-layout Ctrl+A replaces query; Escape
+                // closes only this search and does not change the route.
+                open(&mut app,&mut tree);let p=focus(&mut app,&mut tree);typed(&mut app,&mut tree,p,"Объект");
+                let _=toolbar_dropdown::tests::event_at(&app,&mut tree,size,p,Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::CTRL)));
+                assert_eq!(key(&mut app,&mut tree,p,Key::Character("ф".into()),Code::KeyA,Modifiers::CTRL,None),event::Status::Captured);
+                let _=toolbar_dropdown::tests::event_at(&app,&mut tree,size,p,Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::empty())));
+                assert_eq!(key(&mut app,&mut tree,p,Key::Character("ｶ".into()),Code::KeyQ,Modifiers::empty(),Some("ｶ")),event::Status::Captured);assert_eq!(app.map_world_search.query,"ｶ");
+                assert_eq!(key(&mut app,&mut tree,p,Key::Named(Named::Escape),Code::Escape,Modifiers::empty(),None),event::Status::Captured);
+                assert!(!app.map_world_search_open());assert_eq!(app.map,saved_map);
+                // Five locale + light/dark native frames, full-result query
+                // names beyond ellipsis and exact IDs are independent of UI.
+                for (locale,dark) in [(Locale::Ru,true),(Locale::En,false),(Locale::Es,true),(Locale::ZhHans,false),(Locale::Ja,true)]{
+                    app.settings.language=locale;app.settings.dark=dark;set_dark_mode(dark);
+                    open(&mut app,&mut tree);let p=focus(&mut app,&mut tree);typed(&mut app,&mut tree,p,"資料");
+                    assert!(db.world_search_page("資料",0).unwrap().total>0);
+                    frame(&app,&mut tree,&format!("locale-{locale:?}-{dark}"));
+                    assert_eq!(key(&mut app,&mut tree,p,Key::Named(Named::Escape),Code::Escape,Modifiers::empty(),None),event::Status::Captured);assert!(!app.map_world_search_open());
+                }
+                assert_eq!(app.map,saved_map);assert_eq!(MapData::load(&db).unwrap(),saved_map);
+                eprintln!("AUDIT50 N={count} exact duplicate, late title, stable ID restore, unlink, pagination, five locales, Ctrl+A/Enter/Escape native PASS");
+            });
+        }
+    }
+
+    #[test]
+    fn actual_audit50_world_search_scope_versions_errors_and_full_tooltip(){
+        use crate::i18n::Locale;
+        use iced::advanced::{renderer,widget::Tree};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let td=tempfile::tempdir().unwrap();
+        settings::with_test_file(td.path().join("settings.json"),||{
+            let(_dir,mut app)=project();
+            let db=ProjectDatabase::open(app.project.as_ref().unwrap().db.path()).unwrap();
+            let category="Проверка 資料";
+            let cat=db.create_category(category).unwrap();
+            let title=format!("{} уникальный хвост ÁRBOL ｶﾀｶﾅ 資料","Очень длинное название объекта ".repeat(5));
+            let a=db.create_world_object(cat,&title).unwrap();let b=db.create_world_object(cat,&title).unwrap();
+            let tx=db.connection().unchecked_transaction().unwrap();
+            for i in 0..126{tx.execute("INSERT INTO world_objects(category_id,name,sort_order) VALUES(?1,?2,?3)",(cat,format!("Object {i:03}"),i+2)).unwrap();}
+            tx.commit().unwrap();
+            assert!(!db.world_search_large(128).unwrap());db.create_world_object(cat,"Object 126").unwrap();
+            assert!(db.world_search_large(128).unwrap());
+            let mut ids=HashSet::new();for i in 0..17{let page=db.world_search_page("",i).unwrap();assert_eq!(page.total,129);assert_eq!(page.page,i);for row in page.rows{assert!(ids.insert(row.id));}}assert_eq!(ids.len(),129);
+            for query in ["уникальный хвост","árbol","ｶﾀｶﾅ","資料","проверка"]{
+                let page=db.world_search_page(query,0).unwrap();
+                assert!(page.rows.iter().any(|r|r.id==a)&&page.rows.iter().any(|r|r.id==b),"full-name/category query {query:?}");
+            }
+            assert_eq!(db.world_search_page(&format!("[#{b}]"),0).unwrap().rows[0].id,b);
+            assert_eq!(db.world_search_page("Nothing at all",0).unwrap().total,0);
+            let p=app.map.add_marker("A","location",100.,100.);let q=app.map.add_marker("B","location",400.,100.);let r=app.map.add_marker("C","location",400.,300.);
+            let route=app.map.add_connection(&p,&q,"QA route").unwrap();let other=app.map.add_connection(&p,&r,"Other route").unwrap();
+            assert!(app.map.set_connection_world_object(&route,Some(a)));assert!(app.map.set_connection_world_object(&other,Some(a)));assert!(app.save_map());app.refresh_map_world_object_names();
+            let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));let size=Size::new(1500.,800.);let _=app.update(Message::WindowResized(win,size.width,size.height));app.settings.language=Locale::En;app.settings.dark=true;set_dark_mode(true);app.show_pages=false;app.show_world=false;
+            assert!(crate::i18n_catalog::with_locale(Locale::En,||app.map_context_select_connection(route.clone())));
+            let old=app.map.clone();let mut tree=Tree::empty();
+            let labels=|app:&App,tree:&mut Tree|toolbar_dropdown::tests::format_labels(app,tree,size);
+            let at=|app:&App,tree:&mut Tree,name:&str|labels(app,tree).into_iter().find(|(s,b)|s==name&&b.y>=0.&&b.y+b.height<=761.).unwrap_or_else(||panic!("missing {name:?}: {:?}",labels(app,tree))).1.center();
+            let get=|app:&App,tree:&mut Tree,name:&str,pred:&dyn Fn(&WorldSearchAction)->bool|{
+                let point=at(app,tree,name);toolbar_dropdown::tests::click(app,tree,size,point).into_iter().find(|m|matches!(m,Message::MapWorldSearch{action,..}if pred(action))).unwrap_or_else(||panic!("no actual control {name:?}"))
+            };
+            let open=|app:&mut App,tree:&mut Tree|{let m=get(app,tree,"Find object",&|a|matches!(a,WorldSearchAction::Open));let _=app.update(m);assert!(app.map_world_search_open());};
+            let choose=|app:&App,tree:&mut Tree,id:i64|{let row=db.world_search_row(id).unwrap().unwrap();get(app,tree,&world_search_compact(&row),&|a|matches!(a,WorldSearchAction::Choose(Some(value))if *value==id))};
+            let query=|app:&mut App,text:&str|{let scope=app.map_world_search_scope();let _=app.update(Message::MapWorldSearch{scope,action:WorldSearchAction::Query(text.into())});};
+            open(&mut app,&mut tree);
+            let row=db.world_search_row(b).unwrap().unwrap();let hover=at(&app,&mut tree,&world_search_compact(&row));
+            let _=toolbar_dropdown::tests::event_at(&app,&mut tree,size,hover,Event::Mouse(mouse::Event::CursorMoved{position:hover}));
+            {
+                let viewport=Rectangle::with_size(size);let cursor=mouse::Cursor::Available(hover);
+                let mut el=app.main_view();tree.diff(el.as_widget());let mut rr=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(FONT_UI)));
+                let node=el.as_widget().layout(&mut tree,&rr,&layout::Limits::new(size,size));let l=Layout::new(&node);let theme=app.theme();let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};
+                el.as_widget().draw(&tree,&mut rr,&theme,&style,l,cursor,&viewport);
+                let mut overlay=el.as_widget_mut().overlay(&mut tree,l,&rr,iced::Vector::ZERO).expect("actual tooltip overlay");let n=overlay.layout(&rr,size);overlay.draw(&mut rr,&theme,&style,Layout::new(&n),cursor);drop(overlay);
+                let Renderer::Secondary(mut skia)=rr else{panic!()};let full=world_search_full(&row);
+                let mut actual=Vec::new();for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+                    let name=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+                    if let(Some(name),Some(bounds))=(name,t.visible_bounds()){
+                        if name==full{
+                            if let RenderedText::Paragraph{paragraph,..}=t{
+                                if let Some(p)=paragraph.upgrade(){let glyphs=p.buffer().layout_runs().flat_map(|run|run.glyphs.iter()).collect::<Vec<_>>();assert!(!glyphs.is_empty());assert_eq!(glyphs.iter().filter(|g|g.glyph_id==0).count(),0,"actual mixed-script tooltip glyph fallback");}
+                            }
+                        }
+                        actual.push((name,bounds*item.transformation()));
+                    }
+                }}}
+                assert!(actual.iter().any(|(s,b)|s==&full&&b.width<=360.&&b.x>=0.&&b.x+b.width<=size.width&&b.y>=0.&&b.y+b.height<=size.height),"full original name/category/ID tooltip missing {actual:?}");
+                if let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR"){let mut pic=tiny_skia::Pixmap::new(1500,800).unwrap();let mut mask=tiny_skia::Mask::new(1500,800).unwrap();let phys=iced::advanced::graphics::Viewport::with_physical_size(Size::new(1500,800),1.);skia.draw::<&str>(&mut pic.as_mut(),&mut mask,&phys,&[viewport],palette.background.base.color,&[]);toolbar_dropdown::tests::save_software_evidence(&pic,PathBuf::from(dir).join("a50-full-tooltip.png"));}
+            }
+            let old_zoom=app.map_zoom;let point=Point::new(1400.,700.);let scroll=|app:&mut App,tree:&mut Tree,dy:f32|{
+                let(st,msgs)=toolbar_dropdown::tests::event_at(app,tree,size,point,Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Lines{x:0.,y:dy}}));
+                assert_eq!(st,event::Status::Captured);assert!(!msgs.iter().any(|m|matches!(m,Message::MapZoomAt{..})));for m in msgs{let _=app.update(m);}
+            };
+            scroll(&mut app,&mut tree,-5.);assert_eq!(app.map_zoom,old_zoom);assert_eq!(app.map,old);
+            toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,"a50-inner-scroll");
+            scroll(&mut app,&mut tree,20.);assert_eq!(app.map_zoom,old_zoom);
+            // Old native callback cannot survive local World mutation, filter,
+            // external version change, another route or cancel/reopen.
+            query(&mut app,"уникальный хвост");let stale=choose(&app,&mut tree,b);
+            app.project.as_ref().unwrap().db.update_world_object(b,&WorldObjectPatch{name:Some("LOCAL QA".into()),..Default::default()}).unwrap();
+            let _=app.update(stale);assert_eq!(app.map,old);assert_eq!(db.world_search_page("уникальный хвост",0).unwrap().total,1);
+            query(&mut app,"local qa");let stale=choose(&app,&mut tree,b);
+            db.update_world_object(b,&WorldObjectPatch{name:Some("EXTERNAL QA".into()),..Default::default()}).unwrap();
+            let _=app.update(stale);assert_eq!(app.map,old);
+            query(&mut app,"external qa");let fresh=choose(&app,&mut tree,b);let _=app.update(fresh);assert_eq!(app.map,old,"external map stamp requires reopen");
+            assert!(app.load_map());assert!(crate::i18n_catalog::with_locale(Locale::En,||app.map_context_select_connection(route.clone())));
+            open(&mut app,&mut tree);query(&mut app,"external qa");let stale=choose(&app,&mut tree,b);
+            assert!(crate::i18n_catalog::with_locale(Locale::En,||app.map_context_select_connection(other.clone())));let _=app.update(stale.clone());assert_eq!(app.map,old);
+            assert!(crate::i18n_catalog::with_locale(Locale::En,||app.map_context_select_connection(route.clone())));open(&mut app,&mut tree);query(&mut app,"external qa");let old_callback=choose(&app,&mut tree,b);
+            let cancel=get(&app,&mut tree,"Cancel",&|a|matches!(a,WorldSearchAction::Close));let _=app.update(cancel);open(&mut app,&mut tree);let _=app.update(old_callback);assert_eq!(app.map,old);
+            query(&mut app,"not present");assert!(labels(&app,&mut tree).iter().any(|(s,_)|s=="No results"));
+            query(&mut app,"external qa");
+            db.connection().execute_batch("ALTER TABLE world_objects RENAME TO world_objects_a50_missing").unwrap();
+            assert!(labels(&app,&mut tree).iter().any(|(s,_)|s=="Could not read objects. Retry the search."));toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,"a50-query-error");
+            db.connection().execute_batch("ALTER TABLE world_objects_a50_missing RENAME TO world_objects").unwrap();
+            assert!(app.load_map());assert!(crate::i18n_catalog::with_locale(Locale::En,||app.map_context_select_connection(route.clone())));
+            open(&mut app,&mut tree);query(&mut app,"external qa");let m=choose(&app,&mut tree,b);let _=app.update(m);
+            assert_eq!(app.map.connection(&route).unwrap().get("world_object_id").unwrap().as_i64(),Some(b));assert_eq!(MapData::load(&db).unwrap(),app.map);
+            // Same route IDs in another map are not authorization to reuse a
+            // queued choice. Actual new atlas selection, with exact raw data.
+            open(&mut app,&mut tree);query(&mut app,&format!("#{a}"));let old_map_event=choose(&app,&mut tree,a);
+            let identical=app.map.clone();let (file,suffix)=db.create_map_file_verified(None,None).unwrap();let key=format!("{}{}",writer_world_core::map_model::SETTING_KEY,suffix);
+            db.set_project_setting(&key,&identical.to_value()).unwrap();let new_raw=db.get_project_setting_raw(&key).unwrap();
+            app.refresh_pages();let _=app.update(Message::TreeSelect(file));assert_eq!(app.active_map_file,Some(file));assert_eq!(app.map,identical);
+            assert!(crate::i18n_catalog::with_locale(Locale::En,||app.map_context_select_connection(route.clone())));
+            let _=app.update(old_map_event);assert_eq!(app.map,identical);assert_eq!(db.get_project_setting_raw(&key).unwrap(),new_raw);
+            let path=td.path().join("Other.nw");let other_db=ProjectDatabase::open(&path).unwrap();other_db.create_page("Text",PageKind::Page,None).unwrap();
+            app.open_path(path);let _=app.update(stale);assert_eq!(app.project.as_ref().unwrap().db.path(),other_db.path());assert_eq!(db.connection().query_row("PRAGMA integrity_check",[],|row|row.get::<_,String>(0)).unwrap(),"ok");
+            eprintln!("AUDIT50 full tooltip, scroll, all 129 IDs across pages, Unicode full-name/category queries, local/external/filter/route/reopen/atlas/project stale, SQL error and DB integrity PASS");
+        });
+    }
+
 }
 
 #[cfg(test)]
@@ -3431,7 +4374,7 @@ mod beta9_map_perf_tests {
         let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));
         let _=app.update(Message::WindowResized(win,1500.,800.));
         // Select the real palette entry through its painted control.
-        let _=app.update(Message::MapBrushPalette);let _=app.update(Message::MapBrushPalette);
+        let _=app.update(Message::MapBrushPalette);let _=app.update(Message::MapPaletteRing);
         let mut tree=Tree::empty();let (_,m)=toolbar_dropdown::tests::locate(&app,&mut tree,Size::new(1500.,800.),true,
             |b|(b.height-TOOL_BTN).abs()<0.2&&b.width>100.,|m|matches!(m.map_ink_intent(),Message::MapEraserToggle));
         let _=app.update(m);assert!(app.map_studio.erasing&&app.map_drawing_mode);
@@ -3669,7 +4612,7 @@ fn native_ctrl_history_routes_to_map_in_strip_palette_and_after_exit() {
         let mut native=|app:&mut App,code,letter,mods|toolbar_dropdown::tests::actual_history_key(app,&mut tree,size,win,code,letter,mods);
         native(&mut app,Code::KeyZ,"я",Modifiers::CTRL);assert!(app.map.drawings.is_empty());
         native(&mut app,Code::KeyY,"н",Modifiers::CTRL);assert_eq!(app.map.drawings,strokes);
-        let _=app.update(Message::MapBrushPalette);assert!(app.map_studio.brush_palette_open);
+        let _=app.update(Message::MapPaletteRing);assert!(app.map_studio.brush_palette_open);
         native(&mut app,Code::KeyZ,"z",Modifiers::CTRL);assert!(app.map.drawings.is_empty());
         native(&mut app,Code::KeyY,"y",Modifiers::CTRL);assert_eq!(app.map.drawings,strokes);
         native(&mut app,Code::KeyZ,"я",Modifiers::CTRL);assert!(app.map.drawings.is_empty());
@@ -3682,4 +4625,5 @@ fn native_ctrl_history_routes_to_map_in_strip_palette_and_after_exit() {
         native(&mut app,Code::KeyY,"н",Modifiers::CTRL);assert_eq!(app.map.drawings,strokes);
         assert_eq!(app.map.markers,markers);assert_eq!(app.map.connections,connections);
     });
+
 }

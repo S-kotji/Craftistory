@@ -12,7 +12,14 @@ type Images=HashMap<String,(ImageHandle,(u32,u32))>;
 type Thumbnails=HashMap<i64,(ImageHandle,(u32,u32))>;
 
 fn card(id:i64,kind:&str,title:&str,content:&str,column:usize,row:usize,fields:BoardFields,json:Value)->BoardCard{
-    let (width,height)=new_story_dimensions(kind).unwrap_or((240.,150.));
+    // Historical B1/A3 authored fixtures retain exact earlier stored geometry.
+    // The new-card gallery below creates actual current app defaults separately.
+    let (width,height)=match kind{
+        "scene"|"dialogue"=>(352.,230.),"condition"=>(256.,210.),"jump"=>(320.,168.),
+        "hub"=>(220.,170.),"instruction"=>(256.,146.),"character"=>(310.,180.),
+        "location"=>(270.,176.),"page"=>(320.,176.),"item"|"organization"=>(248.,152.),
+        "craft"=>(300.,160.),"choice"=>(256.,178.),"ending"=>(220.,140.),_=>(240.,150.),
+    };
     BoardCard{id,board_id:1,card_type:kind.into(),title:title.into(),content:content.into(),
         x:26.+column as f64*391., y:35.+row as f64*345.,width,height,
         extra_json:fields.write(&json.to_string()).unwrap(),..Default::default()}
@@ -1031,4 +1038,263 @@ fn actual_board_fixed_control_captions_fit_all_locales(){
             assert_eq!(cards,before);
         }
     }
+}
+
+#[test]
+fn actual_audit47_populated_board_authored_glyphs_overview_and_native_hits(){
+    use crate::i18n::Locale;
+    use iced::advanced::graphics::text::Paragraph as MeasuredParagraph;
+    use iced::advanced::text::{Paragraph as _,Text as MeasuredText,LineHeight,Wrapping};
+    use iced_tiny_skia::graphics::text::Text as RenderedText;
+    let td=tempfile::tempdir().unwrap();let path=td.path().join("Audit47 populated board.nw");
+    let db=ProjectDatabase::open(&path).unwrap();db.create_page("Manuscript",PageKind::Page,None).unwrap();let space=db.create_space_file_verified(None).unwrap();
+    let board=db.get_page(space).unwrap().unwrap().content.strip_prefix(SPACE_MARK).unwrap().parse::<i64>().unwrap();
+    let world=|kind:&str,name:&str,description:&str|WorldSnapshot{kind:kind.into(),name:name.into(),short_description:description.into(),description:description.into(),..Default::default()};
+    let place=world("location","LOC ｶﾀｶﾅ","夜の町");let person=world("character","PC ｶﾞｯｺｳ","人物");
+    let entries=[
+        ("scene","SC1 ｶﾀｶﾅ North Очень длинное название сцены","SCB ｶﾞｯｺｳ Мир Story",35.,55.,BoardFields{scene_image:Some(place.clone()),scene_participants:vec![Participant{id:1,object:person.clone()}],..Default::default()},json!({"scene_summary":"SCB ｶﾞｯｺｳ Мир Story"})),
+        ("character","CH2 人物 かな Елена Long","CHB ｶﾀｶﾅ Appearance",430.,55.,BoardFields{portrait:Some(person),..Default::default()},json!({"appearance":"CHA ｶﾞｯｺｳ Белые волосы","custom_fields":[{"label":"CF ｶﾀｶﾅ","value":"Группа"}]})),
+        ("location","LO3 ＡＢＣ：ＮＯＲＴＨ Локация","LOB 中文風景 かな",790.,55.,BoardFields{location_image:Some(place.clone()),..Default::default()},json!({"location_type":"LOT ｶﾀｶﾅ"})),
+        ("hub","HU4 ｶﾞｯｺｳ Hub Узел","",35.,350.,BoardFields{hub_context:Some(place),..Default::default()},json!({})),
+        ("ending","FI5 日本語 かな Завершение","FIB ｶﾀｶﾅ End",430.,350.,BoardFields::default(),json!({"ending_result":"FIB ｶﾀｶﾅ End"})),
+        ("note","Заметка","NTB ｶﾞｯｺｳ Note",790.,350.,BoardFields::default(),json!({})),
+    ];
+    let mut ids=Vec::new();for (kind,name,body,x,y,fields,extra) in entries{
+        let id=db.create_board_card(board,name,kind,x,y).unwrap();let(w,h)=board_cards::new_story_dimensions(kind).unwrap_or((240.,150.));
+        db.update_board_card(id,&BoardCardPatch{content:Some(body.into()),width:Some(w),height:Some(h),extra_json:Some(fields.write(&extra.to_string()).unwrap()),..Default::default()}).unwrap();ids.push(id);
+    }
+    db.create_board_connection(board,ids[0],ids[3],&ConnectionSpec::default()).unwrap();db.create_board_connection(board,ids[3],ids[4],&ConnectionSpec::default()).unwrap();
+    let saved=db.list_board_cards(board).unwrap();let saved_edges=db.list_board_connections(board).unwrap();let saved_pages=db.list_pages().unwrap();
+    let prior=is_dark();struct Restore(bool);impl Drop for Restore{fn drop(&mut self){set_dark_mode(self.0);}}let _restore=Restore(prior);
+    crate::settings::with_test_file(td.path().join("settings.json"),||{
+        let size=Size::new(1500.,800.);let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));let _=app.update(Message::WindowResized(win,size.width,size.height));app.open_path(path.clone());
+        let _=app.update(Message::TreeSelect(space));assert_eq!(app.active_tab(),TabKind::Board);assert_eq!(app.graph_cards,saved);
+        app.show_pages=false;app.show_world=false;app.tool_guide_open=false;app.board_entry_fit_pending=None;app.graph_offset=(0.,0.);app.board_zoom=1.;
+        let mut tree=Tree::empty();let mut issues=Vec::new();let mut checks=0;
+        let pure_names=["Русский Север Long","Елена North","Город City","Перекресток Hub","Финал End","Заметка"];
+        for (locale,dark) in Locale::ALL.into_iter().flat_map(|loc|[(loc,true),(loc,false)]){
+            app.settings.language=locale;app.settings.dark=dark;set_dark_mode(dark);app.graph_offset=(0.,0.);app.board_zoom=1.;
+            // Actual saved board in the real main view, not a separately drawn mockup.
+            for level in [100,40]{
+                let zoom=app.board_zoom;
+                let mut el=app.main_view();tree.diff(el.as_widget());let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                let node=el.as_widget().layout(&mut tree,&r,&layout::Limits::new(size,size));let theme=app.theme();let palette=theme.extended_palette();let view=Rectangle::with_size(size);
+                el.as_widget().draw(&tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},iced::advanced::Layout::new(&node),mouse::Cursor::Unavailable,&view);
+                let Renderer::Secondary(mut skia)=r else{panic!()};let mut labels=Vec::new();
+                for layer in skia.layers(){for item in &layer.text{for text in item.as_slice(){
+                    if let RenderedText::Cached{content,font,shaping,size,bounds,clip_bounds,..}=text{
+                        let marker=content.split_whitespace().next().unwrap_or("");
+                        if ["SC1","SCB","CH2","CHB","CHA","LO3","LOB","LOT","HU4","FI5","FIB","NTB","LOC","PC"].contains(&marker){
+                            let para=MeasuredParagraph::with_text(MeasuredText{content,bounds:Size::INFINITY,size:*size,line_height:LineHeight::Relative(1.2),font:*font,horizontal_alignment:iced::alignment::Horizontal::Left,vertical_alignment:iced::alignment::Vertical::Top,shaping:*shaping,wrapping:Wrapping::None});
+                            let glyphs=para.buffer().layout_runs().flat_map(|run|run.glyphs.iter()).collect::<Vec<_>>();let missing=glyphs.iter().filter(|g|g.glyph_id==0).count();
+                            eprintln!("Audit47 {locale:?}/{dark}/{level}: {content:?} {:?} glyphs={} missing={missing}, bounds={:?} clip={:?}",shaping,glyphs.len(),*bounds*item.transformation(),*clip_bounds*item.transformation());
+                            if level==100{checks+=1;if missing>0{issues.push(format!("{locale:?}/{dark}/{content}: {missing} missing"));}}
+                            else{issues.push(format!("authored text submitted in overview {locale:?}/{dark}/{content}"));}
+                        }
+                        labels.push((content.clone(),*bounds*item.transformation()));
+                    }
+                }}}
+                if level==100{for prefix in ["SC1","CH2","LO3","HU4","FI5"]{assert!(labels.iter().any(|(t,_)|t.starts_with(prefix)),"actual authored heading missing: {prefix}");}}
+                let tag=format!("audit47-{}-{}-{level}",locale.code(),if dark{"dark"}else{"light"});
+                if let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR"){
+                    let mut pix=tiny_skia::Pixmap::new(1500,800).unwrap();let mut mask=tiny_skia::Mask::new(1500,800).unwrap();let vp=iced::advanced::graphics::Viewport::with_physical_size(Size::new(1500,800),1.);
+                    skia.draw::<&str>(&mut pix.as_mut(),&mut mask,&vp,&[view],palette.background.base.color,&[]);toolbar_dropdown::tests::save_software_evidence(&pix,PathBuf::from(dir).join(format!("{tag}.png")));
+                }
+                drop(el);
+                let s=app.board_viewport.get().unwrap();let canvas=toolbar_dropdown::tests::geometry(&app,&mut tree,size).0.into_iter().find(|r|(r.width-s.width).abs()<0.1&&(r.height-s.height).abs()<0.1&&r.y>90.).unwrap();
+                crate::i18n_catalog::with_locale(locale,||{
+                    for c in &app.graph_cards{
+                        let ext=board_cards::external_title(c,zoom).unwrap();let shown=ext.content;
+                        let center=Point::new(canvas.x+app.graph_offset.0+ext.rect.center_x(),canvas.y+app.graph_offset.1+ext.rect.center_y());
+                        assert!(canvas.contains(center),"card {c:?} outside actual board: {canvas:?} {center:?}");
+                        let count=labels.iter().filter(|(t,r)|t==&shown&&canvas.contains(r.position())).count();assert_eq!(count,1,"external type duplicate/missing {tag}: {shown:?}");
+                        let (_,messages)=toolbar_dropdown::tests::event_at(&app,&mut tree,size,center,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)));
+                        assert!(messages.into_iter().any(|m|matches!(m,Message::BoardContextAt{menu:CtxMenu::BoardCard(id),..}if id==c.id)),"native title hit for {tag} {}",c.id);
+                    }
+                });
+                if level==100{
+                    let at=Point::new(canvas.x+5.,canvas.y+5.);for _ in 0..2{
+                        let(_,messages)=toolbar_dropdown::tests::event_at(&app,&mut tree,size,at,Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Lines{x:0.,y:-4.}}));
+                        let m=messages.into_iter().find(|m|matches!(m,Message::GraphZoomAt{..})).expect("native board zoom wheel");let _=app.update(m);
+                    }
+                    assert!((app.board_zoom-0.404).abs()<0.003);
+                }
+            }
+        }
+        assert_eq!(app.graph_cards,saved);assert_eq!(db.list_board_cards(board).unwrap(),saved);assert_eq!(db.list_board_connections(board).unwrap(),saved_edges);assert_eq!(db.list_pages().unwrap(),saved_pages);
+        // Pure RU/Latin comparison at identical geometry and themes (no writes).
+        for (i,c) in app.graph_cards.iter_mut().enumerate(){c.title=pure_names[i].into();c.content="Обычный русский текст Ordinary Latin".into();c.extra_json="{}".into();}
+        app.graph_adaptive_displays.clear();app.graph_snapshot_images.clear();app.settings.language=Locale::Ru;app.graph_offset=(0.,0.);app.board_zoom=1.;
+        for dark in [true,false]{app.settings.dark=dark;set_dark_mode(dark);toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,&format!("audit47-pure-{dark}"));}
+        eprintln!("Audit47 actual authored paint records={checks}, defects={}",issues.len());assert!(checks>=80);assert!(issues.is_empty(),"{issues:#?}");
+    });
+}
+
+/// Truncated exterior type is itself a native hover target, not only the
+/// physical card below it. Verify the actual main-view renderer's full 13px
+/// tooltip record, the absent tooltip away from the node, and the same
+/// right-click routing (including the special Hub/Final geometry).
+#[test]
+fn actual_board_overview_exterior_type_hover_and_clear(){
+    use crate::i18n::Locale;
+    use crate::i18n_catalog::with_locale;
+    use iced_tiny_skia::graphics::text::Text as RenderedText;
+    let td=tempfile::tempdir().unwrap();
+    let path=td.path().join("Audit59 hover.nw");let db=ProjectDatabase::open(&path).unwrap();
+    db.create_page("Manuscript",PageKind::Page,None).unwrap();
+    let space=db.create_space_file_verified(None).unwrap();
+    let board=db.get_page(space).unwrap().unwrap().content.strip_prefix(SPACE_MARK).unwrap().parse::<i64>().unwrap();
+    let kinds=["note","organization","condition","character","hub","ending"];
+    let mut ids=Vec::new();
+    for (i,kind) in kinds.into_iter().enumerate(){
+        let id=db.create_board_card(board,&format!("AUTHORED_SECRET_NAME_{i}"),kind,100.+(i%3) as f64*650.,160.+(i/3) as f64*570.).unwrap();
+        let(w,h)=board_cards::new_story_dimensions(kind).unwrap_or((240.,150.));
+        db.update_board_card(id,&BoardCardPatch{width:Some(w),height:Some(h),..Default::default()}).unwrap();
+        ids.push(id);
+    }
+    db.create_board_connection(board,ids[0],ids[3],&ConnectionSpec::default()).unwrap();
+    let saved=db.list_board_cards(board).unwrap();let edges=db.list_board_connections(board).unwrap();let pages=db.list_pages().unwrap();
+    let prior=is_dark();struct Restore(bool);impl Drop for Restore{fn drop(&mut self){set_dark_mode(self.0);}}let _r=Restore(prior);
+    crate::settings::with_test_file(td.path().join("settings.json"),||{
+        let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));
+        let size=Size::new(1500.,800.);let _=app.update(Message::WindowResized(win,size.width,size.height));app.open_path(path.clone());
+        let _=app.update(Message::TreeSelect(space));assert_eq!(app.active_tab(),TabKind::Board);
+        app.show_pages=false;app.show_world=false;app.tool_guide_open=false;app.board_entry_fit_pending=None;app.graph_offset=(31.,40.);
+        let mut tree=Tree::empty();let mut failures=Vec::new();let(mut title_hovers,mut body_hovers,mut full_hovers,mut clears,mut native_hits)=(0,0,0,0,0);
+        let draw=|app:&App,tree:&mut Tree,canvas:Rectangle,at:Point,expected:&str,tag:Option<&str>|{
+            let mut el=app.main_view();tree.diff(el.as_widget());
+            let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+            let node=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let theme=app.theme();let palette=theme.extended_palette();let view=Rectangle::with_size(size);
+            el.as_widget().draw(tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},iced::advanced::Layout::new(&node),mouse::Cursor::Available(at),&view);
+            let Renderer::Secondary(mut skia)=r else{panic!()};let mut tooltips=Vec::new();
+            for layer in skia.layers(){for item in &layer.text{for text in item.as_slice(){
+                if let RenderedText::Cached{content,size,bounds,..}=text{
+                    let r=*bounds*item.transformation();
+                    if (size.0-13.).abs()<0.01&&canvas.contains(r.position()){
+                        tooltips.push(content.clone());
+                    }
+                }
+            }}}
+            assert!(!tooltips.iter().any(|t|t.contains("AUTHORED_SECRET")), "authored text leaked into overview tooltip");
+            if let (Some(tag),Some(dir))=(tag,std::env::var_os("WW_DROPDOWN_FRAME_DIR")){
+                let mut pix=tiny_skia::Pixmap::new(1500,800).unwrap();let mut mask=tiny_skia::Mask::new(1500,800).unwrap();
+                let vp=iced::advanced::graphics::Viewport::with_physical_size(Size::new(1500,800),1.);
+                skia.draw::<&str>(&mut pix.as_mut(),&mut mask,&vp,&[view],palette.background.base.color,&[]);
+                toolbar_dropdown::tests::save_software_evidence(&pix,PathBuf::from(dir).join(format!("{tag}.png")));
+            }
+            tooltips.iter().filter(|t|t.as_str()==expected).count()
+        };
+        for(locale,dark)in [(Locale::Ru,false),(Locale::En,true),(Locale::Es,false),(Locale::ZhHans,true),(Locale::Ja,false)]{
+            app.settings.language=locale;app.settings.dark=dark;set_dark_mode(dark);
+            for z in [0.12,0.25,0.40]{
+                app.board_zoom=z;
+                let _=toolbar_dropdown::tests::raster(&app,&mut tree,size,1.); // real paint measures the canvas
+                let geometry=toolbar_dropdown::tests::geometry(&app,&mut tree,size).0;let s=app.board_viewport.get().unwrap();
+                let canvas=geometry.into_iter().find(|r|(r.width-s.width).abs()<0.1&&(r.height-s.height).abs()<0.1&&r.y>90.).unwrap();
+                let tags=format!("audit59-{}-{}-{}",locale.code(),if dark{"dark"}else{"light"},(z*100.)as u32);
+                with_locale(locale,||{
+                    for c in &app.graph_cards{
+                        let ext=board_cards::external_title(c,z).unwrap();let expected=board_cards::display_card_type(&c.card_type);
+                        let model=Point::new(ext.rect.center_x()/z,ext.rect.center_y()/z);
+                        assert!(!node_contains(c,model),"exterior pointer test accidentally hit body: {} {z}",c.card_type);
+                        let at=Point::new(canvas.x+app.graph_offset.0+ext.rect.center_x(),canvas.y+app.graph_offset.1+ext.rect.center_y());
+                        assert!(canvas.contains(at));
+                        let _=toolbar_dropdown::tests::event_at(&app,&mut tree,size,at,Event::Mouse(mouse::Event::CursorMoved{position:at}));
+                        let clipped=ext.content!=expected;
+                        let tag=format!("{tags}-{}-title",c.card_type);
+                        let count=draw(&app,&mut tree,canvas,at,expected,(c.card_type=="organization"||c.card_type=="hub"||c.card_type=="ending").then_some(tag.as_str()));
+                        if clipped{title_hovers+=1;if count!=1{failures.push(format!("{locale:?}/{z}/{}: {:?} -> {expected:?}; tooltip count {count}",c.card_type,ext.content));}}
+                        else{full_hovers+=1;assert_eq!(count,0,"full type should not generate redundant hover");}
+                        let(_,messages)=toolbar_dropdown::tests::event_at(&app,&mut tree,size,at,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)));
+                        assert!(messages.into_iter().any(|m|matches!(m,Message::BoardContextAt{menu:CtxMenu::BoardCard(id),..}if id==c.id)));native_hits+=1;
+                        if clipped{
+                            let body=Point::new(canvas.x+app.graph_offset.0+(c.x as f32+card_size(c).width*0.5)*z,
+                                canvas.y+app.graph_offset.1+(c.y as f32+card_size(c).height*0.86)*z);
+                            assert!(node_contains(c,graph_screen_to_model(Point::new(body.x-canvas.x,body.y-canvas.y),z,app.graph_offset)));
+                            let tag=format!("{tags}-{}-body",c.card_type);
+                            assert_eq!(draw(&app,&mut tree,canvas,body,expected,(c.card_type=="organization").then_some(tag.as_str())),1,"existing body tooltip changed");body_hovers+=1;
+                        }
+                        let away=Point::new(canvas.x+canvas.width-35.,canvas.y+canvas.height-35.);
+                        let _=toolbar_dropdown::tests::event_at(&app,&mut tree,size,away,Event::Mouse(mouse::Event::CursorMoved{position:away}));
+                        let tag=format!("{tags}-{}-away",c.card_type);
+                        assert_eq!(draw(&app,&mut tree,canvas,away,expected,(c.card_type=="organization").then_some(tag.as_str())),0);clears+=1;
+                    }
+                });
+            }
+        }
+        assert_eq!(app.graph_cards,saved);assert_eq!(db.list_board_cards(board).unwrap(),saved);assert_eq!(db.list_board_connections(board).unwrap(),edges);assert_eq!(db.list_pages().unwrap(),pages);
+        eprintln!("Audit59 exterior truncated hovers={title_hovers}; body={body_hovers}; full={full_hovers}; away={clears}; native right clicks={native_hits}; failures={}",failures.len());
+        assert!(title_hovers>=15&&full_hovers>=30);assert!(failures.is_empty(),"{failures:#?}");
+    });
+}
+
+/// Gallery of actual newly inserted dimensions, not hypothetical card sizes.
+/// The prior filled/empty gallery remains an exact legacy-geometry fixture.
+#[test]
+fn actual_new_card_compact_default_gallery_keeps_existing_cards(){
+    let td=tempfile::tempdir().unwrap();let path=td.path().join("Audit60 compact cards.nw");let db=ProjectDatabase::open(&path).unwrap();
+    db.create_page("Manuscript",PageKind::Page,None).unwrap();let space=db.create_space_file_verified(None).unwrap();
+    let board=db.get_page(space).unwrap().unwrap().content.strip_prefix(SPACE_MARK).unwrap().parse::<i64>().unwrap();
+    let legacy_scene=db.create_board_card(board,"Сохранённая сцена","scene",-2200.25,-90.5).unwrap();
+    db.update_board_card(legacy_scene,&BoardCardPatch{width:Some(352.),height:Some(230.),content:Some("Старое содержание".into()),..Default::default()}).unwrap();
+    let legacy_note=db.create_board_card(board,"Авторская заметка","note",-1700.5,-95.25).unwrap();
+    db.update_board_card(legacy_note,&BoardCardPatch{width:Some(411.),height:Some(279.),content:Some("Длинная авторская заметка".into()),extra_json:Some(r#"{"untouched":{"int":123}}"#.into()),..Default::default()}).unwrap();
+    db.create_board_connection(board,legacy_scene,legacy_note,&ConnectionSpec::default()).unwrap();
+    let old=db.list_board_cards(board).unwrap();let old_edges=db.list_board_connections(board).unwrap();
+    let prior=is_dark();struct Restore(bool);impl Drop for Restore{fn drop(&mut self){set_dark_mode(self.0);}}let _r=Restore(prior);
+    let(story,story_edges)=story();let(materials,material_thumbs)=materials();
+    let all:Vec<_>=story.into_iter().chain(materials).collect();
+    let images=fixture_images();let no_images=Thumbnails::new();let multi=HashSet::new();let viewport=std::cell::Cell::new(None);let no_edges=Vec::new();
+    crate::settings::with_test_file(td.path().join("settings.json"),||{
+        let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));let _=app.update(Message::WindowResized(win,1500.,800.));app.open_path(path.clone());
+        let _=app.update(Message::TreeSelect(space));assert_eq!(app.active_tab(),TabKind::Board);
+        let mut ids=Vec::new();
+        for (i,c) in all.iter().enumerate(){
+            let at=Point::new(26.+(i%4) as f32*430.,35.+(i/4) as f32*345.);
+            app.add_card_of_type_at(&c.card_type,Some(at));
+            let id=app.selected.expect("new card selected");assert!(!ids.contains(&id));ids.push(id);
+            let fresh=app.graph_cards.iter().find(|r|r.id==id).unwrap();
+            assert_eq!(fresh.card_type,c.card_type);assert_eq!((fresh.x,fresh.y),(at.x as f64,at.y as f64));
+            eprintln!("Audit60 actual new {} {}x{} at ({},{})",fresh.card_type,fresh.width,fresh.height,fresh.x,fresh.y);
+            assert_eq!((fresh.width,fresh.height),new_story_dimensions(&c.card_type).unwrap_or((360.,230.)));
+        }
+        let empty=db.list_board_cards(board).unwrap();assert_eq!(&empty[..2],&old);assert_eq!(empty.len(),18);assert_eq!(db.list_board_connections(board).unwrap(),old_edges);
+        // Same saved geometry and IDs, only authored fixture contents added.
+        for(c,&id)in all.iter().zip(&ids){
+            db.update_board_card(id,&BoardCardPatch{title:Some(c.title.clone()),content:Some(c.content.clone()),extra_json:Some(c.extra_json.clone()),..Default::default()}).unwrap();
+        }
+        for e in story_edges{
+            let a=all.iter().position(|c|c.id==e.source_card_id).unwrap();let b=all.iter().position(|c|c.id==e.target_card_id).unwrap();
+            db.create_board_connection(board,ids[a],ids[b],&ConnectionSpec{source_anchor:e.source_anchor,target_anchor:e.target_anchor,label:e.label,connection_type:e.connection_type,..Default::default()}).unwrap();
+        }
+        app.load_graph();let filled=db.list_board_cards(board).unwrap();let links=db.list_board_connections(board).unwrap();
+        assert_eq!(&filled[..2],&old);assert_eq!(&links[..old_edges.len()],&old_edges);assert_eq!(filled,app.graph_cards);
+        let thumbs:Thumbnails=all.iter().zip(&ids).filter_map(|(c,id)|material_thumbs.get(&c.id).cloned().map(|t|(*id,t))).collect();
+        for(old_empty,new_filled)in empty.iter().skip(2).zip(filled.iter().skip(2)){
+            assert_eq!((old_empty.id,old_empty.x,old_empty.y,old_empty.width,old_empty.height),(new_filled.id,new_filled.x,new_filled.y,new_filled.width,new_filled.height));
+        }
+        for (tag,rows) in [("empty",&empty),("filled",&filled)]{
+            for group in 0..2{
+                let cards:Vec<_>=rows.iter().skip(2+group*8).take(8).enumerate().map(|(i,c)|{
+                    let mut c=c.clone();c.x=26.+(i%4) as f64*391.;c.y=35.+(i/4) as f64*345.;c
+                }).collect();assert_geometry(&cards);
+                let edges=if tag=="filled"&&group==0{&links[old_edges.len()..]}else{&no_edges[..]};
+                for(dark,theme,theme_name)in [(true,Theme::Dark,"dark"),(false,Theme::Light,"light")]{
+                    set_dark_mode(dark);
+                    let frame=render(program(&cards,edges,&viewport,if tag=="filled"{&thumbs}else{&no_images},&images,&multi),&theme,1.,mouse::Cursor::Unavailable);
+                    let swap=if dark{detect_png_swizzle(&frame)}else{set_dark_mode(true);let probe=render(program(&cards,edges,&viewport,if tag=="filled"{&thumbs}else{&no_images},&images,&multi),&Theme::Dark,1.,mouse::Cursor::Unavailable);set_dark_mode(false);detect_png_swizzle(&probe)};
+                    if let Some(dir)=std::env::var_os("WW_BOARD_COMPACT_FRAMES"){save_capture(&frame,PathBuf::from(dir).join(format!("{tag}-{group}-{theme_name}.png")),swap,dark);}
+                }
+            }
+        }
+        // Reopening retains exact storage and legacy geometry.
+        app.open_path(path.clone());let _=app.update(Message::TreeSelect(space));assert_eq!(app.graph_cards,filled);
+        assert_eq!(db.list_board_cards(board).unwrap(),filled);assert_eq!(db.list_board_connections(board).unwrap(),links);
+        let legacy:Vec<_>=old.iter().enumerate().map(|(i,c)|{let mut c=c.clone();c.x=26.+i as f64*510.;c.y=35.;c}).collect();
+        for(dark,theme,tag)in [(true,Theme::Dark,"dark"),(false,Theme::Light,"light")]{
+            set_dark_mode(dark);let frame=render(program(&legacy,&old_edges,&viewport,&no_images,&images,&multi),&theme,1.,mouse::Cursor::Unavailable);
+            let swap=if dark{detect_png_swizzle(&frame)}else{set_dark_mode(true);let probe=render(program(&legacy,&old_edges,&viewport,&no_images,&images,&multi),&Theme::Dark,1.,mouse::Cursor::Unavailable);set_dark_mode(false);detect_png_swizzle(&probe)};
+            if let Some(dir)=std::env::var_os("WW_BOARD_COMPACT_FRAMES"){save_capture(&frame,PathBuf::from(dir).join(format!("legacy-{tag}.png")),swap,dark);}
+        }
+    });
 }

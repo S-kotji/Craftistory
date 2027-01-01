@@ -462,6 +462,7 @@ fn dialogue_sequence_is_created_atomically_with_fields_and_next_edges() {
     let cards = db.list_board_cards(board.id).unwrap();
     let dialogue = cards.iter().find(|card| card.id == dialogue_id).unwrap();
     assert_eq!(dialogue.card_type, "dialogue");
+    assert_eq!((dialogue.width,dialogue.height),(352.,200.));
     assert_eq!(dialogue.title, "Разговор у порта");
     let dialogue_extra: serde_json::Value = serde_json::from_str(&dialogue.extra_json).unwrap();
     assert_eq!(dialogue_extra["dialogue_purpose"], "Герой выясняет правду");
@@ -469,6 +470,7 @@ fn dialogue_sequence_is_created_atomically_with_fields_and_next_edges() {
     let first = cards.iter().find(|card| card.id == line_ids[0]).unwrap();
     let first_extra: serde_json::Value = serde_json::from_str(&first.extra_json).unwrap();
     assert_eq!(first.card_type, "line");
+    assert_eq!((first.width,first.height),(300.,160.));
     assert_eq!(first_extra["speaker"], "Арина");
     assert_eq!(first_extra["dialogue_text"], "Где ты был?");
     assert_eq!(first_extra["stage_direction"], "Арина отворачивается");
@@ -1233,10 +1235,11 @@ fn world_card_drop_atomic_exact_space_and_source_preserved(){
     let card=drop(35.,80.).unwrap();
     let before=db.list_board_cards(board).unwrap();
     assert_eq!(before[0].id,card);
-    assert_eq!(before[0].linked_object_id,Some(id));
+    assert_eq!(before[0].linked_object_id,Some(id));assert_eq!((before[0].width,before[0].height),(310.,164.));
     for trigger in [
         "CREATE TRIGGER reject_drop BEFORE INSERT ON board_cards BEGIN SELECT RAISE(IGNORE); END;",
         "CREATE TRIGGER reject_drop AFTER INSERT ON board_cards BEGIN UPDATE board_cards SET x=999 WHERE id=NEW.id; END;",
+        "CREATE TRIGGER reject_drop AFTER INSERT ON board_cards BEGIN UPDATE board_cards SET height=999 WHERE id=NEW.id; END;",
     ] {
         db.connection().execute_batch(trigger).unwrap();
         assert!(drop(400.,160.).is_err(),"{trigger}");
@@ -1653,7 +1656,7 @@ fn world_context_card_atomic_first_space_and_exact_existing_target() {
     let (space,b,new)=db.create_world_linked_card_at_end_verified(None,&object,&category.name,"character","описание","{}").unwrap();
     assert_eq!(b,board);assert_eq!(db.get_page(space).unwrap().unwrap().content,format!("ww:space:{board}"));
     let row=db.list_board_cards(board).unwrap().into_iter().find(|c|c.id==new).unwrap();
-    assert_eq!((row.x,row.y),(970.,100.));assert_eq!(row.linked_object_id,Some(id));assert_eq!(row.card_type,"character");
+    assert_eq!((row.x,row.y),(970.,100.));assert_eq!(row.linked_object_id,Some(id));assert_eq!(row.card_type,"character");assert_eq!((row.width,row.height),(310.,164.));
     let space2=db.create_space_file_verified(None).unwrap();
     let board2=db.get_page(space2).unwrap().unwrap().content.strip_prefix("ww:space:").unwrap().parse::<i64>().unwrap();
     assert_ne!(board,board2);
@@ -2098,4 +2101,59 @@ fn verified_world_name_with_mirrors_guards_move_category_and_exact_rollback_pres
     let mut exact_card=before_cards;exact_card[0].title="Новое".into();assert_eq!(db.list_board_cards(board).unwrap(),exact_card);
     assert_eq!(db.get_world_object(b).unwrap().unwrap(),safe);
     let reopened=ProjectDatabase::open(db.path()).unwrap();assert_eq!(reopened.get_world_object(a).unwrap().unwrap(),updated);assert_eq!(reopened.list_board_cards(board).unwrap(),exact_card);
+}
+
+#[test]
+fn generated_localized_file_names_and_linked_copies_are_exact_transactional(){
+    let (_dir,db)=setup();
+    let legacy=db.get_default_board().unwrap().unwrap();
+    let first=db.create_space_file_named_verified(None,"Workspace").unwrap();
+    let first_row=db.get_page(first).unwrap().unwrap();
+    assert_eq!(first_row.title,"Workspace");assert_eq!(first_row.content,format!("ww:space:{}",legacy.id));
+    assert_eq!(db.get_default_board().unwrap().unwrap(),legacy);
+    let second=db.create_space_file_named_verified(None,"ワークスペース").unwrap();let second_row=db.get_page(second).unwrap().unwrap();
+    let owned=second_row.content.strip_prefix("ww:space:").unwrap().parse::<i64>().unwrap();assert_ne!(owned,legacy.id);
+    db.set_active_board(owned);assert_eq!(db.get_default_board().unwrap().unwrap().title,"ワークスペース");
+    let (a,sa)=db.create_map_file_named_verified(None,None,"Mapa").unwrap();
+    let (b,sb)=db.create_map_file_named_verified(None,None,"地图").unwrap();
+    assert_ne!(a,b);assert_ne!(sa,sb);
+    assert_eq!(db.get_page(a).unwrap().unwrap().content,format!("ww:map:{sa}"));
+    assert_eq!(db.get_page(b).unwrap().unwrap().title,"地图");
+    assert_eq!(db.get_page(b).unwrap().unwrap().content,format!("ww:map:{sb}"));
+    let saved=db.list_pages().unwrap();
+    let boards_before: i64=db.connection().query_row("SELECT COUNT(*) FROM boards",[],|r|r.get(0)).unwrap();
+    db.connection().execute_batch("CREATE TRIGGER reject_localized AFTER INSERT ON pages BEGIN UPDATE pages SET title='tampered' WHERE id=NEW.id; END;").unwrap();
+    assert!(db.create_space_file_named_verified(None,"Espacio de trabajo").is_err());
+    assert!(db.create_map_file_named_verified(None,None,"地図").is_err());
+    assert_eq!(db.list_pages().unwrap(),saved);
+    assert_eq!(db.connection().query_row("SELECT COUNT(*) FROM boards",[],|r|r.get::<_,i64>(0)).unwrap(),boards_before);
+    db.connection().execute_batch("DROP TRIGGER reject_localized;").unwrap();
+    let category=db.list_categories().unwrap().into_iter().find(|c|c.name=="Персонажи").unwrap();
+    let source_id=db.create_world_object(category.id,"Автор {i} 名").unwrap();
+    let source=db.get_world_object(source_id).unwrap().unwrap();
+    let copy=db.duplicate_world_object_named_verified(&source,"Автор {i} 名 — copy").unwrap();
+    assert_ne!(source.id,copy.id);assert_eq!(copy.name,"Автор {i} 名 — copy");
+    assert_eq!(db.get_world_object(source_id).unwrap().unwrap(),source);
+    let utterances=[writer_world_core::story_graph::Utterance{speaker:"Автор".into(),dialogue_text:"Точный текст".into(),stage_direction:"".into()}];
+    let (dialogue,lines)=db.create_dialogue_sequence_named(owned,"New dialogue","Purpose",&utterances,100.,120.,&["Dialogue line 1".into()],"Dialogue lines in sequence: 1").unwrap();
+    let rows=db.list_board_cards(owned).unwrap();let root=rows.iter().find(|c|c.id==dialogue).unwrap();let line=rows.iter().find(|c|c.id==lines[0]).unwrap();
+    assert_eq!(root.title,"New dialogue");assert_eq!(line.title,"Dialogue line 1");
+    assert!(root.extra_json.contains("Dialogue lines in sequence: 1"));
+    assert!(line.extra_json.contains("Точный текст"));
+    let edge=db.list_board_connections(owned).unwrap();assert_eq!(edge.len(),1);assert_eq!((edge[0].source_card_id,edge[0].target_card_id),(dialogue,lines[0]));
+}
+
+#[test]
+fn localized_first_world_context_space_keeps_canonical_board_identity(){
+    let (_dir,db)=setup();
+    let before=db.get_default_board().unwrap().unwrap();
+    let category=db.list_categories().unwrap().into_iter().find(|c|c.name=="Персонажи").unwrap();
+    let source_id=db.create_world_object(category.id,"Авторский персонаж").unwrap();
+    let source=db.get_world_object(source_id).unwrap().unwrap();
+    let(space,board,card)=db.create_world_linked_card_at_end_named_space_verified(None,&source,&category.name,"character","Точные данные","{}","Workspace").unwrap();
+    assert_eq!(board,before.id);assert_eq!(db.get_default_board().unwrap().unwrap(),before);
+    let row=db.get_page(space).unwrap().unwrap();assert_eq!(row.title,"Workspace");assert_eq!(row.content,format!("ww:space:{board}"));
+    let card=db.list_board_cards(board).unwrap().into_iter().find(|c|c.id==card).unwrap();
+    assert_eq!(card.title,source.name);assert_eq!(card.linked_object_id,Some(source_id));assert_eq!(card.content,"Точные данные");
+    assert_eq!(db.get_world_object(source_id).unwrap().unwrap(),source);
 }

@@ -57,6 +57,13 @@ pub struct PublicationSnapshot {
 }
 impl PublicationSnapshot {
     pub fn chapters(&self)->&[Chapter] {&self.chapters}
+    /// Prepare a print-only document representation without changing the saved
+    /// row identity or exposing mutable chapter IDs/titles. The caller must
+    /// preserve the authored text and structure; only presentation may differ.
+    pub fn try_map_print_documents<E>(&mut self,mut map:impl FnMut(&str,&mut Document)->std::result::Result<(),E>)->std::result::Result<(),E>{
+        for chapter in &mut self.chapters { map(&chapter.title,&mut chapter.document)?; }
+        Ok(())
+    }
     /// Identity of the selected saved manuscript rows, including raw authored
     /// content, order, titles and ancestor paths. Used to reject stale exports.
     pub fn content_identity(&self)->[u8;20] {self.identity}

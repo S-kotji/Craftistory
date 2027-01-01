@@ -7,22 +7,22 @@ use iced::{event,mouse,Event,Length,Point,Rectangle,Size,Vector};
 
 const GAP:f32=4.;
 #[derive(Default)]
-struct State {outside_pressed:bool,passive_outside:bool}
-struct Anchor<'a>{trigger:Element<'a,Message>,popup:Option<Element<'a,Message>>,paint:popup_motion::Paint,close:Message,passive:bool,history_passthrough:bool}
+struct State {outside_pressed:bool,passive_outside:bool,anchor_pressed:bool}
+struct Anchor<'a>{trigger:Element<'a,Message>,popup:Option<Element<'a,Message>>,paint:popup_motion::Paint,close:Message,passive:bool,drawing_palette:bool,anchor_action:Option<Message>}
 
 pub(super) fn select<'a>(trigger:Element<'a,Message>,popup:Option<Element<'a,Message>>,width:f32,close:Message)->Element<'a,Message>{
-    select_animated(trigger,popup.map(|body|(body,popup_motion::Paint::FULL)),width,close,false)
+    select_animated(trigger,popup.map(|body|(body,popup_motion::Paint::FULL)),width,close,false,None)
 }
-pub(super) fn select_animated<'a>(trigger:Element<'a,Message>,popup:Option<(Element<'a,Message>,popup_motion::Paint)>,width:f32,close:Message,history_passthrough:bool)->Element<'a,Message>{
+pub(super) fn select_animated<'a>(trigger:Element<'a,Message>,popup:Option<(Element<'a,Message>,popup_motion::Paint)>,width:f32,close:Message,drawing_palette:bool,anchor_action:Option<Message>)->Element<'a,Message>{
     let paint=popup.as_ref().map(|(_,p)|*p).unwrap_or(popup_motion::Paint::FULL);
     let popup=popup.map(|(body,_)|container(scrollable(body).width(Length::Fill).height(Length::Shrink))
         .width(Length::Fixed(width)).padding(8).style(popup_box_style).into());
-    Element::new(Anchor{trigger,popup,paint,close,passive:false,history_passthrough})
+    Element::new(Anchor{trigger,popup,paint,close,passive:false,drawing_palette,anchor_action})
 }
 /// A nonmodal action adjacent to the drawing trigger: the canvas keeps
 /// receiving input outside this button, including complete ink gestures.
 pub(super) fn adjacent_action<'a>(trigger:Element<'a,Message>,body:Element<'a,Message>)->Element<'a,Message>{
-    Element::new(Anchor{trigger,popup:Some(body),paint:popup_motion::Paint::FULL,close:Message::Noop,passive:true,history_passthrough:false})
+    Element::new(Anchor{trigger,popup:Some(body),paint:popup_motion::Paint::FULL,close:Message::Noop,passive:true,drawing_palette:false,anchor_action:None})
 }
 impl Widget<Message,Theme,Renderer> for Anchor<'_>{
     fn tag(&self)->widget::tree::Tag{widget::tree::Tag::of::<State>()}
@@ -37,7 +37,18 @@ impl Widget<Message,Theme,Renderer> for Anchor<'_>{
         if !self.paint.interactive {*tree.state.downcast_mut::<State>()=State::default();}
     }
     fn layout(&self,tree:&mut Tree,renderer:&Renderer,limits:&layout::Limits)->layout::Node{self.trigger.as_widget().layout(&mut tree.children[0],renderer,limits)}
-    fn draw(&self,tree:&Tree,r:&mut Renderer,theme:&Theme,style:&renderer::Style,l:Layout<'_>,cursor:mouse::Cursor,v:&Rectangle){self.trigger.as_widget().draw(&tree.children[0],r,theme,style,l,cursor,v)}
+    fn draw(&self,tree:&Tree,r:&mut Renderer,theme:&Theme,style:&renderer::Style,l:Layout<'_>,cursor:mouse::Cursor,v:&Rectangle){
+        self.trigger.as_widget().draw(&tree.children[0],r,theme,style,l,cursor,v);
+        // A live drawing-details overlay intentionally owns the anchor's
+        // complete gesture so the finish action cannot click through. Native
+        // Button never receives that down event. Paint the same held contour
+        // from the overlay's *actual* captured state, not a second event or
+        // synthetic button action. Other modal/outside presses remain inert.
+        if self.paint.interactive&&self.anchor_action.is_some()&&tree.state.downcast_ref::<State>().anchor_pressed&&cursor.is_over(l.bounds())&&v.intersects(&l.bounds()){
+            let border=ui_btn_style(true)(theme,button::Status::Pressed).border;
+            r.fill_quad(renderer::Quad{bounds:l.bounds(),border,shadow:Default::default()},Color::TRANSPARENT);
+        }
+    }
     fn operate(&self,tree:&mut Tree,l:Layout<'_>,r:&Renderer,op:&mut dyn widget::Operation){self.trigger.as_widget().operate(&mut tree.children[0],l,r,op)}
     fn on_event(&mut self,tree:&mut Tree,e:Event,l:Layout<'_>,cursor:mouse::Cursor,r:&Renderer,c:&mut dyn Clipboard,s:&mut Shell<'_,Message>,v:&Rectangle)->event::Status{
         self.trigger.as_widget_mut().on_event(&mut tree.children[0],e,l,cursor,r,c,s,v)
@@ -48,12 +59,12 @@ impl Widget<Message,Theme,Renderer> for Anchor<'_>{
     fn overlay<'b>(&'b mut self,tree:&'b mut Tree,l:Layout<'_>,r:&Renderer,translation:Vector)->Option<overlay::Element<'b,Message,Theme,Renderer>>{
         if let Some(popup)=self.popup.as_mut(){
             let state=tree.state.downcast_mut::<State>();
-            Some(overlay::Element::new(Box::new(Popup{body:popup,state:&mut tree.children[1],outside:&mut state.outside_pressed,passive_outside:&mut state.passive_outside,
-                anchor:l.bounds()+translation,paint:self.paint,close:self.close.clone(),passive:self.passive,history_passthrough:self.history_passthrough})))
+            Some(overlay::Element::new(Box::new(Popup{body:popup,state:&mut tree.children[1],outside:&mut state.outside_pressed,passive_outside:&mut state.passive_outside,anchor_pressed:&mut state.anchor_pressed,
+                anchor:l.bounds()+translation,paint:self.paint,close:self.close.clone(),passive:self.passive,drawing_palette:self.drawing_palette,anchor_action:self.anchor_action.clone()})))
         }else{self.trigger.as_widget_mut().overlay(&mut tree.children[0],l,r,translation)}
     }
 }
-struct Popup<'a,'b>{body:&'a mut Element<'b,Message>,state:&'a mut Tree,outside:&'a mut bool,passive_outside:&'a mut bool,anchor:Rectangle,paint:popup_motion::Paint,close:Message,passive:bool,history_passthrough:bool}
+struct Popup<'a,'b>{body:&'a mut Element<'b,Message>,state:&'a mut Tree,outside:&'a mut bool,passive_outside:&'a mut bool,anchor_pressed:&'a mut bool,anchor:Rectangle,paint:popup_motion::Paint,close:Message,passive:bool,drawing_palette:bool,anchor_action:Option<Message>}
 impl Overlay<Message,Theme,Renderer> for Popup<'_,'_>{
     fn layout(&mut self,r:&Renderer,host:Size)->layout::Node{
         let above=(self.anchor.y-GAP).max(0.);
@@ -112,21 +123,45 @@ impl Overlay<Message,Theme,Renderer> for Popup<'_,'_>{
         // Capture the complete outside mouse gesture so its release cannot
         // activate the canvas or another toolbar button after closing.
         match &e{
-            Event::Keyboard(keyboard::Event::KeyPressed{key:Key::Named(Named::Escape),..}) | Event::Window(iced::window::Event::Unfocused)=>{
-                *self.outside=false;s.publish(self.close.clone());return event::Status::Captured;
+            Event::Keyboard(keyboard::Event::KeyPressed{key:Key::Named(Named::Escape),..}) if self.drawing_palette=>{
+                // Escape is always delivered once by App::keyboard_message,
+                // even for a captured event. Publishing the scoped close as
+                // well would let that same key finish drawing after the
+                // palette closes. Keep the two-stage drawing Escape in App.
+                *self.outside=false;*self.anchor_pressed=false;return event::Status::Captured;
             }
-            Event::Mouse(mouse::Event::ButtonPressed(_)) if !cursor.is_over(b)=>{*self.outside=true;return event::Status::Captured;}
-            Event::Mouse(mouse::Event::ButtonReleased(_)) if *self.outside=>{*self.outside=false;s.publish(self.close.clone());return event::Status::Captured;}
-            Event::Mouse(mouse::Event::CursorLeft) if *self.outside=>{*self.outside=false;s.publish(self.close.clone());return event::Status::Captured;}
-            Event::Touch(iced::touch::Event::FingerPressed{position,..}) if !b.contains(*position)=>{*self.outside=true;return event::Status::Captured;}
-            Event::Touch(iced::touch::Event::FingerLifted{..}|iced::touch::Event::FingerLost{..}) if *self.outside=>{*self.outside=false;s.publish(self.close.clone());return event::Status::Captured;}
+            Event::Keyboard(keyboard::Event::KeyPressed{key:Key::Named(Named::Escape),..}) | Event::Window(iced::window::Event::Unfocused)=>{
+                *self.outside=false;*self.anchor_pressed=false;s.publish(self.close.clone());return event::Status::Captured;
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(button)) if !cursor.is_over(b)=>{
+                *self.outside=true;
+                *self.anchor_pressed=*button==mouse::Button::Left&&self.anchor_action.is_some()&&cursor.is_over(self.anchor);
+                return event::Status::Captured;
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(button)) if *self.outside=>{
+                let finish=*self.anchor_pressed&&*button==mouse::Button::Left&&cursor.is_over(self.anchor);
+                *self.outside=false;*self.anchor_pressed=false;
+                s.publish(if finish {self.anchor_action.clone().unwrap_or_else(||self.close.clone())}else{self.close.clone()});
+                return event::Status::Captured;
+            }
+            Event::Mouse(mouse::Event::CursorLeft) if *self.outside=>{*self.outside=false;*self.anchor_pressed=false;s.publish(self.close.clone());return event::Status::Captured;}
+            Event::Touch(iced::touch::Event::FingerPressed{position,..}) if !b.contains(*position)=>{
+                *self.outside=true;*self.anchor_pressed=self.anchor_action.is_some()&&self.anchor.contains(*position);return event::Status::Captured;
+            }
+            Event::Touch(iced::touch::Event::FingerLifted{position,..}) if *self.outside=>{
+                let finish=*self.anchor_pressed&&self.anchor.contains(*position);
+                *self.outside=false;*self.anchor_pressed=false;
+                s.publish(if finish {self.anchor_action.clone().unwrap_or_else(||self.close.clone())}else{self.close.clone()});
+                return event::Status::Captured;
+            }
+            Event::Touch(iced::touch::Event::FingerLost{..}) if *self.outside=>{*self.outside=false;*self.anchor_pressed=false;s.publish(self.close.clone());return event::Status::Captured;}
             _=>{}
         }
         if *self.outside{return event::Status::Captured;}
         let input=matches!(&e,Event::Mouse(_)|Event::Keyboard(_)|Event::Touch(_));
         // A drawing palette may leave history shortcuts to the workspace,
         // but only if the focused child did not consume the native key.
-        let ink_history=self.history_passthrough&&matches!(&e,
+        let ink_history=self.drawing_palette&&matches!(&e,
             Event::Keyboard(keyboard::Event::KeyPressed{physical_key,modifiers,..})
                 if (modifiers.command()||modifiers.control())&&!modifiers.alt()
                     && matches!(latin_from_physical(physical_key),Some("z"|"y")));
@@ -257,6 +292,143 @@ pub(crate) mod tests {
         for ch in text.chars(){let c=ch.to_string();format_native_key(app,tree,size,win,keyboard::key::Code::KeyQ,&c,Modifiers::empty(),Some(&c));}
     }
 
+
+    // Audit44: native list dropdown must display distinct readable labels
+    // without stealing width from the one-row manuscript toolbar.
+    #[test]
+    fn actual_audit44_list_toolbar_five_locales_readable_native_selection_and_undo(){
+        use crate::i18n::Locale;
+        use iced::advanced::graphics::text::Paragraph;
+        use iced::advanced::text::{Paragraph as _,Text as MeasuredText,LineHeight,Wrapping};
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let td=tempfile::tempdir().unwrap();
+        settings::with_test_file(td.path().join("settings.json"),||{
+        let path=td.path().join("toolbar-lists.nw");
+        let db=ProjectDatabase::open(&path).unwrap();
+        let page=db.create_page("Audit manuscript",PageKind::Page,None).unwrap();
+        let authored="Русский English Español 中文 日本語";
+        db.update_page(page,&PagePatch{content:Some(format!("<p>{authored}</p><p>Second paragraph</p>")),..Default::default()}).unwrap();
+        let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();
+        send(&mut app,Message::MainWindowOpened(win));app.open_path(path.clone());
+        app.show_pages=true;app.show_world=true;
+        let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));
+        send(&mut app,Message::SetToolPosition("top".into()));
+        let mut tree=Tree::empty();let doc=app.editor.document().clone();
+        format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyA,"ф",Modifiers::CTRL,None);
+        let selection=app.editor.selection_range();assert!(selection.is_some());
+        let keys=[UiKey::ShellListNone,UiKey::ShellBullets,UiKey::ShellDigits,UiKey::ShellLetters,UiKey::ShellRomanCompact];
+        let kinds=[None,Some(ListKind::Disc),Some(ListKind::Decimal),Some(ListKind::LowerAlpha),Some(ListKind::LowerRoman)];
+        let canonical=list_options();
+        let mut reference=Editor::new(doc.clone());
+        let positions=selection.unwrap();reference.set_cursor(positions.0,false);reference.set_cursor(positions.1,true);
+        let mut defects=Vec::new();
+        // Inspect actual native cached text primitives; reconstructed paragraph
+        // uses the same content, renderer font, shaping and font size.
+        let check=|app:&App,tree:&mut Tree,trigger:Rectangle,menu:Option<Rectangle>,wanted:Option<&str>,stage:&str,defects:&mut Vec<String>| {
+            let mut el=app.main_view();tree.diff(el.as_widget());let mut r=software();
+            let n=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+            let theme=app.theme();let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};
+            el.as_widget().draw(tree,&mut r,&theme,&style,Layout::new(&n),mouse::Cursor::Unavailable,&Rectangle::with_size(size));
+            if let Some(mut o)=el.as_widget_mut().overlay(tree,Layout::new(&n),&r,Vector::ZERO){let n=o.layout(&r,size);let l=Layout::new(&n);r.with_layer(l.bounds(),|r|o.draw(r,&theme,&style,l,mouse::Cursor::Unavailable));}
+            let Renderer::Secondary(mut skia)=r else{panic!()};let mut found=Vec::new();
+            for layer in skia.layers(){for item in &layer.text{for entry in item.as_slice(){
+                if let RenderedText::Cached{content,font,shaping,size,clip_bounds,bounds,vertical_alignment,horizontal_alignment,..}=entry{
+                    if *vertical_alignment!=iced::alignment::Vertical::Center||*horizontal_alignment!=iced::alignment::Horizontal::Left{continue;}
+                    // Left anchor of each actual PickList label. Match menu
+                    // versus closed through its position, not text identity.
+                    let region=menu.unwrap_or(trigger);
+                    if (bounds.x-region.x-8.).abs()>0.5||bounds.y<region.y||bounds.y>region.y+region.height{continue;}
+                    if menu.is_some()==bounds.width.is_finite(){continue;}
+                    let anchor=Rectangle{x:bounds.x,y:bounds.y-size.0/2.,width:1.,height:size.0};
+                    if anchor.intersection(clip_bounds).is_none()||(anchor*item.transformation()).intersection(&layer.bounds).is_none(){continue;}
+                    let p=Paragraph::with_text(MeasuredText{content,bounds:Size::INFINITY,size:*size,line_height:LineHeight::Relative(1.2),font:*font,
+                        horizontal_alignment:iced::alignment::Horizontal::Left,vertical_alignment:iced::alignment::Vertical::Top,
+                        shaping:*shaping,wrapping:Wrapping::None});
+                    let glyphs=p.buffer().layout_runs().flat_map(|run|run.glyphs.iter()).collect::<Vec<_>>();
+                    let missing=glyphs.iter().filter(|g|g.glyph_id==0).count();
+                    let width=p.min_width();
+                    let available=if menu.is_some(){region.width-16.}else{region.width-16.-FONT_SMALL};
+                    eprintln!("AUDIT44 {stage}: {content:?} width={width:.2}/{available:.2} missing={missing}/{}",glyphs.len());
+                    if missing>0||glyphs.is_empty()||width>available+0.5{defects.push(format!("{stage}: {content} width={width:.2}/{available:.2},missing={missing}"));}
+                    found.push(content.clone());
+                }
+            }}}
+            found.sort();found.dedup();
+            if let Some(wanted)=wanted{assert!(found.iter().any(|s|s==wanted),"{stage}: expected {wanted:?}, painted {found:?}");}
+            found
+        };
+        let trigger=|app:&App,tree:&mut Tree| {
+            let(base,_)=geometry(app,tree,size);
+            base.into_iter().find(|r|(r.width-toolbar_slots(2)).abs()<0.5&&r.height>22.&&r.height<32.&&r.y>100.&&r.y<145.&&r.x>800.&&r.x<930.).expect("fixed list trigger")
+        };
+        let initial=trigger(&app,&mut tree);
+        for (locale_index,locale) in Locale::ALL.into_iter().enumerate(){
+            // Real preferences reducer commits language and appearance without
+            // touching the selected authored manuscript.
+            let before=app.editor.document().clone();
+            app.menu_open=Some(Menu::View);let epoch=app.image_project_epoch;
+            send(&mut app,Message::Setup(setup_ui::Action::Open{epoch}));
+            let req=app.setup_next_request;assert!(app.setup_draft.is_some());
+            send(&mut app,Message::Setup(setup_ui::Action::Language(req,locale)));
+            send(&mut app,Message::Setup(setup_ui::Action::Theme(req,locale_index%2==0)));
+            send(&mut app,Message::Setup(setup_ui::Action::Finish(req)));
+            send(&mut app,Message::MenuClose);send(&mut app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+            assert_eq!(app.settings.language,locale);assert_eq!(app.editor.document(),&before);
+            assert_eq!(app.editor.selection_range(),selection);
+            let fixed=trigger(&app,&mut tree);assert_eq!(fixed,initial,"fixed list trigger moved");
+            let tag=locale.code();
+            // All five full localized options paint in the opened native
+            // menu. Each actual selected row uses the canonical action.
+            for (index,kind) in kinds.iter().enumerate(){
+                assert!(click(&app,&mut tree,size,fixed.center()).is_empty());
+                let (_,over)=geometry(&app,&mut tree,size);
+                let menu=over.iter().copied().find(|r|r.x<=fixed.x+1.&&r.x+r.width>=fixed.x+fixed.width-1.&&
+                    r.y>=fixed.y+fixed.height-1.&&(r.height/keys.len() as f32-27.9).abs()<0.6).unwrap_or_else(||panic!("actual list overlay {over:?}"));
+                let stage=format!("{tag}-open-{index}");
+                let options=check(&app,&mut tree,fixed,Some(menu),None,&stage,&mut defects);
+                for key in keys{let label=crate::i18n_catalog::tr(locale,key);assert!(options.iter().any(|s|s==label),"{stage}: missing full option {label:?}: {options:?}");}
+                if index==0 {std::thread::sleep(Duration::from_millis(160));frame(&app,&mut tree,size,1.,&format!("a44-{tag}-open"));}
+                let at=Point::new(menu.center_x(),menu.y+menu.height/keys.len() as f32*(index as f32+0.5));
+                let mut msgs=event_at(&app,&mut tree,size,at,Event::Mouse(mouse::Event::CursorMoved{position:at})).1;msgs.extend(click(&app,&mut tree,size,at));
+                let message=msgs.into_iter().find(|m|matches!(m,Message::ScopedParagraph(_,ParagraphPick::List(v)) if *v==canonical[index])).expect("actual localized list action");
+                send(&mut app,message);reference.set_list(*kind);
+                assert_eq!(app.editor.document(),reference.document());assert_eq!(app.editor.document().plain_text(),doc.plain_text());assert_eq!(app.editor.selection_range(),selection);
+                let selected=check(&app,&mut tree,fixed,None,None,&format!("{tag}-closed-{index}"),&mut defects);
+                assert_eq!(selected.len(),1,"closed list paint: {selected:?}");
+                let full=crate::i18n_catalog::tr(locale,keys[index]);
+                let compact=["No","•","1.","a.","i."][index];
+                assert!(selected[0]==full||selected[0]==compact,"unexpected current list caption {selected:?} for {full}");
+                // A compact trigger must expose the full localized name on
+                // actual hover, in a side tooltip that cannot cover a row.
+                let _=event_at(&app,&mut tree,size,fixed.center(),Event::Mouse(mouse::Event::CursorMoved{position:fixed.center()}));
+                let tip=format!("{} · {full}",crate::i18n_catalog::tr(locale,UiKey::ShellListType));
+                let tip_paint=format_labels(&app,&mut tree,size);
+                let full_tip=tip_paint.iter().find(|(t,r)|t==&tip&&r.x+r.width<=fixed.x+0.5).unwrap_or_else(||panic!("{tag}: full current tooltip missing or overlaps trigger {tip:?}"));
+                assert!(full_tip.1.width>1.&&full_tip.1.height>1.);
+                frame(&app,&mut tree,size,1.,&format!("a44-{tag}-closed-{index}"));
+            }
+            format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyZ,"я",Modifiers::CTRL,None);assert!(reference.undo());assert_eq!(app.editor.document(),reference.document());
+            format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyY,"н",Modifiers::CTRL,None);assert!(reference.redo());assert_eq!(app.editor.document(),reference.document());
+        }
+        let key=Key::Named(Named::ArrowRight);let arrow=Event::Keyboard(keyboard::Event::KeyPressed{key:key.clone(),modified_key:key,
+            physical_key:keyboard::key::Physical::Code(keyboard::key::Code::ArrowRight),location:keyboard::Location::Standard,
+            modifiers:Modifiers::empty(),text:None});
+        let(st,msgs)=event_at(&app,&mut tree,size,Point::new(size.width*0.5,size.height*0.5),arrow.clone());assert_eq!(st,event::Status::Ignored);
+        for m in msgs{send(&mut app,m);}
+        send(&mut app,App::keyboard_message(&arrow,st,win).expect("native caret right"));
+        assert!(app.editor.selection_range().is_none());reference.set_cursor(app.editor.cursor(),false);
+        for ch in "文QÑЯ".chars(){let value=ch.to_string();format_type(&mut app,&mut tree,size,win,&value);reference.insert_text(&value);}
+        assert_eq!(app.editor.document(),reference.document());assert!(app.editor.document().plain_text().contains("文QÑЯ"));
+        format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyZ,"я",Modifiers::CTRL,None);assert!(reference.undo());assert_eq!(app.editor.document(),reference.document());
+        format_native_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyY,"н",Modifiers::CTRL,None);assert!(reference.redo());assert_eq!(app.editor.document(),reference.document());
+        let expected=reference.document().clone();send(&mut app,Message::Tool(Tool::Save));
+        assert_eq!(db.get_page(page).unwrap().unwrap().content,expected.to_html());
+        let(mut reopened,_)=App::new();reopened.open_path(path);assert_eq!(reopened.editor.document(),&expected);
+        eprintln!("AUDIT44 {} defects:\n{}",defects.len(),defects.join("\n"));
+        assert!(defects.is_empty(),"actual list dropdown paints clipped/overlapped/missing text");
+        });
+    }
+
     #[test]
     fn actual_collapsed_font_and_size_selector_show_next_typing_format_before_text_changes() {
         let td=tempfile::tempdir().unwrap();settings::with_test_file(td.path().join("settings.json"),||{
@@ -332,9 +504,14 @@ pub(crate) mod tests {
             let base=geometry(&app,&mut tree,size).0;
             for dark in [true,false]{
                 send(&mut app,Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));let labels=format_labels(&app,&mut tree,size);let toolbar=labels.iter().filter(|(_,r)|r.y>100.&&r.y<145.&&r.x>300.&&r.x<1000.).map(|(s,_)|s.clone()).collect::<Vec<_>>();eprintln!("MIXED actual dark={dark} toolbar {toolbar:?}");
-                let mixed=toolbar.iter().filter(|s|s.as_str()=="Разные").count();let issue=mixed!=3||!toolbar.iter().any(|s|s=="Разн.")||!toolbar.iter().any(|s|s=="—");frame(&app,&mut tree,size,1.,&format!("mixed-format-dark{dark}"));assert_eq!(app.editor.document_revision(),rev);assert_eq!(db.get_page(page).unwrap().unwrap(),raw);
+                let mixed=toolbar.iter().filter(|s|s.as_str()=="Разные").count();
+                let compact_mixed=toolbar.iter().filter(|s|matches!(s.as_str(),"Разн."|"≠")).count();
+                let issue=mixed!=3||compact_mixed!=1||!toolbar.iter().any(|s|s=="—");frame(&app,&mut tree,size,1.,&format!("mixed-format-dark{dark}"));assert_eq!(app.editor.document_revision(),rev);assert_eq!(db.get_page(page).unwrap().unwrap(),raw);
                 assert!(!issue,"mixed selection toolbar claimed one current formatting rather than mixed: {toolbar:?}");
-                for (text,bounds) in labels.iter().filter(|(t,r)|matches!(t.as_str(),"Разные"|"Разн."|"—")&&r.y>100.&&r.y<145.){assert!(board_cards::label_width(text,FONT_UI,false)<=bounds.width+0.5,"mixed label must fit actual painted bounds {text:?} {bounds:?}");}
+                for (text,bounds) in labels.iter().filter(|(t,r)|matches!(t.as_str(),"Разные"|"Разн."|"≠"|"—")&&r.y>100.&&r.y<145.){
+                    let available=if matches!(text.as_str(),"Разн."|"≠"){toolbar_slots(2)-16.-FONT_SMALL}else{bounds.width};
+                    assert!(board_cards::label_width(text,FONT_UI,false)<=available+0.5,"mixed label must fit actual painted bounds {text:?} {bounds:?}");
+                }
                 assert_eq!(geometry(&app,&mut tree,size).0,base,"mixed indicator must preserve fixed native geometry across themes");
             }
             // Locate each actual PickList trigger by its laid-out label region,
@@ -362,6 +539,182 @@ pub(crate) mod tests {
     // element tree. At minimum window size measure actual shaped runs and
     // visible paint bounds in the same live anchored overlay that receives
     // mouse events. Check both workspaces, all docking alignments/themes.
+    #[test]
+    fn audit56_actual_map_palette_escape_zoom_and_localized_controls() {
+        let temp=tempfile::tempdir().unwrap();
+        for (locale,size,dark) in [(i18n::Locale::Ja,Size::new(1500.,800.),true),(i18n::Locale::Es,Size::new(1920.,900.),false)] {
+            let tag=format!("{}-{}",locale.code(),size.width as u32);
+            settings::with_test_file(temp.path().join(format!("{tag}.json")),||{
+                let path=temp.path().join(format!("{tag}.nw"));let db=ProjectDatabase::open(&path).unwrap();
+                db.create_page("Рукопись",PageKind::Page,None).unwrap();
+                let (map,_)=db.create_map_file_verified(None,Some(MapData::default().to_value())).unwrap();
+                let (mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));app.open_path(path);
+                send(&mut app,Message::SelectTab(map));send(&mut app,Message::WindowResized(win,size.width,size.height));send(&mut app,Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));
+                app.settings.language=locale;app.show_pages=true;app.show_world=true;
+                let mut tree=Tree::empty();let square=|r:Rectangle|(r.width-TOOL_BTN).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2;
+                let (_,m)=locate(&app,&mut tree,size,false,|r|(r.width-48.).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2,|m|matches!(m.map_ink_intent(),Message::MapBrushPalette));send(&mut app,m);
+                let (_,m)=locate(&app,&mut tree,size,true,|r|(r.width-24.).abs()<0.2&&(r.height-24.).abs()<0.2,|m|matches!(m.map_ink_intent(),Message::MapQuickColor(0x3975b7)));send(&mut app,m);
+                send(&mut app,Message::MapDrawStart{x:10.,y:10.});send(&mut app,Message::MapDrawMove{x:20.,y:30.});send(&mut app,Message::MapDrawFinish);
+                let old=app.map.drawings.clone();assert_eq!(old.len(),1);
+                let markers=app.map.markers.clone();let connections=app.map.connections.clone();
+                let finish=|app:&App,tree:&mut Tree|locate(app,tree,size,true,|r|(r.width-DRAW_FINISH_W).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2,
+                    |m|matches!(m.map_ink_intent(),Message::MapScopedAction{action,..}if matches!(action.as_ref(),Message::Tool(Tool::MapSelect))));
+                let (r,_)=finish(&app,&mut tree);
+                let labels=format_labels(&app,&mut tree,size);
+                let text=i18n_catalog::tr(locale,UiKey::DrawFinish);
+                assert!(labels.iter().any(|(s,b)|s==text&&r.contains(b.center())&&b.x+b.width<=r.x+r.width+0.5));
+                frame(&app,&mut tree,size,1.,&format!("audit56-map-{tag}-strip"));
+                let open=|app:&mut App,tree:&mut Tree|{let(_,m)=locate(app,tree,size,true,square,|m|matches!(m.map_ink_intent(),Message::MapPaletteRing));send(app,m);send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));};
+                open(&mut app,&mut tree);
+                let p=panel(&app,&mut tree,size,240.);
+                let labels=format_labels(&app,&mut tree,size);
+                for key in [UiKey::ShellBrightness,UiKey::DrawPencilThickness,UiKey::ShellApply,UiKey::ShellDefault]{
+                    let text=i18n_catalog::tr(locale,key);assert!(labels.iter().any(|(s,b)|s==text&&p.contains(b.center())&&b.x+b.width<=p.x+p.width+0.5),"missing/clipped map palette label {text} {labels:?}");
+                }
+                let zoom=app.map_zoom;let offset=app.map_offset;
+                let (status,messages)=event_at(&app,&mut tree,size,p.center(),Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Lines{x:0.,y:3.}}));
+                assert_eq!(status,event::Status::Captured);for m in messages{send(&mut app,m);}
+                assert_eq!(app.map_zoom,zoom);assert_eq!(app.map_offset,offset);
+                let (_,m)=locate(&app,&mut tree,size,true,|r|r.width>50.&&r.height>8.&&r.height<30.,|m|matches!(m,Message::PaletteAction(_,PaletteAction::MapWidth(_))));
+                let Message::PaletteAction(_,PaletteAction::MapWidth(width))=m else{panic!()};send(&mut app,m);assert_eq!(app.map_studio.brush_width(),width);
+                let (_,m)=locate(&app,&mut tree,size,true,|r|r.width>50.&&r.height>8.&&r.height<30.,|m|matches!(m,Message::PaletteAction(_,PaletteAction::Value(_))));
+                send(&mut app,m);
+                frame(&app,&mut tree,size,1.,&format!("audit56-map-{tag}-palette"));
+                let esc=|app:&mut App,tree:&mut Tree,point:Point|{
+                    let key=Key::Named(Named::Escape);
+                    let e=Event::Keyboard(keyboard::Event::KeyPressed{key:key.clone(),modified_key:key,physical_key:keyboard::key::Physical::Code(keyboard::key::Code::Escape),location:keyboard::Location::Standard,modifiers:Modifiers::empty(),text:None});
+                    let(status,messages)=event_at(app,tree,size,point,e.clone());
+                    let relay=App::keyboard_message(&e,status,win).expect("one global Escape");
+                    eprintln!("MAP Escape {tag} status {status:?}, native {messages:?}, relay {relay:?}");
+                    for m in messages{send(app,m);}send(app,relay);
+                };
+                esc(&mut app,&mut tree,p.center());
+                assert!(app.map_drawing_mode&&!app.color_window&&!app.map_studio.brush_palette_open);assert!(app.palette_origin.is_none());
+                assert_eq!(app.map_studio.brush_width(),width);assert_eq!(app.map.drawings,old);
+                frame(&app,&mut tree,size,1.,&format!("audit56-map-{tag}-first-escape"));
+                open(&mut app,&mut tree);
+                esc(&mut app,&mut tree,Point::new(size.width*0.5,size.height*0.5));
+                assert!(app.map_drawing_mode&&!app.color_window);
+                actual_history_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyZ,"я",Modifiers::CTRL);assert!(app.map.drawings.is_empty());
+                actual_history_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyY,"н",Modifiers::CTRL);assert_eq!(app.map.drawings,old);
+                esc(&mut app,&mut tree,Point::new(size.width*0.5,size.height*0.5));assert!(!app.map_drawing_mode);
+                assert_eq!(app.map.drawings,old);assert_eq!(app.map.markers,markers);assert_eq!(app.map.connections,connections);
+                frame(&app,&mut tree,size,1.,&format!("audit56-map-{tag}-second-escape"));
+            });
+        }
+    }
+
+    #[test]
+    fn actual_drawing_main_trigger_toggles_both_surfaces_and_ring_is_only_details() {
+        use ink_annotations::{Action,Pen};
+        let td=tempfile::tempdir().unwrap();
+        settings::with_test_file(td.path().join("settings.json"),||{
+            let path=td.path().join("Drawing toggle.nw");let db=ProjectDatabase::open(&path).unwrap();
+            let page=db.create_page("Глава",PageKind::Page,None).unwrap();
+            db.update_page(page,&PagePatch{content:Some("<p>Сохранить текст главы.</p>".into()),..Default::default()}).unwrap();
+            let(map,_)=db.create_map_file_verified(None,Some(MapData::default().to_value())).unwrap();
+            let (mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));app.open_path(path.clone());
+            app.show_pages=true;app.show_world=true;
+            let tick=|app:&mut App|send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+            let square=|r:Rectangle|(r.width-TOOL_BTN).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2;
+            for (dark,position,size) in [(true,"top",Size::new(1500.,800.)),(false,"bottom",Size::new(1920.,1080.))] {
+                send(&mut app,Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));
+                send(&mut app,Message::SetToolPosition(position.into()));
+                send(&mut app,Message::WindowResized(win,size.width,size.height));
+                for editor in [true,false] {
+                    send(&mut app,Message::SelectTab(if editor{page}else{map}));tick(&mut app);
+                    let mut tree=Tree::empty();
+                    let active=|a:&App|if editor{a.ink.mode()}else{a.map_drawing_mode};
+                    let detailed=|a:&App|if editor{a.ink.panel_visible()}else{a.map_studio.brush_palette_open||a.color_window};
+                    let erasing=|a:&App|if editor{a.ink.erasing()}else{a.map_studio.erasing};
+                    let trigger=|m:&Message|if editor{matches!(m.ink_intent(),Some(Action::PanelToggle))}else{matches!(m.map_ink_intent(),Message::MapBrushPalette)};
+                    let ring=|m:&Message|if editor{matches!(m.ink_intent(),Some(Action::PaletteRing))}else{matches!(m.map_ink_intent(),Message::MapPaletteRing)};
+                    let finish=|m:&Message|if editor{matches!(m.ink_intent(),Some(Action::FinishDrawing))}else{matches!(m.map_ink_intent(),Message::MapScopedAction{action,..}if matches!(action.as_ref(),Message::Tool(Tool::MapSelect)))};
+                    let main_click=|a:&mut App,tr:&mut Tree| {
+                        let (rect,_)=locate(a,tr,size,false,|r|(r.width-48.).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2,trigger);
+                        let at=rect.center();
+                        let (_,mut messages)=event_at(a,tr,size,at,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+                        assert!(!messages.iter().any(trigger),"drawing acted before release");
+                        crate::topbar_modern_tests::assert_pressed_frame_at(a,tr,size,at);
+                        messages.extend(event_at(a,tr,size,at,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))).1);
+                        assert_eq!(messages.iter().filter(|m|trigger(m)).count(),1,"one native main action: {messages:?}");
+                        assert!(!messages.iter().any(|m|matches!(m.ink_intent(),Some(Action::PanelClose))||matches!(m,Message::PaletteAction(_,PaletteAction::Close))));
+                        for m in messages{send(a,m);}tick(a);
+                        rect
+                    };
+                    let open_ring=|a:&mut App,tr:&mut Tree| {
+                        let(_,m)=locate(a,tr,size,true,square,ring);send(a,m);tick(a);assert!(detailed(a));
+                    };
+                    assert!(!active(&app)&&!detailed(&app));
+                    if editor {
+                        app.editor.set_cursor(EditorPosition{block:0,offset:2},false);
+                        app.editor.set_cursor(EditorPosition{block:0,offset:5},true);
+                    }
+                    let selection=app.editor.selection_range();let before=app.editor.document().clone();
+                    let anchor=main_click(&mut app,&mut tree);
+                    assert!(active(&app)&&!detailed(&app));
+                    let (_,fin)=locate(&app,&mut tree,size,true,|r|(r.width-DRAW_FINISH_W).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2,finish);
+                    frame(&app,&mut tree,size,1.,&format!("a62-{}-{dark}-strip",if editor{"editor"}else{"map"}));
+                    // One real stroke, followed by Undo and Redo, before any
+                    // exit; compare persistence across toggles.
+                    let (p,q)=(Point::new(size.width*0.47,size.height*0.41),Point::new(size.width*0.51,size.height*0.46));
+                    for (at,e) in [(p,mouse::Event::ButtonPressed(mouse::Button::Left)),(q,mouse::Event::CursorMoved{position:q}),(q,mouse::Event::ButtonReleased(mouse::Button::Left))] {
+                        let(status,msgs)=event_at(&app,&mut tree,size,at,Event::Mouse(e));assert_eq!(status,event::Status::Captured,"draw {msgs:?}");
+                        for m in msgs{send(&mut app,m);}
+                    }
+                    let ink=db.get_page_ink_raw(page).unwrap();let map_saved=app.map.clone();
+                    if editor{assert!(ink.is_some());}else{assert!(!map_saved.drawings.is_empty());}
+                    actual_history_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyZ,"я",Modifiers::CTRL);
+                    actual_history_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyY,"н",Modifiers::CTRL);
+                    assert_eq!(db.get_page_ink_raw(page).unwrap(),ink);assert_eq!(app.map,map_saved);
+                    let exit_anchor=main_click(&mut app,&mut tree);
+                    // The map's current mode/status caption can shift the
+                    // toolbar vertically by a few pixels. The button size is
+                    // fixed and every click uses its freshly measured bounds.
+                    assert_eq!(exit_anchor.size(),anchor.size());
+                    assert!(!active(&app)&&!detailed(&app));send(&mut app,fin);assert!(!active(&app));
+                    assert_eq!(db.get_page_ink_raw(page).unwrap(),ink);assert_eq!(app.map,map_saved);
+                    assert_eq!(app.editor.document(),&before);assert_eq!(app.editor.selection_range(),selection);
+                    // Active eraser also exits, rather than silently selecting pencil.
+                    main_click(&mut app,&mut tree);
+                    let (_,m)=locate(&app,&mut tree,size,true,square,|m|if editor{matches!(m.ink_intent(),Some(Action::AdjacentTool{pen:Pen::Eraser,..}))}else{matches!(m.map_ink_intent(),Message::MapScopedAction{action,..}if matches!(action.as_ref(),Message::MapAdjacentTool(true)))});
+                    send(&mut app,m);assert!(erasing(&app));main_click(&mut app,&mut tree);assert!(!active(&app)&&!detailed(&app));
+                    main_click(&mut app,&mut tree);assert!(active(&app)&&!erasing(&app));
+                    open_ring(&mut app,&mut tree);
+                    frame(&app,&mut tree,size,1.,&format!("a62-{}-{dark}-ring",if editor{"editor"}else{"map"}));
+                    // An outside press/release (including a gesture ending on
+                    // the anchor) dismisses only detail, without click-through.
+                    let (live_anchor,_)=locate(&app,&mut tree,size,false,
+                        |r|(r.width-48.).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2,trigger);
+                    let outside=Point::new(80.,size.height*0.6);
+                    let(_,msgs)=event_at(&app,&mut tree,size,outside,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));assert!(msgs.is_empty());
+                    let(_,msgs)=event_at(&app,&mut tree,size,live_anchor.center(),Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+                    assert!(!msgs.iter().any(trigger));for m in msgs{send(&mut app,m);}tick(&mut app);
+                    assert!(active(&app)&&!detailed(&app));
+                    open_ring(&mut app,&mut tree);
+                    if editor{
+                        let field=geometry(&app,&mut tree,size).1.into_iter().find(|r|(r.width-82.).abs()<0.2&&r.height>12.&&r.height<40.).expect("hex field");
+                        for m in click(&app,&mut tree,size,field.center()){send(&mut app,m);}
+                    }
+                    main_click(&mut app,&mut tree);assert!(!active(&app)&&!detailed(&app));
+                    frame(&app,&mut tree,size,1.,&format!("a62-{}-{dark}-finished",if editor{"editor"}else{"map"}));
+                    assert_eq!(db.get_page_ink_raw(page).unwrap(),ink);assert_eq!(app.map,map_saved);assert_eq!(app.editor.document(),&before);
+                    // After closing a focused ring, a real key is routed back
+                    // to the original manuscript selection, not the hex field.
+                    if editor{
+                        assert_eq!(app.editor.selection_range(),selection);
+                        let k=Key::Character("X".into());let ev=Event::Keyboard(keyboard::Event::KeyPressed{key:k.clone(),modified_key:k,physical_key:keyboard::key::Physical::Code(keyboard::key::Code::KeyX),location:keyboard::Location::Standard,modifiers:Modifiers::empty(),text:Some("X".into())});
+                        let(status,msgs)=event_at(&app,&mut tree,size,p,ev.clone());assert_eq!(status,event::Status::Ignored);for m in msgs{send(&mut app,m);}
+                        send(&mut app,App::keyboard_message(&ev,status,win).expect("native manuscript key"));
+                        assert_ne!(app.editor.document(),&before);assert!(app.editor.document().to_html().contains("X"));
+                        actual_history_key(&mut app,&mut tree,size,win,keyboard::key::Code::KeyZ,"я",Modifiers::CTRL);assert_eq!(app.editor.document(),&before);
+                        assert_eq!(db.get_page_ink_raw(page).unwrap(),ink);
+                    }
+                }
+            }
+        });
+    }
+
     #[test]
     fn actual_drawing_finish_label_is_fully_painted_and_clickable() {
         use iced_tiny_skia::graphics::text::Text as RenderedText;
@@ -483,7 +836,8 @@ pub(crate) mod tests {
             assert_eq!(db.get_page(a).unwrap().unwrap(),raw_a);
             open(&mut app,&mut tree);
             close(&mut app,&mut tree);
-            send(&mut app,Message::Tab(TabKind::Map));for _ in 0..2{let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m.map_ink_intent(),Message::MapBrushPalette));send(&mut app,m);}
+            send(&mut app,Message::Tab(TabKind::Map));let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m.map_ink_intent(),Message::MapBrushPalette));send(&mut app,m);
+            let(_,m)=locate(&app,&mut tree,size,true,|b|(b.width-TOOL_BTN).abs()<0.2&&(b.height-TOOL_BTN).abs()<0.2,|m|matches!(m.map_ink_intent(),Message::MapPaletteRing));send(&mut app,m);
             let brush=app.map_studio.brush_color().into_owned();let map_before=app.map.to_value();let map_hsv=app.map_studio.brush_hsv;send(&mut app,old_wheel.clone());send(&mut app,old_value.clone());assert_eq!(app.map_studio.brush_hsv,map_hsv);send(&mut app,old.clone());assert_eq!(app.map.to_value(),map_before);let wrong_brush=app.map_studio.brush_color()!=brush;frame(&app,&mut tree,size,1.,"old-editor-over-map");
             close(&mut app,&mut tree);let(_,m)=locate(&app,&mut tree,size,false,|r|r.y<34.&&r.x<400.&&r.width>=20.&&r.width<140.&&r.height>=14.,|m|matches!(m,Message::ToggleMenu(Menu::View)));send(&mut app,m);
             let(_,m)=locate(&app,&mut tree,size,false,|r|(r.width-28.).abs()<0.2&&(r.height-28.).abs()<0.2,|m|matches!(m,Message::AccentWindow));send(&mut app,m);
@@ -600,9 +954,11 @@ pub(crate) mod tests {
             send(&mut app,Message::Key(win,Key::Named(Named::Escape),Modifiers::empty(),None));assert!(!app.color_window);
             send(&mut app,Message::SetToolPosition("top".into()));send(&mut app,Message::Tab(TabKind::Map));
             let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m.map_ink_intent(),Message::MapBrushPalette));send(&mut app,m);assert!(app.map_drawing_mode&&!app.color_window);let before=geometry(&app,&mut tree,size).0;
-            // Use the actually clicked live drawing trigger, rather than the
-            // pre-drawing layout, and require no base geometry change on open.
-            let(anchor,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m.map_ink_intent(),Message::MapBrushPalette));send(&mut app,m);assert!(app.map_studio.brush_palette_open);
+            // The ring opens details, still anchored to the main trigger;
+            // the normal toolbar geometry does not change.
+            let(anchor,_)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m.map_ink_intent(),Message::MapBrushPalette));
+            let ring=|app:&App,tree:&mut Tree|locate(app,tree,size,true,|b|(b.width-TOOL_BTN).abs()<0.2&&(b.height-TOOL_BTN).abs()<0.2,|m|matches!(m.map_ink_intent(),Message::MapPaletteRing)).1;
+            let m=ring(&app,&mut tree);send(&mut app,m);assert!(app.map_studio.brush_palette_open);
             let p=panel(&app,&mut tree,size,240.);assert!((p.y-anchor.y-anchor.height-GAP).abs()<0.2,"actual map anchor {anchor:?} -> {p:?}");assert_eq!(geometry(&app,&mut tree,size).0,before);
             frame(&app,&mut tree,size,1.,"map-palette-light");let(_,m)=locate(&app,&mut tree,size,true,swatch,|m|matches!(m,Message::PaletteAction(_,PaletteAction::Set(Some(s))) if s=="#3975b7"));send(&mut app,m);assert_eq!(app.map_studio.brush_color(),"#3975b7");
             let old=app.map.drawings.clone();let outside=Point::new(800.,650.);for m in click(&app,&mut tree,size,outside){assert!(matches!(m,Message::PaletteAction(_,PaletteAction::Close)));send(&mut app,m);}assert_eq!(app.map.drawings,old);assert!(app.map_drawing_mode&&!app.color_window);
@@ -611,18 +967,18 @@ pub(crate) mod tests {
                 for m in event_at(&app,&mut tree,size,p,e).1 {emitted.push(format!("{m:?}"));send(&mut app,m);}
             }
             assert_eq!(app.map.drawings.len(),old.len()+1,"actual map draw {emitted:?}");assert_eq!(app.map.drawings.last().unwrap().get("color").unwrap().as_str(),Some("#3975b7"));
-            send(&mut app,Message::Tool(Tool::SetDark));assert_eq!(app.map_studio.brush_color(),"#3975b7");let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m.map_ink_intent(),Message::MapBrushPalette));send(&mut app,m);frame(&app,&mut tree,size,1.,"map-palette-dark");
+            send(&mut app,Message::Tool(Tool::SetDark));assert_eq!(app.map_studio.brush_color(),"#3975b7");let m=ring(&app,&mut tree);send(&mut app,m);frame(&app,&mut tree,size,1.,"map-palette-dark");
             let eraser_choice=|b:Rectangle|(b.height-TOOL_BTN).abs()<0.2&&b.width>100.;
             let(_,stale)=locate(&app,&mut tree,size,true,eraser_choice,|m|matches!(m.map_ink_intent(),Message::MapEraserToggle));
             let drawings=app.map.drawings.clone();
             send(&mut app,Message::ColorWindow(false));send(&mut app,stale);
             assert!(app.map_drawing_mode&&!app.map_studio.erasing&&!app.color_window,"closed palette action must be inert");
-            let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m.map_ink_intent(),Message::MapBrushPalette));send(&mut app,m);
+            let m=ring(&app,&mut tree);send(&mut app,m);
             let(_,m)=locate(&app,&mut tree,size,true,eraser_choice,|m|matches!(m.map_ink_intent(),Message::MapEraserToggle));send(&mut app,m);
             assert!(app.map_studio.erasing&&app.map_drawing_mode&&!app.color_window&&!app.map_studio.brush_palette_open);
             assert_eq!(app.map.drawings,drawings,"selecting eraser is not erasing");
             let(_,m)=locate(&app,&mut tree,size,false,narrow,|m|matches!(m.map_ink_intent(),Message::MapBrushPalette));send(&mut app,m);
-            assert!(app.map_drawing_mode&&!app.map_studio.erasing&&!app.color_window);
+            assert!(!app.map_drawing_mode&&!app.map_studio.erasing&&!app.color_window);
             assert_eq!(app.map_studio.brush_color(),"#3975b7");
             assert_eq!(app.map.drawings,drawings);
             // Open View and its custom accent button through actual hitboxes.
@@ -734,9 +1090,14 @@ fn view_alignment_is_persisted_and_real_editor_controls_move_with_guide() {
 /// positioning. Live overlay controls appear progressively from the trigger edge.
 /// State lives in the widget tree; a closed list has no animation or timer.
 pub(super) fn animate_pick<'a>(child:impl Into<Element<'a,Message>>)->Element<'a,Message>{
-    Element::new(AnimatedPick{child:child.into()})
+    Element::new(AnimatedPick{child:child.into(),menu_width:None})
 }
-struct AnimatedPick<'a>{child:Element<'a,Message>}
+/// The list-type trigger remains 60px wide; expand only the native
+/// overlay's measurement so localized menu rows do not cross its edge.
+pub(super) fn animate_pick_menu_width<'a>(child:impl Into<Element<'a,Message>>,width:f32)->Element<'a,Message>{
+    Element::new(AnimatedPick{child:child.into(),menu_width:Some(width)})
+}
+struct AnimatedPick<'a>{child:Element<'a,Message>,menu_width:Option<f32>}
 #[derive(Default)]
 struct PickMotion{start:std::cell::Cell<Option<Instant>>}
 impl Widget<Message,Theme,Renderer> for AnimatedPick<'_>{
@@ -759,8 +1120,14 @@ impl Widget<Message,Theme,Renderer> for AnimatedPick<'_>{
     fn mouse_interaction(&self,t:&Tree,l:Layout<'_>,c:mouse::Cursor,v:&Rectangle,r:&Renderer)->mouse::Interaction{self.child.as_widget().mouse_interaction(&t.children[0],l,c,v,r)}
     fn overlay<'b>(&'b mut self,t:&'b mut Tree,l:Layout<'_>,r:&Renderer,translation:Vector)->Option<overlay::Element<'b,Message,Theme,Renderer>>{
         let state=t.state.downcast_mut::<PickMotion>();
-        if let Some(child)=self.child.as_widget_mut().overlay(&mut t.children[0],l,r,translation){
-            Some(overlay::Element::new(Box::new(PickOverlay{child,start:&state.start,anchor:l.bounds()+translation})))
+        let anchor=l.bounds();
+        // Iced PickList chooses its menu width from the supplied layout.
+        // Only the overlay receives the wider node; draw, hit testing,
+        // widget size, base layout and native keyboard state are unmodified.
+        let menu_node=self.menu_width.map(|width|layout::Node::new(Size::new(width.max(anchor.width),anchor.height)).move_to(anchor.position()));
+        let menu_layout=menu_node.as_ref().map(Layout::new).unwrap_or(l);
+        if let Some(child)=self.child.as_widget_mut().overlay(&mut t.children[0],menu_layout,r,translation){
+            Some(overlay::Element::new(Box::new(PickOverlay{child,start:&state.start,anchor:anchor+translation})))
         }else{state.start.set(None);None}
     }
 }

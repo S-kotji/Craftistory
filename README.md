@@ -4,49 +4,50 @@
   <p><strong>Истории, миры и сюжетные развилки — в одном рабочем пространстве.</strong></p>
   <p>Локальный редактор для писателей, сценаристов и разработчиков игр.</p>
   <p>
-    <a href="https://github.com/S-kotji/World-Writer/releases/download/v0.82/WorldWriter-Windows-x64-v0.82.zip"><strong>Скачать 0.82 · компактный ZIP</strong></a> ·
-    <a href="https://github.com/S-kotji/World-Writer/releases/download/v0.82/WriterWorld.exe"><strong>Отдельный EXE · Windows x64</strong></a>
+    <a href="https://github.com/S-kotji/World-Writer/releases/download/v0.83-beta.1/WorldWriter-Windows-x64-v0.83-beta.1.zip"><strong>Скачать 0.83 Beta 1 · компактный ZIP</strong></a> ·
+    <a href="https://github.com/S-kotji/World-Writer/releases/download/v0.83-beta.1/WriterWorld.exe"><strong>Отдельный EXE · Windows x64</strong></a>
     <br>
     <a href="https://github.com/S-kotji/World-Writer/releases">Все версии</a> ·
     <a href="CHANGELOG-RU.md">Список изменений</a>
   </p>
   <p><a href="docs/README-EN.md">English</a></p>
+  <p>Предварительная версия для тестирования. <a href="https://github.com/S-kotji/World-Writer/releases/tag/v0.82">Стабильная версия</a> остаётся доступной.</p>
   <p><strong>Без установки&nbsp; · &nbsp;Локальные проекты&nbsp; · &nbsp;MCP по желанию</strong></p>
 </div>
 
 ---
 
-<p align="center"><strong>WorldWriter 0.82 — один проект, целый мир</strong><br>
+<p align="center"><strong>WorldWriter 0.83 Beta 1 — один проект, целый мир</strong><br>
 <sub>Реальные кадры приложения на демонстрационном проекте «Lantern Coast» (Linux/Iced/TinySkia, 1920 × 1080), не макеты.</sub></p>
 
 **Рукопись — текст, иллюстрации и энциклопедия мира**
 
-![Редактор рукописи WorldWriter 0.82](docs/showcase/v082-stable/03-manuscript.webp)
+![Редактор рукописи WorldWriter 0.83 Beta 1](docs/showcase/v083-beta1/03-manuscript.webp)
 
 **Сюжетная доска — гибкие карточки и развилки**
 
-![Сюжетная доска](docs/showcase/v082-stable/06-story-board.webp)
+![Сюжетная доска](docs/showcase/v083-beta1/06-story-board.webp)
 
 **Атлас — маршруты и места**
 
-![Карта истории](docs/showcase/v082-stable/09-map.webp)
+![Карта истории](docs/showcase/v083-beta1/09-map.webp)
 
 <details>
 <summary>Ещё кадры: Мир, прохождение истории, экспорт и начальная настройка</summary>
 
-![Форма объекта мира](docs/showcase/v082-stable/05-world-object.webp)
+![Форма объекта мира](docs/showcase/v083-beta1/05-world-object.webp)
 
-![Прохождение истории](docs/showcase/v082-stable/07-story-reader.webp)
+![Прохождение истории](docs/showcase/v083-beta1/07-story-reader.webp)
 
-![Выбор в интерактивной истории](docs/showcase/v082-stable/08-story-choice.webp)
+![Выбор в интерактивной истории](docs/showcase/v083-beta1/08-story-choice.webp)
 
-![Меню экспорта](docs/showcase/v082-stable/04-export.webp)
+![Меню экспорта](docs/showcase/v083-beta1/04-export.webp)
 
-![Первая настройка](docs/showcase/v082-stable/01-first-run.webp)
+![Первая настройка](docs/showcase/v083-beta1/01-first-run.webp)
 
-![Начальный экран](docs/showcase/v082-stable/02-start.webp)
+![Начальный экран](docs/showcase/v083-beta1/02-start.webp)
 
-![Атлас с русским интерфейсом](docs/showcase/v082-stable/10-map-ru.webp)
+![Атлас с русским интерфейсом](docs/showcase/v083-beta1/10-map-ru.webp)
 
 </details>
 
@@ -85,12 +86,12 @@
 - Защита удаления связанных страниц, папок, категорий, меток и маршрутов; восстановление черновика в предусмотренных случаях конфликта.
 - Восстановление активной главы, порядка вкладок и раскрытых папок отдельно для каждого проекта.
 
-## Новое в 0.82
+## Новое в 0.83 Beta 1
 
-- Гибкие поля карточек, обновлённые композиции и порты связей, автоматическое вписывание доски при открытии.
-- Первая настройка, пять языков, запоминание закрытого руководства карты.
-- Быстрые цвета и очистка штрихов на карте и в редакторе; фирменная заглушка изображений.
-- Экспорт по формату файла (TXT, Markdown, HTML, PDF, JSON, Ren’Py), выбор стартовой сцены и анимированная Мэйдочка в режиме «Тамагочи».
+- Компактнее новые карточки и видимые подписи типов; растянутая доска открывается на карточках.
+- Раскрытие «Страниц» без смены рабочей области; единый визуальный отклик кнопок.
+- Повторное нажатие инструмента закрывает рисование; Мэйдочка движется независимо от курсора.
+- Новые автоматически создаваемые названия используют выбранный язык. Улучшена локализация интерфейса и PDF, поиск объектов на больших картах.
 
 Подробнее: [список изменений](CHANGELOG-RU.md) · [PDF и книжная вёрстка](docs/publication-core.md) · [Игровой JSON](docs/game-export-v1.md) · [Импортёры для движков](docs/engine-adapters/README.md).
 
@@ -98,12 +99,12 @@
 
 | Показатель | Результат |
 | --- | --- |
-| WorldWriter 0.82 · Windows x64 (ZIP) | **12,4 МиБ** |
-| WorldWriter 0.82 · отдельный EXE | **31,1 МиБ** |
+| WorldWriter 0.83 Beta 1 · Windows x64 (ZIP) | Размер в описании релиза |
+| WorldWriter 0.83 Beta 1 · отдельный EXE | Размер в описании релиза |
 | Готовая сборка | Без установки Rust или Visual Studio |
 | Основа приложения | Rust · iced · SQLite |
 
-Для больших проектов оптимизированы подготовка текста и геометрии, отрисовка видимой части доски и карты, сохранение и навигация. Результаты проверок и ограничения текущей сборки: [WorldWriter 0.82](https://github.com/S-kotji/World-Writer/releases/tag/v0.82).
+Для больших проектов оптимизированы подготовка текста и геометрии, отрисовка видимой части доски и карты, сохранение и навигация. Результаты проверок и ограничения текущей сборки: [WorldWriter 0.83 Beta 1](https://github.com/S-kotji/World-Writer/releases/tag/v0.83-beta.1).
 
 ## MCP: подключение ИИ к своему проекту
 
@@ -118,7 +119,7 @@ MCP встроен в `WriterWorld.exe`: режим `--mcp --project <абсол
 
 ## Как начать
 
-1. Скачайте [WorldWriter 0.82](https://github.com/S-kotji/World-Writer/releases/tag/v0.82): компактный ZIP со всем комплектом или отдельный `WriterWorld.exe`.
+1. Скачайте [WorldWriter 0.83 Beta 1](https://github.com/S-kotji/World-Writer/releases/tag/v0.83-beta.1): компактный ZIP со всем комплектом или отдельный `WriterWorld.exe`.
 2. Если выбрали ZIP, распакуйте его в отдельную папку. Установщик не нужен. Документация и уведомления о лицензиях находятся в ZIP.
 3. Откройте `WriterWorld.exe`, создайте проект и начните писать. Rust и Visual Studio не нужны; на Windows требуется Microsoft Visual C++ Runtime x64.
 

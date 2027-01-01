@@ -210,7 +210,8 @@ fn blank_drop_position(cards:&[BoardCard],kind:&str,(x,y):(f64,f64),zoom:f32,vie
     if !x.is_finite()||!y.is_finite()||!zoom.is_finite()||zoom<=0.{return None;}
     let (sx,sy)=((x as f32*zoom) as f64,(y as f32*zoom) as f64);
     if !sx.is_finite()||!sy.is_finite(){return None;}
-    let prototype=BoardCard{card_type:kind.into(),width:360.,height:230.,..Default::default()};
+    let (width,height)=new_story_dimensions(kind).unwrap_or((360.,230.));
+    let prototype=BoardCard{card_type:kind.into(),width,height,..Default::default()};
     let incoming=drop_card_parts(&prototype,zoom);
     let mut exclusions=Vec::new();
     for card in cards {
@@ -1094,6 +1095,128 @@ mod tests {
         });
     }
 
+    #[test]
+    fn actual_document_native_scroll_and_multilingual_roundtrip(){
+        use writer_world_core::board_fields::BoardFields;
+        let(dir,path,page,space,_map,_objects)=fixture();
+        crate::settings::with_test_file(dir.path().join("document-scroll-settings.json"),||{
+            let db=ProjectDatabase::open(&path).unwrap();let saved_page=db.get_page(page).unwrap().unwrap();let saved_space=db.get_page(space).unwrap().unwrap();
+            let board:i64=saved_space.content.strip_prefix(SPACE_MARK).unwrap().parse().unwrap();
+            let filename=format!("Записка-{}-日本語-ΑΩ-Конец","архив".repeat(15));
+            let file=dir.path().join(format!("{filename}.md"));
+            let document=(0..60).map(|i|format!("Строка {i:02} — письмо 日本語 αβ.  ")).collect::<Vec<_>>().join("\r\n")+"\r\n\r\n";
+            std::fs::write(&file,document.as_bytes()).unwrap();let mut expected=document.replace("\r\n","\n");
+            fn editor_rows(app:&App,tree:&mut Tree,size:Size)->(Rectangle,Vec<(usize,String)>){
+                let el=app.main_view();tree.diff(el.as_widget());let mut r=software();let node=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let viewport=Rectangle::with_size(size);let theme=app.theme();let palette=theme.extended_palette();
+                el.as_widget().draw(tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+                let Renderer::Secondary(mut skia)=r else{panic!()};let mut found=None;
+                for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){if let RenderedText::Editor{editor,..}=t{if let Some(ed)=editor.upgrade(){if ed.buffer().lines.len()>50{let r=t.visible_bounds().expect("visible editor")*item.transformation();let rows=ed.buffer().layout_runs().map(|run|(run.line_i,run.text.to_owned())).collect::<Vec<_>>();found=Some((r,rows));}}}}}}
+                found.expect("actual rendered document editor")
+            }
+            for (size,dark,tag) in [(Size::new(1500.,800.),true,"dark"),(Size::new(1920.,900.),false,"light")]{
+                let mut app=open(&path);let win=app.main_window_id.unwrap();send(&mut app,Message::WindowResized(win,size.width,size.height));send(&mut app,Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));send(&mut app,Message::TreeSelect(space));app.board_zoom=1.;app.graph_offset=(0.,0.);
+                let scope=app.board_file_drop_scope().unwrap();let mut tree=Tree::empty();let at=Point::new(500.,220.);
+                let click=|app:&mut App,tree:&mut Tree,point:Point,predicate:&dyn Fn(&Message)->bool|{let mut seen=false;for e in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{for m in dispatch_event_at_size(app,tree,size,point,Event::Mouse(e)){seen|=predicate(&m);send(app,m);}}send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));assert!(seen,"actual click missing {point:?}");};
+                let button=|app:&App,tree:&mut Tree,label:&str|render_at_size(app,tree,size,None).into_iter().rev().find(|(s,b)|s==label&&b.x>=0.&&b.y>=0.&&b.x+b.width<=size.width&&b.y+b.height<=size.height).expect("painted button").1.center();
+                if dark{let messages=dispatch_event_at_size(&mut app,&mut tree,size,at,Event::Window(iced::window::Event::FileDropped(file.clone())));assert!(messages.iter().any(|m|matches!(m,Message::BoardTextFileDropped{scope:s,..}if *s==scope)));for m in messages{send(&mut app,m);}}
+                let rows=db.list_board_cards(board).unwrap();assert_eq!(rows.len(),1);let card=rows[0].clone();assert_eq!(card.title,filename);assert_eq!(card.card_type,"page");assert_eq!(card.content,if dark{document.clone()}else{expected.clone()});
+                let msgs=dispatch_event_at_size(&mut app,&mut tree,size,Point::new(600.,290.),Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)));assert!(msgs.iter().any(|m|matches!(m,Message::BoardContextAt{menu:CtxMenu::BoardCard(i),..}if *i==card.id)),"{msgs:?}");for m in msgs{send(&mut app,m);}send(&mut app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                let p=button(&app,&mut tree,"Текст и свойства");click(&mut app,&mut tree,p,&|m|matches!(m,Message::BoardContextEdit{id,rename:false,..}if *id==card.id));
+                assert_eq!(board_dialogue_edit::plain_text(&app.card_edit.as_ref().unwrap().content),expected);
+                render_at_size(&app,&mut tree,size,Some(&format!("{tag}-page-top")));let (editor,top)=editor_rows(&app,&mut tree,size);assert_eq!(top[0].0,0);
+                let float=app.float_metrics.borrow()[&FloatKind::BoardCard].rect;
+                assert!((float.center_x()-size.width/2.).abs()<0.1&&(float.center_y()-size.height/2.).abs()<0.1);
+                let save_at=button(&app,&mut tree,"Сохранить");let close_at=button(&app,&mut tree,"Закрыть");
+                eprintln!("{tag}: long document visible {} rows, {:.1}px editor, panel {float:?}",top.len(),editor.height);
+                assert!(top.len()>=16&&editor.height>=240.,"long Page must offer a genuinely larger editor: {editor:?}, {} rows",top.len());
+                let zoom=app.board_zoom;let offset=app.graph_offset;let point=editor.center();
+                for _ in 0..4{let messages=dispatch_event_at_size(&mut app,&mut tree,size,point,Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Lines{x:0.,y:-2.}}));assert!(messages.iter().any(|m|matches!(m,Message::BoardDialogueEdit{action:board_dialogue_edit::Action::Content(text_editor::Action::Scroll{..}),..})),"wheel must reach the actual document editor: {messages:?}");for m in messages{send(&mut app,m);}}
+                let (scrolled,visible)=editor_rows(&app,&mut tree,size);eprintln!("{tag}: document editor {editor:?}, before row {}, wheel row {}, zoom {zoom}",top[0].0,visible[0].0);assert!(visible[0].0>20,"wheel did not reach later authored text");assert_eq!(editor,scrolled);assert_eq!(app.board_zoom,zoom);assert_eq!(app.graph_offset,offset);
+                render_at_size(&app,&mut tree,size,Some(&format!("{tag}-page-scrolled")));
+                let at=Point::new(scrolled.x+20.,scrolled.y+20.);click(&mut app,&mut tree,at,&|m|matches!(m,Message::BoardDialogueEdit{action:board_dialogue_edit::Action::Content(_),..}));
+                let row=app.card_edit.as_ref().unwrap().content.cursor_position().0;assert!(row>=visible[0].0&&row<=visible.last().unwrap().0,"mouse caret must follow the scrolled text, got {row}");
+                let home=Key::Named(Named::Home);let ch=if dark{'Ж'}else{'文'};
+                for(key,physical,text)in [(home,keyboard::key::Code::Home,None),(Key::Character(ch.to_string().into()),keyboard::key::Code::KeyU,Some(ch.to_string().into()))]{let messages=dispatch_event_at_size(&mut app,&mut tree,size,at,Event::Keyboard(keyboard::Event::KeyPressed{key:key.clone(),modified_key:key,physical_key:keyboard::key::Physical::Code(physical),location:keyboard::Location::Standard,modifiers:Modifiers::empty(),text}));assert!(messages.iter().any(|m|matches!(m,Message::BoardDialogueEdit{action:board_dialogue_edit::Action::Content(_),..})));for m in messages{send(&mut app,m);}}
+                let byte=expected.split_inclusive('\n').take(row).map(str::len).sum();expected.insert(byte,ch);assert_eq!(board_dialogue_edit::plain_text(&app.card_edit.as_ref().unwrap().content),expected,"mouse edit must modify only the scrolled authored row");render_at_size(&app,&mut tree,size,Some(&format!("{tag}-page-edited")));
+                assert_eq!(app.float_metrics.borrow()[&FloatKind::BoardCard].rect,float);assert_eq!(button(&app,&mut tree,"Сохранить"),save_at);assert_eq!(button(&app,&mut tree,"Закрыть"),close_at);
+                let p=button(&app,&mut tree,"Сохранить");click(&mut app,&mut tree,p,&|m|matches!(m,Message::BoardCardEditScoped{action,..}if matches!(action.as_ref(),Message::CardEditSave)));assert!(app.card_edit.is_none());let saved=db.list_board_cards(board).unwrap();assert_eq!(saved.len(),1);assert_eq!(saved[0].content,expected);assert_eq!(BoardFields::read(&saved[0].extra_json).unwrap().page_text.as_deref(),Some(expected.as_str()));let mut unchanged=card;unchanged.content=expected.clone();unchanged.extra_json=saved[0].extra_json.clone();assert_eq!(saved[0],unchanged);assert_eq!(db.get_page(page).unwrap().unwrap(),saved_page);assert_eq!(db.get_page(space).unwrap().unwrap(),saved_space);assert_eq!(std::fs::read(&file).unwrap(),document.as_bytes());
+            }
+            let reopened=ProjectDatabase::open(&path).unwrap();assert_eq!(reopened.list_board_cards(board).unwrap()[0].content,expected);
+        });
+    }
+
+    #[test]
+    fn actual_document_editor_compact_opening_resize_and_adaptive_fields(){
+        use writer_world_core::{board_fields::BoardFields,board_adaptive::{AdaptiveFields,AdaptiveValue}};
+        let(dir,path,_page,space,_map,_objects)=fixture();
+        crate::settings::with_test_file(dir.path().join("document-layout-settings.json"),||{
+            let db=ProjectDatabase::open(&path).unwrap();let board:i64=db.get_page(space).unwrap().unwrap().content.strip_prefix(SPACE_MARK).unwrap().parse().unwrap();
+            let short="Краткая записка.";let long=(0..60).map(|i|format!("Текст {i:02} — письмо.")).collect::<Vec<_>>().join("\n")+"\n\n";
+            let page=db.create_board_card(board,"Документ с полями","page",60.,60.).unwrap();let small=db.create_board_card(board,"Краткая страница","page",430.,60.).unwrap();let note=db.create_board_card(board,"Заметка","note",60.,360.).unwrap();
+            let mut fields=AdaptiveFields::default();let mut last=0;
+            for i in 0..5{last=fields.add_empty(format!("Поле документа {i:02}")).unwrap();fields.set_text(last,format!("Значение поля {i:02}")).unwrap();}
+            let raw=fields.write(&BoardFields{page_text:Some(long.clone()),..Default::default()}.write(r#"{"legacy":{"check":17}}"#).unwrap()).unwrap();
+            db.update_board_card(page,&BoardCardPatch{content:Some(long.clone()),extra_json:Some(raw),..Default::default()}).unwrap();
+            db.update_board_card(small,&BoardCardPatch{content:Some(short.into()),extra_json:Some(BoardFields{page_text:Some(short.into()),..Default::default()}.write("{}").unwrap()),..Default::default()}).unwrap();
+            db.update_board_card(note,&BoardCardPatch{content:Some(short.into()),..Default::default()}).unwrap();
+            let cards=db.list_board_cards(board).unwrap();let mut app=open(&path);let win=app.main_window_id.unwrap();let min=Size::new(1500.,800.);let big=Size::new(1920.,900.);
+            send(&mut app,Message::WindowResized(win,min.width,min.height));send(&mut app,Message::Tool(Tool::SetDark));send(&mut app,Message::TreeSelect(space));app.board_zoom=1.;app.graph_offset=(0.,0.);
+            let mut tree=Tree::empty();
+            let click=|app:&mut App,tree:&mut Tree,size:Size,point:Point,predicate:&dyn Fn(&Message)->bool|{let mut seen=false;for e in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{for m in dispatch_event_at_size(app,tree,size,point,Event::Mouse(e)){seen|=predicate(&m);send(app,m);}}send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));assert!(seen,"actual click missing {point:?}");};
+            let button=|app:&App,tree:&mut Tree,size:Size,label:&str|render_at_size(app,tree,size,None).into_iter().rev().find(|(s,b)|s==label&&b.x>=0.&&b.y>=0.&&b.x+b.width<=size.width&&b.y+b.height<=size.height).expect("painted button").1.center();
+            let open_card=|app:&mut App,tree:&mut Tree,size:Size,id:i64|{
+                render_at_size(app,tree,size,None);let board_size=app.board_viewport.get().unwrap();let zones=crate::toolbar_dropdown::tests::geometry(app,tree,size).0;
+                let canvas=zones.iter().copied().find(|r|(r.width-board_size.width).abs()<0.1&&(r.height-board_size.height).abs()<0.1&&r.y>90.).unwrap();
+                let c=app.graph_cards.iter().find(|c|c.id==id).unwrap();let local=graph_model_to_screen(Point::new(c.x as f32+60.,c.y as f32+60.),app.board_zoom,app.graph_offset);let at=Point::new(canvas.x+local.x,canvas.y+local.y);
+                let msgs=dispatch_event_at_size(app,tree,size,at,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)));assert!(msgs.iter().any(|m|matches!(m,Message::BoardContextAt{menu:CtxMenu::BoardCard(i),..}if *i==id)),"{msgs:?}");for m in msgs{send(app,m);}send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                let at=button(app,tree,size,"Текст и свойства");click(app,tree,size,at,&|m|matches!(m,Message::BoardContextEdit{id:i,rename:false,..}if *i==id));assert_eq!(app.card_edit.as_ref().unwrap().id,id);
+            };
+            let close=|app:&mut App,tree:&mut Tree,size:Size|{let p=button(app,tree,size,"Закрыть");click(app,tree,size,p,&|m|matches!(m,Message::CardEditCancel)||matches!(m,Message::BoardCardEditScoped{action,..}if matches!(action.as_ref(),Message::CardEditCancel)));assert!(app.card_edit.is_none());};
+            let measured=|app:&App,tree:&mut Tree,size:Size,tag:Option<&str>|{render_at_size(app,tree,size,tag);let m=app.float_metrics.borrow()[&FloatKind::BoardCard];assert_eq!(m.host,size);assert!(m.rect.x>=0.&&m.rect.y>=0.&&m.rect.x+m.rect.width<=size.width+0.01&&m.rect.y+m.rect.height<=size.height+0.01);m.rect};
+            let editor=|app:&App,tree:&mut Tree,size:Size,first:&str|{
+                let el=app.main_view();tree.diff(el.as_widget());let mut r=software();let node=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let viewport=Rectangle::with_size(size);let theme=app.theme();let palette=theme.extended_palette();el.as_widget().draw(tree,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+                let Renderer::Secondary(mut skia)=r else{panic!()};let mut found=None;
+                for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){if let RenderedText::Editor{editor,..}=t{if let Some(ed)=editor.upgrade(){if ed.buffer().lines.first().is_some_and(|l|l.text()==first){found=t.visible_bounds().map(|r|r*item.transformation());}}}}}}
+                found.expect("visible exact native editor")
+            };
+            // Short Page and Note stay precisely at the established 76px
+            // native control; no new window size or unrelated design change.
+            for(id,tag)in [(small,"short-page"),(note,"note")]{open_card(&mut app,&mut tree,min,id);let r=measured(&app,&mut tree,min,Some(tag));let e=editor(&app,&mut tree,min,short);assert!((e.height-66.).abs()<0.1);assert!((r.height-322.).abs()<2.,"compact form {r:?}");close(&mut app,&mut tree,min);}
+            // Existing fields are editable below the long editor. Opening
+            // alone never changes authored text or the raw adaptive payload.
+            open_card(&mut app,&mut tree,min,page);let first=long.lines().next().unwrap();let start=measured(&app,&mut tree,min,Some("adaptive-long-top"));let e=editor(&app,&mut tree,min,first);assert!(e.height>=240.);assert_eq!(db.list_board_cards(board).unwrap(),cards);
+            assert!((start.center_x()-min.width/2.).abs()<0.1&&(start.center_y()-min.height/2.).abs()<0.1);
+            // Real host resize recenters the automatic anchor and scales only
+            // the bounded document viewport. Save/Close remain inside host.
+            send(&mut app,Message::WindowResized(win,big.width,big.height));let larger=measured(&app,&mut tree,big,Some("adaptive-long-resized"));assert!(larger.height>start.height&&larger.height<big.height);assert!((larger.center_x()-big.width/2.).abs()<0.1&&(larger.center_y()-big.height/2.).abs()<0.1);
+            assert!(editor(&app,&mut tree,big,first).height>e.height);let _=button(&app,&mut tree,big,"Сохранить");let _=button(&app,&mut tree,big,"Закрыть");
+            send(&mut app,Message::WindowResized(win,min.width,min.height));assert_eq!(measured(&app,&mut tree,min,None),start);
+            // Native header grab, move and release, then resize and retain
+            // the manual origin exactly (within host bounds).
+            let head=Point::new(start.x+28.,start.y+19.);let target=Point::new(head.x-75.,head.y-35.);
+            let events=dispatch_event_at_size(&mut app,&mut tree,min,head,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));send(&mut app,events.into_iter().find(|m|matches!(m,Message::FloatGrab(FloatKind::BoardCard))).expect("actual header press"));
+            for at in [head,target]{let msgs=dispatch_event_at_size(&mut app,&mut tree,min,at,Event::Mouse(mouse::Event::CursorMoved{position:at}));send(&mut app,msgs.into_iter().find(|m|matches!(m,Message::FloatMove(_))).expect("actual header move"));}
+            let msgs=dispatch_event_at_size(&mut app,&mut tree,min,target,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));send(&mut app,msgs.into_iter().find(|m|matches!(m,Message::FloatDrop)).expect("actual header release"));
+            let moved=measured(&app,&mut tree,min,Some("adaptive-long-moved"));assert_eq!((moved.x,moved.y),(start.x-75.,start.y-35.));send(&mut app,Message::WindowResized(win,big.width,big.height));let resized=measured(&app,&mut tree,big,None);assert_eq!((resized.x,resized.y),(moved.x,moved.y));send(&mut app,Message::WindowResized(win,min.width,min.height));assert_eq!(measured(&app,&mut tree,min,None),moved);
+            let save=button(&app,&mut tree,min,"Сохранить");let close_at=button(&app,&mut tree,min,"Закрыть");let zoom=app.board_zoom;let offset=app.graph_offset;
+            // The outer property scroller has its own rail, separate from
+            // the document editor. Scroll it to the last authored field.
+            let gutter=Point::new(moved.x+475.,moved.y+220.);
+            for _ in 0..5{for m in dispatch_event_at_size(&mut app,&mut tree,min,gutter,Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Lines{x:0.,y:-12.}})){send(&mut app,m);}}
+            let labels=render_at_size(&app,&mut tree,min,Some("adaptive-long-bottom"));let at=labels.iter().find(|(s,r)|s=="Поле документа 04"&&r.y>moved.y+50.&&r.y+r.height<save.y-18.).expect("last adaptive label visible above fixed actions").1.center();
+            // Clicking/typing a native text input modifies the exact last
+            // field without shifting the floating panel or story camera.
+            for event in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{for m in dispatch_event_at_size(&mut app,&mut tree,min,at,Event::Mouse(event)){send(&mut app,m);}}
+            for(key,physical,text)in [(Key::Named(Named::End),keyboard::key::Code::End,None),(Key::Character("!".into()),keyboard::key::Code::Digit1,Some("!".into()))]{let messages=dispatch_event_at_size(&mut app,&mut tree,min,at,Event::Keyboard(keyboard::Event::KeyPressed{key:key.clone(),modified_key:key,physical_key:keyboard::key::Physical::Code(physical),location:keyboard::Location::Standard,modifiers:Modifiers::empty(),text:text.clone()}));if text.is_some(){assert!(messages.iter().any(|m|matches!(m,Message::AdaptiveCardEdit{action:board_adaptive_ui::Action::Label(id,_),..}if *id==last)));}for m in messages{send(&mut app,m);}}
+            assert_eq!(app.card_edit.as_ref().unwrap().adaptive.fields.as_ref().unwrap().get(last).unwrap().label,"Поле документа 04!");assert_eq!(app.float_metrics.borrow()[&FloatKind::BoardCard].rect,moved);assert_eq!(button(&app,&mut tree,min,"Сохранить"),save);assert_eq!(button(&app,&mut tree,min,"Закрыть"),close_at);assert_eq!(app.board_zoom,zoom);assert_eq!(app.graph_offset,offset);
+            render_at_size(&app,&mut tree,min,Some("adaptive-long-field-edited"));click(&mut app,&mut tree,min,save,&|m|matches!(m,Message::BoardCardEditScoped{action,..}if matches!(action.as_ref(),Message::CardEditSave)));assert!(app.card_edit.is_none());
+            let after=db.list_board_cards(board).unwrap();let saved=&after[0];assert_eq!(saved.content,long);assert_eq!(BoardFields::read(&saved.extra_json).unwrap().page_text.as_deref(),Some(long.as_str()));fields.rename(last,"Поле документа 04!".into()).unwrap();assert_eq!(AdaptiveFields::read(&saved.extra_json).unwrap(),fields);assert_eq!(&after[1..],&cards[1..]);assert!(matches!(fields.get(last).unwrap().value,AdaptiveValue::Text{..}));assert_eq!(serde_json::from_str::<Value>(&saved.extra_json).unwrap()["legacy"],json!({"check":17}));
+            // Reopening retains exact authored text, adaptive field identity,
+            // and expanded layout, even after an unrelated property edit.
+            drop(app);let mut app=open(&path);let win=app.main_window_id.unwrap();send(&mut app,Message::WindowResized(win,min.width,min.height));send(&mut app,Message::TreeSelect(space));app.board_zoom=1.;app.graph_offset=(0.,0.);let mut tree=Tree::empty();open_card(&mut app,&mut tree,min,page);assert_eq!(board_dialogue_edit::plain_text(&app.card_edit.as_ref().unwrap().content),long);assert_eq!(app.card_edit.as_ref().unwrap().adaptive.fields.as_ref(),Some(&fields));assert!(editor(&app,&mut tree,min,first).height>=240.);close(&mut app,&mut tree,min);assert_eq!(db.list_board_cards(board).unwrap(),after);
+        });
+    }
+
     fn actual_control_glyphs(app:&App,tree:&mut Tree,size:Size,names:&[&str])->Vec<(String,Vec<u16>)>{
         let el=app.main_view();tree.diff(el.as_widget());let mut r=software();
         let node=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
@@ -1965,7 +2088,8 @@ mod tests {
                 let edges=db.list_board_connections(scope.board).unwrap();
                 let old=&original[0];assert!(!node_contains(old,Point::new(x as f32,y as f32)));
                 let source_id=objects[0].1;let source=db.get_world_object(source_id).unwrap().unwrap();
-                let prototype=BoardCard {card_type:if world{"character"}else{"page"}.into(),x,y,width:360.,height:230.,..Default::default()};
+                let kind=if world{"character"}else{"page"};let (width,height)=new_story_dimensions(kind).unwrap();
+                let prototype=BoardCard {card_type:kind.into(),x,y,width,height,..Default::default()};
                 assert!(overlaps(old,&prototype,z),"fixture must create a visible rendering conflict");
                 let body_a=occupied(old,z)[0];let body_b=occupied(&prototype,z)[0];
                 assert_eq!(body_a.intersects(&body_b),!label_only,"label-only fixture cannot overlap card body");
@@ -1994,7 +2118,7 @@ mod tests {
                 let rows=db.list_board_cards(scope.board).unwrap();
                 assert_eq!(rows.len(),2,"{tag} must create one card");
                 assert_eq!(rows[0],original[0]);let fresh=&rows[1];
-                assert_eq!((fresh.width,fresh.height),(360.,230.));
+                assert_eq!((fresh.width,fresh.height),(width,height));
                 if world{
                     let(kind,content,extra)=world_mirror_fields(&source,"Персонажи",None);
                     assert_eq!(fresh.card_type,kind);assert_eq!(fresh.title,source.name);assert_eq!(fresh.content,content);
@@ -2079,7 +2203,8 @@ mod tests {
             let view=(Size::new(1150.,730.),(15.25,18.75));
             let old=cards.iter().flat_map(|c|rects(c,z)).collect::<Vec<_>>();
             for kind in ["character","page"]{
-                let base=BoardCard{card_type:kind.into(),width:360.,height:230.,..Default::default()};
+                let(width,height)=new_story_dimensions(kind).unwrap();
+                let base=BoardCard{card_type:kind.into(),width,height,..Default::default()};
                 let rel=rects(&base,z);
                 let minx=rel.iter().map(|r|4.-view.1.0 as f64-r.x as f64).fold(f64::NEG_INFINITY,f64::max);
                 let maxx=rel.iter().map(|r|view.0.width as f64-4.-view.1.0 as f64-r.x as f64-r.width as f64).fold(f64::INFINITY,f64::min);
@@ -2370,6 +2495,387 @@ mod tests {
                 assert_eq!(a.extra_json,saved.extra_json);assert_eq!((a.width,a.height),(original.width,original.height));
                 render_at_size(&app,&mut tree,size,Some(&format!("adaptive-{tag}-arranged")));
             }
+        });
+    }
+
+
+
+    #[test]
+    fn actual_audit52_duplicate_world_tiles_identify_before_selection_and_drag(){
+        use crate::i18n::Locale;
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let(dir,path,_page,space,_map,_objects)=fixture();
+        crate::settings::with_test_file(dir.path().join("world-identity-settings.json"),||{
+            let db=ProjectDatabase::open(&path).unwrap();
+            let cat=db.create_category("Identity QA").unwrap();
+            let name="Орден QA";let same_image_name="同じ ｶﾀｶﾅ";
+            let a=db.create_world_object(cat,name).unwrap();let b=db.create_world_object(cat,name).unwrap();
+            db.update_world_object(a,&WorldObjectPatch{short_description:Some("Northern context".into()),..Default::default()}).unwrap();
+            db.update_world_object(b,&WorldObjectPatch{short_description:Some("Southern context".into()),..Default::default()}).unwrap();
+            let unique=db.create_world_object(cat,"Unique QA").unwrap();
+            let c=db.create_world_object(cat,same_image_name).unwrap();let d=db.create_world_object(cat,same_image_name).unwrap();
+            let image_path=dir.path().join("same.png");image::RgbaImage::from_pixel(100,136,image::Rgba([90,135,180,255])).save(&image_path).unwrap();
+            let asset=db.add_asset(&image_path).unwrap();for id in [c,d]{db.update_world_object(id,&WorldObjectPatch{image_path:Some(asset.clone()),..Default::default()}).unwrap();}
+            let original=db.list_world_objects(cat).unwrap();
+            let mut app=open(&path);let win=app.main_window_id.unwrap();send(&mut app,Message::TreeSelect(space));app.settings.language=Locale::En;send(&mut app,Message::Tool(Tool::SetDark));
+            let board=app.board_file_drop_scope().unwrap().board;let original_board=db.list_board_cards(board).unwrap();
+            let mut tree=Tree::empty();
+            let resize=|app:&mut App,pane:f32,size:Size,grid:bool|{
+                send(app,Message::WindowResized(win,size.width,size.height));set_world_width(&mut app.panes,size.width,pane);app.world_w=pane;app.fix_pane_sizes(size.width);
+                select(app,cat,grid);
+            };
+            let find=|app:&mut App,tree:&mut Tree,size:Size,id:i64,_name:&str|{
+                let left=size.width-app.pane_width(PaneKind::World).unwrap();
+                let labels=render_at_size(app,tree,size,None);
+                let wanted=format!("[#{id}]");
+                let mut candidates=labels.iter().filter(|(t,b)|t==&wanted&&b.x>=left&&b.x+b.width<=size.width&&b.y>=0.&&b.y+b.height<=size.height).map(|(_,b)|b.center()).collect::<Vec<_>>();
+                candidates.sort_by(|a,b|a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+                // Use the persistent actual widget tree: a fresh probe
+                // would reset the scroll position and test a different row.
+                let at=candidates.iter().copied().find(|at|{
+                    let mut emitted=Vec::new();
+                    for e in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left),mouse::Event::ButtonPressed(mouse::Button::Right)]{
+                        emitted.extend(dispatch_event_at_size(app,tree,size,*at,Event::Mouse(e)));
+                    }
+                    emitted.iter().any(|m|matches!(m,Message::WorldDragStart{object_id,..}if *object_id==id))
+                        &&emitted.iter().any(|m|matches!(m,Message::ObjectSelect(object_id)if *object_id==id))
+                        &&emitted.iter().any(|m|matches!(m,Message::CtxOpen(CtxMenu::Object(object_id))if *object_id==id))
+                }).unwrap_or_else(||panic!("actual source {id} {wanted:?} not visible; candidates={candidates:?} labels={labels:?}"));
+                at
+            };
+            let hover=|app:&mut App,tree:&mut Tree,size:Size,at:Point,tag:&str|{
+                for m in dispatch_event_at_size(app,tree,size,at,Event::Mouse(mouse::Event::CursorMoved{position:at})){send(app,m);}
+                let mut el=app.main_view();tree.diff(el.as_widget());let mut r=software();let n=el.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let vp=Rectangle::with_size(size);
+                let theme=app.theme();let palette=theme.extended_palette();let style=renderer::Style{text_color:palette.background.base.text};
+                el.as_widget().draw(tree,&mut r,&theme,&style,Layout::new(&n),mouse::Cursor::Available(at),&vp);
+                let mut overlay=el.as_widget_mut().overlay(tree,Layout::new(&n),&r,iced::Vector::ZERO).expect("actual object tooltip overlay");let layout=overlay.layout(&r,size);
+                let mut only=software();overlay.draw(&mut only,&theme,&style,Layout::new(&layout),mouse::Cursor::Available(at));overlay.draw(&mut r,&theme,&style,Layout::new(&layout),mouse::Cursor::Available(at));drop(overlay);
+                let Renderer::Secondary(mut skia)=only else{panic!()};let mut labels=Vec::new();
+                for layer in skia.layers(){for item in &layer.text{for t in item.as_slice(){
+                    let name=match t{RenderedText::Paragraph{paragraph,..}=>paragraph.upgrade().map(|p|p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n")),RenderedText::Cached{content,..}=>Some(content.clone()),_=>None};
+                    if let(Some(name),Some(bounds))=(name,t.visible_bounds()){
+                        if name.contains("[#"){
+                            if let RenderedText::Paragraph{paragraph,..}=t{if let Some(p)=paragraph.upgrade(){
+                                let glyphs=p.buffer().layout_runs().flat_map(|run|run.glyphs.iter()).collect::<Vec<_>>();
+                                assert!(!glyphs.is_empty());assert_eq!(glyphs.iter().filter(|g|g.glyph_id==0).count(),0,"actual duplicate tooltip authored glyph fallback");
+                            }}
+                        }
+                        labels.push((name,bounds*item.transformation()));
+                    }
+                }}}
+                if let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR"){let Renderer::Secondary(mut skia)=r else{panic!()};let(w,h)=(size.width as u32,size.height as u32);let mut pic=tiny_skia::Pixmap::new(w,h).unwrap();let mut mask=tiny_skia::Mask::new(w,h).unwrap();let phys=iced::advanced::graphics::Viewport::with_physical_size(Size::new(w,h),1.);skia.draw::<&str>(&mut pic.as_mut(),&mut mask,&phys,&[vp],palette.background.base.color,&[]);toolbar_dropdown::tests::save_software_evidence(&pic,PathBuf::from(dir).join(format!("{tag}.png")));}
+                labels
+            };
+            let scroll=|app:&mut App,tree:&mut Tree,size:Size,dy:f32|{
+                let p=Point::new(size.width-40.,size.height-100.);
+                for m in dispatch_event_at_size(app,tree,size,p,Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Lines{x:0.,y:dy}})){send(app,m);}
+            };
+            for (tag,pane,size,grid) in [("cards",360.,Size::new(1500.,800.),false),("gallery",480.,Size::new(1920.,900.),true)]{
+                resize(&mut app,pane,size,grid);render_at_size(&app,&mut tree,size,None);std::thread::sleep(Duration::from_millis(160));
+                toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,&format!("a52-{tag}-normal"));
+                let at_a=find(&mut app,&mut tree,size,a,name);let at_b=find(&mut app,&mut tree,size,b,name);
+                assert_ne!(at_a,at_b);
+                let ha=hover(&mut app,&mut tree,size,at_a,&format!("a52-{tag}-hover-a"));
+                let hb=hover(&mut app,&mut tree,size,at_b,&format!("a52-{tag}-hover-b"));
+                eprintln!("AUDIT52 {tag} a={a} pos={at_a:?} tooltip={ha:?}; b={b} pos={at_b:?} tooltip={hb:?}");
+                assert!(ha.iter().any(|(s,r)|s.contains(name)&&s.contains(&format!("[#{a}]"))&&s.contains("Northern context")&&r.x>=0.&&r.x+r.width<=size.width&&r.y>=0.&&r.y+r.height<=size.height));
+                assert!(hb.iter().any(|(s,r)|s.contains(name)&&s.contains(&format!("[#{b}]"))&&s.contains("Southern context")&&r.x>=0.&&r.x+r.width<=size.width&&r.y>=0.&&r.y+r.height<=size.height));
+                // Move to the same-image pair in the single-column view and
+                // prove native callback IDs differ although the old labels
+                // and images do not.
+                if !grid{scroll(&mut app,&mut tree,size,-100.);}
+                let pc=find(&mut app,&mut tree,size,c,same_image_name);let pd=find(&mut app,&mut tree,size,d,same_image_name);assert_ne!(pc,pd);
+                toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,&format!("a52-{tag}-same-image"));
+                let hc=hover(&mut app,&mut tree,size,pc,&format!("a52-{tag}-same-image-hover"));
+                assert!(hc.iter().any(|(s,r)|s.contains(same_image_name)&&s.contains(&format!("[#{c}]"))&&r.x>=0.&&r.x+r.width<=size.width&&r.y>=0.&&r.y+r.height<=size.height));
+                let pd_labels=render_at_size(&app,&mut tree,size,None);assert!(pd_labels.iter().any(|(s,_)|s==&format!("[#{d}]")));
+                if !grid{scroll(&mut app,&mut tree,size,100.);}
+                assert_eq!(db.list_world_objects(cat).unwrap(),original);assert_eq!(db.list_board_cards(board).unwrap(),original_board);
+            }
+            // Same identity is visible before a native selection in every
+            // interface language, including both themes and half-width Kana.
+            for (locale,dark,grid,pane,size) in [(Locale::Ru,true,false,360.,Size::new(1500.,800.)),
+                (Locale::Es,false,true,480.,Size::new(1920.,900.)),(Locale::ZhHans,true,false,360.,Size::new(1500.,800.)),(Locale::Ja,false,true,480.,Size::new(1920.,900.))]{
+                app.settings.language=locale;send(&mut app,Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));
+                resize(&mut app,pane,size,grid);render_at_size(&app,&mut tree,size,None);std::thread::sleep(Duration::from_millis(160));
+                let p=find(&mut app,&mut tree,size,a,name);let q=find(&mut app,&mut tree,size,b,name);assert_ne!(p,q);
+                toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,&format!("a52-locale-{}-{grid}",locale.code()));
+                let h=hover(&mut app,&mut tree,size,p,&format!("a52-locale-{}-hover",locale.code()));
+                assert!(h.iter().any(|(s,_)|s.contains(&format!("[#{a}]"))&&s.contains("Northern context")));
+                if !grid{scroll(&mut app,&mut tree,size,-100.);}
+                let p=find(&mut app,&mut tree,size,c,same_image_name);
+                let h=hover(&mut app,&mut tree,size,p,&format!("a52-locale-{}-cjk",locale.code()));
+                assert!(h.iter().any(|(s,_)|s.contains(same_image_name)&&s.contains(&format!("[#{c}]"))));
+                if !grid{scroll(&mut app,&mut tree,size,100.);}
+            }
+            // Native badge on second duplicate starts its exact real World
+            // drag, not the first matching name, and persists the linked ID.
+            app.settings.language=Locale::En;send(&mut app,Message::Tool(Tool::SetDark));
+            let size=Size::new(1920.,900.);resize(&mut app,480.,size,true);render_at_size(&app,&mut tree,size,None);std::thread::sleep(Duration::from_millis(160));
+            let from=find(&mut app,&mut tree,size,b,name);
+            for m in dispatch_event_at_size(&mut app,&mut tree,size,from,Event::Mouse(mouse::Event::CursorMoved{position:from})){send(&mut app,m);}
+            send(&mut app,Message::PointerMoved{window_id:win,x:from.x,y:from.y});
+            let messages=dispatch_event_at_size(&mut app,&mut tree,size,from,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+            assert!(messages.iter().any(|m|matches!(m,Message::WorldDragStart{object_id,..}if *object_id==b)));
+            for m in messages{send(&mut app,m);}send(&mut app,Message::PointerDown);
+            let request=app.world_drag.as_ref().unwrap().request;
+            actual_world_drag_release_at_size(&mut app,&mut tree,size,Point::new(560.,220.),request);
+            let linked=db.list_board_cards(board).unwrap();assert_eq!(linked.len(),original_board.len()+1);assert_eq!(linked.last().unwrap().linked_object_id,Some(b));
+            assert_eq!(db.list_world_objects(cat).unwrap(),original);
+            // Existing search by description filters out one same-name
+            // sibling; the surviving badge stays identical, not recalculated
+            // from the filtered result alone. Actual input, click and edit.
+            let size=Size::new(1500.,800.);resize(&mut app,360.,size,false);render_at_size(&app,&mut tree,size,None);std::thread::sleep(Duration::from_millis(160));
+            let labels=render_at_size(&app,&mut tree,size,None);
+            let title=labels.iter().filter(|(s,_)|s=="Identity QA").max_by(|(_,a),(_,b)|a.x.total_cmp(&b.x)).unwrap().1;
+            let search_at=Point::new(title.x+14.,title.center().y+26.);
+            let click_search=|app:&mut App,tree:&mut Tree|{
+                let mut messages=Vec::new();for e in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{messages.extend(dispatch_event_at_size(app,tree,size,search_at,Event::Mouse(e)));}
+                assert!(messages.iter().any(|m|matches!(m,Message::ToggleWorldSearch)));for m in messages{send(app,m);}
+            };
+            click_search(&mut app,&mut tree);assert!(app.world_search_open);
+            let ph=render_at_size(&app,&mut tree,size,None).into_iter().find(|(t,_)|t==crate::i18n_catalog::tr(Locale::En,crate::i18n_catalog::UiKey::WorldTreeWorldObjectSearchHint)).unwrap().1.center();
+            for e in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{for m in dispatch_event_at_size(&mut app,&mut tree,size,ph,Event::Mouse(e)){send(&mut app,m);}}
+            for ch in "Northern".chars(){let k=Key::Character(ch.to_string().into());let event=Event::Keyboard(keyboard::Event::KeyPressed{key:k.clone(),modified_key:k,physical_key:keyboard::key::Physical::Code(keyboard::key::Code::KeyN),location:keyboard::Location::Standard,modifiers:Modifiers::empty(),text:Some(ch.to_string().into())});
+                let messages=dispatch_event_at_size(&mut app,&mut tree,size,ph,event);assert!(messages.iter().any(|m|matches!(m,Message::ObjectSearchInput(_))));for m in messages{send(&mut app,m);}
+            }
+            assert_eq!(app.object_search,"Northern");
+            let labels=render_at_size(&app,&mut tree,size,None);assert!(labels.iter().any(|(t,_)|t==&format!("[#{a}]")));assert!(!labels.iter().any(|(t,_)|t==&format!("[#{b}]")));
+            toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,"a52-filtered-duplicate");
+            let at=find(&mut app,&mut tree,size,a,name);
+            let messages=toolbar_dropdown::tests::click(&app,&mut tree,size,at);assert!(messages.iter().any(|m|matches!(m,Message::ObjectSelect(id)if *id==a)));
+            for m in messages{send(&mut app,m);}assert_eq!(app.selected_object,Some(a));assert!(app.object_window);assert_eq!(app.object_name,name);
+            send(&mut app,Message::ObjectNameInput("Northern distinct QA".into()));send(&mut app,Message::WorldAction(WorldAction::SaveObject));
+            assert_eq!(db.get_world_object(a).unwrap().unwrap().name,"Northern distinct QA");assert_eq!(db.get_world_object(b).unwrap().unwrap(),original.iter().find(|o|o.id==b).unwrap().clone());
+            if app.object_window{send(&mut app,Message::ObjectWindowClose);}
+            click_search(&mut app,&mut tree);assert!(!app.world_search_open);
+            let labels=render_at_size(&app,&mut tree,size,None);assert!(!labels.iter().any(|(t,_)|t==&format!("[#{a}]")||t==&format!("[#{b}]")));
+            assert!(labels.iter().any(|(t,_)|t==name));toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,"a52-after-rename");
+            assert_eq!(db.list_board_cards(board).unwrap(),linked);
+            for old in original.iter().filter(|o|o.id!=a){assert_eq!(db.get_world_object(old.id).unwrap().unwrap(),*old);}
+            assert!(db.get_world_object(unique).unwrap().is_some());
+            drop(app);let mut reopened=open(&path);send(&mut reopened,Message::TreeSelect(space));reopened.settings.language=Locale::En;
+            let win2=reopened.main_window_id.unwrap();let size=Size::new(1920.,900.);send(&mut reopened,Message::WindowResized(win2,size.width,size.height));set_world_width(&mut reopened.panes,size.width,480.);reopened.world_w=480.;reopened.fix_pane_sizes(size.width);select(&mut reopened,cat,true);
+            let mut fresh=Tree::empty();let labels=render_at_size(&reopened,&mut fresh,size,None);
+            assert!(!labels.iter().any(|(t,_)|t==&format!("[#{a}]")||t==&format!("[#{b}]")));assert!(labels.iter().any(|(t,_)|t==&format!("[#{c}]"))&&labels.iter().any(|(t,_)|t==&format!("[#{d}]")));
+            assert_eq!(db.list_board_cards(board).unwrap(),linked);assert_eq!(db.connection().query_row("PRAGMA integrity_check",[],|row|row.get::<_,String>(0)).unwrap(),"ok");
+            eprintln!("AUDIT52 after native duplicate badges in both modes/five locales, tooltip/full identity, actual scroll, unique data, active-filter badge, exact drag/edit, rename/reopen and DB integrity PASS");
+
+        });
+    }
+
+    #[test]
+    fn actual_audit51_duplicate_adaptive_replacement_identifies_exact_source_and_target(){
+        use crate::i18n::Locale;
+        use crate::i18n_catalog::{UiKey,tr};
+        use writer_world_core::board_adaptive::{AdaptiveFields,AdaptiveValue};
+        let(dir,path,_page,space,_map,objects)=fixture();
+        crate::settings::with_test_file(dir.path().join("adaptive-identity-settings.json"),||{
+            let db=ProjectDatabase::open(&path).unwrap();let mut app=open(&path);
+            let size=Size::new(1500.,800.);let win=app.main_window_id.unwrap();
+            send(&mut app,Message::WindowResized(win,size.width,size.height));send(&mut app,Message::Tool(Tool::SetDark));
+            app.settings.language=Locale::En;send(&mut app,Message::TreeSelect(space));let board=app.board_file_drop_scope().unwrap().board;
+            let org=&objects[3];let category=db.list_categories().unwrap().into_iter().find(|c|c.id==org.0).unwrap();
+            let second=db.create_world_object(org.0,&org.2).unwrap();let incoming=db.create_world_object(org.0,&org.2).unwrap();
+            // The identical authored names/category are deliberately
+            // distinguishable by separate pictures and stable database IDs.
+            for (id,rgba) in [(org.1,[140,45,65,255]),(second,[45,130,80,255]),(incoming,[65,80,165,255])]{
+                let image=dir.path().join(format!("org-{id}.png"));image::RgbaImage::from_pixel(19,15,image::Rgba(rgba)).save(&image).unwrap();
+                let asset=db.add_asset(&image).unwrap();db.update_world_object(id,&WorldObjectPatch{image_path:Some(asset),..Default::default()}).unwrap();
+            }
+            let id=db.create_board_card(board,"Hero QA","character",75.,65.).unwrap();
+            let original=db.list_board_cards(board).unwrap().into_iter().find(|c|c.id==id).unwrap();
+            let first=db.attach_world_to_board_adaptive_verified(space,&original,&db.get_world_object(org.1).unwrap().unwrap(),&category,None,false).unwrap();
+            let both=db.attach_world_to_board_adaptive_verified(space,&first,&db.get_world_object(second).unwrap().unwrap(),&category,None,false).unwrap();
+            let mut fields=AdaptiveFields::read(&both.extra_json).unwrap();fields.rename(1,"Membership".into()).unwrap();fields.rename(2,"Membership".into()).unwrap();
+            fields.move_to(2,0).unwrap();
+            let title=format!("{} 資料 {p}", "Long custom field name ".repeat(5),p="{p0}");
+            let text_id=fields.add_text(title.clone(),"Authored text Ω 漢字\nSecond line".into()).unwrap();let empty_id=fields.add_empty("Other field".into()).unwrap();
+            let saved=db.save_board_adaptive_verified(space,&both,&fields).unwrap();
+            let neighbor=db.create_board_card(board,"Neighbor QA","note",550.,80.).unwrap();
+            let before=db.list_board_cards(board).unwrap();let world_before=db.list_world_objects(org.0).unwrap();
+            app.load_graph();app.board_zoom=0.75;app.graph_offset=(0.,0.);app.board_entry_fit_pending=None;
+            let mut tree=Tree::empty();select(&mut app,org.0,false);render_at_size(&app,&mut tree,size,Some("a51-multi-board"));
+            let probe=Point::new(size.width*0.47,size.height*0.43);
+            let msgs=dispatch_event_at_size(&mut app,&mut tree,size,probe,Event::Window(iced::window::Event::FileDropped(dir.path().join("unused.txt"))));
+            let (x,y)=msgs.iter().find_map(|m|match m{Message::BoardTextFileDropped{x,y,..}=>Some((*x,*y)),_=>None}).unwrap();
+            let origin=Point::new(probe.x-x as f32*app.board_zoom,probe.y-y as f32*app.board_zoom);
+            let start=|app:&mut App,tree:&mut Tree,object_id:i64,name:&str|{
+                let left=size.width-app.pane_width(PaneKind::World).unwrap_or(480.);
+                let labels=render_at_size(app,tree,size,None);let candidates=labels.iter().filter(|(t,b)|{
+                    let shown=t.strip_suffix('…').or_else(||t.strip_suffix("..."));
+                    (t==name||shown.is_some_and(|p|!p.is_empty()&&name.starts_with(p)))&&b.x>=left&&b.x+b.width<=size.width&&b.y>=0.&&b.y+b.height<=size.height
+                }).map(|(_,b)|b.center()).collect::<Vec<_>>();
+                let at=candidates.iter().copied().find(|at|{
+                    let mut probe=Tree::empty();
+                    dispatch_event_at_size(app,&mut probe,size,*at,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))).iter().any(|m|matches!(m,Message::WorldDragStart{object_id:id,..}if *id==object_id))
+                }).unwrap_or_else(||panic!("native exact duplicate World source {object_id} missing from {candidates:?}"));
+                for m in dispatch_event_at_size(app,tree,size,at,Event::Mouse(mouse::Event::CursorMoved{position:at})){send(app,m);}
+                send(app,Message::PointerMoved{window_id:app.main_window_id.unwrap(),x:at.x,y:at.y});
+                let messages=dispatch_event_at_size(app,tree,size,at,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+                assert!(messages.iter().any(|m|matches!(m,Message::WorldDragStart{object_id:id,..}if *id==object_id)));
+                for m in messages{send(app,m);}send(app,Message::PointerDown);
+                app.world_drag.as_ref().expect("actual duplicate source drag").request
+            };
+            let drop_slot=|app:&mut App,tree:&mut Tree,slot:u64,source:i64,name:&str|{
+                let card=app.graph_cards.iter().find(|c|c.id==id).unwrap().clone();
+                let r=board_adaptive_canvas::slot_bounds(&card,slot).unwrap();
+                let point=Point::new(origin.x+r.center().x*app.board_zoom,origin.y+r.center().y*app.board_zoom);
+                assert!(point.x< size.width-app.pane_width(PaneKind::World).unwrap()&&point.y<size.height-40.);
+                let request=start(app,tree,source,name);
+                let actual=actual_world_drag_release_at_size(app,tree,size,point,request);
+                assert!((actual.0-r.center().x as f64).abs()<0.5&&(actual.1-r.center().y as f64).abs()<0.5,"actual slot hit {actual:?} {r:?}");
+            };
+            let click=|app:&mut App,tree:&mut Tree,key:UiKey,accept:bool|{
+                let label=tr(app.settings.language,key);
+                let at=toolbar_dropdown::tests::format_labels(app,tree,size).iter().rev().find(|(t,b)|t==label&&b.x>=0.&&b.y>=0.&&b.x+b.width<=size.width&&b.y+b.height<=size.height).expect("actual confirmation button").1.center();
+                let messages=toolbar_dropdown::tests::click(app,tree,size,at);
+                assert!(messages.iter().any(|m|matches!(m,Message::AdaptiveDropConfirm{accept:a,..}if *a==accept)));
+                for m in messages{send(app,m);}
+            };
+            let capture=|app:&App,tree:&mut Tree,tag:&str|{
+                let labels=toolbar_dropdown::tests::format_labels(app,tree,size);
+                toolbar_dropdown::tests::frame(app,tree,size,1.,tag);
+                let origin=app.measured_float_origin(FloatKind::BoardCard);
+                labels.into_iter().filter(|(_,r)|r.x>=origin.0&&r.x+r.width<=origin.0+460.&&r.y>=origin.1&&r.y+r.height<=origin.1+340.).map(|(x,_)|x).collect::<Vec<_>>()
+            };
+
+            let expected_context=|locale:Locale,ordinal:usize,old_id:i64,source:i64,name:&str|{
+                crate::i18n_catalog::with_locale(locale,||{
+                    let field=crate::i18n_catalog::format(locale,UiKey::AdaptiveReplaceNamedField,&[("p0",&ordinal.to_string()),("p1","Membership")]).unwrap();
+                    let old=crate::i18n_catalog::format(locale,UiKey::AdaptiveReplaceCurrentObject,&[("p0",&format!("[#{old_id}] {}",org.2))]).unwrap();
+                    let ask=crate::i18n_catalog::format(locale,UiKey::AdaptiveReplaceQuestion,&[("p0",&format!("[#{source}] {name}")),("p1",world_form::category_label(&category))]).unwrap();
+                    [field,old,ask]
+                })
+            };
+            for (locale,dark) in [(Locale::En,true),(Locale::Ru,true),(Locale::Es,false),(Locale::ZhHans,true),(Locale::Ja,false)]{
+                app.settings.language=locale;send(&mut app,Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));
+                for (slot,old_id,ordinal) in [(2,second,1),(1,org.1,2)]{
+                    drop_slot(&mut app,&mut tree,slot,incoming,&org.2);assert!(app.board_ux.adaptive_confirm.is_some());
+                    let tag=if locale==Locale::En{format!("a51-duplicate-field-{ordinal}")}else{format!("a51-{}-field-{ordinal}",locale.code())};
+                    let labels=capture(&app,&mut tree,&tag);
+                    eprintln!("AUDIT51 {locale:?} target slot={slot} ordinal={ordinal} prior={old_id} incoming={incoming} modal={labels:?}");
+                    for expected in expected_context(locale,ordinal,old_id,incoming,&org.2){assert!(labels.contains(&expected),"complete actual identity {expected:?} missing in {labels:?}");}
+                    assert_eq!(db.list_board_cards(board).unwrap(),before);
+                    click(&mut app,&mut tree,UiKey::BoardCancel,false);assert!(app.board_ux.adaptive_confirm.is_none());assert_eq!(db.list_board_cards(board).unwrap(),before);
+                }
+            }
+            assert_eq!(db.list_world_objects(org.0).unwrap(),world_before);assert_eq!(db.list_board_cards(board).unwrap().iter().find(|c|c.id==neighbor).unwrap().extra_json,"{}");
+            assert_eq!(AdaptiveFields::read(&saved.extra_json).unwrap().get(text_id).unwrap().value,fields.get(text_id).unwrap().value);
+            assert_eq!(fields.get(empty_id).unwrap().value,AdaptiveValue::Empty);
+            // Long authored target label and existing multiline content are
+            // wrapped in the confirmation rather than silently truncated.
+            app.settings.language=Locale::En;send(&mut app,Message::Tool(Tool::SetDark));
+            drop_slot(&mut app,&mut tree,text_id,incoming,&org.2);let labels=capture(&app,&mut tree,"a51-long-text-target");
+            let field=crate::i18n_catalog::format(Locale::En,UiKey::AdaptiveReplaceNamedField,&[("p0","3"),("p1",&title)]).unwrap();
+            assert!(labels.contains(&field),"full authored label absent {labels:?}");
+            assert!(labels.iter().any(|s|s.starts_with("Current text: Authored text Ω 漢字")&&s.contains("Second line")));
+            assert!(labels.iter().any(|s|s.contains(&format!("[#{incoming}]"))));
+            click(&mut app,&mut tree,UiKey::BoardCancel,false);assert_eq!(db.list_board_cards(board).unwrap(),before);
+            // Deliberate native Replace changes only the clicked stable slot,
+            // not the other identically labeled slot, authored text or node.
+            drop_slot(&mut app,&mut tree,2,incoming,&org.2);let stale_request=app.board_ux.adaptive_confirm.as_ref().unwrap().request;
+            click(&mut app,&mut tree,UiKey::BoardReplace,true);assert!(app.board_ux.adaptive_confirm.is_none());
+            let after=db.list_board_cards(board).unwrap();
+            let changed=after.iter().find(|c|c.id==id).unwrap();let mut expected=fields.clone();
+            expected.slots.iter_mut().find(|r|r.slot_id==2).unwrap().value=AdaptiveValue::World{world_object_id:incoming};
+            assert_eq!(AdaptiveFields::read(&changed.extra_json).unwrap(),expected);
+            let mut geometry=changed.clone();geometry.extra_json=saved.extra_json.clone();assert_eq!(geometry,saved);
+            assert_eq!(after.iter().find(|c|c.id==neighbor),before.iter().find(|c|c.id==neighbor));assert_eq!(after.len(),before.len());assert_eq!(db.list_world_objects(org.0).unwrap(),world_before);
+            toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,"a51-after-replace");
+            // Actual World save and scoped native image picker completion
+            // refresh the live link without altering board-local field data.
+            send(&mut app,Message::ObjectSelect(incoming));let renamed="Updated organization 資料";
+            send(&mut app,Message::ObjectNameInput(renamed.into()));send(&mut app,Message::WorldAction(WorldAction::SaveObject));
+            assert_eq!(app.graph_adaptive_displays[&incoming].name,renamed);
+            let replacement_art=dir.path().join("updated-org.png");image::RgbaImage::from_pixel(31,23,image::Rgba([190,130,45,255])).save(&replacement_art).unwrap();
+            let retry=Message::WorldAction(WorldAction::PickImage);let request=app.begin_image_pick(&retry).expect("live scoped World image dialog");
+            send(&mut app,Message::ImagePicked(request,Box::new(retry),Some(replacement_art)));
+            assert_eq!(app.graph_adaptive_displays[&incoming].image.as_ref().unwrap().1,(31,23));assert_eq!(db.list_board_cards(board).unwrap(),after);
+            if app.object_window{send(&mut app,Message::ObjectWindowClose);}
+            toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,"a51-live-world-refresh");
+            // A stale captured source or previous request cannot replace a
+            // different occupied slot, even after the confirmation opens.
+            select(&mut app,org.0,false);drop_slot(&mut app,&mut tree,1,incoming,renamed);
+            let (_request,scope)={let p=app.board_ux.adaptive_confirm.as_ref().unwrap();(p.request,p.scope)};
+            send(&mut app,Message::AdaptiveDropConfirm{request:stale_request,scope,accept:true});assert_eq!(db.list_board_cards(board).unwrap(),after);
+            db.update_world_object(incoming,&WorldObjectPatch{name:Some("External rename QA".into()),..Default::default()}).unwrap();
+            click(&mut app,&mut tree,UiKey::BoardReplace,true);assert!(app.board_ux.adaptive_confirm.is_some());assert_eq!(db.list_board_cards(board).unwrap(),after);
+            let stale_labels=capture(&app,&mut tree,"a51-stale-source");assert!(!stale_labels.iter().any(|s|s==tr(Locale::En,UiKey::BoardReplace)));
+            click(&mut app,&mut tree,UiKey::BoardClose,false);assert!(app.board_ux.adaptive_confirm.is_none());assert_eq!(db.list_board_cards(board).unwrap(),after);
+            assert_eq!(app.graph_adaptive_displays[&incoming].name,"External rename QA");
+            assert_eq!(db.get_world_object(incoming).unwrap().unwrap().name,"External rename QA");
+            drop(app);let mut reopened=open(&path);send(&mut reopened,Message::TreeSelect(space));
+            assert_eq!(db.list_board_cards(board).unwrap(),after);let saved_reopened=reopened.graph_cards.iter().find(|c|c.id==id).unwrap();
+            assert_eq!(AdaptiveFields::read(&saved_reopened.extra_json).unwrap(),expected);
+            assert_eq!(reopened.graph_adaptive_displays[&incoming].name,"External rename QA");assert_eq!(reopened.graph_adaptive_displays[&incoming].image.as_ref().unwrap().1,(31,23));
+            assert_eq!(db.connection().query_row("PRAGMA integrity_check",[],|row|row.get::<_,String>(0)).unwrap(),"ok");
+            eprintln!("AUDIT51 AFTER native duplicate identity five locales, exact cancel/replace, long target wrap, live name/image refresh, stale source rejection, reopen and DB integrity PASS");
+
+        });
+    }
+
+
+    #[test]
+    fn actual_audit51_long_confirmation_scroll_keeps_actions_and_full_authored_identity(){
+        use crate::i18n::Locale;
+        use crate::i18n_catalog::{UiKey,tr};
+        use writer_world_core::board_adaptive::AdaptiveFields;
+        let(dir,path,_page,space,_map,objects)=fixture();
+        crate::settings::with_test_file(dir.path().join("adaptive-long-settings.json"),||{
+            let db=ProjectDatabase::open(&path).unwrap();let mut app=open(&path);
+            let size=Size::new(1500.,800.);let win=app.main_window_id.unwrap();
+            send(&mut app,Message::WindowResized(win,size.width,size.height));send(&mut app,Message::Tool(Tool::SetDark));
+            app.settings.language=Locale::En;send(&mut app,Message::TreeSelect(space));let board=app.board_file_drop_scope().unwrap().board;
+            let org=&objects[3];let category=db.list_categories().unwrap().into_iter().find(|c|c.id==org.0).unwrap();
+            let prior=format!("{} PRIOR-END 資料","Very long original organization name ".repeat(14));
+            let incoming_name=format!("{} INCOMING-END 漢字","Very long incoming organization name ".repeat(14));
+            db.update_world_object(org.1,&WorldObjectPatch{name:Some(prior.clone()),..Default::default()}).unwrap();
+            let incoming=db.create_world_object(org.0,&incoming_name).unwrap();
+            let id=db.create_board_card(board,"Hero QA","character",75.,65.).unwrap();
+            let original=db.list_board_cards(board).unwrap().into_iter().find(|c|c.id==id).unwrap();
+            let linked=db.attach_world_to_board_adaptive_verified(space,&original,&db.get_world_object(org.1).unwrap().unwrap(),&category,None,false).unwrap();
+            let label=format!("{} LABEL-END 資料","Very long authored custom field label ".repeat(14));assert!(label.len()<1024);
+            let mut fields=AdaptiveFields::read(&linked.extra_json).unwrap();fields.rename(1,label.clone()).unwrap();
+            let saved=db.save_board_adaptive_verified(space,&linked,&fields).unwrap();
+            let before=db.list_board_cards(board).unwrap();let world_before=db.list_world_objects(org.0).unwrap();
+            app.load_graph();app.board_zoom=0.75;app.graph_offset=(0.,0.);app.board_entry_fit_pending=None;
+            let scope=app.board_file_drop_scope().unwrap();
+            crate::i18n_catalog::with_locale(Locale::En,||app.attach_adaptive_drop(scope,saved,db.get_world_object(incoming).unwrap().unwrap(),category.clone(),board_adaptive_canvas::DropTarget::Slot(1))).unwrap();
+            let mut tree=Tree::empty();
+            let labels=|app:&App,tree:&mut Tree|toolbar_dropdown::tests::format_labels(app,tree,size);
+            let button_at=|labels:&[(String,Rectangle)],key:UiKey|{
+                let p=labels.iter().find(|(t,r)|t==tr(Locale::En,key)&&r.x>=0.&&r.y>=0.&&r.x+r.width<=size.width&&r.y+r.height<=size.height).expect("actual reachable action").1;
+                p.center()
+            };
+            let top=labels(&app,&mut tree);
+            let cancel_at=button_at(&top,UiKey::BoardCancel);let replace_at=button_at(&top,UiKey::BoardReplace);
+            let field=crate::i18n_catalog::format(Locale::En,UiKey::AdaptiveReplaceNamedField,&[("p0","1"),("p1",&label)]).unwrap();
+            let old=crate::i18n_catalog::format(Locale::En,UiKey::AdaptiveReplaceCurrentObject,&[("p0",&format!("[#{}] {}",org.1,prior))]).unwrap();
+            let ask=crate::i18n_catalog::with_locale(Locale::En,||crate::i18n_catalog::format(Locale::En,UiKey::AdaptiveReplaceQuestion,&[("p0",&format!("[#{incoming}] {incoming_name}")),("p1",world_form::category_label(&category))]).unwrap());
+            let field_top=top.iter().find(|(s,_)|s==&field).expect("actual full wrapped field title").1;
+            let origin=app.measured_float_origin(FloatKind::BoardCard);let at=Point::new(origin.0+220.,origin.1+130.);
+            toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,"a51-long-scroll-top");
+            let zoom=app.board_zoom;
+            let (st,msgs)=toolbar_dropdown::tests::event_at(&app,&mut tree,size,at,Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Lines{x:0.,y:-100.}}));
+            assert_eq!(st,event::Status::Captured);for m in msgs{send(&mut app,m);}
+            let bottom=labels(&app,&mut tree);
+            let prior_row=bottom.iter().find(|(s,_)|s==&old);
+            let question=bottom.iter().find(|(s,_)|s==&ask).expect("actual full incoming title after scrolling");
+            assert!(question.1.y<replace_at.y,"incoming identity fits before pinned actions {:?}",question.1);
+            // The floating scrollbar must not cover the last glyphs of
+            // any wrapped line. The modal's internal right edge is inset
+            // by its padding; reserve a further 14px content margin.
+            assert!(question.1.x+question.1.width<=origin.0+460.-26.+0.5,"actual incoming text overlaps scrollbar {:?}",question.1);
+            // The same wrapping labels move up with the scroll area, but
+            // both native actions stay at the original screen coordinates.
+            if let Some((_,bounds))=bottom.iter().find(|(s,_)|s==&field){assert!(bounds.y<field_top.y-1.);}
+            else{assert!(prior_row.is_some()||question.1.height>0.);}
+            assert_eq!(button_at(&bottom,UiKey::BoardCancel),cancel_at);assert_eq!(button_at(&bottom,UiKey::BoardReplace),replace_at);assert_eq!(app.board_zoom,zoom);
+            toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,"a51-long-scroll-bottom");
+            let messages=toolbar_dropdown::tests::click(&app,&mut tree,size,cancel_at);assert!(messages.iter().any(|m|matches!(m,Message::AdaptiveDropConfirm{accept:false,..})));for m in messages{send(&mut app,m);}
+            assert!(app.board_ux.adaptive_confirm.is_none());assert_eq!(db.list_board_cards(board).unwrap(),before);assert_eq!(db.list_world_objects(org.0).unwrap(),world_before);
+            eprintln!("AUDIT51 long full authored names/title scroll, pinned native actions and cancel PASS");
         });
     }
 
@@ -2790,7 +3296,8 @@ mod tests {
                         let (x,y)=match &message{Message::BoardTextFileDropped{x,y,..}=>(*x,*y),_=>unreachable!()};
                         if app.graph_cards.iter().any(|c|node_contains(c,Point::new(x as f32,y as f32))){continue;}
                         let Some(position)=blank_drop_position(&app.graph_cards,"page",(x,y),app.board_zoom,Some((view,app.graph_offset)))else{continue;};
-                        let prototype=BoardCard{card_type:"page".into(),width:360.,height:230.,x:position.0,y:position.1,..Default::default()};
+                        let(width,height)=new_story_dimensions("page").unwrap();
+                        let prototype=BoardCard{card_type:"page".into(),width,height,x:position.0,y:position.1,..Default::default()};
                         if !drop_card_parts(&prototype,app.board_zoom).into_iter().flatten().all(|r|{
                             let left=r.x+app.graph_offset.0;let top=r.y+app.graph_offset.1;
                             left>=0.&&top>=0.&&left+r.width<=view.width&&top+r.height<=view.height

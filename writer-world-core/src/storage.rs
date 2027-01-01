@@ -16,6 +16,23 @@ use crate::error::{Error, Result};
 use crate::models::*;
 use crate::story_graph::Utterance;
 
+/// A narrow, authored-name-only result for the map route World search.
+pub const WORLD_SEARCH_PAGE_SIZE:usize=8;
+#[derive(Debug,Clone)]
+pub struct WorldSearchRow{pub id:i64,pub category:String,pub name:String}
+pub struct WorldSearchPage{pub rows:Vec<WorldSearchRow>,pub total:usize,pub page:usize}
+fn world_search_row(row:&Row<'_>)->rusqlite::Result<WorldSearchRow>{
+    Ok(WorldSearchRow{id:row.get(0)?,category:row.get(1)?,name:row.get(2)?})
+}
+fn world_search_matches(row:&WorldSearchRow,query:&str,exact_id:Option<i64>)->bool{
+    if let Some(id)=exact_id{return row.id==id;}
+    query.is_empty() || row.id.to_string()==query || row.name.to_lowercase().contains(query)
+        ||row.category.to_lowercase().contains(query)
+}
+fn world_search_exact_id(query:&str)->Option<i64>{
+    query.strip_prefix("[#").and_then(|v|v.strip_suffix(']')).or_else(||query.strip_prefix('#')).and_then(|v|v.parse().ok())
+}
+
 pub const DEFAULT_CATEGORIES: [&str; 5] = ["Персонажи", "Локации", "Предметы", "Организации", "Крафты"];
 /// The painted card set is no longer the set that would receive this drop.
 pub const BOARD_DROP_CHANGED: &str = "Доска изменилась. Повторите перетаскивание.";
@@ -900,6 +917,12 @@ impl ProjectDatabase {
     /// Открывает проект (создаёт, если файла нет) и при необходимости мигрирует схему.
     /// Повреждённый файл не изменяется: при ошибке соединение просто закрывается.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_initial_board_title(path,"Основная доска")
+    }
+
+    /// The caller creating a fresh project can name the initial empty board.
+    /// No existing board is ever renamed; migrated projects keep their data.
+    pub fn open_with_initial_board_title(path:impl AsRef<Path>,initial_board_title:&str)->Result<Self>{
         let path = absolute_path(path.as_ref())?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -907,7 +930,7 @@ impl ProjectDatabase {
         let conn = Connection::open(&path)?;
         let db = ProjectDatabase { path, conn, active_board: Default::default(), active_map: Default::default() };
         db.conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
-        db.initialize(false)?;
+        db.initialize(false,initial_board_title)?;
         Ok(db)
     }
 
@@ -935,7 +958,7 @@ impl ProjectDatabase {
         // The first read and migration share one transaction. If a different
         // connection changed the schema between the preflight and this opening,
         // reject it; if it changes after the read, SQLite will reject the write.
-        db.initialize(true)?;
+        db.initialize(true,"Основная доска")?;
         db.conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         Ok(db)
     }
@@ -957,7 +980,7 @@ impl ProjectDatabase {
         &self.conn
     }
 
-    fn initialize(&self, validate_existing: bool) -> Result<()> {
+    fn initialize(&self, validate_existing: bool, initial_board_title:&str) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         if validate_existing { validate_existing_manuscript(&tx)?; }
         tx.execute_batch(SCHEMA)?;
@@ -981,7 +1004,7 @@ impl ProjectDatabase {
         }
         let boards: i64 = tx.query_row("SELECT COUNT(*) FROM boards", [], |r| r.get(0))?;
         if boards == 0 {
-            tx.execute("INSERT INTO boards(title) VALUES(?1)", params!["Основная доска"])?;
+            tx.execute("INSERT INTO boards(title) VALUES(?1)",params![initial_board_title])?;
         }
         tx.commit()?;
         Ok(())
@@ -1291,11 +1314,15 @@ impl ProjectDatabase {
     /// Explicit local draft copy after a text-source conflict; same root-level
     /// recovery policy as a deleted page. Never update the original source row.
     pub fn recover_conflicted_page(&self, source_id: i64, expected: &str, content: &str) -> Result<i64> {
+        self.recover_conflicted_page_named(source_id,expected,content,"Копия черновика")
+    }
+
+    pub fn recover_conflicted_page_named(&self,source_id:i64,expected:&str,content:&str,title:&str)->Result<i64>{
         let tx = self.conn.unchecked_transaction()?;
         if Self::text_page_source_on(&tx,source_id,expected)? == TextPageSource::Current {
             return Err(Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreRecoveredOriginalSaveNormally, "Исходная версия восстановлена. Сохраните черновик обычным способом.", vec![])));
         }
-        let id = Self::insert_recovered_text(&tx,source_id,"Копия черновика",content)?;
+        let id = Self::insert_recovered_text(&tx,source_id,title,content)?;
         tx.commit()?;
         Ok(id)
     }
@@ -1760,6 +1787,38 @@ impl ProjectDatabase {
 
     // ---- Объекты мира ------------------------------------------------------------
 
+    /// Threshold-only query; it does not enumerate every object or load rich data.
+    pub fn world_search_large(&self,threshold:usize)->Result<bool>{
+        let limit=i64::try_from(threshold.saturating_add(1)).unwrap_or(i64::MAX);
+        let n=self.conn.query_row("SELECT count(*) FROM (SELECT o.id FROM world_objects o JOIN world_categories c ON c.id=o.category_id LIMIT ?1)",[limit],|row|row.get::<_,i64>(0))?;
+        Ok(n as usize>threshold)
+    }
+    pub fn world_search_row(&self,id:i64)->Result<Option<WorldSearchRow>>{
+        Ok(self.conn.query_row("SELECT o.id,c.name,o.name FROM world_objects o JOIN world_categories c ON c.id=o.category_id WHERE o.id=?1",[id],world_search_row).optional()?)
+    }
+    /// Preserve full authored search semantics and stable order, with only
+    /// eight result rows retained. No description/image/JSON loading; no
+    /// external index or schema change. Every matching row is reachable.
+    pub fn world_search_page(&self,query:&str,requested:usize)->Result<WorldSearchPage>{
+        let query=query.trim().to_lowercase();
+        let exact=world_search_exact_id(&query);
+        let mut stmt=self.conn.prepare("SELECT o.id,c.name,o.name FROM world_objects o JOIN world_categories c ON c.id=o.category_id ORDER BY c.sort_order,c.name COLLATE NOCASE,c.id,o.sort_order,o.name COLLATE NOCASE,o.id")?;
+        let scan=|stmt:&mut rusqlite::Statement<'_>,page:usize|->Result<WorldSearchPage>{
+            let start=page.saturating_mul(WORLD_SEARCH_PAGE_SIZE);
+            let mut rows=Vec::with_capacity(WORLD_SEARCH_PAGE_SIZE);let mut total=0usize;
+            let mut cursor=stmt.query([])?;
+            while let Some(row)=cursor.next()?{
+                let row=world_search_row(row)?;
+                if !world_search_matches(&row,&query,exact){continue;}
+                if total>=start&&rows.len()<WORLD_SEARCH_PAGE_SIZE{rows.push(row);}
+                total=total.saturating_add(1);
+            }
+            Ok(WorldSearchPage{rows,total,page})
+        };
+        let result=scan(&mut stmt,requested)?;
+        let last=result.total.saturating_sub(1)/WORLD_SEARCH_PAGE_SIZE;
+        if requested>last{scan(&mut stmt,last)}else{Ok(result)}
+    }
     pub fn list_world_objects(&self, category_id: i64) -> Result<Vec<WorldObject>> {
         let mut stmt = self.conn.prepare(
             "SELECT * FROM world_objects WHERE category_id = ?1 ORDER BY sort_order, name COLLATE NOCASE",
@@ -1822,6 +1881,10 @@ impl ProjectDatabase {
     /// Atomically duplicate the exact persisted source without an intermediate
     /// empty object. A delayed or concurrent edit invalidates the snapshot.
     pub fn duplicate_world_object_verified(&self, source: &WorldObject) -> Result<WorldObject> {
+        self.duplicate_world_object_named_verified(source,&format!("{} — копия",source.name))
+    }
+
+    pub fn duplicate_world_object_named_verified(&self,source:&WorldObject,name:&str)->Result<WorldObject>{
         let tx = self.conn.unchecked_transaction()?;
         let original = tx.query_row("SELECT * FROM world_objects WHERE id=?1", [source.id], world_object_from_row).optional()?;
         if original.as_ref() != Some(source) {
@@ -1830,7 +1893,6 @@ impl ProjectDatabase {
         let next: i64 = tx.query_row(
             "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM world_objects WHERE category_id = ?1",
             [source.category_id], |r| r.get(0))?;
-        let name = format!("{} — копия", source.name);
         let before = tx.total_changes();
         if tx.execute("INSERT INTO world_objects(category_id,name,short_description,description,image_path,extra_json,sort_order) VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![source.category_id, name, source.short_description, source.description,
@@ -1842,7 +1904,7 @@ impl ProjectDatabase {
             .optional()?.ok_or_else(|| Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreObjectCopyDisappeared, "Копия объекта исчезла во время создания", vec![])))?;
         let mut expected = source.clone();
         expected.id = id;
-        expected.name = name;
+        expected.name = name.to_owned();
         expected.sort_order = next;
         expected.created_at = actual.created_at.clone();
         expected.updated_at = actual.updated_at.clone();
@@ -2140,13 +2202,22 @@ impl ProjectDatabase {
     /// ownership metadata. The first legacy/default board is borrowed, never
     /// registered as owned; existing project boards are not retroactively marked.
     pub fn create_space_file_verified(&self, parent_id: Option<i64>) -> Result<i64> {
+        self.create_space_file_named_verified(parent_id,"Пространство")
+    }
+
+    /// The app supplies its current localized generated display title.
+    /// The transaction still verifies exact IDs, binding, title and ownership.
+    pub fn create_space_file_named_verified(&self, parent_id: Option<i64>, title:&str) -> Result<i64> {
         let tx = self.conn.unchecked_transaction()?;
-        let (id, _) = Self::create_space_file_in_transaction(&tx, parent_id)?;
+        let (id, _) = Self::create_space_file_in_transaction(&tx, parent_id,title)?;
         tx.commit()?;
         Ok(id)
     }
 
-    fn create_space_file_in_transaction(tx: &Connection, parent_id: Option<i64>) -> Result<(i64, i64)> {
+    fn create_space_file_in_transaction(tx: &Connection, parent_id: Option<i64>, title:&str) -> Result<(i64, i64)> {
+        if title.trim().is_empty()||title.contains('\0')||title.len()>1024{
+            return Err(Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreInvalidPageData, "Некорректные данные страницы.", vec![])));
+        }
         let flag: Option<String> = tx.query_row("SELECT value FROM project_meta WHERE key = 'ww_first_space'", [], |r| r.get(0)).optional()?;
         let retired = match flag.as_deref() {
             None => false,
@@ -2164,18 +2235,18 @@ impl ProjectDatabase {
         let (board, owned) = if let Some(board) = legacy {
             (board, false)
         } else {
-            if tx.execute("INSERT INTO boards(title) VALUES('Пространство')", [])? != 1 {
+            if tx.execute("INSERT INTO boards(title) VALUES(?1)", [title])? != 1 {
                 return Err(Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreSpaceBoardNotCreated, "Доска пространства не создана", vec![])));
             }
             let board_id = tx.last_insert_rowid();
             let board = tx.query_row("SELECT * FROM boards WHERE id = ?1", [board_id], board_from_row).optional()?
-                .filter(|b| b.title == "Пространство")
+                .filter(|b| b.title == title)
                 .ok_or_else(|| Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreNewBoardVerifyFailed, "Не удалось проверить новую доску", vec![])))?;
             (board, true)
         };
         let marker = format!("{SPACE_FILE_PREFIX}{}", board.id);
-        if tx.execute("INSERT INTO pages(parent_id, node_type, title, content, sort_order) VALUES(?1, 'page', 'Пространство', ?2, ?3)",
-            params![parent_id, marker, sort_order])? != 1
+        if tx.execute("INSERT INTO pages(parent_id, node_type, title, content, sort_order) VALUES(?1, 'page', ?2, ?3, ?4)",
+            params![parent_id,title,marker,sort_order])? != 1
         {
             return Err(Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreWorkspaceFileNotCreated, "Файл пространства не создан", vec![])));
         }
@@ -2203,7 +2274,7 @@ impl ProjectDatabase {
                 |r| r.get::<_, String>(0)).optional()? == Some(value),
             None => true,
         };
-        if !page.is_some_and(|p| p.node_type == "page" && p.title == "Пространство"
+        if !page.is_some_and(|p| p.node_type == "page" && p.title == title
             && p.parent_id == parent_id && p.sort_order == sort_order && p.content == marker)
             || !exact_board || flag.as_deref() != Some("true") || !exact_owner
             || tx.total_changes().checked_sub(before) != Some(expected)
@@ -2217,6 +2288,13 @@ impl ProjectDatabase {
     /// workspace is the first actual mutation of a blank atlas; its file,
     /// flag and content must either all be committed or all be rolled back.
     pub fn create_map_file_verified(&self, parent_id: Option<i64>, initial: Option<serde_json::Value>) -> Result<(i64, String)> {
+        self.create_map_file_named_verified(parent_id,initial,"Карта")
+    }
+
+    pub fn create_map_file_named_verified(&self, parent_id:Option<i64>, initial:Option<serde_json::Value>, title:&str) -> Result<(i64,String)> {
+        if title.trim().is_empty()||title.contains('\0')||title.len()>1024{
+            return Err(Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreInvalidPageData, "Некорректные данные страницы.", vec![])));
+        }
         let tx = self.conn.unchecked_transaction()?;
         let existing: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pages WHERE node_type = 'page' AND substr(content, 1, 7) = 'ww:map:')",
@@ -2240,8 +2318,8 @@ impl ProjectDatabase {
         let sort_order: i64 = tx.query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM pages WHERE parent_id IS ?1",
             [parent_id], |r| r.get(0))?;
         let before = tx.total_changes();
-        if tx.execute("INSERT INTO pages(parent_id, node_type, title, sort_order) VALUES(?1, 'page', 'Карта', ?2)",
-            params![parent_id, sort_order])? != 1 {
+        if tx.execute("INSERT INTO pages(parent_id, node_type, title, sort_order) VALUES(?1, 'page', ?2, ?3)",
+            params![parent_id,title,sort_order])? != 1 {
             return Err(Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreMapFileNotCreated, "Файл карты не создан", vec![])));
         }
         let id = tx.last_insert_rowid();
@@ -2270,7 +2348,7 @@ impl ProjectDatabase {
             Some((key, encoded)) => tx.query_row("SELECT value = ?2 FROM project_meta WHERE key = ?1", params![key, encoded], |r| r.get::<_, bool>(0)).optional()? == Some(true),
             None => true,
         };
-        if !page.is_some_and(|p| p.node_type == "page" && p.title == "Карта" && p.parent_id == parent_id && p.sort_order == sort_order && p.content == marker)
+        if !page.is_some_and(|p| p.node_type == "page" && p.title == title && p.parent_id == parent_id && p.sort_order == sort_order && p.content == marker)
             || flag.as_deref() != Some("true") || !exact_workspace
             || tx.total_changes().checked_sub(before) != Some(expected_writes)
         {
@@ -2312,10 +2390,20 @@ impl ProjectDatabase {
     }
 
     pub fn create_board_card(&self, board_id: i64, title: &str, card_type: &str, x: f64, y: f64) -> Result<i64> {
+        self.create_board_card_with_dimensions(board_id,title,card_type,x,y,(360.,230.))
+    }
+
+    /// The caller already owns the transaction (e.g. automatic branches).
+    /// The generic legacy constructor above retains its original dimensions.
+    pub fn create_board_card_with_dimensions(&self, board_id: i64, title: &str, card_type: &str, x: f64, y: f64, dimensions:(f64,f64)) -> Result<i64> {
+        let (width,height)=dimensions;
+        if !width.is_finite()||!height.is_finite()||width<=0.||height<=0.{
+            return Err(Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreInvalidCardSizePosition, "Некорректный размер или положение карточки.", vec![])));
+        }
         if self.conn.execute(
             "INSERT INTO board_cards(board_id, card_type, title, x, y, width, height) \
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![board_id, card_type, title, x, y, 360.0_f64, 230.0_f64],
+            params![board_id, card_type, title, x, y, width, height],
         )? != 1 {
             return Err(Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreCardNotCreated, "Карточка не создана.", vec![])));
         }
@@ -2689,13 +2777,14 @@ impl ProjectDatabase {
         let tx=self.conn.unchecked_transaction()?;
         Self::verify_board_scope(&tx,space_id,board_id)?;
         if let Some(expected)=expected{Self::verify_board_drop_cards(&tx,board_id,expected)?;}
+        let (width,height)=crate::story_graph::new_board_card_dimensions("page").expect("page layout");
         let before=tx.total_changes();
-        let count=tx.execute("INSERT INTO board_cards(board_id,card_type,title,content,x,y,width,height,extra_json) VALUES(?1,'page',?2,?3,?4,?5,360,230,?6)",
-            params![board_id,title,text,x,y,raw])?;
+        let count=tx.execute("INSERT INTO board_cards(board_id,card_type,title,content,x,y,width,height,extra_json) VALUES(?1,'page',?2,?3,?4,?5,?6,?7,?8)",
+            params![board_id,title,text,x,y,width,height,raw])?;
         let id=tx.last_insert_rowid();
         let actual=tx.query_row("SELECT * FROM board_cards WHERE id=?1",[id],card_from_row).optional()?;
         if count!=1||tx.total_changes().checked_sub(before)!=Some(1)||!actual.is_some_and(|c|
-            c.board_id==board_id&&c.card_type=="page"&&c.title==title&&c.content==text&&c.x==x&&c.y==y&&c.width==360.0&&c.height==230.0
+            c.board_id==board_id&&c.card_type=="page"&&c.title==title&&c.content==text&&c.x==x&&c.y==y&&c.width==width&&c.height==height
                 &&c.extra_json==raw&&c.linked_object_id.is_none()&&c.linked_object_type.is_empty()){
             return Err(Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CorePageCreationVerifyFailed, "Не удалось проверить создание страницы.", vec![])));
         }
@@ -2730,13 +2819,18 @@ impl ProjectDatabase {
     pub fn create_world_linked_card_at_end_verified(&self, target: Option<(i64, i64)>,
         object: &WorldObject, category: &str, kind: &str, content: &str,
         extra_json: &str) -> Result<(i64, i64, i64)> {
+        self.create_world_linked_card_at_end_named_space_verified(target,object,category,kind,content,extra_json,"Пространство")
+    }
+
+    pub fn create_world_linked_card_at_end_named_space_verified(&self,target:Option<(i64,i64)>,
+        object:&WorldObject,category:&str,kind:&str,content:&str,extra_json:&str,space_title:&str)->Result<(i64,i64,i64)>{
         let tx = self.conn.unchecked_transaction()?;
         let (space, board) = match target {
             Some(target) => target,
             None => {
                 let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pages WHERE substr(content, 1, 9) = 'ww:space:')", [], |r|r.get(0))?;
                 if existing { return Err(Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreWorkspaceChanged, "Пространство изменилось. Откройте его заново.", vec![]))); }
-                Self::create_space_file_in_transaction(&tx, None)?
+                Self::create_space_file_in_transaction(&tx,None,space_title)?
             }
         };
         let cards = self.list_board_cards(board)?;
@@ -2775,15 +2869,16 @@ impl ProjectDatabase {
         if serde_json::from_str::<serde_json::Value>(extra_json).ok().is_some_and(|v|v.get(crate::board_adaptive::KEY).is_some()){
             return Err(Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreAdaptiveFreshCardSeparate, "Пользовательские поля должны добавляться в созданную карточку отдельно.", vec![])));
         }
+        let (width,height)=crate::story_graph::new_board_card_dimensions(kind).unwrap_or((360.,230.));
         let before = tx.total_changes();
-        if tx.execute("INSERT INTO board_cards(board_id,card_type,title,content,x,y,width,height,linked_object_type,linked_object_id,extra_json) VALUES(?1,?2,?3,?4,?5,?6,360,230,'world',?7,?8)",
-            params![board,kind,object.name,content,x,y,object.id,extra_json])? != 1 {
+        if tx.execute("INSERT INTO board_cards(board_id,card_type,title,content,x,y,width,height,linked_object_type,linked_object_id,extra_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'world',?9,?10)",
+            params![board,kind,object.name,content,x,y,width,height,object.id,extra_json])? != 1 {
             return Err(Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreCardCreationRejected, "Создание карточки отклонено", vec![])));
         }
         let id = tx.last_insert_rowid();
         let actual = tx.query_row("SELECT * FROM board_cards WHERE id=?1", [id], card_from_row).optional()?;
         if !actual.is_some_and(|c| c.board_id==board && c.card_type==kind && c.title==object.name
-            && c.content==content && c.x==x && c.y==y && c.width==360.0 && c.height==230.0
+            && c.content==content && c.x==x && c.y==y && c.width==width && c.height==height
             && c.linked_object_type=="world" && c.linked_object_id==Some(object.id) && c.extra_json==extra_json)
             || tx.total_changes().checked_sub(before) != Some(1) {
             return Err(Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreLinkedCardCreationVerifyFailed, "Не удалось проверить создание связанной карточки", vec![])));
@@ -2802,8 +2897,15 @@ impl ProjectDatabase {
         start_x: f64,
         start_y: f64,
     ) -> Result<(i64, Vec<i64>)> {
+        let line_titles:Vec<_>=(1..=utterances.len()).map(|i|format!("Реплика {i}")).collect();
+        let summary=format!("Реплик в цепочке: {}",utterances.len());
+        self.create_dialogue_sequence_named(board_id,title,purpose,utterances,start_x,start_y,&line_titles,&summary)
+    }
+
+    pub fn create_dialogue_sequence_named(&self,board_id:i64,title:&str,purpose:&str,utterances:&[Utterance],
+        start_x:f64,start_y:f64,line_titles:&[String],summary:&str)->Result<(i64,Vec<i64>)>{
         let title = title.trim();
-        if title.is_empty() {
+        if title.is_empty() || line_titles.len()!=utterances.len() || line_titles.iter().any(|name|name.trim().is_empty()||name.contains('\0')) {
             return Err(Error::validation(crate::error::ValidationMessage::localized(crate::error::DiagnosticCode::CoreDialogueNameRequired, "Введите название диалога.", vec![])));
         }
         if utterances.is_empty() {
@@ -2821,26 +2923,28 @@ impl ProjectDatabase {
             .unwrap_or("#E5EDF2");
         let dialogue_extra = serde_json::json!({
             "dialogue_purpose": purpose.trim(),
-            "short_description": format!("Реплик в цепочке: {}", utterances.len()),
+            "short_description": summary,
         });
         let dialogue_extra = serde_json::to_string(&dialogue_extra)?;
 
+        let (dialogue_w,dialogue_h)=crate::story_graph::new_board_card_dimensions("dialogue").expect("dialogue layout");
+        let (line_w,line_h)=crate::story_graph::new_board_card_dimensions("line").expect("line layout");
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO board_cards(
                 board_id, card_type, title, content, x, y, width, height, color,
                 linked_object_type, linked_object_id, extra_json
-             ) VALUES(?1, 'dialogue', ?2, '', ?3, ?4, 360, 230, ?5, '', NULL, ?6)",
-            params![board_id, title, start_x, start_y, dialogue_color, dialogue_extra],
+             ) VALUES(?1, 'dialogue', ?2, '', ?3, ?4, ?5, ?6, ?7, '', NULL, ?8)",
+            params![board_id, title, start_x, start_y,dialogue_w,dialogue_h,dialogue_color,dialogue_extra],
         )?;
         let dialogue_id = tx.last_insert_rowid();
 
         let mut line_ids = Vec::with_capacity(utterances.len());
         let mut previous_id = dialogue_id;
-        // В приложении карточки имеют ширину 360 px; между карточками оставляем 110 px.
+        // Retain the established imported chain positions.
         let spacing_x = 470.0_f64;
         for (index, utterance) in utterances.iter().enumerate() {
-            let line_title = format!("Реплика {}", index + 1);
+            let line_title = &line_titles[index];
             let extra = serde_json::json!({
                 "speaker": utterance.speaker,
                 "dialogue_text": utterance.dialogue_text,
@@ -2853,8 +2957,8 @@ impl ProjectDatabase {
                 "INSERT INTO board_cards(
                     board_id, card_type, title, content, x, y, width, height, color,
                     linked_object_type, linked_object_id, extra_json
-                 ) VALUES(?1, 'line', ?2, '', ?3, ?4, 360, 230, ?5, '', NULL, ?6)",
-                params![board_id, line_title, x, start_y, line_color, extra],
+                 ) VALUES(?1, 'line', ?2, '', ?3, ?4, ?5, ?6, ?7, '', NULL, ?8)",
+                params![board_id,line_title,x,start_y,line_w,line_h,line_color,extra],
             )?;
             let line_id = tx.last_insert_rowid();
             tx.execute(

@@ -435,7 +435,9 @@ mod tests{
                         }
                     }
                     capture(&app,&mut tree,&format!("{tag}-strip"));
-                    start(&mut app,&mut tree,mode);
+                    let(_,ring)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,pen_rect,
+                        |m|if mode==TabKind::Editor{matches!(m.ink_intent(),Some(Action::PaletteRing))}else{matches!(m.map_ink_intent(),Message::MapPaletteRing)});
+                    let _=app.update(ring);settle(&mut app);
                     assert!(if mode==TabKind::Editor{app.ink.panel_visible()}else{app.map_studio.brush_palette_open});
                     toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,&format!("{tag}-palette"));
                     let messages=toolbar_dropdown::tests::click(&app,&mut tree,size,Point::new(800.,650.));
@@ -700,6 +702,154 @@ mod tests{
         }
         assert!(problems.is_empty(),"guide visibility regression: {problems:#?}");
     }
+    #[test]
+    fn audit58_actual_sparse_board_open_and_fit_never_start_in_empty_space(){
+        use toolbar_dropdown::tests::{geometry,event_at,format_labels,locate,frame};
+        let td=tempfile::tempdir().unwrap();let path=td.path().join("Sparse boards.nw");
+        let db=ProjectDatabase::open(&path).unwrap();let page=db.create_page("Глава QA",PageKind::Page,None).unwrap();
+        let a=db.create_space_file_verified(None).unwrap();let b=db.create_space_file_verified(None).unwrap();
+        db.update_page(a,&PagePatch{title:Some("Редкая доска".into()),..Default::default()}).unwrap();
+        db.update_page(b,&PagePatch{title:Some("Обычная доска".into()),..Default::default()}).unwrap();
+        let board_id=|file|db.get_page(file).unwrap().unwrap().content.strip_prefix(SPACE_MARK).unwrap().parse::<i64>().unwrap();
+        let board_a=board_id(a);let board_b=board_id(b);
+        let start=db.create_board_card(board_a,"Начало","scene",-22000.,-14000.).unwrap();
+        let neighbor=db.create_board_card(board_a,"Левый хаб","hub",-21300.,-14100.).unwrap();
+        let note=db.create_board_card(board_a,"Левая заметка","note",-20950.,-13700.).unwrap();
+        let remote=db.create_board_card(board_a,"Дальний финал","ending",25000.,16000.).unwrap();
+        // Keep real neighboring connections and authored records, but leave
+        // the extreme remote island disconnected: no line should mask the
+        // fact that a midpoint overview can paint only empty grid.
+        db.create_board_connection(board_a,start,neighbor,&ConnectionSpec::default()).unwrap();
+        db.create_board_connection(board_a,neighbor,note,&ConnectionSpec::default()).unwrap();
+        let feasible=vec![
+            db.create_board_card(board_b,"Сцена Б","scene",-17000.,10800.).unwrap(),
+            db.create_board_card(board_b,"Хаб Б","hub",-15800.,11150.).unwrap(),
+            db.create_board_card(board_b,"Финал Б","ending",-14300.,10500.).unwrap(),
+        ];
+        let original_a=db.list_board_cards(board_a).unwrap();let original_b=db.list_board_cards(board_b).unwrap();
+        let edges_a=db.list_board_connections(board_a).unwrap();let edges_b=db.list_board_connections(board_b).unwrap();let pages=db.list_pages().unwrap();
+        let mut defects=vec![];
+        for (size,dark) in [(Size::new(1500.,800.),false),(Size::new(1920.,900.),true)]{
+            let tag=format!("{}-{}",size.width as u32,if dark{"dark"}else{"light"});
+            let profile=td.path().join(format!("{tag}.json"));
+            std::fs::write(&profile,serde_json::to_vec(&json!({"dark":dark,"pages_visible":true,"world_visible":true,"world_width":480.})).unwrap()).unwrap();
+            settings::with_test_file(profile,||{
+                let mut app=audit41_open(&path,size);let win=app.main_window_id.unwrap();let mut tree=Tree::empty();
+                let send=|app:&mut App,m|{let _=app.update(m);};
+                // Click actual painted Pages rows; the native row owns
+                // opening and its expansion animation, not an injected ID.
+                let select=|app:&mut App,tree:&mut Tree,size:Size,id:i64,title:&str|{
+                    let labels=format_labels(app,tree,size);
+                    let workspace=matches!(app.row_kind(id),Some(RowKind::Map|RowKind::Space));
+                    let at=if workspace{
+                        toolbar_dropdown::tests::locate(app,tree,size,false,|r|r.width>=26.&&r.height>12.,
+                            |m|matches!(m,Message::TreeWorkspaceAction{scope,open:true}if scope.row.id==id)).0.center()
+                    }else{labels.iter().find(|(t,r)|t==title&&r.x<app.pages_w&&r.y>65.).expect("actual sidebar row").1.center()};
+                    // Dispatch each actual event before the next, together
+                    // with the native window's release subscription. That
+                    // lets the docked page-drag state see its own release.
+                    send(app,Message::PointerDownIn(win));
+                    for m in event_at(app,tree,size,at,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))).1{send(app,m);}
+                    let messages=event_at(app,tree,size,at,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))).1;
+                    assert!(messages.iter().any(|m|matches!(m,Message::TreeSelect(i)if *i==id)||matches!(m,Message::TreeWorkspaceAction{scope,open:true}if scope.row.id==id)),"actual row navigation {title}: {messages:?}");
+                    for m in messages{send(app,m);}
+                    assert!(app.docked_page_gesture.is_none(),"actual row release must finish same-row gesture");
+                    send(app,Message::SplitEnd(win));
+                    send(app,Message::TreeMotionTick(Instant::now()+Duration::from_secs(1)));
+                    send(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                    assert_eq!(app.active_file(),Some(id));
+                };
+                let record=|app:&App,tree:&mut Tree,size:Size,stage:&str|{
+                    frame(app,tree,size,1.,&format!("audit58-{tag}-{stage}"));
+                    // The actual raster updates board_viewport. Always draw
+                    // even if the caller runs without a screenshot directory.
+                    if std::env::var_os("WW_DROPDOWN_FRAME_DIR").is_none(){let _=toolbar_dropdown::tests::raster(app,tree,size,1.);}
+                    let view=app.board_viewport.get().expect("actual board canvas");
+                    let visible=app.graph_cards.iter().filter(|c|app.board_card_fully_visible(c.id)).map(|c|c.id).collect::<Vec<_>>();
+                    eprintln!("Audit58 {tag}/{stage}: view={view:?} zoom={} camera={:?} visible={visible:?} of {}",app.board_zoom,app.graph_offset,app.graph_cards.len());
+                    visible
+                };
+                let sparse_ok=|visible:&[i64]|visible.contains(&start)&&visible.contains(&neighbor)&&visible.contains(&note);
+                select(&mut app,&mut tree,size,a,"Редкая доска");
+                let visible=record(&app,&mut tree,size,"sparse-entry");
+                assert_eq!(app.board_zoom,BOARD_ZOOM_MIN);
+                if !sparse_ok(&visible){defects.push(format!("{tag} sparse entry has no opening cluster: {visible:?}"));}
+                send(&mut app,Message::AutosaveTick(Instant::now()+Duration::from_secs(1)));
+                let visible=record(&app,&mut tree,size,"sparse-measured");
+                if !sparse_ok(&visible){defects.push(format!("{tag} sparse measured view has no opening cluster: {visible:?}"));}
+                assert!(app.board_entry_fit_pending.is_none());
+                let settled=(app.board_zoom,app.graph_offset);send(&mut app,Message::AutosaveTick(Instant::now()+Duration::from_secs(2)));
+                assert_eq!((app.board_zoom,app.graph_offset),settled);
+                // Opening a workspace and expanding its child branch are
+                // now deliberately separate gestures. Reveal through the
+                // actual parent row without disturbing the settled camera.
+                let (reveal,_)=locate(&app,&mut tree,size,false,|r|r.width>24.&&r.height>12.,
+                    |m|matches!(m,Message::TreeWorkspaceAction{scope,open:false}if scope.row.id==a));
+                let at=reveal.center();send(&mut app,Message::PointerDownIn(win));
+                for m in event_at(&app,&mut tree,size,at,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))).1{send(&mut app,m);}
+                let messages=event_at(&app,&mut tree,size,at,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))).1;
+                assert!(messages.iter().any(|m|matches!(m,Message::TreeWorkspaceAction{scope,open:false}if scope.row.id==a)));
+                for m in messages{send(&mut app,m);}send(&mut app,Message::SplitEnd(win));
+                send(&mut app,Message::TreeMotionTick(Instant::now()+Duration::from_secs(1)));
+                assert!(app.expanded.contains(&a));assert_eq!(app.active_file(),Some(a));assert_eq!((app.board_zoom,app.graph_offset),settled);
+                // The remote card stays author-addressable with the actual
+                // tree child action. A subsequent Fit must not become blank
+                // again, and may prefer the now-selected remote cluster.
+                let labels=format_labels(&app,&mut tree,size);
+                let child=labels.iter().find(|(t,r)|t=="Дальний финал"&&r.x<app.pages_w).expect("actual remote card row").1.center();
+                send(&mut app,Message::PointerDownIn(win));
+                for m in event_at(&app,&mut tree,size,child,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))).1{send(&mut app,m);}
+                let messages=event_at(&app,&mut tree,size,child,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))).1;
+                assert!(messages.iter().any(|m|matches!(m,Message::TreeWorkspaceChild(_,file,tree_workspace::ChildId::Card(id))if *file==a&&*id==remote)),"actual remote child release: {messages:?}");
+                for m in messages{send(&mut app,m);}
+                send(&mut app,Message::SplitEnd(win));
+                assert_eq!(app.selected,Some(remote));assert!(record(&app,&mut tree,size,"remote-focus").contains(&remote));
+                let (_,m)=locate(&app,&mut tree,size,false,|r|(r.width-TOOL_BTN).abs()<0.3&&(r.height-TOOL_BTN).abs()<0.3,|m|matches!(m,Message::BoardFit));
+                send(&mut app,m);let visible=record(&app,&mut tree,size,"remote-fit");
+                if !visible.contains(&remote){defects.push(format!("{tag} Fit from remote selected card loses focus: {visible:?}"));}
+                // Manual middle-button pan and wheel zoom own the camera;
+                // neither resize nor the measured-fit/autosave timer may
+                // reinitialize it after these real user gestures.
+                let view=app.board_viewport.get().unwrap();let canvas=geometry(&app,&mut tree,size).0.into_iter().find(|r|(r.width-view.width).abs()<0.1&&(r.height-view.height).abs()<0.1&&r.y>90.).unwrap();
+                let p=Point::new(canvas.x+canvas.width*0.5,canvas.y+canvas.height*0.5);let q=Point::new(p.x+32.,p.y+24.);
+                for (at,event) in [(p,mouse::Event::ButtonPressed(mouse::Button::Middle)),(q,mouse::Event::CursorMoved{position:q}),(q,mouse::Event::ButtonReleased(mouse::Button::Middle)),(q,mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Lines{x:0.,y:1.}})] {
+                    let(_,ms)=event_at(&app,&mut tree,size,at,Event::Mouse(event));assert!(!ms.is_empty(),"real camera gesture");for m in ms{send(&mut app,m);}
+                }
+                let manual=(app.board_zoom,app.graph_offset);assert!(manual.0>BOARD_ZOOM_MIN);
+                record(&app,&mut tree,size,"manual");
+                let resized=if size.width<1600.{Size::new(1920.,900.)}else{Size::new(1500.,800.)};
+                send(&mut app,Message::WindowResized(win,resized.width,resized.height));
+                record(&app,&mut tree,resized,"manual-resized");
+                send(&mut app,Message::AutosaveTick(Instant::now()+Duration::from_secs(2)));
+                assert_eq!((app.board_zoom,app.graph_offset),manual,"resize/autosave must not erase manual pan/zoom");
+                // Resize the *docked* viewport through the actual Window
+                // menu, then open a feasible negative-coordinate board.
+                let (_,m)=locate(&app,&mut tree,resized,false,|r|r.y<34.&&r.x<400.&&r.width>20.&&r.width<140.,|m|matches!(m,Message::ToggleMenu(Menu::Window)));send(&mut app,m);
+                send(&mut app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                let (_,m)=locate(&app,&mut tree,resized,false,|r|r.width>100.&&r.height>12.&&r.height<40.,|m|matches!(m,Message::MenuItem(Tool::ToggleWorldPanel)));send(&mut app,m);
+                send(&mut app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                assert!(!app.show_world);record(&app,&mut tree,resized,"manual-dock-hidden");
+                send(&mut app,Message::AutosaveTick(Instant::now()+Duration::from_secs(2)));
+                assert_eq!((app.board_zoom,app.graph_offset),manual,"docked pane change must not reinitialize manual camera");
+                select(&mut app,&mut tree,resized,b,"Обычная доска");
+                let visible=record(&app,&mut tree,resized,"feasible-entry");assert!(feasible.iter().all(|id|visible.contains(id)));
+                send(&mut app,Message::AutosaveTick(Instant::now()+Duration::from_secs(1)));
+                let visible=record(&app,&mut tree,resized,"feasible-measured");assert!(feasible.iter().all(|id|visible.contains(id)));
+                assert!(app.board_zoom>BOARD_ZOOM_MIN&&app.board_entry_fit_pending.is_none());
+                // Switching from the wider camera back to sparse must not
+                // carry the other board's offset or cache into the new view.
+                select(&mut app,&mut tree,resized,a,"Редкая доска");
+                let visible=record(&app,&mut tree,resized,"sparse-return");
+                if !sparse_ok(&visible){defects.push(format!("{tag} sparse return has no opening cluster: {visible:?}"));}
+                assert_eq!(db.list_board_cards(board_a).unwrap(),original_a);assert_eq!(db.list_board_cards(board_b).unwrap(),original_b);
+                assert_eq!(db.list_board_connections(board_a).unwrap(),edges_a);assert_eq!(db.list_board_connections(board_b).unwrap(),edges_b);assert_eq!(db.list_pages().unwrap(),pages);
+                assert_eq!(db.connection().query_row("PRAGMA integrity_check",[],|row|row.get::<_,String>(0)).unwrap(),"ok");
+                assert!(db.get_page(page).unwrap().is_some());
+            });
+        }
+        assert!(defects.is_empty(),"actual sparse board fit defects: {defects:?}");
+    }
+
     #[test]
     fn actual_audit41_board_entry_fits_distant_bounds_and_keeps_manual_camera(){
         use toolbar_dropdown::tests::{geometry,event_at};

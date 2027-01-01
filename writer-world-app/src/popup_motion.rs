@@ -128,7 +128,14 @@ impl App{
     }
     pub(super) fn motion_dropdown<'a>(&'a self,kind:Quick,live:bool,trigger:Element<'a,Message>,body:impl FnOnce()->Element<'a,Message>,width:f32,close:Message)->Element<'a,Message>{
         let paint=self.popup_motion.quick_paint(kind,live);
-        toolbar_dropdown::select_animated(trigger,paint.map(|p|(body(),p)),width,close,matches!(kind,Quick::Ink|Quick::MapColor))
+        // Only drawing selectors allow a second click on the anchor to finish
+        // the mode. Other selectors retain ordinary outside-click dismissal.
+        let anchor_action=if live {match kind {
+            Quick::Ink=>Some(ink_annotations::State::scope_action(self.ink.scope(),None,ink_annotations::Action::PanelToggle)),
+            Quick::MapColor=>Some(self.map_ink_action(Message::MapBrushPalette)),
+            _=>None,
+        }} else {None};
+        toolbar_dropdown::select_animated(trigger,paint.map(|p|(body(),p)),width,close,matches!(kind,Quick::Ink|Quick::MapColor),anchor_action)
     }
 }
 

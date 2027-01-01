@@ -79,17 +79,20 @@ impl State {
 pub(super) enum EditTarget { Name, Short, Description, Typed(String), Raw, CraftWanted, CraftBatch }
 
 pub(super) fn keyboard_field<'a>(child:Element<'a,Message>,target:EditTarget)->Element<'a,Message>{
-    world_clipped_control(Element::new(KeyboardField{child,target:Some(target)}))
+    world_clipped_control(Element::new(KeyboardField{child,target:Some(target),escape:None}))
 }
 /// Local non-World fields use the same focused native physical clipboard
 /// keys, without claiming the World form's own undo history.
 pub(super) fn local_clipboard_field<'a>(child:Element<'a,Message>)->Element<'a,Message>{
-    Element::new(KeyboardField{child,target:None})
+    Element::new(KeyboardField{child,target:None,escape:None})
+}
+pub(super) fn local_clipboard_field_with_escape<'a>(child:Element<'a,Message>,escape:Message)->Element<'a,Message>{
+    Element::new(KeyboardField{child,target:None,escape:Some(Box::new(escape))})
 }
 pub(super) fn board_keyboard_field<'a>(child:Element<'a,Message>)->Element<'a,Message>{
     local_clipboard_field(child)
 }
-struct KeyboardField<'a>{child:Element<'a,Message>,target:Option<EditTarget>}
+struct KeyboardField<'a>{child:Element<'a,Message>,target:Option<EditTarget>,escape:Option<Box<Message>>}
 impl iced::advanced::Widget<Message,Theme,Renderer> for KeyboardField<'_>{
     fn tag(&self)->iced::advanced::widget::tree::Tag{self.child.as_widget().tag()}
     fn state(&self)->iced::advanced::widget::tree::State{self.child.as_widget().state()}
@@ -123,6 +126,11 @@ impl iced::advanced::Widget<Message,Theme,Renderer> for KeyboardField<'_>{
         }
         let mut local_clipboard_shortcut=false;
         if focus.0 {
+            if matches!(&e,Event::Keyboard(keyboard::Event::KeyPressed{key:Key::Named(Named::Escape),..})){
+                if let Some(message)=self.escape.as_ref(){
+                    shell.publish((**message).clone());return event::Status::Captured;
+                }
+            }
             match &mut e{
                 Event::Keyboard(keyboard::Event::KeyPressed{key,modified_key,physical_key,modifiers,text,..})
                     if (modifiers.command()||modifiers.control())&&!modifiers.alt()=>{

@@ -1,4 +1,4 @@
-"""Windows x64 stable candidate assembly on a standard GitHub-hosted runner.
+"""Windows x64 prerelease candidate assembly on a standard GitHub-hosted runner.
 Native packaged startup and targeted software-renderer checks; no publication,
 manual mouse interaction or source edits.
 """
@@ -18,7 +18,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_PATH = ROOT / ".github/ci/source.sha256"
 OUT = ROOT / "candidate-output"
-VERSION = "v0.82"
+VERSION = "v0.83-beta.1"
 
 def sha(p):
     with p.open("rb") as f:
@@ -101,6 +101,10 @@ NATIVE_TESTS = (
     "actual_adaptive_multilingual_canvas_form_and_confirmation_preserve_data",
     "actual_world_five_locale_aliases_photo_action_and_linked_drop_keep_storage_identity",
     "actual_tamagotchi_about_toggle_paint_pointer_passthrough_and_persistence",
+    "actual_workspace_children_reveal_and_focus_without_creating_pages",
+    "actual_drawing_main_trigger_toggles_both_surfaces_and_ring_is_only_details",
+    "actual_new_names_follow_five_locales_without_renaming_existing_rows",
+    "button_feedback_disabled_selected_baked_svg_contrast_matrix",
 )
 
 def isolated_env(env, profile):

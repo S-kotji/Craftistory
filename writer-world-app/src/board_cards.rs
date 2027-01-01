@@ -24,22 +24,7 @@ fn kind(card: &BoardCard) -> CardKind {
 
 /// New cards only. Legacy geometry is still read through the unchanged card_size.
 pub(super) fn new_story_dimensions(kind: &str) -> Option<(f64, f64)> {
-    match kind {
-        "scene" => Some((352., 230.)),
-        "dialogue" => Some((352., 230.)),
-        "condition" => Some((256., 210.)),
-        "jump" => Some((320., 168.)),
-        "hub" => Some((220., 170.)),
-        "instruction" => Some((256., 146.)),
-        "character" => Some((310., 180.)),
-        "location" => Some((270., 176.)),
-        "page" => Some((320., 176.)),
-        "item" | "organization" => Some((248., 152.)),
-        "craft" => Some((300., 160.)),
-        "choice" => Some((256., 178.)),
-        "ending" => Some((220., 140.)),
-        _ => None,
-    }
+    writer_world_core::story_graph::new_board_card_dimensions(kind)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -249,8 +234,56 @@ pub(super) fn control_at(card:&BoardCard,m:Point,z:f32,outgoing:&[&BoardConnecti
     }
 }
 
+/// Visible click control under the pointer. The authoritative hit check is
+/// still control_at; this only supplies the exact paint extent, and excludes
+/// cable sockets/drag handles (including the connected Follow socket).
+pub(super) fn control_feedback_rect(card:&BoardCard,m:Point,z:f32,control:&CardControl,
+    outgoing:&[&BoardConnection],cards:&HashMap<i64,&BoardCard>)->Option<Rectangle>{
+    if z<0.58||control_at(card,m,z,outgoing,cards).as_ref()!=Some(control){return None;}
+    let rect=match control{
+        CardControl::FieldPicker(target)=>{
+            let fields=BoardFields::read(&card.extra_json).unwrap_or_default();
+            slot_layout(card,&fields).into_iter().find(|s|s.target==*target&&s.rect.contains(m))?.rect
+        }
+        CardControl::SceneText|CardControl::EndingTest=>action_rect(card),
+        CardControl::NoteText=>note_bookmark_rect(card),
+        CardControl::RenameTitle=>if card.card_type=="note"{note_title_rect(card)}else{final_title_rect(card)},
+        CardControl::AddOption=>if card.card_type=="jump"&&!is_answer_card(card){jump_action_rect(card)}else{choice_add_rect(card,&choice_rows(card,outgoing,cards))?},
+        CardControl::ChoiceCable(_)=>return None,
+        CardControl::EditOption(_)|CardControl::EditBound(_)|CardControl::Follow(_)=>{
+            let w=card_size(card).width;
+            let choices=choice_rows(card,outgoing,cards);
+            let index=choices.rows.iter().position(|row|match control{
+                CardControl::EditOption(label)=>row.edge_id.is_none()&&row.title==*label,
+                CardControl::EditBound(edge)|CardControl::Follow(edge)=>row.edge_id==Some(*edge),
+                _=>false,
+            })?;
+            let y=row_top(index);
+            let (left,right)=match control{
+                CardControl::EditOption(_)=>(10.,w-66.),
+                CardControl::EditBound(_)=>(10.,35.),
+                _=>{
+                    // A bound answer may also follow from its cable socket.
+                    // At reduced zoom, that socket's screen-space hit radius
+                    // intrudes slightly into the row: do not paint it as a
+                    // button or include it within the held border.
+                    let right=if row_has_physical_socket(&choices.rows[index],outgoing){(w-11.).min(w-11./z)}else{w-11.};
+                    (35.,right)
+                },
+            };
+            if right<=left{return None;}
+            Rectangle::new(local_at(card,left,y),Size::new(right-left,ROW_H))
+        }
+    };
+    rect.contains(m).then_some(rect)
+}
+
 pub(super) fn contains_cjk(value:&str)->bool {
-    value.chars().any(|c|matches!(c,'\u{3040}'..='\u{30ff}'|'\u{3400}'..='\u{9fff}'|'\u{f900}'..='\u{faff}'|'\u{20000}'..='\u{2ffff}'))
+    // Japanese IME input can intentionally use half-width Kana (including
+    // voiced marks) and full-width Latin/punctuation. These are authored
+    // text, not an instruction to switch the interface language. Select the
+    // same Advanced measure/paint path as conventional Han and Kana.
+    value.chars().any(|c|matches!(c,'\u{3040}'..='\u{30ff}'|'\u{3400}'..='\u{9fff}'|'\u{f900}'..='\u{faff}'|'\u{ff01}'..='\u{ff9f}'|'\u{20000}'..='\u{2ffff}'))
 }
 /// The exact style used by both Paragraph measurement and Canvas paint.
 /// UI CJK families match localized_text_in; non-CJK RU/Latin retains the
@@ -650,7 +683,7 @@ pub(super) fn visual_card_bounds(card:&BoardCard,z:f32)->Rectangle {
 // casing are authored values and remain visible.
 fn authored_name(card:&BoardCard)->&str{
     let name=card.title.trim();
-    if name==default_card_title(card){""}else{name}
+    if name==default_card_title(card)||(card.linked_object_id.is_none()&&name==display_card_type(&card.card_type)){""}else{name}
 }
 fn authored_heading(p:&CardPaint,frame:&mut Frame,card:&BoardCard,x:f32,y:f32,w:f32,size:f32){
     let name=authored_name(card);
@@ -1878,6 +1911,36 @@ mod tests {
         let c=card(1,"choice","Что делать?");
         let point=local_at(&c,20.,CHOICE_TITLE_BOTTOM+ROW_H/2.);
         assert_eq!(control_at(&c,point,1.,&[],&HashMap::new()),Some(CardControl::AddOption));
+    }
+
+    #[test]
+    fn compact_defaults_keep_distinct_filled_slots_and_preview_budgets(){
+        use writer_world_core::board_fields::Participant;
+        let participants:Vec<_>=(1..=8).map(|id|Participant{id,object:WorldSnapshot{kind:"character".into(),name:format!("P{id}"),..Default::default()}}).collect();
+        let mut scene=card(1,"scene","Сцена");
+        (scene.width,scene.height)=new_story_dimensions("scene").unwrap();
+        let mut dialogue=card(2,"dialogue","Диалог");
+        (dialogue.width,dialogue.height)=new_story_dimensions("dialogue").unwrap();
+        let cases=[(&mut scene,BoardFields{scene_participants:participants.clone(),..Default::default()},10usize),
+            (&mut dialogue,BoardFields{dialogue_left:participants[..4].to_vec(),dialogue_right:participants[4..].to_vec(),..Default::default()},8usize)];
+        for(c,f,count)in cases{
+            c.extra_json=f.write("{}").unwrap();
+            let slots=slot_layout(c,&f);assert_eq!(slots.len(),count);
+            for(i,s)in slots.iter().enumerate(){
+                assert!(s.rect.width>=18.&&s.rect.height>=18.&&node_contains(c,s.rect.center()));
+                assert_eq!(hit_world_field(c,s.rect.center()),Some(s.target));
+                assert!(slots.iter().skip(i+1).all(|other|!s.rect.intersects(&other.rect)));
+            }
+        }
+        let h=card_size(&scene).height;
+        assert!(h-7.-(scene_body_y(h)+5.)>=3.*17.);
+        let Size{width:w,height:h}=card_size(&dialogue);
+        assert!(atlas_head_h(h)+atlas_dialogue_h(w,h)+8.+2.*21.+17.<=h-6.);
+        // All established shapes with compact artwork, including special
+        // Hub/Final and three-option Choice, retain their prior dimensions.
+        for(kind,expected)in [("hub",(220.,170.)),("ending",(220.,140.)),("choice",(256.,178.)),("jump",(320.,168.)),("craft",(300.,160.))]{
+            assert_eq!(new_story_dimensions(kind),Some(expected));
+        }
     }
 
     #[test]

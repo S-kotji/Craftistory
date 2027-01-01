@@ -43,6 +43,30 @@ pub fn story_node_type(key: &str) -> Option<&'static NodeTypeInfo> {
     STORY_NODE_TYPES.iter().find(|info| info.key == key)
 }
 
+/// Default dimensions for new board cards only. Existing stored geometry
+/// stays authoritative; every new insertion and collision preview shares
+/// this table so compact cards are never placed as a different-sized box.
+pub fn new_board_card_dimensions(kind: &str) -> Option<(f64, f64)> {
+    match kind {
+        "scene" => Some((352., 208.)),
+        "dialogue" => Some((352., 200.)),
+        "line" => Some((300., 160.)),
+        "condition" => Some((256., 198.)),
+        "jump" => Some((320., 168.)),
+        "hub" => Some((220., 170.)),
+        "instruction" => Some((256., 146.)),
+        "character" => Some((310., 164.)),
+        "location" => Some((270., 164.)),
+        "page" => Some((320., 152.)),
+        "item" | "organization" => Some((248., 140.)),
+        "craft" => Some((300., 160.)),
+        "choice" => Some((256., 178.)),
+        "ending" => Some((220., 140.)),
+        "note" | "event" => Some((300., 160.)),
+        _ => None,
+    }
+}
+
 pub fn is_story_node_type(key: &str) -> bool {
     story_node_type(key).is_some()
 }

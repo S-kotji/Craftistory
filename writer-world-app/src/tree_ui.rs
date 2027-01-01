@@ -299,7 +299,7 @@ impl Widget<Message, Theme, Renderer> for PagesScroll<'_> {
                     hit.set(true);
                     docked.active.filter(|_|travelled).map(|(request,_)|Message::DockedPageReject{epoch:docked.epoch,request}).unwrap_or(Message::Noop)
                 }
-                Message::TreeSelect(_)|Message::SearchResultSelect(_)|Message::TreeWorkspaceChild(..)|Message::ChapterOpen(..) if travelled=>Message::Noop,
+                Message::TreeSelect(_)|Message::TreeWorkspaceAction{..}|Message::SearchResultSelect(_)|Message::TreeWorkspaceChild(..)|Message::ChapterOpen(..) if travelled=>Message::Noop,
                 other=>other,
             });
             // The existing empty area of the docked scroller is the root
@@ -328,7 +328,7 @@ impl Widget<Message, Theme, Renderer> for PagesScroll<'_> {
             Message::DetachedRowDropHit(target) => at.zip(detached.active).map(|(at,(request,_))|Message::DetachedPageDrop{
                 scope:detached.scope,request,target,at}).unwrap_or(Message::Noop),
             Message::TreeNonPageDropHit=>Message::Noop,
-            Message::TreeSelect(_)|Message::SearchResultSelect(_)|Message::TreeWorkspaceChild(..)|Message::ChapterOpen(..) if travelled=>Message::Noop,
+            Message::TreeSelect(_)|Message::TreeWorkspaceAction{..}|Message::SearchResultSelect(_)|Message::TreeWorkspaceChild(..)|Message::ChapterOpen(..) if travelled=>Message::Noop,
             other=>other,
         });
         status

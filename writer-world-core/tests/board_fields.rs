@@ -91,6 +91,7 @@ fn page_text_is_plain_bounded_and_transactional(){
     let id=db.create_page_card_from_text_verified(space,board,"Документ",&t,1.,2.).unwrap();
     let card=db.list_board_cards(board).unwrap().into_iter().find(|c|c.id==id).unwrap();
     assert_eq!(card.content,t);
+    assert_eq!((card.width,card.height),(320.,152.));
     assert_eq!(BoardFields::read(&card.extra_json).unwrap().page_text,Some(t));
     db.connection().execute_batch("CREATE TRIGGER reject_document AFTER INSERT ON board_cards BEGIN UPDATE board_cards SET title='changed' WHERE id=NEW.id; END;").unwrap();
     assert!(db.create_page_card_from_text_verified(space,board,"Документ 2","Text",2.,3.).is_err());
@@ -120,10 +121,10 @@ fn blank_canvas_document_and_world_drop_bind_visible_rows_and_space_in_same_tran
     assert_eq!(db.connection().total_changes(),changes);assert_eq!(db.list_board_cards(board).unwrap(),actual);
     let doc=db.create_page_card_from_text_snapshot_verified(space,board,"Записка",text,450.,480.,&actual).unwrap();
     let with_doc=db.list_board_cards(board).unwrap();assert_eq!(&with_doc[..actual.len()],actual.as_slice());
-    let imported=with_doc.iter().find(|c|c.id==doc).unwrap();assert_eq!(imported.content,text);
+    let imported=with_doc.iter().find(|c|c.id==doc).unwrap();assert_eq!(imported.content,text);assert_eq!((imported.width,imported.height),(320.,152.));
     assert_eq!(BoardFields::read(&imported.extra_json).unwrap().page_text.as_deref(),Some(text));
     let linked=db.create_world_linked_card_snapshot_verified(space,board,&object,&category.name,"character",500.,620.,"Описание","{}",&with_doc).unwrap();
-    let saved=db.list_board_cards(board).unwrap();let linked_row=saved.iter().find(|c|c.id==linked).unwrap();assert_eq!(linked_row.linked_object_id,Some(id));assert_eq!((linked_row.x,linked_row.y),(500.,620.));
+    let saved=db.list_board_cards(board).unwrap();let linked_row=saved.iter().find(|c|c.id==linked).unwrap();assert_eq!(linked_row.linked_object_id,Some(id));assert_eq!((linked_row.x,linked_row.y),(500.,620.));assert_eq!((linked_row.width,linked_row.height),(310.,164.));
     peer.update_page(space,&writer_world_core::models::PagePatch{content:Some(format!("ww:space:{hidden}")),..Default::default()}).unwrap();
     let changes=db.connection().total_changes();
     assert!(db.create_page_card_from_text_snapshot_verified(space,board,"Записка",text,1.,2.,&saved).is_err());

@@ -17,8 +17,15 @@ The CLI is a developer test runtime; the GUI uses its library through Export →
 
 Font resolution uses fontdb 0.18 (already present in GUI dependency tree) and
 only local installed fonts or a user-selected directory. Matches exact family,
-style and weight, normal stretch; no substitutions, synthetic italic/bold,
-font downloads, or bundled font files. Embedding permitted only when OS/2
+style and weight, normal stretch; no synthetic italic/bold, font downloads, or
+bundled font files. For horizontal Chinese/Japanese manuscript runs only, if the
+authored installed face lacks glyphs, a print-only local CJK fallback may be
+selected with the exact weight/style and permitted outline embedding. No saved
+author content or formatting is changed. Selection prefers the requested
+serif/sans category, Japanese families for groups containing Kana and Chinese
+families otherwise; this is not language detection or glyph-variant tagging.
+If no matching face can be embedded (including unavailable italic), export
+fails with an explicit diagnostic instead of silently degrading the style. Embedding permitted only when OS/2
 permissions allow installable/preview-and-print/editable subset outlines.
 The user is still responsible for font licensing. Tested OFL Noto Serif and
 Liberation Serif from the local Linux font installation; Arial, Times New Roman,
@@ -29,7 +36,7 @@ font size and metrics; actual run width/height is checked against the core
 draw command. Existing editor measurement is unchanged.
 
 Limitations at this stage: exact supported document-model styles only. Rejects
-mixed script runs/complex scripts (e.g. RTL), missing glyphs, variable font
+unsupported scripts (e.g. RTL or Hangul), missing glyphs, variable font
 instances, unsupported paragraph background and justified alignment, custom
 table/cell styles, missing/out-of-scope hyperlinks, unsafe or unavailable
 images, and GIF/WebP (no silent animation flattening). Supports local static
@@ -45,7 +52,12 @@ CID TrueType subset and ToUnicode, internal chapter destination + external
 URI, image/table, manual break and page numbers, eight invalid fixture
 refusals + absent Arial on Linux, and an existing destination refusal.
 Source SQLite SHA remained unchanged. Native Windows and full app package
-size have not been verified.
+size have not been verified. Horizontal Han/Hiragana/Katakana with Latin and
+Cyrillic text is now supported; CJK line breaking uses the existing grapheme
+wrap (not a full Japanese kinsoku or vertical-writing engine). Local OFL Noto
+Serif CJK SC/JP TTC/CFF regular and bold were verified as actual CID Type 0C
+Unicode subset fonts; no CJK files are shipped. Windows font installation and
+permissions differ and have not been tested.
 
 Dependencies: krilla 0.8.2 and pdf-writer (MIT/Apache-2.0; krilla MSRV1.92);
 ttf-parser, Rustybuzz, fontdb, image, tempfile (see Cargo.lock).

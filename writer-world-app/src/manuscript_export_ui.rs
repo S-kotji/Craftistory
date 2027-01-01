@@ -3,7 +3,7 @@
 use super::*;
 use crate::i18n_catalog::{UiKey,t,f,tr,localized_text as ltext};
 use crate::i18n_notice::Kind as NoticeKind;
-use super::publication_ui::{export_control_shaping,export_control_font};
+use super::publication_ui::ScopePickerStyle;
 use writer_world_core::{
     manuscript_export::{ManuscriptFormat,render_manuscript},
     publication::{PublicationScope,PublicationSnapshot},
@@ -45,6 +45,7 @@ struct Dialog{
     id:u64,origin:Origin,format:ManuscriptFormat,scopes:Vec<ScopeChoice>,scope:ScopeChoice,
     picking:Option<Pending>,status:String,
     full_scope_labels:HashMap<i64,String>,
+    scope_style:ScopePickerStyle,
     failed_path:Option<PathBuf>,
 }
 struct Success{format:ManuscriptFormat,path:PathBuf,notice:String}
@@ -155,10 +156,10 @@ impl App{
                     self.set_notice_label(NoticeKind::General,UiKey::ManuscriptEditInProgress);
                     return Task::none();
                 }
-                let (scopes,full_scope_labels)=super::publication_ui::compact_scope_choices(self.publication_scope_choices(),440.);
+                let (scopes,full_scope_labels,scope_style)=super::publication_ui::compact_scope_choices(self.publication_scope_choices(),440.);
                 let scope=scopes[0].clone();
                 let id=self.manuscript_export.next_id();
-                self.manuscript_export.dialog=Some(Dialog{id,origin,format,scopes,scope,picking:None,status:String::new(),full_scope_labels,failed_path:None});
+                self.manuscript_export.dialog=Some(Dialog{id,origin,format,scopes,scope,picking:None,status:String::new(),full_scope_labels,scope_style,failed_path:None});
                 self.ctx=None;self.tab_overflow=None;self.font_grid_open=false;self.float_drag=None;
                 self.invalidate_detached_input();self.clear_docked_tree_drag();self.popup_motion=popup_motion::State::default();
                 if let Some(motion)=&mut self.tree_motion{motion.resume(Instant::now());}
@@ -238,7 +239,7 @@ impl App{
             ltext(d.scope.label.clone()).size(FONT_UI).width(Length::Fill).into()
         }else{
             pick_list(d.scopes.clone(),Some(d.scope.clone()),move|scope|Message::ManuscriptExport(Action::Scope(id,scope)))
-                .width(Length::Fill).text_size(FONT_UI).text_shaping(export_control_shaping()).font(export_control_font()).style(combo_style).menu_style(combo_menu_style).into()
+                .width(Length::Fill).text_size(FONT_UI).text_shaping(d.scope_style.shaping).font(d.scope_style.font).style(combo_style).menu_style(combo_menu_style).into()
         };
         let mut body=iced::widget::column![
             row![ltext(f(UiKey::ManuscriptExportTitle,&[("p0",display_format(d.format))])).size(FONT_UI+2.),horizontal_space(),text_btn("×",Message::ManuscriptExport(Action::Cancel(id)))].align_y(iced::Alignment::Center),
@@ -531,6 +532,71 @@ mod tests{
             let reopened=ProjectDatabase::open(&path).unwrap();assert!(reopened.get_page(first).unwrap().unwrap().content.contains("Новое авторское слово"));
         });
     }
+    #[test]
+    fn actual_audit42_manuscript_mixed_cjk_scopes_have_readable_native_glyphs_and_exact_output(){
+        use crate::i18n::Locale;
+        let td=tempfile::tempdir().unwrap();
+        let path=td.path().join("CJK-scope.nw");
+        let db=ProjectDatabase::open(&path).unwrap();
+        let current=db.create_page("Current chapter · 原稿",PageKind::Page,None).unwrap();
+        let root=db.create_page(&format!("{} 共同根", "非常に長い共通のフォルダ名 ".repeat(20)),PageKind::Folder,None).unwrap();
+        let north=db.create_page("北部地区",PageKind::Folder,Some(root)).unwrap();
+        let south=db.create_page("南部地区",PageKind::Folder,Some(root)).unwrap();
+        let a=db.create_page("資料庫",PageKind::Folder,Some(north)).unwrap();
+        let b=db.create_page("資料庫",PageKind::Folder,Some(south)).unwrap();
+        let d1=db.create_page("同じ資料",PageKind::Folder,None).unwrap();
+        let d2=db.create_page("同じ資料",PageKind::Folder,None).unwrap();
+        let latin=db.create_page(&"Long ordinary Latin folder title ".repeat(12),PageKind::Folder,None).unwrap();
+        for (f,marker) in [(a,"NORTH_UNIQUE_ZZ"),(b,"SOUTH_UNIQUE_ZZ"),(d1,"DUPLICATE_ONE_ZZ"),(d2,"DUPLICATE_TWO_ZZ"),(latin,"LATIN_UNIQUE_ZZ")]{
+            let page=db.create_page("Часть",PageKind::Page,Some(f)).unwrap();
+            db.update_page(page,&PagePatch{content:Some(format!("<p>{marker}</p>")),..Default::default()}).unwrap();
+        }
+        let original=db.list_pages().unwrap();
+        crate::settings::with_test_file(td.path().join("settings.json"),||{
+            let mut app=open(&path);send(&mut app,Message::TreeSelect(current));
+            let changes=app.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get::<_,i64>(0)).unwrap();
+            let mut tree=Tree::empty();let mut issues=Vec::new();
+            for (locale,dark,target,format) in [
+                (Locale::Ru,true,a,ManuscriptFormat::Txt),
+                (Locale::En,false,b,ManuscriptFormat::Markdown),
+                (Locale::ZhHans,true,d1,ManuscriptFormat::Html),
+                (Locale::Ja,false,d2,ManuscriptFormat::Txt),
+                (Locale::Es,true,latin,ManuscriptFormat::Markdown),
+            ]{
+                app.settings.language=locale;app.settings.dark=dark;set_dark_mode(dark);
+                menu(&mut app,&mut tree,format);
+                let d=app.manuscript_export.dialog.as_ref().unwrap();
+                let wanted=d.scopes.iter().filter(|c|matches!(c.scope,PublicationScope::Folder(id)if [a,b,d1,d2,latin].contains(&id))||c.scope==PublicationScope::Chapter(current)).map(|c|c.label.clone()).collect::<Vec<_>>();
+                assert_eq!(wanted.len(),6);
+                for (id,context) in [(a,"北部地区"),(b,"南部地区"),(d1,"同じ資料"),(d2,"同じ資料")]{
+                    let c=d.scopes.iter().find(|c|c.scope==PublicationScope::Folder(id)).unwrap();
+                    assert!(c.label.contains(context)&&c.label.ends_with(&format!("#{id}")),"distinguishing context: {}",c.label);
+                }
+                let selected=d.scope.label.clone();let at=label(&app,&mut tree,&selected).center();
+                for m in press(&app,&mut tree,at){send(&mut app,m);}
+                let tag=format!("txt-{}-{}",locale.code(),if dark{"dark"}else{"light"});
+                issues.extend(crate::publication_ui::audit42_scope_paint(&app,&mut tree,SIZE,&wanted,true,&format!("{tag}-open")));
+                let desired=app.manuscript_export.dialog.as_ref().unwrap().scopes.iter().find(|s|s.scope==PublicationScope::Folder(target)).unwrap().label.clone();
+                let chosen=click_label(&mut app,&mut tree,&desired,|m|matches!(m,Message::ManuscriptExport(Action::Scope(_,c))if c.scope==PublicationScope::Folder(target)));
+                send(&mut app,chosen);
+                assert_eq!(app.manuscript_export.dialog.as_ref().unwrap().scope.scope,PublicationScope::Folder(target));
+                issues.extend(crate::publication_ui::audit42_scope_paint(&app,&mut tree,SIZE,&[desired],false,&format!("{tag}-closed")));
+                let save=crate::i18n_catalog::format(locale,UiKey::ManuscriptSaveExtension,&[("p0",format.extension())]).unwrap();
+                let m=click_label(&mut app,&mut tree,&save,|m|matches!(m,Message::ManuscriptExport(Action::Continue(_))));
+                let _native=app.update(m);
+                let request=app.manuscript_export.dialog.as_ref().unwrap().picking.as_ref().unwrap().request;
+                let output=td.path().join(format!("{tag}.{}",format.extension()));
+                file_callback(&mut app,request,Some(output.clone()));
+                assert!(!app.manuscript_export.open());
+                let expected=render_manuscript(&PublicationSnapshot::read(&db,PublicationScope::Folder(target)).unwrap(),format).unwrap();
+                assert_eq!(std::fs::read(&output).unwrap(),expected);
+                assert_eq!(ProjectDatabase::open(&path).unwrap().list_pages().unwrap(),original);
+                assert_eq!(app.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get::<_,i64>(0)).unwrap(),changes);
+            }
+            assert!(issues.is_empty(),"actual scope rendering defects: {issues:#?}");
+        });
+    }
+
     #[test]
     fn actual_manuscript_scope_long_paths_have_readable_distinguishing_context(){
         let td=tempfile::tempdir().unwrap();

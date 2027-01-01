@@ -55,6 +55,14 @@ fn painted(app:&App,tree:&mut Tree,size:Size,cursor:mouse::Cursor)->Paint {
     paint
 }
 
+/// Assert the actual main-view native Tree emits the shared held outline at
+/// the target, rather than merely checking a style function in isolation.
+pub(super) fn assert_pressed_frame_at(app:&App,tree:&mut Tree,size:Size,point:Point){
+    let paint=painted(app,tree,size,mouse::Cursor::Available(point));
+    assert!(paint.quads.iter().any(|(bounds,_,border)|bounds.contains(point)&&near(border.width,2.5)),
+        "missing actual native held button frame at {point:?}");
+}
+
 fn assert_button(p:&Paint,app:&App,bounds:Rectangle,menu:Menu,label:&str,status:button::Status)->Point {
     let label_box=p.labels.iter().find(|(name,b)|name==label&&b.center().y<MENU_BAR_H)
         .unwrap_or_else(||panic!("missing painted menu label {label:?}: {:?}",p.labels)).1;
@@ -101,7 +109,11 @@ fn actual_top_menu_geometry_paint_and_clicks_at_minimum_and_wide_in_both_themes(
                     let at=assert_button(&idle,&app,b,menu,label,button::Status::Active);
                     let hover=painted(&app,&mut tree,size,mouse::Cursor::Available(at));
                     assert_button(&hover,&app,b,menu,label,button::Status::Hovered);
-                    let messages=toolbar_dropdown::tests::click(&app,&mut tree,size,at);
+                    let (_,down)=toolbar_dropdown::tests::event_at(&app,&mut tree,size,at,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+                    assert!(!down.iter().any(|m|matches!(m,Message::ToggleMenu(_))));
+                    let held=painted(&app,&mut tree,size,mouse::Cursor::Available(at));
+                    assert_button(&held,&app,b,menu,label,button::Status::Pressed);
+                    let (_,messages)=toolbar_dropdown::tests::event_at(&app,&mut tree,size,at,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
                     let mut toggles=messages.into_iter().filter(|m|matches!(m,Message::ToggleMenu(_)));
                     let clicked=toggles.next().expect("actual label press/release must publish a menu message");
                     assert!(matches!(&clicked,Message::ToggleMenu(target) if *target==menu));
@@ -291,31 +303,33 @@ fn actual_tamagotchi_about_toggle_paint_pointer_passthrough_and_persistence(){
         let m=click_label(&app,&mut tree,"Закрыть",|m|matches!(m,Message::ShortcutsClose));send(&mut app,m);send(&mut app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
         let base=toolbar_dropdown::tests::raster(&app,&mut tree,size,1.);
         let p=painted(&app,&mut tree,size,mouse::Cursor::Unavailable);let at=p.labels.iter().find(|(s,_)|s=="QA Pet").unwrap().1.center();
-        let pointer=app.cursor_pos;let c=Point::new(at.x-84.,at.y-38.);
-        let captured=pet::cursor_event(Event::Mouse(mouse::Event::CursorMoved{position:c}),event::Status::Captured,win).unwrap();send(&mut app,captured);
-        assert_eq!(app.cursor_pos,pointer);let b=app.pet_motion.bounds().expect("sprite seeded near target");assert!(b.contains(at));assert!(!app.pet_motion.moving());
+        let pointer=app.cursor_pos;
+        let home=Point::new(size.width-90.,size.height-90.);let length=(home.x-at.x).hypot(home.y-at.y);
+        let c=Point::new(at.x-(home.x-at.x)*112./length,at.y-(home.y-at.y)*112./length);
+        let move_event=|app:&App,tree:&mut Tree,p:Point|toolbar_dropdown::tests::event_at(app,tree,size,p,Event::Mouse(mouse::Event::CursorMoved{position:p}));
+        let redraw=|app:&App,tree:&mut Tree,p:Point,now:Instant|toolbar_dropdown::tests::event_at(app,tree,size,p,Event::Window(iced::window::Event::RedrawRequested(now)));
+        let _=move_event(&app,&mut tree,c);let now=Instant::now();
+        assert_eq!(app.cursor_pos,pointer);assert_eq!(app.pet_motion.bounds().unwrap().center(),home);assert!(app.pet_motion.moving());
+        let mut frames=std::collections::BTreeSet::new();
+        for n in 1..160{let _=redraw(&app,&mut tree,c,now+Duration::from_millis(n*33));
+            if let pet::Pose::Run{frame,..}=app.pet_motion.pose(){if frames.insert(frame){toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,&format!("mascot-run-{frame}"));}}if !app.pet_motion.moving(){break;}}
+        assert_eq!(frames.len(),4,"four consecutive running PNG frames must be selected");
+        let b=app.pet_motion.bounds().expect("sprite reached independent target");assert!(b.contains(at),"pet {b:?} must reach recent project button at {at:?}");assert!(!app.pet_motion.moving());
+        assert!(matches!(app.pet_motion.pose(),pet::Pose::Idle{..}));
         let pix=toolbar_dropdown::tests::raster(&app,&mut tree,size,1.);let (mut inside,mut outside)=(0,0);
         for y in 0..pix.height(){for x in 0..pix.width(){if pix.pixel(x,y)!=base.pixel(x,y){if b.contains(Point::new(x as f32+0.5,y as f32+0.5)){inside+=1;}else{outside+=1;}}}}
         assert!(inside>100,"mascot must really rasterize");assert_eq!(outside,0,"no background/control paint mutation");
         let msgs=toolbar_dropdown::tests::click(&app,&mut tree,size,at);assert!(msgs.iter().any(|m|matches!(m,Message::OpenRecent(q) if q==&path)),"click through sprite must reach true button");
-        let other=iced::window::Id::unique();send(&mut app,Message::PetCursor(other,Some(Point::new(30.,100.))));assert_eq!(app.pet_motion.bounds(),Some(b));
-        let ignored=pet::cursor_event(Event::Mouse(mouse::Event::CursorMoved{position:Point::new(600.,450.)}),event::Status::Ignored,win).unwrap();send(&mut app,ignored);assert!(app.pet_motion.moving());
-        let now=Instant::now();send(&mut app,Message::PetTick(now+Duration::from_millis(33)));assert_ne!(app.pet_motion.bounds(),Some(b));assert!(matches!(app.pet_motion.pose(),pet::Pose::Run{..}));
-        let mut frames=std::collections::BTreeSet::new();
-        for n in 2..40{send(&mut app,Message::PetTick(now+Duration::from_millis(n*33)));
-            if let pet::Pose::Run{frame,..}=app.pet_motion.pose(){if app.pet_motion.bounds().is_some()&&frames.insert(frame){toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,&format!("mascot-run-{frame}"));}}}
-        assert!(frames.len()>=3,"multiple consecutive running PNG frames must be selected");
-        assert!(!app.pet_motion.moving());assert_eq!(app.cursor_pos,pointer);assert!(app.pet_motion.bounds().is_some());assert!(matches!(app.pet_motion.pose(),pet::Pose::Idle{..}));
-        let idle=toolbar_dropdown::tests::raster(&app,&mut tree,size,1.);let bounds=app.pet_motion.bounds();
-        toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,"mascot-idle");send(&mut app,Message::PetTick(now+Duration::from_secs(9)));
-        assert!(matches!(app.pet_motion.pose(),pet::Pose::Sleep{..}));assert_eq!(app.pet_motion.tick_interval(),None);assert_eq!(app.pet_motion.bounds(),bounds);
+        assert_eq!(app.cursor_pos,pointer);let idle=toolbar_dropdown::tests::raster(&app,&mut tree,size,1.);
+        toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,"mascot-idle");let _=redraw(&app,&mut tree,c,now+Duration::from_secs(9));
+        assert!(matches!(app.pet_motion.pose(),pet::Pose::Sleep{..}));assert_eq!(app.pet_motion.bounds(),Some(b));
         let sleep=toolbar_dropdown::tests::raster(&app,&mut tree,size,1.);assert_ne!(idle.data(),sleep.data(),"sleep pose must visibly differ from idle");
         toolbar_dropdown::tests::frame(&app,&mut tree,size,1.,"mascot-sleep");
-        let woke=pet::cursor_event(Event::Mouse(mouse::Event::CursorMoved{position:Point::new(300.,550.)}),event::Status::Captured,win).unwrap();send(&mut app,woke);assert!(matches!(app.pet_motion.pose(),pet::Pose::Run{..}));
-        assert!(app.pet_motion.tick_interval().is_some());
-        let m=pet::cursor_event(Event::Mouse(mouse::Event::CursorLeft),event::Status::Captured,win).unwrap();send(&mut app,m);assert!(app.pet_motion.bounds().is_none()&&!app.pet_motion.moving());
+        let _=move_event(&app,&mut tree,home);assert!(matches!(app.pet_motion.pose(),pet::Pose::Run{..}));assert_eq!(app.pet_motion.bounds(),Some(b));
+        let _=toolbar_dropdown::tests::event_at(&app,&mut tree,size,home,Event::Mouse(mouse::Event::CursorLeft));assert_eq!(app.pet_motion.bounds(),Some(b));assert!(!app.pet_motion.moving());
         open_about(&mut app,&mut tree);let m=click_label(&app,&mut tree,"Тамагочи: вкл.",|m|matches!(m,Message::ToggleTamagotchi));send(&mut app,m);assert!(!app.settings.tamagotchi&&!Settings::load().tamagotchi);assert!(app.pet_motion.bounds().is_none());
-        send(&mut app,Message::ShortcutsClose);send(&mut app,Message::PetCursor(win,Some(c)));assert!(app.pet_motion.bounds().is_none());
+        send(&mut app,Message::ShortcutsClose);let _=move_event(&app,&mut tree,c);assert!(app.pet_motion.bounds().is_none());
+
     });
 }
 
@@ -508,5 +522,130 @@ fn actual_world_image_placeholder_replaces_text_and_renders_in_both_themes(){
             send(&mut app,Message::ObjectWindowClose);send(&mut app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
             assert!(!app.object_window);app.object_images.insert(id,iced::widget::image::Handle::from_rgba(107,145,[35u8,120,199,255].repeat(107*145)));let gallery_loaded=toolbar_dropdown::tests::raster(&app,&mut tree,size,1.);assert_ne!(no_photo.data(),gallery_loaded.data());
         }
+    });
+}
+
+/// Replays the same native cursor batches and redraw deadlines through actual
+/// Iced UserInterface update/rebuild/draw. Both variants retain the regular
+/// ignored-cursor App relay. The old variant additionally routes the exact
+/// mascot subscription callback and timer; the new uses the widget scheduler.
+/// Measured time covers real widget update, App update, build/layout and draw
+/// primitive submission, not GPU present or Windows FPS.
+#[test]
+fn actual_mascot_replay_message_layout_cost(){
+    use iced_runtime::user_interface::{UserInterface,Cache,State as UiState};
+    let td=tempfile::tempdir().unwrap();settings::with_test_file(td.path().join("settings.json"),||{
+        let path=td.path().join("Pet replay.nw");let db=ProjectDatabase::open(&path).unwrap();
+        let page=db.create_page("Manuscript",PageKind::Page,None).unwrap();
+        let body=(0..60).map(|i|format!("<p>Replay paragraph {i}: native cursor and mascot redraw workload.</p>")).collect::<String>();
+        db.update_page(page,&PagePatch{content:Some(body),..Default::default()}).unwrap();drop(db);
+        let size=Size::new(1500.,800.);
+        let mut results=vec![];let mut expected=None;
+        for _ in 0..3{
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));send(&mut app,Message::WindowResized(win,size.width,size.height));
+            app.open_path(path.clone());app.settings.tamagotchi=true;app.pet_motion.hide();assert!(!app.pet_blocked());
+            let theme=app.theme();let style=renderer::Style{text_color:theme.extended_palette().background.base.text};
+            let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+            let mut cb=iced::advanced::clipboard::Null;
+            let mut ui=UserInterface::build(app.view_for_window(win),size,Cache::new(),&mut r);
+            let start=Instant::now();let wall=Instant::now();
+            let mut mouse_messages=0;let pet_messages=0;let mut rebuilds=0;let mut draws=0;let mut captured=0;let mut normal=0;let mut active_redraws=0;
+            let mut p=Point::new(900.,420.);
+            // Cursor events are deliberately interleaved with 33ms redraws.
+            // Replaying individual native batches models a high-frequency
+            // pointer; App coalescing within one batch remains unchanged.
+            for i in 0..180u64{
+                let tick=i%3==2;
+                let now=start+Duration::from_millis(i*11);
+                let event=if tick{Event::Window(iced::window::Event::RedrawRequested(now))}else{
+                    p=if i%30<15{Point::new(500.+(i%11) as f32*3.,360.)}else{Point::new(1120.-(i%11) as f32*3.,640.)};
+                    Event::Mouse(mouse::Event::CursorMoved{position:p})
+                };
+                let mut msgs=Vec::new();let (state,status)=ui.update(&[event.clone()],mouse::Cursor::Available(p),&mut r,&mut cb,&mut msgs);
+                if let UiState::Updated{redraw_request:Some(_)}=state{active_redraws+=1;}
+                if !tick{if status[0]==event::Status::Ignored{
+                    normal+=1;msgs.push(Message::PointerMoved{window_id:win,x:p.x,y:p.y});
+                }else{captured+=1;}}
+                mouse_messages+=msgs.len();
+                
+                if !msgs.is_empty()||matches!(state,UiState::Outdated){
+                    let cache=ui.into_cache();for message in msgs{send(&mut app,message);}
+                    ui=UserInterface::build(app.view_for_window(win),size,cache,&mut r);rebuilds+=1;
+                }
+                ui.draw(&mut r,&theme,&style,mouse::Cursor::Available(p));draws+=1;
+            }
+            let elapsed=wall.elapsed();drop(ui);
+            assert_eq!(draws,180);assert_eq!(normal+captured,120);
+            let counts=(mouse_messages,pet_messages,rebuilds,draws,normal,captured);
+            if let Some(first)=expected{assert_eq!(counts,first);}else{expected=Some(counts);}
+            eprintln!("MASCOT_REPLAY variant={} elapsed_ms={:.3} regular={} pet={} rebuilt={} draws={} ignored={} captured={} local_deadlines={}","new",elapsed.as_secs_f64()*1000.,mouse_messages,pet_messages,rebuilds,draws,normal,captured,active_redraws);
+            results.push(elapsed.as_secs_f64()*1000.);
+        }
+        results.sort_by(f64::total_cmp);eprintln!("MASCOT_REPLAY variant={} median_ms={:.3}","new",results[1]);
+    });
+}
+
+#[test]
+fn actual_mascot_idle_scheduler_detached_and_blocked_lifecycle(){
+    use iced_runtime::user_interface::{UserInterface,Cache,State as UiState};
+    let td=tempfile::tempdir().unwrap();settings::with_test_file(td.path().join("settings.json"),||{
+        let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));
+        let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));
+        app.settings.tamagotchi=true;
+        let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+        let mut cb=iced::advanced::clipboard::Null;let p=Point::new(1300.,710.);
+        let mut msgs=Vec::new();
+        let bounds;let sleep_time;
+        {
+            let mut ui=UserInterface::build(app.view_for_window(win),size,Cache::new(),&mut r);
+            let (state,_)=ui.update(&[Event::Mouse(mouse::Event::CursorMoved{position:p})],mouse::Cursor::Available(p),&mut r,&mut cb,&mut msgs);
+            assert!(matches!(state,UiState::Updated{..}));assert!(msgs.is_empty(),"mascot alone must publish nothing {msgs:?}");
+            bounds=app.pet_motion.bounds().unwrap();assert!(!app.pet_motion.moving());
+            let now=Instant::now();let (state,_)=ui.update(&[Event::Window(iced::window::Event::RedrawRequested(now))],mouse::Cursor::Available(p),&mut r,&mut cb,&mut msgs);
+            let UiState::Updated{redraw_request:Some(iced::window::RedrawRequest::At(at))}=state else{panic!("expected one real idle deadline, got {state:?}");};
+            assert!(at>now+Duration::from_secs(7)&&at<=now+Duration::from_secs(8));sleep_time=at+Duration::from_millis(1);
+            let (state,_)=ui.update(&[Event::Window(iced::window::Event::RedrawRequested(sleep_time))],mouse::Cursor::Available(p),&mut r,&mut cb,&mut msgs);
+            assert!(matches!(state,UiState::Updated{redraw_request:None}));assert!(msgs.is_empty());assert!(matches!(app.pet_motion.pose(),pet::Pose::Sleep{..}));
+            let cache=ui.into_cache();let mut ui=UserInterface::build(app.view_for_window(win),size,cache,&mut r);
+            let (state,_)=ui.update(&[Event::Window(iced::window::Event::RedrawRequested(sleep_time+Duration::from_secs(2)))],mouse::Cursor::Available(p),&mut r,&mut cb,&mut msgs);
+            assert!(matches!(state,UiState::Updated{redraw_request:None}));assert_eq!(app.pet_motion.bounds(),Some(bounds));assert!(matches!(app.pet_motion.pose(),pet::Pose::Sleep{..}));
+        }
+        // Detached and opening-window views cannot move or wake the main pet.
+        let other=iced::window::Id::unique();send(&mut app,Message::DetachedWindowOpened(vec![PaneKind::Pages],other));
+        for id in [other,iced::window::Id::unique()]{
+            let mut ui=UserInterface::build(app.view_for_window(id),size,Cache::new(),&mut r);
+            let q=Point::new(300.,300.);let _=ui.update(&[Event::Mouse(mouse::Event::CursorMoved{position:q}),Event::Window(iced::window::Event::RedrawRequested(sleep_time+Duration::from_secs(3)))],mouse::Cursor::Available(q),&mut r,&mut cb,&mut msgs);
+            assert_eq!(app.pet_motion.bounds(),Some(bounds));assert!(matches!(app.pet_motion.pose(),pet::Pose::Sleep{..}));
+        }
+        // A modal/drag blocks the decoration but does not reset its location.
+        send(&mut app,Message::ToggleMenu(Menu::Help));assert!(app.pet_blocked());
+        {let mut ui=UserInterface::build(app.view_for_window(win),size,Cache::new(),&mut r);let q=Point::new(400.,400.);
+         let _=ui.update(&[Event::Mouse(mouse::Event::CursorMoved{position:q})],mouse::Cursor::Available(q),&mut r,&mut cb,&mut msgs);}
+        assert_eq!(app.pet_motion.bounds(),Some(bounds));assert!(!app.pet_motion.moving());
+    });
+}
+
+#[test]
+fn actual_mascot_does_not_consume_docked_folder_drag(){
+    let td=tempfile::tempdir().unwrap();settings::with_test_file(td.path().join("settings.json"),||{
+        let path=td.path().join("Pet drag.nw");let db=ProjectDatabase::open(&path).unwrap();
+        let source=db.create_page("Pet source",PageKind::Folder,None).unwrap();let target=db.create_page("Pet target",PageKind::Folder,None).unwrap();
+        let child=db.create_page("Pet child",PageKind::Page,Some(source)).unwrap();let original=db.get_page(child).unwrap().unwrap();drop(db);
+        let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();send(&mut app,Message::MainWindowOpened(win));
+        let size=Size::new(1500.,800.);send(&mut app,Message::WindowResized(win,size.width,size.height));app.open_path(path.clone());
+        app.settings.tamagotchi=true;app.show_pages=true;app.expanded.insert(source);app.tree_motion=None;
+        let mut tree=Tree::empty();
+        let p=Point::new(1300.,710.);let _=toolbar_dropdown::tests::event_at(&app,&mut tree,size,p,Event::Mouse(mouse::Event::CursorMoved{position:p}));
+        let pet=app.pet_motion.bounds().expect("enabled mascot");assert!(!app.pet_blocked());
+        let labels=painted(&app,&mut tree,size,mouse::Cursor::Unavailable);let a=labels.labels.iter().find(|(t,r)|t=="Pet source"&&r.x<300.).unwrap().1.center();let b=labels.labels.iter().find(|(t,r)|t=="Pet target"&&r.x<300.).unwrap().1.center();
+        let move_cursor=|app:&mut App,tree:&mut Tree,at:Point|{
+            send(app,Message::PointerMoved{window_id:win,x:at.x,y:at.y});let (_,msgs)=toolbar_dropdown::tests::event_at(app,tree,size,at,Event::Mouse(mouse::Event::CursorMoved{position:at}));for m in msgs{send(app,m);}
+        };
+        move_cursor(&mut app,&mut tree,a);send(&mut app,Message::PointerDownIn(win));
+        let (_,msgs)=toolbar_dropdown::tests::event_at(&app,&mut tree,size,a,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));for m in msgs{send(&mut app,m);}
+        assert_eq!(app.drag_page.map(|(i,_)|i),Some(source));assert!(app.pet_blocked());assert_eq!(app.pet_motion.bounds(),Some(pet));
+        move_cursor(&mut app,&mut tree,b);let (_,msgs)=toolbar_dropdown::tests::event_at(&app,&mut tree,size,b,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));for m in msgs{send(&mut app,m);}send(&mut app,Message::SplitEnd(win));
+        assert!(app.drag_page.is_none());assert_eq!(app.pet_motion.bounds(),Some(pet));
+        let db=ProjectDatabase::open(path).unwrap();assert_eq!(db.get_page(source).unwrap().unwrap().parent_id,Some(target));assert_eq!(db.get_page(child).unwrap().unwrap(),original);
     });
 }

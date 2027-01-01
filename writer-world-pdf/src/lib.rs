@@ -74,6 +74,40 @@ impl ShapeCache{
         self.stats.entries=self.runs.len();
     }
 }
+// LTR horizontal scripts only. Common/inherited characters stay with the
+// preceding script (leading punctuation stays with the following one).
+// A single legacy run is returned unchanged, including whitespace.
+enum LtrScriptRuns<'a>{Single(&'a str),Split(Vec<&'a str>)}
+impl<'a> LtrScriptRuns<'a>{fn as_slice(&self)->&[&'a str]{match self{Self::Single(t)=>std::slice::from_ref(t),Self::Split(runs)=>runs}}}
+fn ltr_script_runs(t:&str)->PdfResult<LtrScriptRuns<'_>>{
+    if t.is_ascii() && !t.chars().any(char::is_control){return Ok(LtrScriptRuns::Single(t));}
+    let mut runs=Vec::new();let mut start=0;let mut script=None;
+    for (offset,c) in t.char_indices(){
+        if c.is_control() || matches!(c,'\u{200E}'|'\u{200F}'|'\u{202A}'..='\u{202E}'|'\u{2066}'..='\u{2069}'){return Err(pdf_label("PdfUnsupportedDirectionalCharacter","Unsupported control or directional character").into());}
+        let sc=c.script();
+        if matches!(sc,Script::Common|Script::Inherited){continue;}
+        if !matches!(sc,Script::Latin|Script::Cyrillic|Script::Greek|Script::Han|Script::Hiragana|Script::Katakana){return Err(pdf_diag("PdfComplexScriptUnsupported",format!("Unsupported mixed or complex script: {:?}",sc),vec![("p0",format!("{:?}",sc))]).into());}
+        if script.is_some_and(|last|last!=sc){runs.push(&t[start..offset]);start=offset;}
+        script=Some(sc);
+    }
+    if runs.is_empty(){Ok(LtrScriptRuns::Single(t))}else{runs.push(&t[start..]);Ok(LtrScriptRuns::Split(runs))}
+}
+fn is_cjk(c:char)->bool{matches!(c.script(),Script::Han|Script::Hiragana|Script::Katakana)||matches!(c,'\u{3000}'..='\u{303F}'|'\u{FF01}'..='\u{FF9F}')}
+// Borrow contiguous CJK groups, retaining Kana combining marks and spaces.
+// This font selection grouping is independent from the UI language and from
+// the finer script partition required for shaping with Krilla/Rustybuzz.
+fn print_font_runs(t:&str)->Vec<(&str,bool)>{
+    if !t.chars().any(is_cjk){return vec![(t,false)];}
+    let mut runs=Vec::new();let mut start=0;let mut cjk=None;
+    for (offset,c) in t.char_indices(){
+        let next=if is_cjk(c){Some(true)}else if c.script()==Script::Inherited||c.is_whitespace(){None}else{Some(false)};
+        if let Some(next)=next{
+            if cjk.is_some_and(|old|old!=next){runs.push((&t[start..offset],cjk.unwrap()));start=offset;}
+            cjk=Some(next);
+        }
+    }
+    runs.push((&t[start..],cjk.unwrap_or(false)));runs
+}
 pub struct FontFace {
     bytes:Vec<u8>,index:u32,font:Font,
     // Instance ID, not merely a requested family/weight. Aliases independently
@@ -166,23 +200,20 @@ impl FontSet {
         let cached=self.shape_cache.borrow_mut().get(f.cache_id,size.to_bits(),t);
         if let Some(metrics)=cached{return Ok(metrics);}
         let face=ttf_parser::Face::parse(&f.bytes,f.index).map_err(|_|pdf_label("PdfBadFont","Bad font"))?;
-        let mut script=None;
+        let runs=ltr_script_runs(t)?;
         for c in t.chars(){
-            if c.is_control() || matches!(c,'\u{200E}'|'\u{200F}'|'\u{202A}'..='\u{202E}'|'\u{2066}'..='\u{2069}'){return Err(pdf_label("PdfUnsupportedDirectionalCharacter","Unsupported control or directional character").into());}
-            let sc=c.script();
-            if !matches!(sc,Script::Common|Script::Inherited){
-                if !matches!(sc,Script::Latin|Script::Cyrillic|Script::Greek) || script.is_some_and(|last|last!=sc){return Err(pdf_diag("PdfComplexScriptUnsupported",format!("Unsupported mixed or complex script: {:?}",sc),vec![("p0",format!("{:?}",sc))]).into());}
-                script=Some(sc);
-            }
             if face.glyph_index(c).is_none(){return Err(pdf_diag("PdfMissingGlyph",format!("Missing glyph: U+{:04X}",c as u32),vec![("p0",format!("{:04X}",c as u32))]).into());}
         }
-        // Rustybuzz from_face reuses the already validated ttf-parser face,
-        // with precisely the same shaping configuration as from_slice.
         let rb=rustybuzz::Face::from_face(face);
-        let mut ub=rustybuzz::UnicodeBuffer::new();ub.push_str(t);ub.guess_segment_properties();
-        let shaped=rustybuzz::shape(&rb,&[],ub);
+        let mut width_units=0.0_f32;
+        for &run in runs.as_slice(){
+            let mut ub=rustybuzz::UnicodeBuffer::new();ub.push_str(run);ub.guess_segment_properties();
+            let shaped=rustybuzz::shape(&rb,&[],ub);
+            if shaped.glyph_infos().iter().any(|g|g.glyph_id==0){return Err(pdf_diag("PdfMissingGlyph","Missing shaped glyph",vec![("p0",format!("{:04X}",run.chars().next().unwrap_or(' ') as u32))]).into());}
+            width_units+=shaped.glyph_positions().iter().map(|g|g.x_advance as f32).sum::<f32>();
+        }
         let unit=size/f.units_per_em as f32;
-        let width=shaped.glyph_positions().iter().map(|g|g.x_advance as f32).sum::<f32>()*unit;
+        let width=width_units*unit;
         if ![width,asc,height].iter().all(|n|n.is_finite())||width<0.||height<=0.{return Err(pdf_label("PdfInvalidShapeMetrics","Invalid shape metrics").into());}
         let metrics=(width,asc,height);
         // Only successful glyph/script/geometry validation is cacheable.
@@ -239,6 +270,71 @@ fn resolve_font_style(doc:&Document,s:&CharStyle)->CharStyle{
     if result.font_family.is_none(){result.font_family=Some(doc.default_font_family.clone());}
     if result.font_size_pt.is_none(){result.font_size_pt=Some(doc.default_font_size_pt);}
     result
+}
+fn select_print_cjk_font(fonts:&FontSet,text:&str,requested:&CharStyle)->PdfResult<CharStyle>{
+    let original=fonts.face(requested)?;
+    let covers=|face:&FontFace|ttf_parser::Face::parse(&face.bytes,face.index).ok().is_some_and(|f|text.chars().all(|c|f.glyph_index(c).is_some()));
+    if covers(&original){return Ok(requested.clone());}
+    let family=requested.font_family.as_deref().unwrap_or_default();
+    let name=family.to_ascii_lowercase();let serif=name.contains("serif")&&!name.contains("sans")||["times","georgia","garamond","cambria","mincho","simsun"].iter().any(|s|name.contains(s));
+    let kana=text.chars().any(|c|matches!(c.script(),Script::Hiragana|Script::Katakana));
+    let families=match (serif,kana){
+        (true,true)=>["Noto Serif CJK JP","Noto Serif JP","Yu Mincho","MS Mincho","Noto Serif CJK SC","Noto Serif SC","SimSun","SimSun-ExtB"],
+        (true,false)=>["Noto Serif CJK SC","Noto Serif SC","SimSun","SimSun-ExtB","Noto Serif CJK JP","Noto Serif JP","Yu Mincho","MS Mincho"],
+        (false,true)=>["Noto Sans CJK JP","Noto Sans JP","Yu Gothic","Meiryo","Noto Sans CJK SC","Noto Sans SC","Microsoft YaHei","DengXian"],
+        (false,false)=>["Noto Sans CJK SC","Noto Sans SC","Microsoft YaHei","DengXian","Noto Sans CJK JP","Noto Sans JP","Yu Gothic","Meiryo"],
+    };
+    let mut missing_glyph=None;
+    let mut shaping_error=None;
+    for candidate in families{
+        let mut style=requested.clone();style.font_family=Some(candidate.to_owned());
+        if let Ok(face)=fonts.face(&style){
+            // Distinguish an installed, embeddable matching face with a
+            // missing character from absence of a matching installed face.
+            if let Ok(parsed)=ttf_parser::Face::parse(&face.bytes,face.index){
+                if let Some(ch)=text.chars().find(|c|parsed.glyph_index(*c).is_none()){
+                    if missing_glyph.is_none(){missing_glyph=Some(ch);}
+                }else{match fonts.shape(text,&style){Ok(_)=>return Ok(style),Err(e)=>shaping_error=Some(e)}}
+            }
+        }
+    }
+    if let Some(error)=shaping_error{return Err(error);}
+    if let Some(ch)=missing_glyph{
+        return Err(pdf_diag("PdfCjkGlyphUnavailable",format!("Installed embeddable Chinese/Japanese fonts cannot cover this whole text run (e.g. U+{:04X}). Select a font with the needed characters and refresh the preview, or export TXT/HTML.",ch as u32),vec![("p0",format!("{:04X}",ch as u32))]).into());
+    }
+    Err(pdf_diag("PdfCjkFontUnavailable",format!("No installed embeddable Chinese/Japanese font matching {family} (bold={}, italic={}). Install a compatible CJK font and refresh the preview, select an available style, or export TXT/HTML.",requested.bold,requested.italic),vec![("family",family.to_owned()),("p0",requested.bold.to_string()),("p1",requested.italic.to_string())]).into())
+}
+fn resolve_print_cjk_blocks(blocks:&mut [Block],default_family:&str,default_size:f32,fonts:&FontSet)->PdfResult<()>{
+    for block in blocks{
+        match block{
+            Block::Paragraph(p)=>{
+                if !p.inlines.iter().any(|inline|matches!(inline,Inline::Text{text,..} if text.chars().any(is_cjk))){continue;}
+                let mut out=Vec::with_capacity(p.inlines.len());
+                for inline in std::mem::take(&mut p.inlines){
+                    if let Inline::Text{text,style}=inline{
+                        if !text.chars().any(is_cjk){out.push(Inline::Text{text,style});continue;}
+                        // Fail unsupported scripts/controls before trying fallback.
+                        ltr_script_runs(&text)?;
+                        let mut requested=style.clone();if requested.font_family.is_none(){requested.font_family=Some(default_family.to_owned());}if requested.font_size_pt.is_none(){requested.font_size_pt=Some(default_size);}
+                        let mut parts=Vec::new();
+                        for (run,cjk) in print_font_runs(&text){
+                            let next=if cjk {let chosen=select_print_cjk_font(fonts,run,&requested)?;if chosen.font_family==requested.font_family{style.clone()}else{let mut x=style.clone();x.font_family=chosen.font_family;x}}else{style.clone()};
+                            // Avoid creating new token boundaries unless the face
+                            // actually changed; preserve legacy layout exactly.
+                            if let Some(Inline::Text{text:previous,style:previous_style})=parts.last_mut(){if *previous_style==next{previous.push_str(run);continue;}}
+                            parts.push(Inline::Text{text:run.to_owned(),style:next});
+                        }
+                        // Preserve boundaries between separate authored inlines,
+                        // even when a CJK-containing inline keeps its original face.
+                        out.extend(parts);
+                    }else{out.push(inline);}
+                }
+                p.inlines=out;
+            },
+            Block::Table(t)=>for cell in t.rows.iter_mut().flatten(){resolve_print_cjk_blocks(&mut cell.blocks,default_family,default_size,fonts)?;},
+            Block::PageBreak=>(),
+        }
+    }Ok(())
 }
 /// Conversion of WorldWriter object links is an explicit print-only option.
 /// Neither mode edits or rewrites any source hyperlink or its visible label.
@@ -397,7 +493,10 @@ pub fn prepare_project(db:&ProjectDatabase,scope:PublicationScope,config:PrintCo
     prepare_project_with_world_links(db,scope,config,fonts,footer_family,PrintWorldLinks::Strict)
 }
 pub fn prepare_project_with_world_links(db:&ProjectDatabase,scope:PublicationScope,config:PrintConfig,fonts:&FontSet,footer_family:&str,policy:PrintWorldLinks)->PdfResult<PreparedPublication>{
-    let snap=PublicationSnapshot::read(db,scope)?;
+    let mut snap=PublicationSnapshot::read(db,scope)?;
+    snap.try_map_print_documents(|title,doc|->PdfResult<()>{
+        resolve_print_cjk_blocks(&mut doc.blocks,&doc.default_font_family,doc.default_font_size_pt,fonts).map_err(|e|pdf_nested("PdfChapterError",format!("Глава «{}»: {e}",title),vec![("p0",title.to_owned())],"e",e).into())
+    })?;
     let mut ids:HashMap<String,usize>=snap.chapters().iter().map(|c|(format!("writerworld-page://{}",c.id),0usize)).collect();
     let mut images=ImageResolver::new(db)?;
     let foot=CharStyle{font_family:Some(footer_family.to_owned()),font_size_pt:Some(9.),..Default::default()};
@@ -453,7 +552,16 @@ impl PreparedPublication {
                     let f=fonts.face(s)?;let size=FontSet::size(s)?;let baseline=*y_pt+ascent;
                     let c=color(s.color.as_deref().unwrap_or("#000000"))?;
                     surface.set_fill(Some(Fill{paint:c.into(),..Fill::default()}));
-                    surface.draw_text(Point::from_xy(*x_pt,baseline),f.font.clone(),size,text,false,TextDirection::Auto);
+                    let runs=ltr_script_runs(text)?;
+                    if runs.as_slice().len()==1{
+                        surface.draw_text(Point::from_xy(*x_pt,baseline),f.font.clone(),size,text,false,TextDirection::Auto);
+                    }else{
+                        let mut x=*x_pt;
+                        for &run in runs.as_slice(){
+                            surface.draw_text(Point::from_xy(x,baseline),f.font.clone(),size,run,false,TextDirection::Auto);
+                            x+=fonts.shape(run,s)?.0;
+                        }
+                    }
                     if s.underline && actual_width>0. {fill_rect(&mut surface,rect(*x_pt,baseline+size*0.08,actual_width,(size*0.06).max(0.5))?,c);}
                     if let Some(l)=&s.link{
                         let disposition=link_disposition(l,&self.ids,&self.world_text)?;
@@ -491,6 +599,7 @@ pub fn write_new_pdf_cancellable(output:&Path,bytes:&[u8],cancelled:impl Fn()->b
     tmp.write_all(bytes)?;tmp.as_file_mut().sync_all()?;if cancelled(){return Err(pdf_label("ExportCancelled","Экспорт отменён").into());}tmp.persist_noclobber(output)?;
     Ok(())
 }
+
 
 #[cfg(test)]
 mod tests{
@@ -545,8 +654,8 @@ mod tests{
         }
         let stats=fonts.shape_cache_stats();
         assert_eq!(stats.hits,3);assert_eq!(stats.misses,3);assert_eq!(stats.vertical_fast,1);
-        assert!(fonts.shape("aб",&style).is_err()); // invalid scripts never become a valid cached shape
-        assert!(fonts.shape("aб",&style).is_err());
+        assert!(fonts.shape("aع",&style).is_err()); // invalid scripts never become a valid cached shape
+        assert!(fonts.shape("aع",&style).is_err());
     }
 
     #[test]

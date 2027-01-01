@@ -56,14 +56,61 @@ fn print_checkbox_style(_: &Theme,status:checkbox::Status)->checkbox::Style{
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub(super) struct ScopeChoice{pub(super) scope:PublicationScope,pub(super) label:String}
 impl fmt::Display for ScopeChoice{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str(&self.label)}}
+/// A native PickList shares one style across all of its rows and the
+/// selected value. Include authored CJK, not just the interface language;
+/// otherwise the default Basic path displays missing glyphs in RU/EN/ES.
+#[derive(Clone,Copy)]
+pub(super) struct ScopePickerStyle{
+    pub(super) font:iced::Font,
+    pub(super) shaping:iced::widget::text::Shaping,
+}
+impl ScopePickerStyle{
+    fn for_choices(scopes:&[ScopeChoice])->Self{
+        let shaping=if scopes.iter().any(|c|crate::board_cards::contains_cjk(&c.label)){
+            iced::widget::text::Shaping::Advanced
+        }else{export_control_shaping()};
+        Self{font:export_control_font(),shaping}
+    }
+    fn width(self,value:&str)->f32{
+        // Same native Iced picker parameters and bounded measured-text cache
+        // as the page-link picker. No change to its behavior or options.
+        App::page_picker_width_styled(value,self.font,self.shaping)
+    }
+}
+
+/// Existing compact chapter labels are retained whenever they fit the
+/// actual shared PickList shaping. If another row forced Advanced shaping
+/// and changed the width, shorten only that label, keeping its ID and useful
+/// final word when it fits.
+fn fit_chapter_scope(value:&str,suffix:&str,available:f32,style:ScopePickerStyle)->String{
+    let room=(available-style.width(suffix)).max(0.);
+    let normalized=value.chars().take(512).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    let tail=value.split_whitespace().last().unwrap_or("");
+    let tail=if !tail.is_empty()&&tail.chars().take(65).count()<=64&&style.width(&format!("… {tail}"))<=room{
+        format!(" {tail}")
+    }else{String::new()};
+    let starts:Vec<_>=normalized.char_indices().map(|(i,_)|i).chain([normalized.len()]).collect();
+    let make=|i:usize|format!("{}…{tail}{suffix}",normalized[..starts[i]].trim_end());
+    let(mut lo,mut hi)=(0,starts.len()-1);
+    while lo<hi{
+        let mid=(lo+hi+1)/2;
+        if style.width(&make(mid))<=available{lo=mid;}else{hi=mid-1;}
+    }
+    make(lo)
+}
+
 // Prefer the end of a long folder breadcrumb (the actual leaf and its
 // nearest parents), not a repeated root prefix. Keep the stable ID and
 // original path separately; label compaction must not influence scope lookup.
-fn scope_label(value:&str,scope:PublicationScope,duplicate:bool,available:f32)->String{
+fn scope_label(value:&str,scope:PublicationScope,duplicate:bool,available:f32,style:ScopePickerStyle)->String{
     let id=match scope{PublicationScope::All=>return value.to_owned(),PublicationScope::Chapter(id)|PublicationScope::Folder(id)=>id};
     let ordinary=crate::navigation::page_title(value,id,available,duplicate);
     let suffix=format!(" · #{id}");
-    if !matches!(scope,PublicationScope::Folder(_))||ordinary==value||ordinary==format!("{value}{suffix}"){return ordinary;}
+    let fits=style.width(&ordinary)<=available;
+    if !matches!(scope,PublicationScope::Folder(_)){
+        return if fits{ordinary}else{fit_chapter_scope(value,&suffix,available,style)};
+    }
+    if fits&&(ordinary==value||ordinary==format!("{value}{suffix}")){return ordinary;}
     let prefix=t(UiKey::ExportFolderPrefix);
     let path=value.strip_prefix(prefix).unwrap_or(value);
     // Limit the measured suffix to the final display-relevant characters.
@@ -76,27 +123,30 @@ fn scope_label(value:&str,scope:PublicationScope,duplicate:bool,available:f32)->
     let(mut lo,mut hi)=(0,starts.len()-1);
     while lo<hi{
         let mid=(lo+hi)/2;
-        if crate::board_cards::label_width(&make(mid),FONT_UI,false)<=available{hi=mid;}else{lo=mid+1;}
+        if style.width(&make(mid))<=available{hi=mid;}else{lo=mid+1;}
     }
     make(lo)
 }
 // Both manuscript exporters and PDF use the same source scope choices and
 // identity-preserving display compaction. Only their measured width differs.
-pub(super) fn compact_scope_choices(mut scopes:Vec<ScopeChoice>,available:f32)->(Vec<ScopeChoice>,HashMap<i64,String>){
+pub(super) fn compact_scope_choices(mut scopes:Vec<ScopeChoice>,available:f32)->(Vec<ScopeChoice>,HashMap<i64,String>,ScopePickerStyle){
+    // Select the shared style from untruncated names, including a CJK
+    // breadcrumb whose visible compact label might later lose those glyphs.
+    let style=ScopePickerStyle::for_choices(&scopes);
     let mut counts=HashMap::<String,usize>::new();
     for s in &scopes{*counts.entry(s.label.clone()).or_default()+=1;}
     let mut full_scope_labels=HashMap::new();
     for s in &mut scopes{
         if let PublicationScope::Chapter(id)|PublicationScope::Folder(id)=s.scope{
             let duplicate=counts.get(&s.label).copied().unwrap_or(0)>1;
-            let shown=scope_label(&s.label,s.scope,duplicate,available);
+            let shown=scope_label(&s.label,s.scope,duplicate,available,style);
             if shown!=s.label&&shown!=format!("{} · #{id}",s.label){
                 full_scope_labels.insert(id,s.label.clone());
             }
             s.label=shown;
         }
     }
-    (scopes,full_scope_labels)
+    (scopes,full_scope_labels,style)
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub(super) struct FormatChoice(PaperFormat,crate::i18n::Locale);
@@ -146,6 +196,7 @@ struct Dialog{
     id:u64,epoch:u64,path:PathBuf,draft:Draft,scopes:Vec<ScopeChoice>,ready:Option<u64>,frame:Option<Frame>,status:String,
     dirty_required:bool,picking:bool,pick_request:Option<(u64,u64)>,busy:bool,close_when_cancelled:bool,
     full_scope_labels:HashMap<i64,String>,
+    scope_style:ScopePickerStyle,
 }
 impl Dialog{
     fn invalidate(&mut self){self.ready=None;self.frame=None;self.status=t(UiKey::PdfRefreshPreviewPrompt).into();}
@@ -172,7 +223,16 @@ fn pdf_error_arg(error:&(dyn std::error::Error+'static))->Arg{
     Arg::literal(error.to_string())
 }
 
-fn worker(rx:mpsc::Receiver<Work>){
+// Retry a failed font lookup from a fresh installed-font index. Keep the
+// immutable resolved faces of every successful prepared preview, so regular
+// navigation and saves still use precisely the same fonts.
+fn font_resolution_failed(error:&(dyn std::error::Error+'static))->bool{
+    error.downcast_ref::<writer_world_pdf::PdfDiagnostic>().is_some_and(|d|
+        matches!(d.code,"PdfMissingFontStyle"|"PdfCjkFontUnavailable"|"PdfCjkGlyphUnavailable"|"PdfMissingGlyph"|"PdfFontEmbeddingFailed")
+            ||d.nested.as_ref().is_some_and(|(_,inner)|font_resolution_failed(inner.as_ref())))
+}
+
+fn worker(rx:mpsc::Receiver<Work>,mut load_fonts:impl FnMut()->writer_world_pdf::PdfResult<FontSet>){
     let mut fonts:Option<FontSet>=None;
     let mut ready:Option<WorkerPrepared>=None;
     for job in rx{
@@ -182,19 +242,28 @@ fn worker(rx:mpsc::Receiver<Work>){
             Request::Reset=>{ready=None;fonts=None;continue;},
             Request::Prepare{session,path,scope,config,footer,world_links}=>{
                 ready=None;
-                (||->Result<Reply,String>{
+                let mut refresh_fonts=false;
+                let prepared=(||->Result<Reply,String>{
                     if cancel(){return Err(t(UiKey::PdfCancelled).into());}
-                    if fonts.is_none(){fonts=Some(FontSet::load_local(None).map_err(|e|pdf_error_arg(e.as_ref()).render(job.locale))?);}
+                    if fonts.is_none(){fonts=Some(load_fonts().map_err(|e|pdf_error_arg(e.as_ref()).render(job.locale))?);}
                     let fonts=fonts.as_ref().unwrap();
                     let db=ProjectDatabase::open_read_only(path).map_err(|e|crate::i18n_core_error::core_error_arg(&e).render(job.locale))?;
-                    let publication=prepare_project_with_world_links(&db,scope,config,fonts,&footer,world_links).map_err(|e|pdf_error_arg(e.as_ref()).render(job.locale))?;
+                    let publication=prepare_project_with_world_links(&db,scope,config,fonts,&footer,world_links).map_err(|e|{
+                        refresh_fonts=font_resolution_failed(e.as_ref());
+                        pdf_error_arg(e.as_ref()).render(job.locale)
+                    })?;
                     drop(db);
                     if cancel(){return Err(t(UiKey::PdfCancelled).into());}
-                    let frame=publication.preview_page(0,fonts,PREVIEW_W,PREVIEW_H).map_err(|e|pdf_error_arg(e.as_ref()).render(job.locale))?;
+                    let frame=publication.preview_page(0,fonts,PREVIEW_W,PREVIEW_H).map_err(|e|{
+                        refresh_fonts=font_resolution_failed(e.as_ref());
+                        pdf_error_arg(e.as_ref()).render(job.locale)
+                    })?;
                     if cancel(){return Err(t(UiKey::PdfCancelled).into());}
                     ready=Some(WorkerPrepared{session,publication});
                     Ok(Reply::Frame(session,Arc::new(frame)))
-                })()
+                })();
+                if refresh_fonts{fonts=None;}
+                prepared
             },
             Request::Page{session,index}=>{
                 (||->Result<Reply,String>{
@@ -252,7 +321,7 @@ impl State{
         if self.pending.is_some(){return Task::none();}
         if self.worker.is_none(){
             let (send,recv)=mpsc::channel();
-            if let Err(e)=std::thread::Builder::new().name("ww-publication".into()).spawn(move||worker(recv)){
+            if let Err(e)=std::thread::Builder::new().name("ww-publication".into()).spawn(move||worker(recv,||FontSet::load_local(None))){
                 if let Some(d)=&mut self.dialog{d.status=f(UiKey::PdfOpenPreviewFailed,&[("e",&e.to_string())]);d.busy=false;}
                 return Task::none();
             }
@@ -318,11 +387,11 @@ impl App{
                     ||self.pending_world_delete.is_some()||self.shortcuts_open||self.inline_name_open()||self.map_studio.removal_guard.is_some(){return Task::none();}
                 let Some(project)=&self.project else{return Task::none();};
                 let path=project.db.path().to_path_buf();
-                let (scopes,full_scope_labels)=compact_scope_choices(self.publication_scope_choices(),PDF_SCOPE_LABEL_W);let scope=scopes[0].clone();
+                let (scopes,full_scope_labels,scope_style)=compact_scope_choices(self.publication_scope_choices(),PDF_SCOPE_LABEL_W);let scope=scopes[0].clone();
                 let footer=if cfg!(target_os="windows"){"Arial"}else{"Noto Serif"}.to_owned();
                 let id=self.publication.next_id();let dirty=self.publication_dirty();
                 self.publication.dialog=Some(Dialog{id,epoch:self.image_project_epoch,path,draft:Draft::with_preset(PrintConfig::document_a4(),scope,footer),
-                    scopes,ready:None,frame:None,status:String::new(),dirty_required:dirty,picking:false,pick_request:None,busy:false,close_when_cancelled:false,full_scope_labels});
+                    scopes,ready:None,frame:None,status:String::new(),dirty_required:dirty,picking:false,pick_request:None,busy:false,close_when_cancelled:false,full_scope_labels,scope_style});
                 return self.publication_apply();
             },
             Action::Close=>{
@@ -456,7 +525,7 @@ impl App{
             pick_list(formats,Some(FormatChoice(d.draft.format,self.settings.language)),|f|Message::Publication(Action::ChooseFormat(f))).width(Length::Fill).text_shaping(export_control_shaping()).font(export_control_font()).style(combo_style).menu_style(combo_menu_style).into()
         }else{button(ltext(FormatChoice(d.draft.format,self.settings.language).to_string())).width(Length::Fill).padding(5.).style(ui_btn_style(false)).into()};
         let scope:Element<'_,Message>=if enabled{
-            pick_list(d.scopes.clone(),Some(d.draft.scope.clone()),|s|Message::Publication(Action::ChooseScope(s))).width(Length::Fill).text_shaping(export_control_shaping()).font(export_control_font()).style(combo_style).menu_style(combo_menu_style).into()
+            pick_list(d.scopes.clone(),Some(d.draft.scope.clone()),|s|Message::Publication(Action::ChooseScope(s))).width(Length::Fill).text_size(FONT_UI).text_shaping(d.scope_style.shaping).font(d.scope_style.font).style(combo_style).menu_style(combo_menu_style).into()
         }else{button(ltext(d.draft.scope.to_string()).wrapping(iced::widget::text::Wrapping::None)).width(Length::Fill).padding(5.).style(ui_btn_style(false)).into()};
         let mut left=column![
             row![cmd(t(UiKey::PdfA4Document),Action::PresetA4,!d.draft.mirror&&d.draft.format==PaperFormat::A4),cmd(t(UiKey::PdfA5Book),Action::PresetA5,d.draft.mirror&&d.draft.format==PaperFormat::A5)].spacing(6),
@@ -531,6 +600,58 @@ impl App{
         ].spacing(8);
         Some(self.float_window(FloatKind::Publication,t(UiKey::PdfLayoutExportTitle),WIDTH,self.publication.pos,action(Action::Close),body.into()))
     }
+}
+
+// Inspect actual native pick-list paint records, including the closed selected
+// value. Iced draws cached text; measure against the exact cached style and
+// clip rather than the separately compacted model strings.
+#[cfg(test)]
+pub(super) fn audit42_scope_paint(app:&App,tree:&mut iced::advanced::widget::Tree,size:iced::Size,
+    wanted:&[String],menu:bool,tag:&str)->Vec<String>{
+    use iced::{mouse,Font,Pixels,Rectangle,advanced::{layout,renderer,Layout,Renderer as _,graphics::text::Paragraph,
+        text::{Paragraph as _,Text as MeasuredText,LineHeight,Wrapping}}};
+    use iced_tiny_skia::graphics::text::Text as RenderedText;
+    let mut view=app.main_view();tree.diff(view.as_widget());
+    let mut r=crate::Renderer::Secondary(iced_tiny_skia::Renderer::new(Font::DEFAULT,Pixels(FONT_UI)));
+    let node=view.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+    let viewport=Rectangle::with_size(size);let theme=app.theme();let palette=theme.extended_palette();
+    let style=renderer::Style{text_color:palette.background.base.text};
+    view.as_widget().draw(tree,&mut r,&theme,&style,Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+    if let Some(mut o)=view.as_widget_mut().overlay(tree,Layout::new(&node),&r,iced::Vector::ZERO){
+        let on=o.layout(&r,size);let l=Layout::new(&on);
+        r.with_layer(l.bounds(),|r|o.draw(r,&theme,&style,l,mouse::Cursor::Unavailable));
+    }else{assert!(!menu,"actual scope overlay did not open: {tag}");}
+    let crate::Renderer::Secondary(mut skia)=r else{panic!()};
+    let mut issues=Vec::new();let mut found=std::collections::HashSet::new();
+    for layer in skia.layers(){for list in &layer.text{for entry in list.as_slice(){
+        if let RenderedText::Cached{content,font,shaping,size,clip_bounds,bounds,vertical_alignment,..}=entry{
+            if !wanted.contains(content)||*vertical_alignment!=iced::alignment::Vertical::Center{continue;}
+            if menu==bounds.width.is_finite(){continue;}
+            let bounds_px=Rectangle{x:bounds.x,y:bounds.y-size.0/2.,width:1.,height:size.0};
+            if bounds_px.intersection(clip_bounds).is_none()||(bounds_px*list.transformation()).intersection(&layer.bounds).is_none(){continue;}
+            let paragraph=Paragraph::with_text(MeasuredText{content,bounds:iced::Size::INFINITY,size:*size,line_height:LineHeight::Relative(1.2),font:*font,
+                horizontal_alignment:iced::alignment::Horizontal::Left,vertical_alignment:iced::alignment::Vertical::Top,
+                shaping:*shaping,wrapping:Wrapping::None});
+            let glyphs=paragraph.buffer().layout_runs().flat_map(|run|run.glyphs.iter()).collect::<Vec<_>>();
+            let zero=glyphs.iter().filter(|g|g.glyph_id==0).count();
+            let available=(clip_bounds.x+clip_bounds.width-bounds.x).min(bounds.width);
+            let width=paragraph.min_width();
+            eprintln!("AUDIT42 {tag} {shaping:?} glyphs={} missing={zero} width={width:.2}/{available:.2}: {content}",glyphs.len());
+            if zero>0||glyphs.is_empty()||width>available+1.{
+                issues.push(format!("{tag}: missing={zero}, width={width:.2}/{available:.2}: {content}"));
+            }
+            found.insert(content.clone());
+        }
+    }}}
+    for v in wanted{if !found.contains(v){issues.push(format!("{tag}: no visible cached paint for {v}"));}}
+    if let Some(dir)=std::env::var_os("WW_AUDIT42_FRAME_DIR"){
+        let mut pix=tiny_skia::Pixmap::new(size.width as u32,size.height as u32).unwrap();
+        let mut mask=tiny_skia::Mask::new(size.width as u32,size.height as u32).unwrap();
+        let physical=iced::advanced::graphics::Viewport::with_physical_size(iced::Size::new(size.width as u32,size.height as u32),1.);
+        skia.draw::<&str>(&mut pix.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
+        pix.save_png(PathBuf::from(dir).join(format!("{tag}.png"))).unwrap();
+    }
+    issues
 }
 
 #[cfg(test)]
@@ -949,6 +1070,69 @@ mod tests{
     }
 
     #[test]
+    fn actual_audit42_pdf_mixed_cjk_scopes_have_readable_native_glyphs_and_exact_output(){
+        use crate::i18n::Locale;
+        let td=tempfile::tempdir().unwrap();
+        let db_path=td.path().join("CJK PDF scope.nw");
+        let db=ProjectDatabase::open(&db_path).unwrap();
+        let family=if cfg!(target_os="windows"){"Arial"}else{"Noto Serif"};
+        let current=db.create_page("Current chapter · 原稿",PageKind::Page,None).unwrap();
+        let root=db.create_page(&format!("{} 共同根","非常に長い共通のフォルダ名 ".repeat(20)),PageKind::Folder,None).unwrap();
+        let north=db.create_page("北部地区",PageKind::Folder,Some(root)).unwrap();
+        let south=db.create_page("南部地区",PageKind::Folder,Some(root)).unwrap();
+        let a=db.create_page("資料庫",PageKind::Folder,Some(north)).unwrap();
+        let b=db.create_page("資料庫",PageKind::Folder,Some(south)).unwrap();
+        let d1=db.create_page("同じ資料",PageKind::Folder,None).unwrap();
+        let d2=db.create_page("同じ資料",PageKind::Folder,None).unwrap();
+        let latin=db.create_page(&"Long ordinary Latin folder title ".repeat(12),PageKind::Folder,None).unwrap();
+        for (f,marker) in [(a,"NORTH_UNIQUE_ZZ"),(b,"SOUTH_UNIQUE_ZZ"),(d1,"DUPLICATE_ONE_ZZ"),(d2,"DUPLICATE_TWO_ZZ"),(latin,"LATIN_UNIQUE_ZZ")]{
+            let page=db.create_page("Chapter",PageKind::Page,Some(f)).unwrap();
+            db.update_page(page,&PagePatch{content:Some(format!("<html><body style='font-family:{family};font-size:12pt'><p>{marker}</p></body></html>")),..Default::default()}).unwrap();
+        }
+        db.update_page(current,&PagePatch{content:Some(format!("<html><body style='font-family:{family};font-size:12pt'><p>CURRENT_ONLY_ZZ</p></body></html>")),..Default::default()}).unwrap();
+        let saved=db.list_pages().unwrap();
+        crate::settings::with_test_file(td.path().join("settings.json"),||{
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));app.open_path(db_path.clone());
+            app.show_pages=true;app.show_world=true;apply(&mut app,Message::TreeSelect(current));
+            let size=Size::new(1500.,800.);let _=app.update(Message::WindowResized(win,size.width,size.height));
+            let changes=app.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get::<_,i64>(0)).unwrap();
+            let mut tree=Tree::empty();let mut issues=Vec::new();
+            for (locale,dark,target) in [(Locale::Ru,true,a),(Locale::En,false,b),(Locale::ZhHans,true,d1),(Locale::Ja,false,d2),(Locale::Es,true,latin)]{
+                app.settings.language=locale;app.settings.dark=dark;crate::set_dark_mode(dark);
+                open_pdf(&mut app,&mut tree,size);
+                open_scope_menu(&mut app,&mut tree,size);
+                let d=app.publication.dialog.as_ref().unwrap();
+                let wanted=d.scopes.iter().filter(|c|matches!(c.scope,PublicationScope::Folder(id)if [a,b,d1,d2,latin].contains(&id))||c.scope==PublicationScope::Chapter(current)).map(|c|c.label.clone()).collect::<Vec<_>>();
+                assert_eq!(wanted.len(),6);
+                for (id,context) in [(a,"北部地区"),(b,"南部地区"),(d1,"同じ資料"),(d2,"同じ資料")]{
+                    let c=d.scopes.iter().find(|c|c.scope==PublicationScope::Folder(id)).unwrap();
+                    assert!(c.label.contains(context)&&c.label.ends_with(&format!("#{id}")),"distinguishing context: {}",c.label);
+                }
+                let tag=format!("pdf-{}-{}",locale.code(),if dark{"dark"}else{"light"});
+                issues.extend(audit42_scope_paint(&app,&mut tree,size,&wanted,true,&format!("{tag}-open")));
+                let labels=scope_labels(&app,&mut tree,size,None);
+                choose_visible_scope(&mut app,&mut tree,size,PublicationScope::Folder(target),&labels);
+                let desired=app.publication.dialog.as_ref().unwrap().draft.scope.label.clone();
+                issues.extend(audit42_scope_paint(&app,&mut tree,size,&[desired],false,&format!("{tag}-closed")));
+                let m=scope_choose_button(&app,&mut tree,size,tr(locale,UiKey::PdfRefreshPreview),|m|matches!(m,Message::Publication(Action::Apply)));
+                apply(&mut app,m);
+                let d=app.publication.dialog.as_ref().unwrap();
+                assert!(d.ready.is_some()&&d.frame.as_ref().unwrap().total==1, "PDF scope preview: {}",d.status);
+                assert_eq!(d.draft.scope.scope,PublicationScope::Folder(target));
+                let m=scope_choose_button(&app,&mut tree,size,tr(locale,UiKey::PdfSavePdf),|m|matches!(m,Message::Publication(Action::Export)));
+                let _native=app.update(m);let request=app.publication.dialog.as_ref().unwrap().pick_request.unwrap().0;
+                let output=td.path().join(format!("{tag}.pdf"));
+                apply(&mut app,Message::Publication(Action::Picked(request,Some(output.clone()))));
+                assert!(!app.publication.open()&&std::fs::read(&output).unwrap().starts_with(b"%PDF-"));
+                if let Some(dir)=std::env::var_os("WW_AUDIT42_FRAME_DIR"){std::fs::copy(&output,PathBuf::from(dir).join(output.file_name().unwrap())).unwrap();}
+                assert_eq!(ProjectDatabase::open(&db_path).unwrap().list_pages().unwrap(),saved);
+                assert_eq!(app.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get::<_,i64>(0)).unwrap(),changes);
+            }
+            assert!(issues.is_empty(),"actual PDF scope rendering defects: {issues:#?}");
+        });
+    }
+
+    #[test]
     fn actual_pdf_scope_long_and_duplicate_labels_remain_identifiable_at_minimum(){
         let td=tempfile::tempdir().unwrap();
         let db_path=td.path().join("Области PDF.nw");
@@ -1094,6 +1278,242 @@ mod tests{
         let arg=pdf_error_arg(error.as_ref());
         for locale in Locale::ALL{assert_eq!(arg.render(locale),tr(locale,UiKey::PdfFontDirectoryMissing));}
         assert!(!missing.exists());
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn audit57_actual_existing_cjk_font_missing_glyph_is_distinct(){
+        use std::{fs,path::Path};
+        let td=tempfile::tempdir().unwrap();
+        let fonts_dir=td.path().join("fonts");fs::create_dir(&fonts_dir).unwrap();
+        for (src,name) in [("/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf","NotoSerif-Regular.ttf"),
+            ("/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc","NotoSerifCJK-Regular.ttc")]{
+            assert!(Path::new(src).is_file());fs::copy(src,fonts_dir.join(name)).unwrap();
+        }
+        let path=td.path().join("unsupported-glyph.nw");let db=ProjectDatabase::open(&path).unwrap();
+        let page=db.create_page("Rare Han glyph",PageKind::Page,None).unwrap();
+        // U+20000 is a real Han Extension B character, deliberately absent
+        // from the two verified local CJK faces. No missing-family ambiguity.
+        let html="<html><body style='font-family:Noto Serif;font-size:12pt'><p>English 中文 𠀀 日本語</p></body></html>";
+        db.update_page(page,&PagePatch{content:Some(html.into()),..Default::default()}).unwrap();
+        let original=db.get_page(page).unwrap().unwrap();
+        let fonts=FontSet::load_local(Some(&fonts_dir)).unwrap();
+        let error=match prepare_project_with_world_links(&db,PublicationScope::All,PrintConfig::book_a5(),&fonts,"Noto Serif",PrintWorldLinks::Strict){Ok(_)=>panic!("missing glyph must fail closed"),Err(e)=>e};
+        let typed=error.downcast_ref::<writer_world_pdf::PdfDiagnostic>().unwrap();
+        let nested=typed.nested.as_ref().unwrap().1.downcast_ref::<writer_world_pdf::PdfDiagnostic>().unwrap();
+        assert_eq!(nested.code,"PdfCjkGlyphUnavailable");assert!(font_resolution_failed(error.as_ref()));
+        for locale in crate::i18n::Locale::ALL{
+            let warning=pdf_error_arg(error.as_ref()).render(locale);
+            assert!(warning.contains("U+20000")&&warning.contains("TXT")&&warning.contains("HTML"),"{warning}");
+            assert!(!warning.contains("{p0}"));eprintln!("Audit57 distinct glyph {locale:?}: {warning}");
+        }
+        let (send,recv)=mpsc::channel();let dir=fonts_dir.clone();
+        let handle=std::thread::spawn(move||worker(recv,||FontSet::load_local(Some(&dir))));
+        crate::settings::with_test_file(td.path().join("settings.json"),||{
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));app.open_path(path.clone());
+            let size=Size::new(1500.,800.);let _=app.update(Message::WindowResized(win,size.width,size.height));app.publication.worker=Some(send);
+            let mut tree=Tree::empty();let(_,m)=locate(&app,&mut tree,size,false,|r|r.y<34.&&r.x>size.width-220.&&r.height>12.,|m|matches!(m,Message::ToggleMenu(Menu::Export)));apply(&mut app,m);
+            let(_,m)=locate(&app,&mut tree,size,true,|r|r.height>10.&&r.width>20.,|m|matches!(m,Message::Publication(Action::Open)));apply(&mut app,m);
+            let d=app.publication.dialog.as_ref().unwrap();assert!(d.ready.is_none()&&d.frame.is_none()&&!d.busy);assert_eq!(d.status,pdf_error_arg(error.as_ref()).render(crate::i18n::Locale::Ru));
+            let save_at=scope_button(&app,&mut tree,size,tr(crate::i18n::Locale::Ru,UiKey::PdfSavePdf)).center();
+            assert!(!scope_press(&app,&mut tree,size,save_at).iter().any(|m|matches!(m,Message::Publication(Action::Export))));
+            frame(&app,&mut tree,size,1.,"audit57-ru-rare-glyph");
+            assert_eq!(db.get_page(page).unwrap().unwrap(),original);
+            let m=rendered_click(&app,&mut tree,size,tr(crate::i18n::Locale::Ru,UiKey::ExportClose),|m|matches!(m,Message::Publication(Action::Close)));apply(&mut app,m);assert!(!app.publication.open());
+        });
+        handle.join().unwrap();
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn audit57_actual_missing_cjk_font_retry_and_safe_export(){
+        use std::{fs,path::Path,sync::atomic::AtomicUsize};
+        use crate::i18n::Locale;
+        use writer_world_core::{manuscript_export::{ManuscriptFormat,render_manuscript},publication::PublicationSnapshot};
+        let regular=Path::new("/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf");
+        let cjk=Path::new("/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc");
+        assert!(regular.is_file()&&cjk.is_file(),"required already installed local fixture fonts");
+        let td=tempfile::tempdir().unwrap();
+        let mut defects=vec![];
+        for (locale,size,dark) in [(Locale::Ru,Size::new(1500.,800.),false),(Locale::Ja,Size::new(1500.,800.),true),(Locale::ZhHans,Size::new(1920.,900.),true)]{
+            let tag=locale.code();
+            let fonts_dir=td.path().join(format!("fonts-{tag}"));fs::create_dir(&fonts_dir).unwrap();
+            fs::copy(regular,fonts_dir.join("NotoSerif-Regular.ttf")).unwrap();
+            let path=td.path().join(format!("audit57-{tag}.nw"));let db=ProjectDatabase::open(&path).unwrap();
+            let latin=db.create_page("Latin chapter",PageKind::Page,None).unwrap();
+            let mixed=db.create_page("Mixed chapter",PageKind::Page,None).unwrap();
+            let latin_html="<html><body style='font-family:Noto Serif;font-size:12pt'><p>Safe Latin Русский.</p></body></html>";
+            let mixed_html="<html><body style='font-family:Noto Serif;font-size:12pt'><p>English Русский 中文 日本語 かなカナ。</p><table border='1'><tr><td>TABLE中文</td><td>日本語TABLE</td></tr></table></body></html>";
+            db.update_page(latin,&PagePatch{content:Some(latin_html.into()),..Default::default()}).unwrap();
+            db.update_page(mixed,&PagePatch{content:Some(mixed_html.into()),..Default::default()}).unwrap();
+            let original=db.list_pages().unwrap();
+            let (send,recv)=mpsc::channel();let load_count=Arc::new(AtomicUsize::new(0));
+            let (dir,count)=(fonts_dir.clone(),load_count.clone());
+            let handle=std::thread::spawn(move||worker(recv,||{count.fetch_add(1,Ordering::SeqCst);FontSet::load_local(Some(&dir))}));
+            crate::settings::with_test_file(td.path().join(format!("{tag}.json")),||{
+                let (mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));app.open_path(path.clone());
+                apply(&mut app,Message::TreeSelect(latin));let _=app.update(Message::WindowResized(win,size.width,size.height));let _=app.update(Message::Tool(if dark{crate::Tool::SetDark}else{crate::Tool::SetLight}));
+                app.settings.language=locale;app.publication.worker=Some(send);
+                let mut tree=Tree::empty();
+                let(_,m)=locate(&app,&mut tree,size,false,|r|r.y<34.&&r.x>size.width-220.&&r.height>12.,|m|matches!(m,Message::ToggleMenu(Menu::Export)));apply(&mut app,m);
+                let(_,m)=locate(&app,&mut tree,size,true,|r|r.height>10.&&r.width>20.,|m|matches!(m,Message::Publication(Action::Open)));apply(&mut app,m);
+                let apply_label=tr(locale,UiKey::PdfRefreshPreview);let save_label=tr(locale,UiKey::PdfSavePdf);
+                let status=|app:&App|app.publication.dialog.as_ref().unwrap().status.clone();
+                let verify_failed=|app:&mut App,tree:&mut Tree,stage:&str|{
+                    let d=app.publication.dialog.as_ref().unwrap();assert!(!d.busy&&!d.picking&&d.ready.is_none()&&d.frame.is_none(),"unexpected export readiness");
+                    let text=d.status.clone();
+                    let expected=crate::i18n_catalog::format(locale,UiKey::PdfCjkFontUnavailable,&[("family","Noto Serif"),("p0","false"),("p1","false")]).unwrap();
+                    assert!(text.contains(&expected),"actual localized font diagnostic: {text:?}");
+                    let labels=scope_labels(app,tree,size,None);let dialog=app.float_metrics.borrow()[&FloatKind::Publication].rect;
+                    let notice=labels.iter().find(|(s,b)|s==&text&&dialog.contains(b.center())).unwrap_or_else(||panic!("missing actual warning {text}: {labels:?}")).1;
+                    assert!(notice.y+notice.height<=size.height+0.5,"warning outside viewport {notice:?}");
+                    let save_at=scope_button(app,tree,size,save_label).center();
+                    assert!(!scope_press(app,tree,size,save_at).iter().any(|m|matches!(m,Message::Publication(Action::Export))));
+                    frame(app,tree,size,1.,&format!("audit57-{tag}-{stage}"));
+                    assert!(app.publication.dialog.as_ref().unwrap().ready.is_none());
+                };
+                verify_failed(&mut app,&mut tree,"missing");
+                eprintln!("Audit57 {tag} missing CJK font: {}; loader calls={}",status(&app),load_count.load(Ordering::SeqCst));
+                // A valid Latin-only scope remains available, and switching
+                // back to the failed whole manuscript must invalidate its
+                // old prepared snapshot and any deferred save path.
+                open_scope_menu(&mut app,&mut tree,size);let labels=scope_labels(&app,&mut tree,size,None);
+                choose_visible_scope(&mut app,&mut tree,size,PublicationScope::Chapter(latin),&labels);
+                let m=rendered_click(&app,&mut tree,size,apply_label,|m|matches!(m,Message::Publication(Action::Apply)));apply(&mut app,m);
+                assert!(app.publication.dialog.as_ref().unwrap().ready.is_some());frame(&app,&mut tree,size,1.,&format!("audit57-{tag}-latin"));
+                let m=rendered_click(&app,&mut tree,size,save_label,|m|matches!(m,Message::Publication(Action::Export)));let _picker=app.update(m);
+                let stale=app.publication.dialog.as_ref().unwrap().pick_request.unwrap().0;
+                apply(&mut app,Message::Publication(Action::Picked(stale,None)));
+                open_scope_menu(&mut app,&mut tree,size);let labels=scope_labels(&app,&mut tree,size,None);
+                choose_visible_scope(&mut app,&mut tree,size,PublicationScope::All,&labels);
+                let m=rendered_click(&app,&mut tree,size,apply_label,|m|matches!(m,Message::Publication(Action::Apply)));apply(&mut app,m);
+                verify_failed(&mut app,&mut tree,"missing-again");
+                let occupied=td.path().join(format!("keep-{tag}.pdf"));fs::write(&occupied,b"existing destination").unwrap();
+                let late=td.path().join(format!("late-{tag}.pdf"));
+                for destination in [occupied.clone(),late.clone()]{apply(&mut app,Message::Publication(Action::Picked(stale,Some(destination))));}
+                assert_eq!(fs::read(&occupied).unwrap(),b"existing destination");assert!(!late.exists());
+                // TXT/HTML are font-independent, preserve actual saved CJK
+                // content including table cells; their menu is available once
+                // the PDF panel is closed. No PDF text is altered for fallback.
+                let snapshot=PublicationSnapshot::read(&db,PublicationScope::All).unwrap();
+                for format in [ManuscriptFormat::Txt,ManuscriptFormat::Html]{
+                    let bytes=render_manuscript(&snapshot,format).unwrap();let html=String::from_utf8(bytes).unwrap();
+                    for token in ["中文","日本語","TABLE中文","日本語TABLE"]{assert!(html.contains(token));}
+                }
+                // Add a compatible already-installed local face to ONLY this
+                // ephemeral resolver directory. No host font changes. User
+                // keeps this same setup dialog and presses Refresh Preview.
+                fs::copy(cjk,fonts_dir.join("NotoSerifCJK-Regular.ttc")).unwrap();
+                let before=load_count.load(Ordering::SeqCst);
+                let m=rendered_click(&app,&mut tree,size,apply_label,|m|matches!(m,Message::Publication(Action::Apply)));apply(&mut app,m);
+                let d=app.publication.dialog.as_ref().unwrap();
+                if d.ready.is_none(){
+                    eprintln!("Audit57 {tag} retry failed: {} loader calls before={before} after={}",d.status,load_count.load(Ordering::SeqCst));
+                    frame(&app,&mut tree,size,1.,&format!("audit57-{tag}-retry"));
+                    defects.push(format!("{tag}: same-dialog Refresh Preview ignores newly available CJK face"));
+                    // Baseline must still support the documented return/reopen recovery.
+                    let m=rendered_click(&app,&mut tree,size,tr(locale,UiKey::ExportClose),|m|matches!(m,Message::Publication(Action::Close)));apply(&mut app,m);
+                    open_pdf(&mut app,&mut tree,size);
+                } else{assert!(load_count.load(Ordering::SeqCst)>before);}
+                let d=app.publication.dialog.as_ref().unwrap();assert!(d.ready.is_some()&&d.frame.is_some());
+                frame(&app,&mut tree,size,1.,&format!("audit57-{tag}-recovered"));
+                let first_frame=match &d.frame.as_ref().unwrap().handle{ImageHandle::Rgba{pixels,..}=>pixels.clone(),_=>panic!("actual preview bytes")};
+                let loaded=load_count.load(Ordering::SeqCst);
+                let m=rendered_click(&app,&mut tree,size,apply_label,|m|matches!(m,Message::Publication(Action::Apply)));apply(&mut app,m);
+                assert_eq!(load_count.load(Ordering::SeqCst),loaded,"ordinary successful preview must reuse font set");
+                let d=app.publication.dialog.as_ref().unwrap();
+                let ImageHandle::Rgba{pixels,..}=&d.frame.as_ref().unwrap().handle else{panic!("actual repeated preview bytes")};
+                assert_eq!(pixels.as_ref(),first_frame.as_ref());
+                // Existing valid preview is preserved on an occupied save
+                // destination; real Save + OS callback cannot overwrite.
+                let session=d.ready.unwrap();
+                let m=rendered_click(&app,&mut tree,size,save_label,|m|matches!(m,Message::Publication(Action::Export)));let _picker=app.update(m);
+                let request=app.publication.dialog.as_ref().unwrap().pick_request.unwrap().0;
+                apply(&mut app,Message::Publication(Action::Picked(request,Some(occupied.clone()))));
+                assert_eq!(fs::read(&occupied).unwrap(),b"existing destination");
+                assert_eq!(app.publication.dialog.as_ref().unwrap().ready,Some(session));
+                let m=rendered_click(&app,&mut tree,size,save_label,|m|matches!(m,Message::Publication(Action::Export)));let _picker=app.update(m);
+                let request=app.publication.dialog.as_ref().unwrap().pick_request.unwrap().0;
+                let output=td.path().join(format!("recovered-{tag}.pdf"));apply(&mut app,Message::Publication(Action::Picked(request,Some(output.clone()))));
+                assert!(!app.publication.open());assert!(fs::read(&output).unwrap().starts_with(b"%PDF-"));
+                if let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR"){fs::copy(&output,PathBuf::from(dir).join(format!("audit57-{tag}-recovered.pdf"))).unwrap();}
+                assert_eq!(db.list_pages().unwrap(),original);
+            });
+            handle.join().unwrap();
+        }
+        assert!(defects.is_empty(),"actual PDF font retry defects: {defects:?}");
+    }
+
+    #[test]
+    fn actual_audit46_native_pdf_authored_cjk_mixed_text_preview_save_and_diagnostics(){
+        use std::path::Path;
+        // The integration fixture explicitly uses verified local OFL faces.
+        // Product code never downloads or bundles these; missing fonts have
+        // their own tested diagnostic, native Windows font set is unverified.
+        if !Path::new("/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf").is_file() || !Path::new("/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc").is_file(){eprintln!("Audit46 native CJK fixture skipped: local OFL test fonts not installed");return;}
+        let td=tempfile::tempdir().unwrap();let path=td.path().join("Audit46.nw");
+        let db=ProjectDatabase::open(&path).unwrap();let page=db.create_page("Mixed manuscript",PageKind::Page,None).unwrap();
+        let family=if cfg!(target_os="windows"){"Arial"}else{"Noto Serif"};
+        let first="English Русский 中文 日本語 かなカナ。";
+        let adjacent="A中文Б日本語Z がガ。";
+        let bold="粗体太字 Bold Ж";
+        let long=(0..23).map(|i|format!("<p>ROW{i:02} 中文文字世界。 日本語の物語かなカナ。 English Русский。</p>")).collect::<String>();
+        let unspaced="日本語の文章中文文字世界".repeat(16);
+        let html=format!("<html><body style='font-family:{family};font-size:12pt'><p>{first}</p><p>{adjacent}</p><p><b>{bold}</b></p><table border='1'><tr><td>TABLE中文</td><td>日本語TABLE</td></tr></table><p>{unspaced}</p>{long}</body></html>");
+        db.update_page(page,&PagePatch{content:Some(html.clone()),..Default::default()}).unwrap();let saved=db.get_page(page).unwrap().unwrap();drop(db);
+        crate::settings::with_test_file(td.path().join("settings.json"),||{
+            let(mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));app.open_path(path.clone());
+            apply(&mut app,Message::TreeSelect(page));let size=Size::new(1500.,800.);let _=app.update(Message::WindowResized(win,size.width,size.height));
+            let mut tree=Tree::empty();open_pdf(&mut app,&mut tree,size);
+            let m=rendered_click(&app,&mut tree,size,"Книга A5",|m|matches!(m,Message::Publication(Action::PresetA5)));apply(&mut app,m);
+            let m=rendered_click(&app,&mut tree,size,"Обновить предпросмотр",|m|matches!(m,Message::Publication(Action::Apply)));apply(&mut app,m);
+            let d=app.publication.dialog.as_ref().unwrap();eprintln!("Audit46 native preview status={:?}",d.status);
+            let total=d.frame.as_ref().expect("real CJK print preview").total;assert!(total>1);
+            let session=d.ready.unwrap();
+            for i in 0..total{
+                let d=app.publication.dialog.as_ref().unwrap();let f=d.frame.as_ref().unwrap();assert_eq!(f.index,i);assert_eq!(f.total,total);
+                eprintln!("Audit46 print sheet {} of {total}: {}x{} at {:.2}x{:.2}pt",i+1,f.width,f.height,f.pt_w,f.pt_h);
+                frame(&app,&mut tree,size,1.,&format!("audit46-native-preview-{i}"));
+                if let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR"){
+                    let ImageHandle::Rgba{width,height,pixels,..}=&app.publication.dialog.as_ref().unwrap().frame.as_ref().unwrap().handle else{panic!("actual raw preview")};
+                    ::image::save_buffer(PathBuf::from(dir).join(format!("audit46-sheet-{i}.png")),pixels.as_ref(),*width,*height,::image::ColorType::Rgba8).unwrap();
+                }
+                if i+1<total{let m=rendered_click(&app,&mut tree,size,"›",|m|matches!(m,Message::Publication(Action::Next)));apply(&mut app,m);}
+            }
+            // Actual button, injected native save callback; no overwrite or stale save.
+            let existing=td.path().join("existing.pdf");std::fs::write(&existing,b"Do not overwrite").unwrap();
+            let m=rendered_click(&app,&mut tree,size,"Сохранить PDF…",|m|matches!(m,Message::Publication(Action::Export)));let _native=app.update(m);let request=app.publication.dialog.as_ref().unwrap().pick_request.unwrap().0;
+            apply(&mut app,Message::Publication(Action::Picked(request,Some(existing.clone()))));
+            assert_eq!(std::fs::read(&existing).unwrap(),b"Do not overwrite");assert_eq!(app.publication.dialog.as_ref().unwrap().ready,Some(session));
+            let m=rendered_click(&app,&mut tree,size,"Сохранить PDF…",|m|matches!(m,Message::Publication(Action::Export)));let _native=app.update(m);let request=app.publication.dialog.as_ref().unwrap().pick_request.unwrap().0;
+            let output=td.path().join("audit46-mixed.pdf");apply(&mut app,Message::Publication(Action::Picked(request,Some(output.clone()))));
+            assert!(!app.publication.open()&&std::fs::read(&output).unwrap().starts_with(b"%PDF-"));
+            if let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR"){std::fs::copy(&output,PathBuf::from(dir).join("audit46-mixed.pdf")).unwrap();}
+            assert_eq!(ProjectDatabase::open(&path).unwrap().get_page(page).unwrap().unwrap(),saved);
+        });
+        // Unsupported script and lack of an actual matching permitted italic
+        // face still fail explicitly rather than substitute/flatten text.
+        let db=ProjectDatabase::open(&path).unwrap();let fonts=FontSet::load_local(None).unwrap();
+        for (text,code) in [("<p>Latin العربية 中文</p>","PdfComplexScriptUnsupported"),("<p><i>中文日本語</i></p>","PdfCjkFontUnavailable")]{
+            if cfg!(target_os="windows")&&code=="PdfCjkFontUnavailable"{continue;}
+            db.update_page(page,&PagePatch{content:Some(format!("<html><body style='font-family:{family};font-size:12pt'>{text}</body></html>")),..Default::default()}).unwrap();
+            let error=match prepare_project_with_world_links(&db,PublicationScope::All,PrintConfig::book_a5(),&fonts,family,PrintWorldLinks::Strict){Ok(_)=>panic!("unsupported {code} must fail"),Err(e)=>e};
+            let typed=error.downcast_ref::<writer_world_pdf::PdfDiagnostic>().unwrap();let nested=typed.nested.as_ref().unwrap().1.downcast_ref::<writer_world_pdf::PdfDiagnostic>().unwrap();
+            assert_eq!(nested.code,code);for locale in crate::i18n::Locale::ALL{let msg=pdf_error_arg(error.as_ref()).render(locale);eprintln!("{code} {locale:?}: {msg}");assert!(!msg.contains("{p0}")&&!msg.contains("{family}"));}
+        }
+        // No permitted CJK font in the selected local directory: a controlled
+        // failure with useful advice, rather than a tofu/empty exported PDF.
+        db.update_page(page,&PagePatch{content:Some(format!("<html><body style='font-family:{family};font-size:12pt'><p>中文日本語</p></body></html>")),..Default::default()}).unwrap();
+        let restricted=FontSet::load_local(Some(Path::new("/usr/share/fonts/truetype/noto"))).unwrap();
+        let error=match prepare_project_with_world_links(&db,PublicationScope::All,PrintConfig::book_a5(),&restricted,family,PrintWorldLinks::Strict){Ok(_)=>panic!("missing local CJK faces must fail"),Err(e)=>e};
+        let typed=error.downcast_ref::<writer_world_pdf::PdfDiagnostic>().unwrap();let nested=typed.nested.as_ref().unwrap().1.downcast_ref::<writer_world_pdf::PdfDiagnostic>().unwrap();assert_eq!(nested.code,"PdfCjkFontUnavailable");eprintln!("Absent local CJK face: {error}");
+        // An explicitly authored CJK face is used directly, not replaced by a
+        // guessed locale family. Existing strict style/embedding checks stay on.
+        db.update_page(page,&PagePatch{content:Some("<html><body style='font-family:Noto Serif CJK JP;font-size:12pt'><p>日本語がガ。</p></body></html>".into()),..Default::default()}).unwrap();
+        let prepared=prepare_project_with_world_links(&db,PublicationScope::All,PrintConfig::book_a5(),&fonts,family,PrintWorldLinks::Strict).unwrap();
+        assert_eq!(prepared.page_count(),1);let preview=prepared.preview_page(0,&fonts,366,520).unwrap();assert_eq!(preview.total,1);
+        let direct=prepared.export(&fonts,||false).unwrap();assert!(direct.starts_with(b"%PDF-"));
+        if let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR"){std::fs::write(PathBuf::from(dir).join("audit46-explicit-jp.pdf"),direct).unwrap();}
     }
 
 }

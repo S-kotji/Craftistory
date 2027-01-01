@@ -751,8 +751,8 @@ mod tests{
                 send(&mut app,Message::Tool(if *dark{Tool::SetDark}else{Tool::SetLight}));
                 let mut tree=Tree::empty();
                 let (row_bounds,open)=locate(&app,&mut tree,size,false,
-                    |r|r.x<220.&&r.y>90.&&r.y<600.&&r.width>24.&&r.height>12.,
-                    |m|matches!(m,Message::TreeSelect(id) if id==space));
+                    |r|r.y>90.&&r.y<600.&&r.width>=26.&&r.height>12.,
+                    |m|matches!(m,Message::TreeWorkspaceAction{scope,open:true} if scope.row.id==*space));
                 eprintln!("{theme_name}: actual board row page #{space} at {row_bounds:?}");
                 send(&mut app,open);assert_eq!(app.active_space,Some(*space));
                 send(&mut app,Message::TreeMotionTick(Instant::now()+Duration::from_secs(1)));

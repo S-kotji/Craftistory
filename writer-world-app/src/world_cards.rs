@@ -34,14 +34,56 @@ pub(super) fn card_tile_width(column_width:f32)->f32{
 }
 
 
-pub(super) fn name_line(value:&str,width:f32,font_size:f32)->String{
+fn normalized_display_name(value:&str)->String{
     let mut out=String::new();let mut space=false;let mut chars=value.chars();
     for ch in chars.by_ref().take(MAX_DISPLAY_CHARS) {
         if ch.is_whitespace(){space=!out.is_empty();}
         else{if space{out.push(' ');space=false;}out.push(ch);}
     }
     if chars.next().is_some(){out.push('…');}
-    clipped_label(&out,width.max(0.),font_size,false)
+    out
+}
+pub(super) fn name_line(value:&str,width:f32,font_size:f32)->String{
+    clipped_label(&normalized_display_name(value),width.max(0.),font_size,false)
+}
+
+/// Display identity is scoped to the entire current category, not the
+/// filtered subset. Normalize the same whitespace/cap as the single-line
+/// name renderer; no width shaping or persistent cache in this pass.
+pub(super) fn duplicate_identity_ids(objects:&[super::WorldObject])->std::collections::HashSet<i64>{
+    let mut seen=std::collections::HashMap::<String,i64>::new();
+    let mut duplicates=std::collections::HashSet::new();
+    for object in objects{
+        if let Some(previous)=seen.insert(normalized_display_name(&object.name),object.id){
+            duplicates.insert(previous);duplicates.insert(object.id);
+        }
+    }
+    duplicates
+}
+
+pub(super) struct IdentityParts {pub name:String,pub badge:String,pub badge_size:f32,pub name_width:f32}
+/// Keep the stable ID readable even on the minimum 132px tile. Most IDs
+/// retain the normal size. A pathological long i64 ID may need a smaller
+/// badge or the whole name row; the passive tooltip always has full ID/name.
+pub(super) fn identity_parts(name:&str,id:i64,available:f32,font_size:f32)->IdentityParts{
+    let badge=format!("[#{id}]");
+    let mut badge_size=font_size;
+    while super::board_cards::label_width(&badge,badge_size,false)>available && badge_size>8.{
+        badge_size=(badge_size-0.5).max(8.);
+    }
+    let badge_width=super::board_cards::label_width(&badge,badge_size,false);
+    let name_width=(available-badge_width-4.).max(0.);
+    let shown=name_line(name,name_width,font_size);
+    IdentityParts{name:shown,badge,badge_size,name_width}
+}
+pub(super) fn identity_tooltip(object:&super::WorldObject)->String{
+    let mut result=format!("[#{}] {}",object.id,object.name);
+    if !object.short_description.trim().is_empty(){
+        let mut chars=object.short_description.chars();
+        let short=chars.by_ref().take(120).collect::<String>();
+        result.push('\n');result.push_str(&short);if chars.next().is_some(){result.push('…');}
+    }
+    result
 }
 
 const MOTION:Duration=Duration::from_millis(150);
@@ -151,6 +193,50 @@ mod tests {
         assert!(name.ends_with('…'));
         assert!(crate::board_cards::label_width(&name,crate::FONT_SMALL,false)<=WORLD_TILE_W-8.+0.01);
     }
+
+    #[test]
+    fn actual_duplicate_badges_fit_minimum_tile_and_keep_full_i64_identity(){
+        use crate::i18n::Locale;
+        use iced_tiny_skia::graphics::text::Text as RenderedText;
+        let (mut app,_)=App::new();app.world_list_view=true;
+        let ids=[i64::MAX-1,i64::MAX];
+        app.objects=ids.into_iter().map(|id|WorldObject{id,name:"長い同じ ｶﾀｶﾅ authored title".repeat(4),..Default::default()}).collect();
+        assert_eq!(duplicate_identity_ids(&app.objects).len(),2);
+        // Only whitespace-normalized duplicates get badges. No global
+        // IDs for ordinary objects, and filtered views use original set.
+        let mut sample=app.objects.clone();sample.push(WorldObject{id:1,name:"Unique QA".into(),..Default::default()});
+        assert!(!duplicate_identity_ids(&sample).contains(&1));
+        for locale in Locale::ALL{
+            app.settings.language=locale;
+            let size=Size::new(480.,800.);let viewport=Rectangle::with_size(size);
+            crate::i18n_catalog::with_locale(locale,||{
+                for id in ids{
+                    let parts=identity_parts(&app.objects[0].name,id,WORLD_TILE_W-8.,crate::FONT_SMALL);
+                    assert_eq!(parts.badge,format!("[#{id}]"));
+                    assert!(crate::board_cards::label_width(&parts.badge,parts.badge_size,false)<=WORLD_TILE_W-8.+0.01);
+                    assert!(crate::board_cards::label_width(&parts.name,crate::FONT_SMALL,false)<=parts.name_width+0.01);
+                }
+                let mut panel=app.world_panel_inner(false);let mut tree=Tree::new(panel.as_widget());
+                let mut renderer=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                let node=panel.as_widget().layout(&mut tree,&renderer,&layout::Limits::new(size,size));let mut op=ObjectViewport(None);panel.as_widget().operate(&mut tree,Layout::new(&node),&renderer,&mut op);
+                let bounds=op.0.unwrap();assert!(portrait_tile_width(true,bounds.width).is_some());
+                let theme=app.theme();let palette=theme.extended_palette();panel.as_widget().draw(&tree,&mut renderer,&theme,&renderer::Style{text_color:palette.background.base.text},Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+                let Renderer::Secondary(mut skia)=renderer else{panic!()};let mut found=std::collections::HashSet::new();
+                for layer in skia.layers(){for item in &layer.text{for entry in item.as_slice(){
+                    let RenderedText::Paragraph{paragraph,..}=entry else{continue;};let Some(p)=paragraph.upgrade()else{continue;};
+                    let value=p.buffer().lines.iter().map(|l|l.text()).collect::<Vec<_>>().join("\n");
+                    if !ids.iter().any(|id|value==format!("[#{id}]")){continue;}
+                    let r=entry.visible_bounds().expect("visible exact full badge")*item.transformation();
+                    assert!(r.x>=bounds.x&&r.x+r.width<=bounds.x+bounds.width&&r.y>=bounds.y&&r.y+r.height<=bounds.y+bounds.height);
+                    let glyphs=p.buffer().layout_runs().flat_map(|run|run.glyphs.iter()).collect::<Vec<_>>();
+                    assert!(!glyphs.is_empty());assert_eq!(glyphs.iter().filter(|g|g.glyph_id==0).count(),0);
+                    found.insert(value);
+                }}}
+                assert_eq!(found.len(),2,"actual full stable badge strings fit {locale:?}");
+            });
+        }
+    }
+
     #[test]
     fn transition_duration_and_continuity() {
         let now=Instant::now();

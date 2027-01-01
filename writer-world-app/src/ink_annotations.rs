@@ -620,8 +620,8 @@ pub(super) fn quick_ink_colors<'a>(selected:u32,enabled:bool,color:impl Fn(u32)-
     let mut row=Row::new().spacing(TOOL_GAP).align_y(iced::Alignment::Center);
     for (rgb,name) in colors{
         row=row.push(tip(button(localized_text("")).width(Length::Fixed(24.)).height(Length::Fixed(24.)).padding(0)
-            .style(move|_,status|button::Style{background:Some(Background::Color(hex(rgb))),
-                border:Border{color:if rgb==selected||matches!(status,button::Status::Hovered){pal_text()}else{pal_border()},width:if rgb==selected{2.}else{1.},radius:12.0.into()},..Default::default()})
+            .style(move|_,status|button_feedback::swatch(button::Style{background:Some(Background::Color(hex(rgb))),
+                border:Border{color:if rgb==selected{pal_text()}else{pal_border()},width:if rgb==selected{2.}else{1.},radius:12.0.into()},..Default::default()},status))
             .on_press_maybe(enabled.then(||color(rgb))),name,tooltip::Position::Bottom));
     }
     row.push(tip(button(container(iced::widget::image(quick_color_ring()).width(Length::Fixed(22.)).height(Length::Fixed(22.))).center(Length::Fill))
@@ -820,18 +820,17 @@ impl App {
         match action {
             Action::Toggle=>{self.ink.enabled=!self.ink.enabled;self.ink.bump_scope();self.ink.cancel();self.close_ink_panel();self.drag_link=None;self.link_hover=None;self.font_preview=None;self.font_grid_open=false;}
             Action::PanelToggle=>{
-                let selecting=!self.ink.enabled||self.ink.pen==Pen::Eraser;
-                if !self.ink.enabled {self.ink_action(Action::Toggle);}
-                if selecting {
+                if self.ink.enabled {
+                    self.ink_action(Action::FinishDrawing);
+                } else {
+                    self.ink_action(Action::Toggle);
                     if self.ink.pen==Pen::Eraser {
                         self.ink.pen=Pen::Pencil;self.ink.width=Pen::Pencil.width();self.ink.bump_scope();
                     }
-                    // Select drawing on the first click, never open a menu
-                    // in the way. A second click opens its color/tool picker.
-                    self.close_ink_panel();
+                    // The compact strip is the drawing UI. Only PaletteRing
+                    // opens detailed settings; this trigger always toggles mode.
                     self.set_notice_label(i18n_notice::Kind::General,UiKey::DrawInkToolsAboveFinish);
-                } else {self.ink.panel_open=!self.ink.panel_open;self.ink.bump_scope();}
-                self.ink.cancel();
+                }
             }
             Action::FinishDrawing=>{
                 if self.ink.enabled {
@@ -946,7 +945,6 @@ impl App {
         // Match the single 48x28 map control: the selected drawing tool
         // plus an always-visible 13px effective color swatch.
         let active=self.ink.mode();
-        let erasing=self.ink.erasing();
         let rgb=self.ink.effective_rgb();
         let ink_icon=self.ink.pen.icon();
         let pencil=self.motion_dropdown(popup_motion::Quick::Ink,self.ink.panel_visible(),tip(button(row![
@@ -959,8 +957,7 @@ impl App {
         ].spacing(5).align_y(iced::Alignment::Center))
             .width(Length::Fixed(48.)).height(Length::Fixed(TOOL_BTN)).padding([4,6])
             .style(ui_btn_style(active)).on_press(self.ink.control(Action::PanelToggle)),
-            if erasing {t(UiKey::DrawEraserReturnPencil).to_owned()}
-            else {f(UiKey::DrawEditorTooltipTemplate,&[("p0",if active {t(UiKey::DrawEditorToolsTooltip)}else{t(UiKey::DrawEditorOverTextTooltip)}),("rgb",&format!("{rgb:06x}")),("p1",if self.ink.rgb.is_none(){t(UiKey::DrawAccentSuffix)}else{""})])},tooltip::Position::Bottom).into(),
+            f(UiKey::DrawEditorTooltipTemplate,&[("p0",if active {t(UiKey::DrawFinish)}else{t(UiKey::DrawEditorOverTextTooltip)}),("rgb",&format!("{rgb:06x}")),("p1",if self.ink.rgb.is_none(){t(UiKey::DrawAccentSuffix)}else{""})]),tooltip::Position::Bottom).into(),
             ||self.ink_panel(),PANEL_W,self.ink.control(Action::PanelClose));
         if active && !self.ink.panel_visible() {
             let finish=button(row![toolbar_icon(ICON_SELECT,true),localized_text(t(UiKey::DrawFinish)).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None)].spacing(4).align_y(iced::Alignment::Center))
@@ -999,8 +996,8 @@ impl App {
         let accent=pal_accent_rgb();let automatic=self.ink.rgb.is_none();
         let swatch=|rgb:u32,selected:bool,message:Message|{
             button(localized_text("")).width(Length::Fixed(22.)).height(Length::Fixed(22.))
-                .style(move|_,_|button::Style{background:Some(Background::Color(hex(rgb))),
-                    border:Border{color:if selected {pal_text()}else{pal_border()},width:if selected {2.}else{1.},radius:11.0.into()},..Default::default()})
+                .style(move|_,status|button_feedback::swatch(button::Style{background:Some(Background::Color(hex(rgb))),
+                    border:Border{color:if selected {pal_text()}else{pal_border()},width:if selected {2.}else{1.},radius:11.0.into()},..Default::default()},status))
                 .on_press(message)
         };
         colors=colors.push(tip(swatch(accent,automatic,self.ink.control(Action::ColorAccent)),t(UiKey::DrawThemeAccent),tooltip::Position::Bottom));
@@ -1018,8 +1015,8 @@ impl App {
         let sample=container(localized_text("")).width(Length::Fixed(22.)).height(Length::Fixed(22.))
             .style(move|_|container::Style{background:Some(Background::Color(hex(rgb))),border:Border{color:pal_border(),width:1.,radius:11.0.into()},..Default::default()});
         let color_details=column![
-            row![sample,text_input("#RRGGBB",&self.ink.displayed_color_input()).size(FONT_UI).width(Length::Fixed(82.))
-                .on_input(|s|self.ink.control(Action::ColorInput(s))).on_submit(self.ink.control(Action::ColorApply))]
+            row![sample,world_form::local_clipboard_field(text_input("#RRGGBB",&self.ink.displayed_color_input()).size(FONT_UI).width(Length::Fixed(82.))
+                .on_input(|s|self.ink.control(Action::ColorInput(s))).on_submit(self.ink.control(Action::ColorApply)).into())]
                 .spacing(4).align_y(iced::Alignment::Center),
             text_btn(t(UiKey::DrawOk),self.ink.control(Action::ColorApply)),
             localized_text(t(UiKey::DrawBrightness)).size(FONT_SMALL),
@@ -1183,6 +1180,119 @@ mod actual_ink_tests {
     }
 
     #[test]
+    fn audit56_actual_hex_field_russian_clipboard_and_palette_focus() {
+        use iced::advanced::{Clipboard,clipboard::Kind,Shell,Layout};
+        use keyboard::key::Code;
+        use crate::toolbar_dropdown::tests::{locate,geometry,frame,actual_history_key};
+        #[derive(Default)]struct LocalClipboard(Option<String>);
+        impl Clipboard for LocalClipboard{
+            fn read(&self,_:Kind)->Option<String>{self.0.clone()}
+            fn write(&mut self,_:Kind,value:String){self.0=Some(value);}
+        }
+        let temp=tempfile::tempdir().unwrap();
+        let mut defects=vec![];
+        for (locale,size,dark) in [(i18n::Locale::Ru,Size::new(1500.,800.),false),(i18n::Locale::Es,Size::new(1920.,900.),true)]{
+            let tag=format!("{}-{}",locale.code(),size.width as u32);
+            settings::with_test_file(temp.path().join(format!("{tag}.json")),||{
+                let path=temp.path().join(format!("{tag}.nw"));let db=ProjectDatabase::open(&path).unwrap();
+                let page=db.create_page("Рукопись",PageKind::Page,None).unwrap();
+                db.update_page(page,&PagePatch{content:Some("<p>Авторская запись</p>".into()),..PagePatch::default()}).unwrap();
+                let (mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));app.open_path(path.clone());
+                let _=app.update(Message::WindowResized(win,size.width,size.height));let _=app.update(Message::Tool(if dark{Tool::SetDark}else{Tool::SetLight}));
+                app.settings.language=locale;app.show_pages=true;app.show_world=true;
+                let original=db.get_page(page).unwrap().unwrap();
+                let mut tree=Tree::empty();let mut cb=LocalClipboard::default();
+                let native=|app:&mut App,tree:&mut Tree,cb:&mut LocalClipboard,at:Point,event:Event|{
+                    let mut view=app.main_view();tree.diff(view.as_widget());
+                    let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                    let node=view.as_widget().layout(tree,&r,&layout::Limits::new(size,size));
+                    let mut out=vec![];let mut sh=Shell::new(&mut out);
+                    let status=if let Some(mut overlay)=view.as_widget_mut().overlay(tree,Layout::new(&node),&r,iced::Vector::ZERO){
+                        let n=overlay.layout(&r,size);overlay.on_event(event.clone(),Layout::new(&n),mouse::Cursor::Available(at),&r,cb,&mut sh)
+                    }else{event::Status::Ignored};
+                    let status=if status==event::Status::Ignored{view.as_widget_mut().on_event(tree,event.clone(),Layout::new(&node),mouse::Cursor::Available(at),&r,cb,&mut sh,&Rectangle::with_size(size))}else{status};
+                    drop(sh);drop(view);
+                    for m in out.iter().cloned(){let _=app.update(m);}
+                    let relay=App::keyboard_message(&event,status,win);if let Some(m)=relay.clone(){let _=app.update(m);}
+                    eprintln!("HEX {tag} {event:?} status={status:?}, native={out:?}, relay={relay:?}");
+                    status
+                };
+                let focus=|app:&mut App,tree:&mut Tree,cb:&mut LocalClipboard,at:Point|{
+                    for ev in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{native(app,tree,cb,at,Event::Mouse(ev));}
+                };
+                let key=|app:&mut App,tree:&mut Tree,cb:&mut LocalClipboard,at:Point,ch:&str,code:Code|{
+                    let k=Key::Character(ch.into());let mods=Modifiers::CTRL;
+                    native(app,tree,cb,at,Event::Keyboard(keyboard::Event::ModifiersChanged(mods)));
+                    let status=native(app,tree,cb,at,Event::Keyboard(keyboard::Event::KeyPressed{key:k.clone(),modified_key:k.clone(),physical_key:keyboard::key::Physical::Code(code),location:keyboard::Location::Standard,modifiers:mods,text:None}));
+                    native(app,tree,cb,at,Event::Keyboard(keyboard::Event::KeyReleased{key:k,location:keyboard::Location::Standard,modifiers:mods}));
+                    native(app,tree,cb,at,Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::empty())));status
+                };
+                let (_,m)=locate(&app,&mut tree,size,false,|r|(r.width-48.).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2,|m|matches!(m.ink_intent(),Some(Action::PanelToggle)));let _=app.update(m);
+                let (_,m)=locate(&app,&mut tree,size,true,|r|(r.width-24.).abs()<0.2&&(r.height-24.).abs()<0.2,|m|matches!(m.ink_intent(),Some(Action::QuickColor(0x3975b7))));let _=app.update(m);
+                assert_eq!(app.ink.effective_rgb(),0x3975b7);
+                for a in [Action::Begin(At{sheet:0,x:0.2,y:0.2}),Action::Move(At{sheet:0,x:0.3,y:0.3}),Action::Finish(None)]{send(&mut app,a);}
+                let layer=app.ink.layer.clone();let raw=db.get_page_ink_raw(page).unwrap();assert!(!layer.is_empty());
+                let (_,m)=locate(&app,&mut tree,size,true,|r|(r.width-TOOL_BTN).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2,|m|matches!(m.ink_intent(),Some(Action::PaletteRing)));let _=app.update(m);
+                let _=app.update(Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                let field=geometry(&app,&mut tree,size).1.into_iter().find(|r|(r.width-82.).abs()<0.2&&r.height>12.&&r.height<40.).expect("actual hex field");
+                let at=field.center();focus(&mut app,&mut tree,&mut cb,at);
+                for (prefix,keys,wanted) in [("ru",["ф","с","ч","м"],"#a12bc3"),("en",["a","c","x","v"],"#0345cd")]{
+                    let previous=app.ink.displayed_color_input().into_owned();
+                    let previous_rgb=app.ink.effective_rgb();
+                    let select=key(&mut app,&mut tree,&mut cb,at,keys[0],Code::KeyA);
+                    cb.0=None;let copy=key(&mut app,&mut tree,&mut cb,at,keys[1],Code::KeyC);
+                    let copied=cb.0.as_deref()==Some(previous.as_str());
+                    let cut=key(&mut app,&mut tree,&mut cb,at,keys[2],Code::KeyX);let empty=app.ink.displayed_color_input().is_empty();
+                    cb.0=Some(wanted.into());let paste=key(&mut app,&mut tree,&mut cb,at,keys[3],Code::KeyV);let pasted=app.ink.displayed_color_input()==wanted;
+                    frame(&app,&mut tree,size,1.,&format!("hex-{tag}-{prefix}"));
+                    eprintln!("HEX clipboard {tag}/{prefix}: {select:?} {copy:?}/{copied} {cut:?}/{empty} {paste:?}/{pasted}; input {}",app.ink.displayed_color_input());
+                    if !(copied&&empty&&pasted){defects.push(format!("{tag}/{prefix}: copy={copied} cut={empty} paste={pasted}"));}
+                    assert_eq!(app.ink.layer,layer);assert_eq!(db.get_page_ink_raw(page).unwrap(),raw);
+                    assert_eq!(app.ink.effective_rgb(),previous_rgb,"editing hex is not applying it");
+                    if pasted{
+                        let enter=Key::Named(Named::Enter);
+                        native(&mut app,&mut tree,&mut cb,at,Event::Keyboard(keyboard::Event::KeyPressed{key:enter.clone(),modified_key:enter,physical_key:keyboard::key::Physical::Code(Code::Enter),location:keyboard::Location::Standard,modifiers:Modifiers::empty(),text:None}));
+                        assert_eq!(app.ink.effective_rgb(),u32::from_str_radix(&wanted[1..],16).unwrap());
+                        assert_eq!(app.ink.layer,layer);assert_eq!(db.get_page_ink_raw(page).unwrap(),raw);
+                        frame(&app,&mut tree,size,1.,&format!("hex-{tag}-{prefix}-applied"));
+                    }
+                }
+                // Latin serves as positive control on the unfixed build.
+                assert_eq!(app.ink.displayed_color_input(),"#0345cd");
+                let escape=Key::Named(Named::Escape);
+                native(&mut app,&mut tree,&mut cb,at,Event::Keyboard(keyboard::Event::KeyPressed{key:escape.clone(),modified_key:escape,physical_key:keyboard::key::Physical::Code(Code::Escape),location:keyboard::Location::Standard,modifiers:Modifiers::empty(),text:None}));
+                if app.ink.panel_visible()||!app.ink.mode(){defects.push(format!("{tag}: focused Escape did not close only palette: mode={} panel={}",app.ink.mode(),app.ink.panel_visible()));}
+                assert!(app.ink.mode()&&!app.ink.panel_visible());
+                frame(&app,&mut tree,size,1.,&format!("hex-{tag}-first-escape"));
+                // Reopen without focusing any field and exercise the same
+                // actual key + subscription path with an unfocused palette.
+                let (_,m)=locate(&app,&mut tree,size,true,|r|(r.width-TOOL_BTN).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2,|m|matches!(m.ink_intent(),Some(Action::PaletteRing)));let _=app.update(m);
+                let _=app.update(Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                let esc=||{let k=Key::Named(Named::Escape);Event::Keyboard(keyboard::Event::KeyPressed{key:k.clone(),modified_key:k,physical_key:keyboard::key::Physical::Code(Code::Escape),location:keyboard::Location::Standard,modifiers:Modifiers::empty(),text:None})};
+                native(&mut app,&mut tree,&mut cb,Point::new(size.width*0.5,size.height*0.5),esc());
+                assert!(app.ink.mode()&&!app.ink.panel_visible());
+                actual_history_key(&mut app,&mut tree,size,win,Code::KeyZ,"я",Modifiers::CTRL);assert!(app.ink.layer.is_empty());
+                actual_history_key(&mut app,&mut tree,size,win,Code::KeyY,"н",Modifiers::CTRL);assert_eq!(app.ink.layer,layer);
+                assert_eq!(db.get_page(page).unwrap().unwrap(),original);
+                // A second Escape with no palette exits drawing, not Undo.
+                native(&mut app,&mut tree,&mut cb,Point::new(size.width*0.5,size.height*0.5),esc());
+                assert!(!app.ink.mode());assert_eq!(app.ink.layer,layer);
+                frame(&app,&mut tree,size,1.,&format!("hex-{tag}-second-escape"));
+                // Ordinary text palette must still emit its own scoped close
+                // (global drawing-palette exception does not apply to it).
+                let (_,m)=locate(&app,&mut tree,size,false,|r|(r.width-48.).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2,|m|matches!(m,Message::ColorWindow(true)));let _=app.update(m);
+                let _=app.update(Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                assert!(app.color_window);
+                let mut out=crate::toolbar_dropdown::tests::event_at(&app,&mut tree,size,at,esc()).1;
+                assert_eq!(out.iter().filter(|m|matches!(m,Message::PaletteAction(_,PaletteAction::Close))).count(),1);
+                for m in out.drain(..){let _=app.update(m);}
+                assert!(!app.color_window);assert_eq!(db.get_page(page).unwrap().unwrap(),original);
+            });
+        }
+        assert!(defects.is_empty(),"actual hex palette defects: {defects:?}");
+    }
+
+    #[test]
     fn actual_drawing_strip_quick_color_clear_is_single_reversible_chapter_transaction(){
         use crate::toolbar_dropdown::tests::{locate,raster,frame,actual_history_key};
         let td=tempfile::tempdir().unwrap();settings::with_test_file(td.path().join("strip-settings.json"),||{
@@ -1268,7 +1378,7 @@ mod actual_ink_tests {
                 msgs.into_iter().find(|m|matches!(m.ink_intent(),Some(Action::Begin(_)|Action::Move(_)|Action::Finish(_)))).expect("native ink canvas callback")
             };
             let deliver=|app:&mut App,m|{let _=app.update(m);};
-            let open=|app:&mut App,tree:&mut Tree|{let m=trigger(app,tree);deliver(app,m);deliver(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));};
+            let open=|app:&mut App,tree:&mut Tree|{let m=if app.ink.mode(){locate(app,tree,size,true,|r|(r.width-TOOL_BTN).abs()<0.2&&(r.height-TOOL_BTN).abs()<0.2,|m|matches!(m.ink_intent(),Some(Action::PaletteRing))).1}else{trigger(app,tree)};deliver(app,m);deliver(app,Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));};
             open(&mut app,&mut tree);assert!(app.ink.drawing());
             let p=Point::new(520.,350.);let q=Point::new(580.,380.);
             let m=gesture(&app,&mut tree,p,mouse::Event::ButtonPressed(mouse::Button::Left));deliver(&mut app,m);
@@ -1648,9 +1758,8 @@ mod actual_ink_tests {
         assert_eq!(app.ink.strokes(0).len(),1);
         let(mut reopened,_)=App::new();reopened.open_path(path.clone());reopened.refresh_ink();
         assert_eq!(reopened.ink.strokes(0).len(),1);assert!(reopened.ink.encoded_sheets.is_none());
-        // The only eraser control is inside the real drawing dropdown:
-        // first click draws, second opens tools, and the eraser is selected
-        // by a real press/release in the overlay. Keep thickness editable.
+        // Open settings from the color ring, then select the eraser through
+        // the real overlay. Keep thickness editable.
         reopened.show_pages=true;reopened.show_world=true;
         let win=reopened.main_window_opening.unwrap();
         let _=reopened.update(Message::MainWindowOpened(win));
@@ -1663,8 +1772,9 @@ mod actual_ink_tests {
             |m|matches!(m.ink_intent(),Some(Action::PanelToggle))).1;
         let msg=trigger(&reopened,&mut tree);let _=reopened.update(msg);
         assert!(reopened.ink.drawing()&&!reopened.ink.panel_visible());
-        let msg=trigger(&reopened,&mut tree);let _=reopened.update(msg);
-        assert!(reopened.ink.panel_visible());
+        let (_,msg)=toolbar_dropdown::tests::locate(&reopened,&mut tree,size,true,button_sized,
+            |m|matches!(m.ink_intent(),Some(Action::PaletteRing)));
+        let _=reopened.update(msg);assert!(reopened.ink.panel_visible());
         let(_,msg)=toolbar_dropdown::tests::locate(&reopened,&mut tree,size,true,button_sized,
             |m|matches!(m.ink_intent(),Some(Action::Tool(Pen::Eraser))));
         let _=reopened.update(msg);
@@ -1726,9 +1836,12 @@ mod actual_ink_tests {
         send(&mut reopened,Action::Cancel);
         assert_eq!(reopened.ink.layer,clipped);assert_eq!(reopened.ink.undo.len(),history);
         assert_eq!(reopened.project.as_ref().unwrap().db.get_page_ink_raw(a).unwrap().as_deref(),Some(raw.as_str()));
-        // A click on the same trigger returns to Pencil. Finish remains
-        // reachable in the live footer; neither action changes saved ink.
+        // The same trigger exits even from eraser mode; entering once
+        // more selects Pencil. Neither action changes saved ink.
         let _=reopened.update(Message::WindowResized(win,size.width,size.height));
+        let msg=trigger(&reopened,&mut tree);let _=reopened.update(msg);
+        assert!(!reopened.ink.mode()&&!reopened.ink.panel_visible());
+        assert_eq!(reopened.ink.layer,clipped);
         let msg=trigger(&reopened,&mut tree);let _=reopened.update(msg);
         assert!(reopened.ink.drawing()&&!reopened.ink.erasing()&&!reopened.ink.panel_visible());
         assert_eq!(reopened.ink.pen,Pen::Pencil);
@@ -1819,13 +1932,16 @@ mod actual_ink_tests {
         let mut tree=Tree::empty();
         assert_eq!(app.ink.pen,Pen::Pencil);
         assert_pencil_swatch(&app,app.ink.effective_rgb());
-        for selected in [false,true] {
-            let(_,msg)=toolbar_dropdown::tests::locate(&app,&mut tree,size,false,
-                |b|(b.width-48.).abs()<0.2&&(b.height-TOOL_BTN).abs()<0.2,
-                |m|matches!(m.ink_intent(),Some(Action::PanelToggle)));
-            let _=app.update(msg);
-            assert!(app.ink.mode());assert_eq!(app.ink.panel_visible(),selected);
-        }
+        let trigger=|app:&App,tree:&mut Tree|toolbar_dropdown::tests::locate(app,tree,size,false,
+            |b|(b.width-48.).abs()<0.2&&(b.height-TOOL_BTN).abs()<0.2,
+            |m|matches!(m.ink_intent(),Some(Action::PanelToggle))).1;
+        let msg=trigger(&app,&mut tree);let _=app.update(msg);assert!(app.ink.mode()&&!app.ink.panel_visible());
+        let msg=trigger(&app,&mut tree);let _=app.update(msg);assert!(!app.ink.mode()&&!app.ink.panel_visible());
+        let msg=trigger(&app,&mut tree);let _=app.update(msg);assert!(app.ink.mode()&&!app.ink.panel_visible());
+        let (_,msg)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,
+            |b|(b.width-TOOL_BTN).abs()<0.2&&(b.height-TOOL_BTN).abs()<0.2,
+            |m|matches!(m.ink_intent(),Some(Action::PaletteRing)));
+        let _=app.update(msg);assert!(app.ink.panel_visible());
         let(_,msg)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,
             |b|(b.width-22.).abs()<0.2&&(b.height-22.).abs()<0.2,
             |m|matches!(m.ink_intent(),Some(Action::Color(0x3975b7))));
@@ -1892,7 +2008,7 @@ mod actual_ink_tests {
         assert!(app.ink.rgb.is_none());assert_eq!(app.ink.displayed_color_input(),"#c6c6c6");
         assert_pencil_swatch(&app,0xc6c6c6);snapshot(&app,"editor-pencil-inactive-light");
         send(&mut app,Action::PanelToggle);assert!(app.ink.mode()&&!app.ink.panel_visible());
-        send(&mut app,Action::PanelToggle);assert!(app.ink.panel_visible());
+        send(&mut app,Action::PaletteRing);assert!(app.ink.panel_visible());
         assert_pencil_swatch(&app,0xc6c6c6);snapshot(&app,"editor-pencil-default-light");
         send(&mut app,Action::PanelClose);
         let begin=|app:&mut App,y:f32|send(app,Action::Begin(At{sheet:0,x:0.18,y}));
@@ -1903,7 +2019,7 @@ mod actual_ink_tests {
         let _=app.update(Message::Tool(Tool::SetDark));choose(&mut app,None);
         assert_eq!(app.ink.displayed_color_input(),"#4d5134");assert_pencil_swatch(&app,0x4d5134);
         begin(&mut app,0.28);finish(&mut app,0.28);
-        send(&mut app,Action::PanelToggle);snapshot(&app,"editor-pencil-default-dark");send(&mut app,Action::Toggle);
+        send(&mut app,Action::PaletteRing);snapshot(&app,"editor-pencil-default-dark");send(&mut app,Action::Toggle);
         snapshot(&app,"editor-pencil-inactive-dark");send(&mut app,Action::Toggle);
         send(&mut app,Action::Color(0xE53935));let _=app.update(Message::Tool(Tool::SetLight));choose(&mut app,Some("#aa7733"));
         assert_eq!(app.ink.displayed_color_input(),"#e53935");assert_pencil_swatch(&app,0xe53935);
@@ -1911,7 +2027,7 @@ mod actual_ink_tests {
         send(&mut app,Action::ColorInput("#12ab34".into()));send(&mut app,Action::ColorApply);
         choose(&mut app,None);assert_eq!(app.ink.effective_rgb(),0x12ab34);assert_pencil_swatch(&app,0x12ab34);
         begin(&mut app,0.36);finish(&mut app,0.36);
-        send(&mut app,Action::PanelToggle);snapshot(&app,"editor-pencil-explicit-after-theme-accent");
+        send(&mut app,Action::PaletteRing);snapshot(&app,"editor-pencil-explicit-after-theme-accent");
         send(&mut app,Action::Toggle);assert_pencil_swatch(&app,0x12ab34);snapshot(&app,"editor-pencil-inactive-explicit");
         let colors=|app:&App|app.ink.strokes(0).iter().map(|s|s.rgb).collect::<Vec<_>>();
         let expected=vec![0xc6c6c6,0x3975b7,0x4d5134,0xe53935,0x12ab34];
@@ -1931,7 +2047,7 @@ mod actual_ink_tests {
             let _=app.update(Message::Tool(Tool::SetLight));
             let _=app.update(Message::AccentPicked(0x3975b7));
             assert_eq!(app.ink.effective_rgb(),0x3975b7);
-            send(&mut app,Action::PanelToggle);send(&mut app,Action::PanelToggle);
+            send(&mut app,Action::PanelToggle);send(&mut app,Action::PaletteRing);
             send(&mut app,Action::ColorApply); // no edit: must stay automatic
             assert!(app.ink.rgb.is_none());
             let _=app.update(Message::AccentPicked(0x168c86));
@@ -1990,7 +2106,7 @@ mod actual_ink_tests {
     fn compact_wheel_custom_color_preserves_thickness_and_saved_annotations(){
         let _lock=PAGE_ZOOM_TEST_LOCK.lock().unwrap();
         let (_dir,_path,_page,_other,mut app)=fixture();
-        send(&mut app,Action::PanelToggle);send(&mut app,Action::PanelToggle);
+        send(&mut app,Action::PanelToggle);send(&mut app,Action::PaletteRing);
         assert!(app.ink.panel_visible());
         send(&mut app,Action::Tool(Pen::Marker));send(&mut app,Action::Width(18.5));
         send(&mut app,Action::Color(0x3975b7));
@@ -2239,9 +2355,8 @@ fn exposed_editor_tools_select_by_real_click_and_preserve_palette_at_minimum() {
                 let _=app.update(message);assert_eq!(app.ink.pen,pen);assert!(app.ink.mode());assert_eq!(app.ink.effective_rgb(),0x3975b7);
             }
             // Existing picker is still available and the direct strip gets out of the way.
-            let (_,toggle)=toolbar_dropdown::tests::locate(&app,&mut tree,size,false,
-                |b|(b.width-48.).abs()<0.1&&(b.height-TOOL_BTN).abs()<0.1,
-                |m|matches!(m.ink_intent(),Some(Action::PanelToggle)));
+            let (_,toggle)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,pen_rect,
+                |m|matches!(m.ink_intent(),Some(Action::PaletteRing)));
             let _=app.update(toggle);assert!(app.ink.panel_visible());
             let _=app.update(Message::Ink(Action::PanelClose));
             let (finish,message)=toolbar_dropdown::tests::locate(&app,&mut tree,size,true,
@@ -2275,7 +2390,7 @@ fn native_ctrl_history_routes_to_ink_in_strip_and_palette_in_both_layouts() {
         let mut native=|app:&mut App,code,letter,mods|toolbar_dropdown::tests::actual_history_key(app,&mut tree,size,win,code,letter,mods);
         native(&mut app,Code::KeyZ,"я",Modifiers::CTRL);assert!(app.ink.layer.is_empty());assert_eq!(app.editor.document(),&text);
         native(&mut app,Code::KeyY,"н",Modifiers::CTRL);assert_eq!(app.ink.layer,strokes);
-        let _=app.update(Message::Ink(Action::PanelToggle));assert!(app.ink.panel_visible());
+        let _=app.update(Message::Ink(Action::PaletteRing));assert!(app.ink.panel_visible());
         native(&mut app,Code::KeyZ,"z",Modifiers::CTRL);assert!(app.ink.layer.is_empty());assert_eq!(app.editor.document(),&text);
         native(&mut app,Code::KeyY,"y",Modifiers::CTRL);assert_eq!(app.ink.layer,strokes);
         native(&mut app,Code::KeyZ,"я",Modifiers::CTRL);assert!(app.ink.layer.is_empty());

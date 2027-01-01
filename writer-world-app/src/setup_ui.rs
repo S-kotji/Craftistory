@@ -95,7 +95,7 @@ pub(super) fn handle(app: &mut App, action: Action) -> Task<Message> {
             app.setup_next_request=app.setup_next_request.wrapping_add(1);
             app.setup_draft=Some(Draft::new(app.setup_next_request,false,&app.settings));
             app.menu_open=None;
-            app.pet_motion.hide();
+            app.pet_motion.suspend();
         }
         return Task::none();
     }
@@ -208,9 +208,9 @@ pub(super) fn view(app:&App)->Element<'_,Message>{
         let fill=crate::hex(color);
         let control=button(ui_text(locale,chosen,17.).color(if color==settings::LIGHT_DEFAULT_ACCENT{Color::BLACK}else{Color::WHITE}))
             .width(Length::Fixed(42.)).height(Length::Fixed(36.)).padding([2,10])
-            .style(move|theme:&Theme,status|button::Style{background:Some(Background::Color(fill)),
+            .style(move|theme:&Theme,status|crate::button_feedback::swatch(button::Style{background:Some(Background::Color(fill)),
                 border:Border{color:if selected{crate::pal_text()}else{crate::pal_border()},width:if selected{2.}else{1.},radius:5.0.into()},
-                ..button::secondary(theme,status)})
+                ..button::secondary(theme,status)},status))
             .on_press(Message::Setup(Action::Accent(request,value)));
         accents=accents.push(tooltip(control,label(locale,name),tooltip::Position::Bottom));
     }
@@ -225,8 +225,15 @@ pub(super) fn view(app:&App)->Element<'_,Message>{
             background:Some(Background::Color(preview_bg)), border:Border{color:crate::pal_border(),width:1.,radius:4.0.into()},..Default::default()});
     let accent_row=row![accents,horizontal_space(),preview].spacing(12).align_y(Alignment::Center);
     let shown=draft.folder.as_ref().map(|value|value.display().to_string()).unwrap_or_else(||i18n::tr(locale,Key::FolderDefault).into());
-    let field=container(ui_text(locale,shown.clone(),crate::FONT_UI).color(crate::pal_text()).wrapping(iced::widget::text::Wrapping::WordOrGlyph))
-        .padding([7,10]).width(Length::Fill).style(crate::popup_box_style);
+    // A real project path can be much longer than a window. Keep the
+    // full authored path readable in its own bounded vertical viewport:
+    // neither the folder buttons nor Done/Skip should disappear below it.
+    let folder_text=ui_text(locale,shown,crate::FONT_UI).color(crate::pal_text()).wrapping(iced::widget::text::Wrapping::WordOrGlyph);
+    // Reserve a gutter even when the floating scrollbar is visible,
+    // so that no character can be painted underneath its thumb.
+    let folder_text=container(folder_text).width(Length::Fill).padding(iced::Padding{right:12.,..Default::default()});
+    let field=container(scrollable(folder_text).height(Length::Shrink).width(Length::Fill))
+        .max_height(102.).padding([7,10]).width(Length::Fill).style(crate::popup_box_style);
     let choose=button(label(locale,Key::FolderChoose)).padding([7,13]).style(crate::ui_btn_style(false))
         .on_press_maybe(draft.picker.is_none().then_some(Message::Setup(Action::ChooseFolder(request))));
     let clear=button(label(locale,Key::FolderClear)).padding([7,13]).style(crate::ui_btn_style(false))
@@ -244,7 +251,12 @@ pub(super) fn view(app:&App)->Element<'_,Message>{
         .push(bold_label(Key::SetupAccent)).push(accent_row)
         .push(bold_label(Key::SetupFolder)).push(folder);
     if locale!=Locale::Ru{body=body.push(ui_text(locale,i18n::tr(locale,Key::LocalizationPreview),crate::FONT_SMALL).color(crate::pal_muted()));}
-    if let Some(notice)=draft.notice(){body=body.push(ui_text(locale,notice,crate::FONT_UI).color(if crate::is_dark(){crate::hex(0xF5A5A5)}else{crate::hex(0xA33B3B)}).wrapping(iced::widget::text::Wrapping::WordOrGlyph));}
+    if let Some(notice)=draft.notice(){
+        let notice=ui_text(locale,notice,crate::FONT_UI).color(if crate::is_dark(){crate::hex(0xF5A5A5)}else{crate::hex(0xA33B3B)}).wrapping(iced::widget::text::Wrapping::WordOrGlyph);
+        // Unavailable-path errors contain the same potentially deep path.
+        let notice=container(notice).width(Length::Fill).padding(iced::Padding{right:12.,..Default::default()});
+        body=body.push(container(scrollable(notice).height(Length::Shrink).width(Length::Fill)).max_height(80.));
+    }
     body=body.push(crate::hline()).push(footer);
     let card=container(scrollable(body).width(Length::Fill)).padding(28).width(Length::Fixed(780.)).max_height(680.)
         .style(crate::popup_box_style);
@@ -303,6 +315,154 @@ mod tests {
     }
     fn language(app:&mut App,locale:Locale){let request=current(app); click(app,locale.native_name(),|a|matches!(a,Action::Language(r,v)if *r==request&&*v==locale));}
     fn stored(path:&Path)->serde_json::Value{serde_json::from_slice(&fs::read(path).unwrap()).unwrap()}
+
+    #[test]
+    fn audit55_actual_theme_swatches_remain_separate_and_settings_reopen() {
+        let temp=tempfile::tempdir().unwrap();
+        let file=temp.path().join("settings.json");
+        settings::with_test_file(file.clone(),||{
+            let (mut app,_)=App::new_for_launch();open_window(&mut app);
+            let request=current(&app);
+            let size=Size::new(1500.,800.);
+            let pick_swatch=|app:&mut App,r:u64,value:Option<u32>|{
+                let mut tree=Tree::empty();
+                let (bounds,message)=crate::toolbar_dropdown::tests::locate(app,&mut tree,size,false,
+                    |b|(b.width-42.).abs()<0.2&&(b.height-36.).abs()<0.2,
+                    |m|matches!(m,Message::Setup(Action::Accent(req,v))if *req==r&&*v==value));
+                let actual=crate::toolbar_dropdown::tests::click(app,&mut tree,size,bounds.center());
+                assert_eq!(actual.iter().filter(|m|matches!(m,Message::Setup(Action::Accent(req,v))if *req==r&&*v==value)).count(),1);
+                assert!(matches!(message,Message::Setup(Action::Accent(..))));
+                for message in actual{let _=app.update(message);}
+            };
+            language(&mut app,Locale::ZhHans);
+            pick_swatch(&mut app,request,Some(0x168C86));
+            assert_eq!(app.setup_draft.as_ref().unwrap().active_accent(),0x168C86);
+            click(&mut app,"深色",|a|matches!(a,Action::Theme(r,true)if *r==request));
+            pick_swatch(&mut app,request,Some(0x7955A5));
+            assert_eq!(app.setup_draft.as_ref().unwrap().active_accent(),0x7955A5);
+            click(&mut app,"浅色",|a|matches!(a,Action::Theme(r,false)if *r==request));
+            assert_eq!(app.setup_draft.as_ref().unwrap().active_accent(),0x168C86);
+            assert_eq!(app.settings.active_accent(),settings::LIGHT_DEFAULT_ACCENT);
+            pick_swatch(&mut app,request,None);
+            assert_eq!(app.setup_draft.as_ref().unwrap().active_accent(),settings::LIGHT_DEFAULT_ACCENT);
+            pick_swatch(&mut app,request,Some(0x3975B7));
+            click(&mut app,"完成",|a|matches!(a,Action::Finish(r)if *r==request));
+            assert_eq!(app.settings.active_accent(),0x3975B7);
+            assert_eq!(app.settings.accent,0x7955A5);
+            let (mut app,_)=App::new_for_launch();open_window(&mut app);
+            assert_eq!(app.settings.language,Locale::ZhHans);
+            settings_menu(&mut app);
+            let epoch=app.image_project_epoch;
+            click(&mut app,"设置…",|a|matches!(a,Action::Open{epoch:e}if *e==epoch));
+            let request=current(&app);
+            click(&mut app,"深色",|a|matches!(a,Action::Theme(r,true)if *r==request));
+            assert_eq!(app.setup_draft.as_ref().unwrap().active_accent(),0x7955A5);
+            language(&mut app,Locale::En);
+            pick_swatch(&mut app,request,None);
+            assert_eq!(app.setup_draft.as_ref().unwrap().active_accent(),settings::DARK_DEFAULT_ACCENT);
+            click(&mut app,"Cancel",|a|matches!(a,Action::Cancel(r)if *r==request));
+            assert_eq!(app.settings.language,Locale::ZhHans);
+            assert_eq!(app.settings.accent,0x7955A5);
+            assert_eq!(app.settings.light_accent,Some(0x3975B7));
+        });
+    }
+
+    #[test]
+    fn audit55_actual_deep_folder_keeps_setup_controls_accessible() {
+        let temp=tempfile::tempdir().unwrap();
+        let file=temp.path().join("settings.json");
+        // Valid deep directory, each component well below the platform limit.
+        // Wide letters force wrapping on the real Iced text layout.
+        let mut folder=temp.path().to_path_buf();
+        for index in 0..15 {folder.push(format!("{index:02}-{}", "W".repeat(90)));}
+        folder.push("作品 日本語 Proyecto");
+        fs::create_dir_all(&folder).unwrap();
+        let mut moderate=temp.path().to_path_buf();
+        for index in 0..5{moderate.push(format!("{index} Рабочие проекты 作品 日本語 Proyecto 2027"));}
+        assert!((180..=260).contains(&moderate.to_str().unwrap().chars().count()));
+        fs::create_dir_all(&moderate).unwrap();
+        let size=Size::new(1500.,800.);
+        settings::with_test_file(file.clone(),||{
+            let (mut app,_)=App::new_for_launch();open_window(&mut app);
+            for locale in [Locale::Es, Locale::Ja]{
+                let request=current(&app);
+                language(&mut app,locale);
+                let choose=i18n::tr(locale,Key::FolderChoose);
+                let finish=i18n::tr(locale,Key::SetupFinish);
+                // First exercise a normal 180–260-character directory with
+                // mixed scripts and spaces, then a late/invalid native reply.
+                click(&mut app,choose,|a|matches!(a,Action::ChooseFolder(r)if *r==request));
+                let pick=app.setup_draft.as_ref().unwrap().picker.unwrap();
+                send(&mut app,Action::FolderPicked(request,pick,Some(moderate.clone())));
+                if let Some(dir)=std::env::var_os("WW_SETUP_FRAMES"){
+                    let pm=crate::toolbar_dropdown::tests::raster(&app,&mut Tree::empty(),size,1.);
+                    crate::toolbar_dropdown::tests::save_software_evidence(&pm,PathBuf::from(dir).join(format!("audit55-moderate-{}.png",locale.code())));
+                }
+                send(&mut app,Action::FolderPicked(request,pick,Some(folder.clone())));
+                assert_eq!(app.setup_draft.as_ref().unwrap().folder.as_ref(),Some(&moderate));
+                click(&mut app,choose,|a|matches!(a,Action::ChooseFolder(r)if *r==request));
+                let invalid=app.setup_draft.as_ref().unwrap().picker.unwrap();
+                send(&mut app,Action::FolderPicked(request,invalid,Some(PathBuf::from("relative-invalid"))));
+                assert!(matches!(app.setup_draft.as_ref().unwrap().error,Some(DraftError::InvalidName)));
+                assert_eq!(app.setup_draft.as_ref().unwrap().folder.as_ref(),Some(&moderate));
+                click(&mut app,choose,|a|matches!(a,Action::ChooseFolder(r)if *r==request));
+                let pick=app.setup_draft.as_ref().unwrap().picker.unwrap();
+                send(&mut app,Action::FolderPicked(request,pick,Some(folder.clone())));
+                let mut tree=Tree::empty();
+                if let Some(dir)=std::env::var_os("WW_SETUP_FRAMES"){
+                    let pm=crate::toolbar_dropdown::tests::raster(&app,&mut tree,size,1.);
+                    crate::toolbar_dropdown::tests::save_software_evidence(&pm,PathBuf::from(dir).join(format!("audit55-deep-{}.png",locale.code())));
+                }
+                // Wheel events routed through the rendered tree can still
+                // reveal the original leaf, not just a shortened caption.
+                let (bounds,_)=crate::toolbar_dropdown::tests::geometry(&app,&mut tree,size);
+                let path_box=bounds.into_iter().find(|r|r.width>400.&&r.width<600.&&r.height>60.&&r.height<120.).expect("bounded path viewport");
+                use crate::toolbar_dropdown::tests::{event_at,format_labels,raster,save_software_evidence};
+                let wheel=Event::Mouse(mouse::Event::WheelScrolled{delta:mouse::ScrollDelta::Pixels{x:0.,y:-3000.}});
+                let _=event_at(&app,&mut tree,size,path_box.center(),wheel);
+                let labels=format_labels(&app,&mut tree,size);
+                assert!(labels.iter().any(|(label,b)|label.contains("作品 日本語 Proyecto")&&b.y+b.height>=path_box.y&&b.y+b.height<=path_box.y+path_box.height+3.), "full leaf not visible after path scroll: {labels:?}");
+                if let Some(dir)=std::env::var_os("WW_SETUP_FRAMES"){
+                    let pm=raster(&app,&mut tree,size,1.);
+                    save_software_evidence(&pm,PathBuf::from(dir).join(format!("audit55-deep-bottom-{}.png",locale.code())));
+                }
+                // Button correspondence at initial viewport without having to
+                // scroll through unbounded path text to find the completion.
+                click(&mut app,choose,|a|matches!(a,Action::ChooseFolder(r)if *r==request));
+                let pick=app.setup_draft.as_ref().unwrap().picker.unwrap();
+                send(&mut app,Action::FolderPicked(request,pick,None));
+                assert_eq!(app.setup_draft.as_ref().unwrap().folder.as_ref(),Some(&folder));
+                click(&mut app,i18n::tr(locale,Key::FolderClear),|a|matches!(a,Action::ClearFolder(r)if *r==request));
+                assert!(app.setup_draft.as_ref().unwrap().folder.is_none());
+                click(&mut app,choose,|a|matches!(a,Action::ChooseFolder(r)if *r==request));
+                let pick=app.setup_draft.as_ref().unwrap().picker.unwrap();
+                send(&mut app,Action::FolderPicked(request,pick,Some(folder.clone())));
+                if locale==Locale::Ja{
+                    fs::remove_dir(&folder).unwrap();
+                    click(&mut app,finish,|a|matches!(a,Action::Finish(r)if *r==request));
+                    assert!(matches!(app.setup_draft.as_ref().unwrap().error,Some(DraftError::Unavailable(_))));
+                    assert!(!app.settings.setup_completed);
+                    if let Some(dir)=std::env::var_os("WW_SETUP_FRAMES"){
+                        let pm=raster(&app,&mut Tree::empty(),size,1.);
+                        save_software_evidence(&pm,PathBuf::from(dir).join("audit55-deep-unavailable-ja.png"));
+                    }
+                    // Both path and error remain bounded and reset is available.
+                    click(&mut app,i18n::tr(locale,Key::FolderClear),|a|matches!(a,Action::ClearFolder(r)if *r==request));
+                    fs::create_dir(&folder).unwrap();
+                    click(&mut app,choose,|a|matches!(a,Action::ChooseFolder(r)if *r==request));
+                    let pick=app.setup_draft.as_ref().unwrap().picker.unwrap();
+                    send(&mut app,Action::FolderPicked(request,pick,Some(folder.clone())));
+                    click(&mut app,finish,|a|matches!(a,Action::Finish(r)if *r==request));
+                    assert_eq!(app.settings.default_project_dir.as_ref(),Some(&folder));
+                }
+            }
+            assert_eq!(stored(&file)["default_project_dir"],folder.to_str().unwrap());
+            assert_eq!(stored(&file)["language"],"ja");
+            let (app,_)=App::new_for_launch();
+            assert!(app.setup_draft.is_none());
+            assert_eq!(app.settings.project_directory(),Some(folder.as_path()));
+        });
+    }
 
     #[test]
     fn actual_first_launch_select_finish_and_restart_persist_scope(){

@@ -133,7 +133,11 @@ fn detail_error(key:UiKey,error:Arg)->Arg{Arg::catalog(key,vec![("error",error)]
 pub(super) fn create_at(path: PathBuf) -> Result<Created, Arg> {
     create_at_with_format(path, 0)
 }
-pub(super) fn create_at_with_format(path: PathBuf, format: usize) -> Result<Created, Arg> {
+#[cfg(test)]
+pub(super) fn create_at_with_format(path:PathBuf,format:usize)->Result<Created,Arg>{
+    create_at_with_locale(path,format,Locale::Ru)
+}
+fn create_at_with_locale(path: PathBuf, format: usize, locale:Locale) -> Result<Created, Arg> {
     if format >= super::PAGE_FORMATS.len() { return Err(Arg::catalog(UiKey::ProjectInvalidPaper,vec![])); }
     let path = normalized_path(path);
     // symlink_metadata also treats a dangling symlink as an occupied filename.
@@ -151,11 +155,11 @@ pub(super) fn create_at_with_format(path: PathBuf, format: usize) -> Result<Crea
         .tempfile_in(folder)
         .map_err(|error| path_error(UiKey::ProjectCreateFailed,&path,Arg::literal(error.to_string())))?
         .into_temp_path();
-    let db = ProjectDatabase::open(&working)
+    let db = ProjectDatabase::open_with_initial_board_title(&working,crate::i18n_catalog::tr(locale,UiKey::ProjectInitialBoardName))
         .map_err(|error| path_error(UiKey::ProjectCreateDatabaseFailed,&path,crate::i18n_core_error::core_error_arg(&error)))?;
     db.set_project_setting("page_format", &serde_json::json!(format))
         .map_err(|error| detail_error(UiKey::ProjectSaveFormatFailed,crate::i18n_core_error::core_error_arg(&error)))?;
-    let page_id = db.create_page("Новая страница", PageKind::Page, None)
+    let page_id = db.create_page(crate::i18n_catalog::tr(locale,UiKey::ProjectInitialPageName),PageKind::Page,None)
         .map_err(|error| detail_error(UiKey::ProjectCreateFirstPageFailed,crate::i18n_core_error::core_error_arg(&error)))?;
     db.close().map_err(|error| detail_error(UiKey::ProjectFinishDatabaseFailed,crate::i18n_core_error::core_error_arg(&error)))?;
 
@@ -171,10 +175,10 @@ pub(super) fn create_at_with_format(path: PathBuf, format: usize) -> Result<Crea
     Ok(Created { db, page_id })
 }
 
-pub(super) async fn create_on_worker(path: PathBuf, format: usize) -> Reply {
+pub(super) async fn create_on_worker(path: PathBuf, format: usize, locale:Locale) -> Reply {
     let (send, receive) = iced::futures::channel::oneshot::channel();
     let worker = std::thread::Builder::new().name("ww-create-project".into()).spawn(move || {
-        let _ = send.send(create_at_with_format(path, format));
+        let _ = send.send(create_at_with_locale(path,format,locale));
     });
     let result = match worker {
         Ok(_) => receive.await.unwrap_or_else(|_| Err(Arg::catalog(UiKey::ProjectCreationInterrupted,vec![]))),
@@ -210,6 +214,22 @@ mod tests {
             assert_eq!(reopened.connection().query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)).unwrap(), "ok");
         }
         assert!(!dir.path().join("Мой проект.nv").exists());
+    }
+
+    #[test]
+    fn actual_project_worker_captures_locale_without_translating_filename(){
+        let dir=tempfile::tempdir().unwrap();
+        for(locale,title)in [(Locale::Ru,"Новая страница"),(Locale::En,"New page"),(Locale::ZhHans,"新页面"),(Locale::Ja,"新しいページ"),(Locale::Es,"Página nueva")]{
+            let filename=format!("QA authored {{i}} 名 {}.nw",locale.code());let path=dir.path().join(filename);
+            // The thread-local render guard intentionally remains RU; the
+            // worker receives the actual locale explicitly.
+            let reply=iced::futures::executor::block_on(create_on_worker(path.clone(),0,locale));
+            let created=reply.take().unwrap().unwrap();assert_eq!(created.db.path(),path);
+            assert_eq!(created.db.get_page(created.page_id).unwrap().unwrap().title,title);
+            assert_eq!(created.db.get_default_board().unwrap().unwrap().title,crate::i18n_catalog::tr(locale,UiKey::ProjectInitialBoardName));
+            created.db.close().unwrap();
+            assert_eq!(ProjectDatabase::open(&path).unwrap().list_pages().unwrap()[0].title,title);
+        }
     }
 
     #[test]

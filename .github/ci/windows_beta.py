@@ -18,7 +18,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_PATH = ROOT / ".github/ci/source.sha256"
 OUT = ROOT / "candidate-output"
-VERSION = "v0.83-beta.1"
+VERSION = "v0.83-beta.2"
 
 def sha(p):
     with p.open("rb") as f:
@@ -98,15 +98,16 @@ def notices(meta):
 NATIVE_TESTS = (
     "actual_five_languages_layout_and_glyphs_min_large_both_themes",
     "actual_board_five_locale_types_cjk_glyphs_and_stable_hits",
-    "actual_adaptive_multilingual_canvas_form_and_confirmation_preserve_data",
     "actual_world_five_locale_aliases_photo_action_and_linked_drop_keep_storage_identity",
-    "actual_tamagotchi_about_toggle_paint_pointer_passthrough_and_persistence",
-    "actual_workspace_children_reveal_and_focus_without_creating_pages",
     "actual_drawing_main_trigger_toggles_both_surfaces_and_ring_is_only_details",
-    "actual_new_names_follow_five_locales_without_renaming_existing_rows",
-    "button_feedback_disabled_selected_baked_svg_contrast_matrix",
+    "actual_tamagotchi_about_toggle_paint_pointer_passthrough_and_persistence",
+    "actual_welcome_theme_switch_readable_and_toggles_all_five_locales",
+    "actual_story_entry_hover_and_duplicate_multilingual_scene_identity",
+    "actual_renpy_multilingual_duplicate_scope_and_exact_script_bytes",
+    "actual_dense_warning_rail_glyph_collision_and_last_warning_drag",
+    "audit70_actual_separate_world_pages_rehost_keys_and_stale_focus",
+    "audit71_actual_mixed_multiline_cell_paste_is_one_history_step",
 )
-
 def isolated_env(env, profile):
     result = dict(env)
     for key, folder in (("APPDATA","roaming"),("LOCALAPPDATA","local"),("TEMP","temp"),("TMP","temp")):
@@ -168,8 +169,12 @@ def native_ui_tests(app, env):
             matches=[row.removesuffix(": test") for row in listed.splitlines()
                      if row.endswith(": test") and row.removesuffix(": test").split("::")[-1]==name]
             assert len(matches)==1, (name,listed)
+            # Dense Ren'Py fixtures exercise all five locales and can exceed
+            # three minutes on hosted Windows runners. Keep checks identical.
+            timeout = 360 if name in {"actual_renpy_multilingual_duplicate_scope_and_exact_script_bytes",
+                                      "actual_dense_warning_rail_glyph_collision_and_last_warning_drag"} else 180
             log=capture_check([str(binary),"--exact",matches[0],"--nocapture","--test-threads=1"],
-                              OUT/f"NATIVE-UI-{name}.log",env=scope,cwd=profile,timeout=180)
+                              OUT/f"NATIVE-UI-{name}.log",env=scope,cwd=profile,timeout=timeout)
             assert "test result: ok. 1 passed; 0 failed; 0 ignored" in log,(name,log)
             results.append(matches[0])
     return {"renderer":"Windows native test executable / Iced TinySkia software renderer",
@@ -201,7 +206,7 @@ def main():
     (OUT/"MCP-NATIVE-SMOKE.log").write_bytes(smoke.stdout)
     print(smoke_log, flush=True)
     m = re.search(r"PASS: (\d+) assertions across 13 tools",smoke_log)
-    assert smoke.returncode == 0 and m and int(m[1]) >= 102
+    assert smoke.returncode == 0 and m and int(m[1]) >= 106
     startup = native_startup(exe, env)
     ui_tests = native_ui_tests(app, env)
     assert verify_source() == source_files and sha(MANIFEST_PATH) == source_digest

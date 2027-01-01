@@ -156,11 +156,11 @@ impl PreviewTitle{
     }
     fn view<'a>(&'a self,kind:&'a str)->Column<'a,Message>{
         let mut col=iced::widget::column![
-            text(kind).size(FONT_SMALL).color(pal_muted()),
-            text(&self.compact).size(FONT_UI).width(Length::Fill)
+            ltext(kind).size(FONT_SMALL).color(pal_muted()),
+            ltext(&self.compact).size(FONT_UI).width(Length::Fill)
         ].spacing(7);
         if let Some(full)=&self.full{
-            let details=container(text(full).size(FONT_SMALL).width(Length::Fill)
+            let details=container(ltext(full).size(FONT_SMALL).width(Length::Fill)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph))
                 .padding(iced::Padding{top:0.,right:12.,bottom:0.,left:0.});
             col=col.push(container(scrollable(details).height(Length::Shrink).width(Length::Fill)).max_height(64.));
@@ -283,7 +283,10 @@ impl App{
             ltext(f(UiKey::VnCounts,&[("p0",&d.script.exported_cards.len().to_string()),("p1",&d.script.warnings.len().to_string())])).size(FONT_SMALL),
             hline(),
             ltext(t(UiKey::VnOutputExplanation)).size(FONT_UI).width(Length::Fill),
-            scrollable(warnings).height(Length::Fixed(if d.script.warnings.is_empty(){0.}else{160.})).width(Length::Fill),
+            // The native 10px rail floats over content; reserve it plus
+            // a 2px gutter without changing the viewport or controls.
+            scrollable(container(warnings).padding(iced::Padding{top:0.,right:12.,bottom:0.,left:0.}).width(Length::Fill))
+                .height(Length::Fixed(if d.script.warnings.is_empty(){0.}else{160.})).width(Length::Fill),
             row![horizontal_space(),text_btn(t(UiKey::ExportCancel),Message::VnExport(Action::Cancel(request))),
                 button(ltext(if d.picking{t(UiKey::ExportPickingFile)}else{t(UiKey::VnSaveRpy)}).size(FONT_UI)).padding([6.,12.]).style(ui_btn_style(true))
                     .on_press_maybe((!d.picking).then_some(Message::VnExport(Action::Continue(request))))].spacing(8).align_y(iced::Alignment::Center)
@@ -849,4 +852,6 @@ mod tests{
         let wanted=temp.path().join("story.rpy");write_script(&wanted,"# generated\n").unwrap();
         assert_eq!(std::fs::read_to_string(&wanted).unwrap(),"# generated\n");
     }
+    mod audit68 { use super::*; include!("vn_export_localized_tests.rs"); include!("vn_warning_gutter_tests.rs"); }
+
 }

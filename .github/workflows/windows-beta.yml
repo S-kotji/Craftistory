@@ -1,8 +1,8 @@
-name: WorldWriter 0.83 Beta 1 Windows candidate
+name: WorldWriter 0.83 Beta 2 Windows candidate
 on:
   push:
     branches:
-      - beta/v0.83-beta.1-rc.1
+      - beta/v0.83-beta.2-rc.1
 permissions:
   contents: read
 jobs:
@@ -33,7 +33,7 @@ jobs:
       - name: Retain verified candidate artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: WorldWriter-v0.83-beta.1-Windows-x64-candidate
+          name: WorldWriter-v0.83-beta.2-Windows-x64-candidate
           path: candidate-output/
           if-no-files-found: error
           retention-days: 7
@@ -42,7 +42,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: WorldWriter-v0.83-beta.1-Windows-x64-failed-checks
+          name: WorldWriter-v0.83-beta.2-Windows-x64-failed-checks
           path: candidate-output/*.log
           if-no-files-found: warn
           retention-days: 7

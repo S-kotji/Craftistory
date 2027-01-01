@@ -1690,11 +1690,17 @@ impl Editor {
     }
 
     fn cell_insert_text(&mut self, text: &str) {
-        self.begin_edit(EditKind::Typing);
+        if text.is_empty() {
+            return;
+        }
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        // Like manuscript multiline insertion, one clipboard text insertion
+        // is one history edit. Its internal line breaks are not separate
+        // Enter commands; single-line typing retains its existing grouping.
+        self.begin_edit(if normalized.contains('\n') { EditKind::Other } else { EditKind::Typing });
         for (index, part) in normalized.split('\n').enumerate() {
             if index > 0 {
-                self.cell_insert_break();
+                self.cell_insert_break_inner();
             }
             if !part.is_empty() {
                 self.cell_insert_plain(part);
@@ -1720,6 +1726,10 @@ impl Editor {
 
     fn cell_insert_break(&mut self) {
         self.begin_edit(EditKind::Other);
+        self.cell_insert_break_inner();
+    }
+
+    fn cell_insert_break_inner(&mut self) {
         let Some(c) = self.cell else {
             return;
         };

@@ -654,6 +654,39 @@ fn link_deletions_do_not_coalesce_with_ordinary_deletions_or_cross_inline_object
 }
 
 #[test]
+fn cell_multiline_insert_is_one_history_step_and_preserves_independent_breaks() {
+    use writer_world_core::editor::CellPos;
+    let mut ed=editor("<p><i>top</i></p><table border='1'><tr><td><p><b>AB界</b></p></td><td><p><a href='https://example.invalid'>сосед</a></p></td></tr></table><p>bottom</p>");
+    let original=ed.document().clone();let block=original.blocks.iter().position(|b|matches!(b,Block::Table(_))).unwrap();
+    let at=CellPos{block,row:0,col:0,offset:2};ed.enter_cell(at);let original_caret=ed.visual_cell();
+    let revision=ed.document_revision();ed.insert_text("");assert_eq!(ed.document_revision(),revision);assert!(!ed.can_undo());
+    let cell_text=|ed:&Editor|{
+        let Block::Table(t)=&ed.document().blocks[block]else{panic!("table")};
+        let Block::Paragraph(p)=&t.rows[0][0].blocks[0]else{panic!("paragraph")};p.plain_text()
+    };
+    ed.insert_text("x");ed.insert_text("Ж");let typed=ed.document().clone();let typed_caret=ed.visual_cell();
+    // Leading-only CRLF previously manufactured a duplicate history step.
+    ed.insert_text("\r\n");let line=ed.document().clone();let line_caret=ed.visual_cell();assert_eq!(cell_text(&ed),"ABxЖ\n界");
+    assert!(ed.undo());assert_eq!(ed.document(),&typed);assert_eq!(ed.visual_cell(),typed_caret);
+    assert!(ed.undo());assert_eq!(ed.document(),&original);assert_eq!(ed.visual_cell(),original_caret);assert!(!ed.can_undo());
+    assert!(ed.redo());assert_eq!(ed.document(),&typed);assert!(ed.redo());assert_eq!(ed.document(),&line);assert_eq!(ed.visual_cell(),line_caret);
+    ed.insert_text("\r\n\n漢字\r日本語");let pasted=ed.document().clone();let pasted_caret=ed.visual_cell();
+    assert_eq!(cell_text(&ed),"ABxЖ\n\n\n漢字\n日本語界");
+    assert!(ed.undo());assert_eq!(ed.document(),&line);assert_eq!(ed.visual_cell(),line_caret);
+    assert!(ed.redo());assert_eq!(ed.document(),&pasted);assert_eq!(ed.visual_cell(),pasted_caret);
+    // Standalone Enter and Shift+Enter are independent commands; typing
+    // after them can still coalesce normally without joining a prior paste.
+    ed.split_paragraph();let enter=ed.document().clone();ed.insert_line_break();let shifted=ed.document().clone();
+    assert!(ed.undo());assert_eq!(ed.document(),&enter);assert!(ed.undo());assert_eq!(ed.document(),&pasted);assert_eq!(ed.visual_cell(),pasted_caret);
+    assert!(ed.redo());assert_eq!(ed.document(),&enter);assert!(ed.redo());assert_eq!(ed.document(),&shifted);
+    ed.insert_text("A");ed.insert_text("Б");assert!(ed.undo());assert_eq!(ed.document(),&shifted);
+    let Block::Table(old)=&original.blocks[block]else{panic!()};let Block::Table(current)=&ed.document().blocks[block]else{panic!()};
+    assert_eq!(old.attrs,current.attrs);assert_eq!(old.rows[0][1],current.rows[0][1]);
+    for(i,b)in original.blocks.iter().enumerate(){if i!=block{assert_eq!(b,&ed.document().blocks[i]);}}
+    assert_eq!(Document::from_html(&pasted.to_html()),pasted);
+}
+
+#[test]
 fn cell_link_deletion_keeps_table_structure_siblings_and_undo_caret() {
     use writer_world_core::editor::CellPos;
     let html="<p>top</p><table border='1'><tr><td><p><b>L </b><a href='writerworld-page://8'><i>Ж</i>猫🙂</a> R</p></td><td><p><a href='writerworld-page://8'>sibling</a></p></td></tr></table><p>bottom</p>";

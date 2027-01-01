@@ -564,7 +564,7 @@ impl App {
         if self.graph_cards.is_empty() && self.world_drag.is_none() { return self.aligned_toolbar_end(self.aligned_toolbar_start(self.tool_guide_button()),self.tool_guide_button()).into(); }
         let ib = |bytes,hint,message,active| outlined_icon_button(bytes,hint,message,active,TOOL_BTN,TOOL_BTN);
         let mut bar = row![
-            ib(include_bytes!("../assets/icons/board-play.svg"),"Пройти историю",Message::BoardPlayOpen,false),
+            ib(include_bytes!("../assets/icons/board-play.svg"),t(UiKey::BoardPlayThroughStory),Message::BoardPlayOpen,false),
             ib(include_bytes!("../assets/icons/board-validate.svg"),t(UiKey::BoardCheckBranchesAndConnectionsFindDeadEndsAndMissing),Message::Tool(Tool::FlowValidate),false),
             ib(ICON_LINK,t(UiKey::BoardDragTheCircleAtACardSEdgeTo),Message::Tool(Tool::Link),self.link_mode),
             ib(ICON_VIEW_GRID,t(UiKey::BoardFitEntireBoard),Message::BoardFit,false),

@@ -70,6 +70,10 @@ mod tool_guide;
 mod topbar_modern_tests;
 #[cfg(test)]
 mod localized_new_names_tests;
+#[cfg(test)]
+mod recent_welcome_tests;
+#[cfg(test)]
+mod story_entry_tests;
 use map_workspace::{MapRemoval, MapStudio};
 
 use settings::{ProjectContext, Settings};
@@ -4338,6 +4342,7 @@ impl App {
         let mut native_map_gesture=None;
         let mut native_graph_gesture=None;
         let mut board_create_at=None;
+        let mut detached_world_selection=false;
         // Detached context commands use the same guarded main-window popup and
         // forms, but explicitly focus that host and anchor locally. Never use
         // the cursor cache of a different window. Normalize before all guards.
@@ -4434,6 +4439,7 @@ impl App {
             }
             Message::DetachedPanelInput{scope,message} => {
                 if !self.detached_scope_current(scope) {return Task::none();}
+                detached_world_selection=scope.pane==PaneKind::World&&matches!(message.as_ref(),Message::ObjectSelect(_));
                 *message
             }
             Message::PointerDownIn(owner) if self.main_window_id==Some(owner) => Message::PointerDown,
@@ -5539,7 +5545,16 @@ impl App {
             Message::RenameCancel => self.cancel_inline_name(),
             Message::ToggleWorld => self.toggle_world(),
             Message::CategorySelect(id) => self.select_category(id),
-            Message::ObjectSelect(id) => self.open_object_editor(id),
+            Message::ObjectSelect(id) => {
+                // A detached World tile opens its editor in the main window,
+                // not in the window where the click occurred. Only a
+                // successful current selection should bring that host forward;
+                // do not move focus on rejected/stale selection, drag press,
+                // ordinary docked clicks, or local catalogue search.
+                if self.open_object_editor(id)&&detached_world_selection {
+                    if let Some(main)=self.main_window_id {clip_task=iced::window::gain_focus(main);}
+                }
+            }
             Message::WorldFormScoped{..} => return Task::none(),
             Message::ObjectWindowClose => {
                 if let Some(request) = self.object_rename.as_ref().map(|d| d.request) {
@@ -11070,7 +11085,7 @@ impl App {
                 self.tree_selected = Some(id);
                 self.propose_tree_delete(id);
             }
-            CtxAction::ObjOpen => self.open_object_editor(id),
+            CtxAction::ObjOpen => {self.open_object_editor(id);},
             CtxAction::ObjRename{..} => self.begin_object_rename(id),
             CtxAction::ObjDuplicate { project_epoch, category_id } => {
                 if project_epoch == self.image_project_epoch && self.selected_category == Some(category_id) {
@@ -12290,7 +12305,7 @@ impl App {
         let content = row![actions, panel].spacing(42).height(Length::Fill);
         let footer = row![
             localized_text(if self.settings.pending_error().is_some()&&self.notice_is(NoticeKind::SettingsError,|s|s.starts_with("Настройки не сохранены:")){String::new()}else{self.display_notice(&self.status)}).size(FONT_SMALL).color(pal_text()).width(Length::Fill),
-            button(text(if is_dark() { t(UiKey::ShellEnableLightTheme) } else { t(UiKey::ShellEnableDarkTheme) }).size(FONT_UI))
+            button(localized_text(if is_dark() { t(UiKey::ShellEnableLightTheme) } else { t(UiKey::ShellEnableDarkTheme) }).size(FONT_UI))
                 .width(Length::Shrink)
                 .padding([9, 10])
                 .style(ui_btn_style(false))
@@ -13492,10 +13507,10 @@ impl App {
         true
     }
 
-    fn open_object_editor(&mut self, id: i64) {
-        if self.select_world_context_object(id) {
-            self.object_window = true;
-        }
+    fn open_object_editor(&mut self, id: i64) -> bool {
+        if !self.select_world_context_object(id) {return false;}
+        self.object_window = true;
+        true
     }
 
     fn begin_object_rename(&mut self, id: i64) {
@@ -21013,6 +21028,143 @@ mod beta8_stage3_tests {
         send(&mut app,Message::Tool(Tool::Save));assert_eq!(db.get_page(a).unwrap().unwrap().content,deleted);
         assert_eq!(db.get_page(b).unwrap().unwrap(),before_other);
         for (src,bytes) in [&first,&target,&adjacent].into_iter().zip(before_assets){assert_eq!(std::fs::read(db.resolve_asset_path(src)).unwrap(),bytes);}
+    }
+
+    #[test]
+    fn audit71_actual_mixed_multiline_cell_paste_is_one_history_step(){
+        use iced::{advanced::widget::Tree,futures::{executor::block_on,StreamExt}};
+        use iced_runtime::{Action,clipboard::Action as ClipboardAction};
+        use keyboard::key::Code;
+        let temp=tempfile::tempdir().unwrap();
+        let size=Size::new(1500.,800.);
+        let original_html="<p><b>KEEP TOP рукопись</b> 前文</p><table border='1'><tr><td><p><i>KEEP LEFT 左</i> <a href='https://example.invalid'>ссылка</a></p></td><td><p>AB界Жtail</p></td></tr><tr><td><p>KEEP LOWER 下</p></td><td><p><b>KEEP RIGHT 右</b></p></td></tr></table><p>KEEP BOTTOM 終わり</p>";
+        let clipboard_text="Русский Latin 中文日本語 строка\r\n\r\nSecond строка 你好世界 가나다 日本語 Latin слова\nТретья строка 漢字かな ABC русский текст\r";
+        let normalized=clipboard_text.replace("\r\n","\n").replace('\r',"\n");
+        for dark in [false,true]{
+            let tag=if dark{"dark"}else{"light"};
+            let profile=temp.path().join(format!("{tag}.json"));
+            std::fs::write(&profile,serde_json::to_vec(&json!({"dark":dark,"language":"ru","setup_completed":true,"pages_visible":true,"world_visible":true})).unwrap()).unwrap();
+            settings::with_test_file(profile,||{
+                let path=temp.path().join(format!("{tag}.nw"));let db=ProjectDatabase::open(&path).unwrap();
+                let page=db.create_page("QA таблица",PageKind::Page,None).unwrap();let other=db.create_page("QA соседняя глава",PageKind::Page,None).unwrap();
+                db.update_page(page,&PagePatch{content:Some(original_html.into()),..Default::default()}).unwrap();
+                db.update_page(other,&PagePatch{content:Some("<p>KEEP OTHER 其他</p>".into()),..Default::default()}).unwrap();
+                let exact_other=db.get_page(other).unwrap().unwrap();let exact_original=db.get_page(page).unwrap().unwrap();
+                let (mut app,_)=App::new();let win=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(win));let _=app.update(Message::WindowResized(win,size.width,size.height));app.open_path(path.clone());
+                let _=app.update(Message::PageZoom(0));assert_eq!(app.active_file(),Some(page));assert_eq!(app.settings.dark,dark);
+                let original=app.editor.document().clone();let block=original.blocks.iter().position(|b|matches!(b,Block::Table(_))).unwrap();
+                let target=CellPos{block,row:0,col:1,offset:2};
+                let mut tree=Tree::empty();
+                let capture=|app:&App,tree:&mut Tree,stage:&str|{
+                    if let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR"){
+                        toolbar_dropdown::tests::raster(app,tree,size,1.).save_png(PathBuf::from(dir).join(format!("{tag}-{stage}.png"))).unwrap();
+                    }
+                };
+                let click=|app:&mut App,tree:&mut Tree,position:CellPos|{
+                    let caret=app.layout.visual_cell_caret(app.editor.document(),&measurer(),VisualCaret::downstream(position)).expect("actual laid-out cell caret");
+                    let bounds=toolbar_dropdown::tests::geometry(app,tree,size).0.into_iter().find(|r|r.y>80.&&r.y<250.&&r.height>size.height&&r.width>400.&&r.width<size.width).expect("actual manuscript canvas bounds");
+                    let (scale,left)=page_geometry(bounds.width,app.layout.config.page_width);let stride=app.layout.config.page_height*scale+SCREEN_GAP;
+                    let at=Point::new(bounds.x+left+caret.x*scale,bounds.y+PAGE_TOP_GAP+caret.page as f32*stride+(caret.y+caret.height*0.5)*scale);
+                    assert!(Rectangle::with_size(size).contains(at),"actual visible cell caret {at:?}");
+                    let (status,out)=toolbar_dropdown::tests::event_at(app,tree,size,at,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+                    assert_eq!(status,event::Status::Captured);assert!(out.iter().any(|m|matches!(m,Message::Click{..})),"real native manuscript press {out:?}");
+                    for m in out{let _=app.update(m);}let _=app.update(Message::PointerDownIn(win));
+                    let (_,out)=toolbar_dropdown::tests::event_at(app,tree,size,at,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+                    for m in out{let _=app.update(m);}let _=app.update(Message::SplitEnd(win));
+                    assert_eq!(app.editor.cell(),Some(position),"actual native painted cell target at {at:?}");
+                };
+                let native=|app:&mut App,tree:&mut Tree,key:Key,code:Code,mods:Modifiers,text:Option<&str>|{
+                    let event=Event::Keyboard(keyboard::Event::KeyPressed{key:key.clone(),modified_key:key,physical_key:keyboard::key::Physical::Code(code),location:keyboard::Location::Standard,modifiers:mods,text:text.map(Into::into)});
+                    let(status,out)=toolbar_dropdown::tests::event_at(app,tree,size,Point::new(size.width*0.5,size.height*0.5),event.clone());
+                    assert_eq!(status,event::Status::Ignored);assert!(out.is_empty(),"duplicate key callback {out:?}");
+                    let m=App::keyboard_message(&event,status,win).expect("native key relay");app.update(m)
+                };
+                let ctrl=|app:&mut App,tree:&mut Tree,code:Code,letter:&str|{
+                    native(app,tree,Key::Character(letter.into()),code,Modifiers::CTRL,None)
+                };
+                let key=|app:&mut App,tree:&mut Tree,n:Named,code:Code|{
+                    let _=native(app,tree,Key::Named(n),code,Modifiers::empty(),None);
+                };
+                let cell_text=|doc:&Document|{
+                    let Block::Table(t)=&doc.blocks[block]else{panic!("table missing")};
+                    let Block::Paragraph(p)=&t.rows[0][1].blocks[0]else{panic!("cell paragraph missing")};p.plain_text()
+                };
+                let untouched=|doc:&Document|{
+                    assert_eq!(doc.blocks.len(),original.blocks.len());
+                    for (i,b) in original.blocks.iter().enumerate(){if i!=block{assert_eq!(b,&doc.blocks[i]);}}
+                    let (Block::Table(old),Block::Table(new))=(&original.blocks[block],&doc.blocks[block])else{panic!("table")};
+                    assert_eq!(old.attrs,new.attrs);assert_eq!(old.rows.len(),new.rows.len());
+                    for(r,row)in old.rows.iter().enumerate(){assert_eq!(row.len(),new.rows[r].len());for(c,cell)in row.iter().enumerate(){if(r,c)!=(0,1){assert_eq!(cell,&new.rows[r][c]);}}}
+                    assert_eq!(old.rows[0][1].attrs,new.rows[0][1].attrs);
+                };
+                click(&mut app,&mut tree,target);let initial_caret=app.editor.visual_cell();
+                capture(&app,&mut tree,"initial-cell");
+                // Range selection/cut/copy is intentionally blocked in cells.
+                // Neither physical layout may redirect those shortcuts to the
+                // previous manuscript paragraph or modify clipboard/history.
+                for (code,letter) in [(Code::KeyA,"ф"),(Code::KeyC,"с"),(Code::KeyX,"x")]{
+                    assert!(iced_runtime::task::into_stream(ctrl(&mut app,&mut tree,code,letter)).is_none());
+                    assert_eq!(app.editor.document(),&original);assert_eq!(app.editor.visual_cell(),initial_caret);assert!(app.editor.selection_range().is_none());assert!(!app.editor.can_undo());
+                }
+                // Consecutive actual typing stays one existing history group.
+                let _=native(&mut app,&mut tree,Key::Character("x".into()),Code::KeyX,Modifiers::empty(),Some("x"));
+                let _=native(&mut app,&mut tree,Key::Character("Ж".into()),Code::Semicolon,Modifiers::empty(),Some("Ж"));
+                let typed=app.editor.document().clone();let typed_caret=app.editor.visual_cell();
+                assert_eq!(cell_text(&typed),"ABxЖ界Жtail");assert_eq!(typed_caret.unwrap().position.offset,4);untouched(&typed);
+                capture(&app,&mut tree,"before-paste");
+                // Iced's actual clipboard Read action returns one completed
+                // paste request through its oneshot, not an injected edit.
+                let task=ctrl(&mut app,&mut tree,Code::KeyV,if dark{"v"}else{"м"});
+                let mut stream=iced_runtime::task::into_stream(task).expect("native clipboard read");
+                let Action::Clipboard(ClipboardAction::Read{channel,..})=block_on(stream.next()).expect("real clipboard action")else{panic!("expected Read")};
+                channel.send(Some(clipboard_text.to_owned())).expect("clipboard response");
+                for output in block_on(stream.collect::<Vec<_>>()) {if let Action::Output(m)=output{let _=app.update(m);}}
+                let pasted=app.editor.document().clone();let pasted_caret=app.editor.visual_cell();
+                let expected=format!("ABxЖ{normalized}界Жtail");assert_eq!(cell_text(&pasted),expected);assert_eq!(pasted_caret.unwrap().position,CellPos{offset:4+normalized.chars().count(),..target});untouched(&pasted);
+                assert!(app.layout.visual_cell_caret(&pasted,&measurer(),pasted_caret.unwrap()).is_some());
+                capture(&app,&mut tree,"pasted-cell");
+                let _=ctrl(&mut app,&mut tree,Code::KeyZ,if dark{"z"}else{"я"});
+                capture(&app,&mut tree,"one-undo");
+                eprintln!("Audit71 {tag}: original paste scalars={}, after one Ctrl+Z cell={:?}, caret={:?}, expected caret={typed_caret:?}",normalized.chars().count(),cell_text(app.editor.document()),app.editor.visual_cell());
+                assert_eq!(app.editor.document(),&typed,"one physical Ctrl+Z must remove the entire multiline paste, not its final line");
+                assert_eq!(app.editor.visual_cell(),typed_caret);untouched(app.editor.document());
+                // Earlier sequential typing remains independently undoable.
+                let _=ctrl(&mut app,&mut tree,Code::KeyZ,if dark{"я"}else{"z"});
+                assert_eq!(app.editor.document(),&original);assert_eq!(app.editor.visual_cell(),initial_caret);assert!(!app.editor.can_undo());
+                let _=ctrl(&mut app,&mut tree,Code::KeyY,if dark{"y"}else{"н"});
+                assert_eq!(app.editor.document(),&typed);assert_eq!(app.editor.visual_cell(),typed_caret);
+                let _=ctrl(&mut app,&mut tree,Code::KeyY,if dark{"н"}else{"y"});
+                assert_eq!(app.editor.document(),&pasted);assert_eq!(app.editor.visual_cell(),pasted_caret);
+                capture(&app,&mut tree,"redo-paste");
+                // An explicit Enter after paste remains a separate edit.
+                key(&mut app,&mut tree,Named::Enter,Code::Enter);
+                let with_enter=app.editor.document().clone();assert_eq!(cell_text(&with_enter),format!("ABxЖ{normalized}
+界Жtail"));untouched(&with_enter);
+                let _=ctrl(&mut app,&mut tree,Code::KeyZ,"я");assert_eq!(app.editor.document(),&pasted);assert_eq!(app.editor.visual_cell(),pasted_caret);
+                let _=ctrl(&mut app,&mut tree,Code::KeyY,"y");assert_eq!(app.editor.document(),&with_enter);
+                let _=ctrl(&mut app,&mut tree,Code::KeyZ,"z");assert_eq!(app.editor.document(),&pasted);
+                // Pending paste cannot target a sibling clicked before the
+                // clipboard completion; the exact live cell remains focused.
+                let task=ctrl(&mut app,&mut tree,Code::KeyV,"м");
+                let mut stream=iced_runtime::task::into_stream(task).expect("native pending clipboard read");
+                let Action::Clipboard(ClipboardAction::Read{channel,..})=block_on(stream.next()).unwrap()else{panic!("read")};
+                let sibling=CellPos{block,row:0,col:0,offset:1};click(&mut app,&mut tree,sibling);
+                channel.send(Some("НЕ В СОСЕДНЮЮ ЯЧЕЙКУ".into())).unwrap();
+                for output in block_on(stream.collect::<Vec<_>>()){if let Action::Output(m)=output{let _=app.update(m);}}
+                assert_eq!(app.editor.document(),&pasted);assert_eq!(app.editor.cell(),Some(sibling));untouched(app.editor.document());
+                // A genuine save uses the physical keyboard path; stored
+                // manuscript markup and other page must remain exact.
+                assert_eq!(db.get_page(page).unwrap().unwrap(),exact_original);
+                let _=ctrl(&mut app,&mut tree,Code::KeyS,"ы");let stored=pasted.to_html();
+                assert_eq!(db.get_page(page).unwrap().unwrap().content,stored);assert_eq!(db.get_page(other).unwrap().unwrap(),exact_other);
+                assert!(app.editor_dirty_since.is_none());
+                let _=app.update(Message::Tool(Tool::CloseProject));assert!(app.project.is_none());
+                app.open_path(path.clone());assert_eq!(app.editor.document().to_html(),stored);assert_eq!(app.editor.document(),&pasted);untouched(app.editor.document());
+                capture(&app,&mut tree,"saved-reopened");
+                assert_eq!(db.connection().query_row("PRAGMA integrity_check",[],|r|r.get::<_,String>(0)).unwrap(),"ok");
+                eprintln!("Audit71 {tag}: exact single Undo/Redo, grouped typed chars, standalone Enter, delayed sibling paste refused, exact saved markup and neighboring cells/page");
+            });
+        }
     }
 
     #[test]
@@ -32697,6 +32849,239 @@ mod detached_focus_lifecycle_tests {
         app.detached_kinds.extend([PaneKind::Pages,PaneKind::World]);
         app.rebuild_panes_for_detached();
         (dir,app,page,cat,object,win)
+    }
+
+    #[test]
+    fn audit70_actual_detached_world_tile_opens_and_focuses_main_form(){
+        use iced::{advanced::{layout,renderer,widget::Tree,Layout},futures::{executor::block_on,StreamExt}};
+        use iced_runtime::{Action,window::Action as WindowAction};
+        fn actions(task:Task<Message>)->Vec<Action<Message>>{
+            match iced_runtime::task::into_stream(task){Some(stream)=>block_on(stream.collect()),None=>Vec::new()}
+        }
+        let (_dir,mut app,page,cat,object,win)=fixture();
+        let main=app.main_window_id.unwrap();
+        let _=app.update(Message::WindowResized(main,1500.,800.));
+        let _=app.update(Message::SelectDetachedTab(win,PaneKind::World));
+        let mut detached=Tree::empty();
+        let at=detached_label(&app,win,&mut detached,"Объект QA");
+        let press=detached_event(&app,win,&mut detached,at,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+        detached_dispatch(&mut app,press);let _=app.update(Message::PointerDownIn(win));
+        let release=detached_event(&app,win,&mut detached,at,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+        let clicked=release.into_iter().find(|m|matches!(m,Message::DetachedPanelInput{scope,message}if scope.owner==win&&scope.pane==PaneKind::World&&matches!(message.as_ref(),Message::ObjectSelect(id)if *id==object))).expect("actual detached World tile left release");
+        let result=actions(app.update(clicked));let _=app.update(Message::SplitEnd(win));
+        assert!(app.object_window&&app.selected_object==Some(object)&&app.selected_category==Some(cat));
+        assert_eq!(app.active_file(),Some(page));
+        if let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR"){
+            let size=Size::new(1500.,800.);let mut tree=Tree::empty();
+            let pix=toolbar_dropdown::tests::raster(&app,&mut tree,size,1.);
+            pix.save_png(PathBuf::from(&dir).join("main-world-form.png")).unwrap();
+            let size=Size::new(460.,720.);let viewport=Rectangle::with_size(size);let view=app.view_for_window(win);detached.diff(view.as_widget());
+            let mut r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+            let node=view.as_widget().layout(&mut detached,&r,&layout::Limits::new(size,size));let theme=app.theme();let palette=theme.extended_palette();
+            view.as_widget().draw(&detached,&mut r,&theme,&renderer::Style{text_color:palette.background.base.text},Layout::new(&node),mouse::Cursor::Unavailable,&viewport);
+            let Renderer::Secondary(mut skia)=r else{panic!()};let mut pix=tiny_skia::Pixmap::new(460,720).unwrap();let mut mask=tiny_skia::Mask::new(460,720).unwrap();
+            let physical=iced::advanced::graphics::Viewport::with_physical_size(Size::new(460,720),1.);
+            skia.draw::<&str>(&mut pix.as_mut(),&mut mask,&physical,&[viewport],palette.background.base.color,&[]);
+            pix.save_png(PathBuf::from(dir).join("detached-world-tile.png")).unwrap();
+        }
+        let gains=result.iter().filter(|a|matches!(a,Action::Window(WindowAction::GainFocus(owner)) if *owner==main)).count();
+        eprintln!("Audit70 native detached tile opened main World form: selected={object}; actual GainFocus(main) requests={gains}; actions={}",result.len());
+        assert_eq!(gains,1,"detached World form is hosted on main but clicking its tile produced no main-window focus handoff");
+    }
+
+    #[test]
+    fn audit70_actual_separate_world_pages_rehost_keys_and_stale_focus(){
+        use iced::{advanced::{layout,renderer,widget::Tree,Layout,Shell,Clipboard,clipboard::Kind},futures::{executor::block_on,StreamExt}};
+        use iced_runtime::{Action,window::Action as WindowAction};
+        use keyboard::key::Code;
+        #[derive(Default)]struct LocalClipboard(Option<String>);
+        impl Clipboard for LocalClipboard{
+            fn read(&self,_:Kind)->Option<String>{self.0.clone()}
+            fn write(&mut self,_:Kind,value:String){self.0=Some(value)}
+        }
+        fn actions(task:Task<Message>)->Vec<Action<Message>>{
+            match iced_runtime::task::into_stream(task){Some(stream)=>block_on(stream.collect()),None=>Vec::new()}
+        }
+        fn gains(actions:&[Action<Message>],main:iced::window::Id)->usize{
+            actions.iter().filter(|a|matches!(a,Action::Window(WindowAction::GainFocus(owner))if *owner==main)).count()
+        }
+        let temp=tempfile::tempdir().unwrap();
+        let size=Size::new(1500.,800.);let detached_size=Size::new(460.,720.);
+        for dark in [false,true]{
+            let tag=if dark{"dark"}else{"light"};
+            let profile=temp.path().join(format!("{tag}.json"));
+            std::fs::write(&profile,serde_json::to_vec(&json!({"dark":dark,"language":"ru","setup_completed":true,"pages_visible":true,"world_visible":true})).unwrap()).unwrap();
+            settings::with_test_file(profile.clone(),||{
+                let path=temp.path().join(format!("{tag}.nw"));let db=ProjectDatabase::open(&path).unwrap();
+                let page=db.create_page("Не менять главу",PageKind::Page,None).unwrap();
+                db.update_page(page,&PagePatch{content:Some("<p>Рукопись отдельно</p>".into()),..Default::default()}).unwrap();
+                let cat=db.create_category("QA категория").unwrap();
+                let a=db.create_world_object(cat,"Объект Альфа").unwrap();let b=db.create_world_object(cat,"Объект Бета").unwrap();
+                db.update_world_object(a,&WorldObjectPatch{short_description:Some("Исходный текст".into()),..Default::default()}).unwrap();
+                let space=db.create_space_file_verified(None).unwrap();let board=db.get_page(space).unwrap().unwrap().content.strip_prefix(SPACE_MARK).unwrap().parse::<i64>().unwrap();
+                db.create_board_card(board,"Не менять сцену","scene",10.,20.).unwrap();
+                let mut map=MapData::default();map.add_marker("Не менять метку","location",10.,20.);let (_,suffix)=db.create_map_file_verified(None,Some(map.to_value())).unwrap();
+                let map_key=format!("{}{}",writer_world_core::map_model::SETTING_KEY,suffix);
+                let before_pages=db.list_pages().unwrap();let before_cards=db.list_board_cards(board).unwrap();let before_raw=db.get_project_setting_raw(&map_key).unwrap();
+                let (mut app,_)=App::new();let main=app.main_window_opening.unwrap();let _=app.update(Message::MainWindowOpened(main));let _=app.update(Message::WindowResized(main,size.width,size.height));app.open_path(path.clone());
+                let _=app.update(Message::CategorySelect(cat));assert_eq!(app.settings.dark,dark);assert_eq!(app.active_file(),Some(page));
+                let mut main_tree=Tree::empty();let mut clipboard=LocalClipboard::default();
+                // Exercise the real painted Window menu; acknowledge runtime
+                // Open through its oneshot, rather than inventing the owner ID.
+                let detach=|app:&mut App,tree:&mut Tree,kind:PaneKind,expected_geometry:Option<(Size,Point)>|{
+                    let (_,m)=toolbar_dropdown::tests::locate(app,tree,size,false,|r|r.y<35.&&r.width>20.&&r.width<150.,|m|matches!(m,Message::ToggleMenu(Menu::Window)));
+                    let _=app.update(m);let _=app.update(Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                    let (_,m)=toolbar_dropdown::tests::locate(app,tree,size,false,|r|r.width>100.&&r.height>12.&&r.height<40.,|m|matches!(m,Message::PopOutPane(k)if *k==kind));
+                    let task=app.update(m);let mut stream=iced_runtime::task::into_stream(task).expect("native window open");
+                    let first=block_on(stream.next()).expect("open intent");
+                    let Action::Window(WindowAction::Open(id,settings,reply))=first else{panic!("expected real window Open intent")};
+                    if let Some((wanted_size,wanted_position))=expected_geometry{
+                        assert_eq!(settings.size,wanted_size);
+                        assert!(matches!(settings.position,iced::window::Position::Specific(p)if p==wanted_position));
+                    }
+                    reply.send(id).expect("runtime open acknowledgment");
+                    for a in block_on(stream.collect::<Vec<_>>()) {if let Action::Output(m)=a{let _=app.update(m);}}
+                    assert_eq!(app.detached_windows[&id].active,kind);
+                    id
+                };
+                let pages=detach(&mut app,&mut main_tree,PaneKind::Pages,None);
+                let world=detach(&mut app,&mut main_tree,PaneKind::World,None);
+                assert_ne!(pages,world);assert!(app.detached_kinds.contains(&PaneKind::Pages)&&app.detached_kinds.contains(&PaneKind::World));
+                let expected_position=Point::new(120.,86.);
+                let _=app.update(Message::WindowMoved(world,expected_position.x,expected_position.y));
+                let _=app.update(Message::WindowResized(world,detached_size.width,detached_size.height));
+                let mut world_tree=Tree::empty();
+                let tile=|app:&mut App,tree:&mut Tree,owner:iced::window::Id,title:&str,id:i64|{
+                    let at=detached_label(app,owner,tree,title);
+                    let press=detached_event(app,owner,tree,at,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+                    for m in press{assert_eq!(gains(&actions(app.update(m)),main),0,"drag/press cannot steal host focus");}
+                    let _=app.update(Message::PointerDownIn(owner));
+                    let out=detached_event(app,owner,tree,at,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+                    let m=out.into_iter().find(|m|matches!(m,Message::DetachedPanelInput{scope,message}if scope.owner==owner&&matches!(message.as_ref(),Message::ObjectSelect(value)if *value==id))).expect("visible tile native release");
+                    let _=app.update(Message::SplitEnd(owner));m
+                };
+                // Actual detached search stays local even if the other
+                // detached panel is open. Focus operations only touch World.
+                let k=Key::Character("а".into());
+                let ctrl_f=Event::Keyboard(keyboard::Event::KeyPressed{key:k.clone(),modified_key:k,physical_key:keyboard::key::Physical::Code(Code::KeyF),location:keyboard::Location::Standard,modifiers:Modifiers::CTRL,text:None});
+                let mut search_task=actions(app.update(App::keyboard_message(&ctrl_f,event::Status::Ignored,world).unwrap()));
+                assert!(app.world_search_open&&!app.page_search_open);assert_eq!(gains(&search_task,main),0);
+                for action in &mut search_task{
+                    if let Action::Widget(op)=action{
+                        let mut view=app.view_for_window(world);world_tree.diff(view.as_widget());let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                        let node=view.as_widget().layout(&mut world_tree,&r,&layout::Limits::new(detached_size,detached_size));view.as_widget_mut().operate(&mut world_tree,Layout::new(&node),&r,op.as_mut());
+                    }
+                }
+                let letter=Key::Character("О".into());let typing=Event::Keyboard(keyboard::Event::KeyPressed{key:letter.clone(),modified_key:letter,physical_key:keyboard::key::Physical::Code(Code::KeyJ),location:keyboard::Location::Standard,modifiers:Modifiers::empty(),text:Some("О".into())});
+                let out=detached_event(&app,world,&mut world_tree,Point::new(300.,140.),typing);assert!(out.iter().any(|m|matches!(m,Message::DetachedPanelInput{scope,message}if scope.owner==world&&matches!(message.as_ref(),Message::ObjectSearchInput(q)if q=="О"))));
+                detached_dispatch(&mut app,out);assert_eq!(app.object_search,"О");assert!(app.search.is_empty());assert!(!app.object_window);
+                let _=app.update(App::keyboard_message(&ctrl_f,event::Status::Ignored,world).unwrap());assert!(!app.world_search_open);
+                // A genuine press/release outside the tile must not open it.
+                let at=detached_label(&app,world,&mut world_tree,"Объект Альфа");
+                let out=detached_event(&app,world,&mut world_tree,at,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+                for m in out{assert_eq!(gains(&actions(app.update(m)),main),0);}
+                let outside=Point::new(10.,700.);
+                for ev in [mouse::Event::CursorMoved{position:outside},mouse::Event::ButtonReleased(mouse::Button::Left)]{
+                    for m in detached_event(&app,world,&mut world_tree,outside,Event::Mouse(ev)){assert_eq!(gains(&actions(app.update(m)),main),0);}
+                }
+                assert!(!app.object_window);
+                // The existing detached context and creation paths already
+                // transfer focus. Do not duplicate them; a queued tile click
+                // while the actual main naming modal is open must stay inert.
+                let at=detached_label(&app,world,&mut world_tree,"Объект Альфа");
+                let out=detached_event(&app,world,&mut world_tree,at,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)));
+                let context=out.into_iter().find(|m|matches!(m,Message::DetachedPanelInput{message,..}if matches!(message.as_ref(),Message::DetachedContextOpen{menu:CtxMenu::Object(id),..}if *id==a))).expect("actual detached context");
+                assert_eq!(gains(&actions(app.update(context)),main),1);assert_eq!(app.ctx,Some(CtxMenu::Object(a)));
+                let _=app.update(Message::Key(main,Key::Named(Named::Escape),Modifiers::empty(),None));assert!(app.ctx.is_none());
+                let _=app.update(Message::PopupMotionTick(Instant::now()+Duration::from_secs(1)));
+                let queued=tile(&mut app,&mut world_tree,world,"Объект Альфа",a);
+                let plus=detached_label(&app,world,&mut world_tree,"+ Категория");
+                let mut out=detached_event(&app,world,&mut world_tree,plus,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+                out.extend(detached_event(&app,world,&mut world_tree,plus,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))));
+                let creation=out.into_iter().find(|m|matches!(m,Message::DetachedPanelInput{message,..}if matches!(message.as_ref(),Message::WorldAction(WorldAction::NewCategory)))).expect("actual detached category creation");
+                assert_eq!(gains(&actions(app.update(creation)),main),1);assert!(app.inline_name_open());
+                assert_eq!(gains(&actions(app.update(queued)),main),0);assert!(app.inline_name_open()&&!app.object_window);
+                let _=app.update(Message::Key(main,Key::Named(Named::Escape),Modifiers::empty(),None));assert!(!app.inline_name_open());
+                let select_a=tile(&mut app,&mut world_tree,world,"Объект Альфа",a);
+                let handoff=actions(app.update(select_a.clone()));assert_eq!(handoff.len(),1);assert_eq!(gains(&handoff,main),1);assert_eq!(app.selected_object,Some(a));assert!(app.object_window);
+                // Drive the real main-window text input using its painted
+                // value, the Iced native physical keys, and an isolated clipboard.
+                let event_main=|app:&mut App,tree:&mut Tree,clipboard:&mut LocalClipboard,at:Point,event:Event|{
+                    let (status,out)={
+                        let mut view=app.main_view();tree.diff(view.as_widget());let r=Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT,iced::Pixels(12.)));
+                        let node=view.as_widget().layout(tree,&r,&layout::Limits::new(size,size));let mut out=vec![];let mut sh=Shell::new(&mut out);
+                        let status=view.as_widget_mut().on_event(tree,event.clone(),Layout::new(&node),mouse::Cursor::Available(at),&r,clipboard,&mut sh,&Rectangle::with_size(size));drop(sh);(status,out)
+                    };
+                    for m in out{let _=app.update(m);}
+                    if let Some(m)=App::keyboard_message(&event,status,main){let _=app.update(m);}
+                    status
+                };
+                let focus_short=|app:&mut App,tree:&mut Tree,clipboard:&mut LocalClipboard,value:&str|{
+                    let at=toolbar_dropdown::tests::format_labels(app,tree,size).into_iter().find(|(t,r)|t==value&&app.float_metrics.borrow()[&FloatKind::Object].rect.contains(r.center())).expect("actual World short description").1.center();
+                    let _=app.update(Message::PointerDownIn(main));
+                    for ev in [mouse::Event::ButtonPressed(mouse::Button::Left),mouse::Event::ButtonReleased(mouse::Button::Left)]{event_main(app,tree,clipboard,at,Event::Mouse(ev));}
+                    let _=app.update(Message::SplitEnd(main));at
+                };
+                let at=focus_short(&mut app,&mut main_tree,&mut clipboard,"Исходный текст");
+                let ctrl=|app:&mut App,tree:&mut Tree,clipboard:&mut LocalClipboard,at:Point,code:Code,letter:&str|{
+                    event_main(app,tree,clipboard,at,Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::CTRL)));
+                    let key=Key::Character(letter.into());
+                    let status=event_main(app,tree,clipboard,at,Event::Keyboard(keyboard::Event::KeyPressed{key:key.clone(),modified_key:key.clone(),physical_key:keyboard::key::Physical::Code(code),location:keyboard::Location::Standard,modifiers:Modifiers::CTRL,text:None}));
+                    assert_eq!(status,event::Status::Captured,"physical RU {letter}");
+                    event_main(app,tree,clipboard,at,Event::Keyboard(keyboard::Event::KeyReleased{key,location:keyboard::Location::Standard,modifiers:Modifiers::CTRL}));
+                };
+                ctrl(&mut app,&mut main_tree,&mut clipboard,at,Code::KeyA,"ф");
+                ctrl(&mut app,&mut main_tree,&mut clipboard,at,Code::KeyC,"с");assert_eq!(clipboard.0.as_deref(),Some("Исходный текст"));
+                clipboard.0=Some("Черновик QA".into());ctrl(&mut app,&mut main_tree,&mut clipboard,at,Code::KeyV,"м");assert_eq!(app.object_short,"Черновик QA");
+                ctrl(&mut app,&mut main_tree,&mut clipboard,at,Code::KeyA,"ф");
+                event_main(&mut app,&mut main_tree,&mut clipboard,at,Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::empty())));
+                let delete=Event::Keyboard(keyboard::Event::KeyPressed{key:Key::Named(Named::Delete),modified_key:Key::Named(Named::Delete),physical_key:keyboard::key::Physical::Code(Code::Delete),location:keyboard::Location::Standard,modifiers:Modifiers::empty(),text:None});
+                event_main(&mut app,&mut main_tree,&mut clipboard,at,delete);assert_eq!(app.object_short,"");
+                clipboard.0=Some("Черновик QA".into());ctrl(&mut app,&mut main_tree,&mut clipboard,at,Code::KeyV,"м");assert_eq!(app.object_short,"Черновик QA");assert!(app.object_dirty_since.is_some());
+                let escape=Event::Keyboard(keyboard::Event::KeyPressed{key:Key::Named(Named::Escape),modified_key:Key::Named(Named::Escape),physical_key:keyboard::key::Physical::Code(Code::Escape),location:keyboard::Location::Standard,modifiers:Modifiers::empty(),text:None});
+                // Escape received by the detached Pages owner cannot close
+                // or save the active main World form or touch a manuscript.
+                for m in detached_event(&app,pages,&mut Tree::empty(),Point::new(200.,120.),escape.clone()){let _=app.update(m);}
+                let _=app.update(App::keyboard_message(&escape,event::Status::Ignored,pages).unwrap());assert!(app.object_window&&app.object_dirty_since.is_some());assert_eq!(app.object_short,"Черновик QA");
+                let before_a=db.get_world_object(a).unwrap().unwrap();
+                db.connection().execute_batch("CREATE TRIGGER reject_edit BEFORE UPDATE OF short_description ON world_objects BEGIN SELECT RAISE(ABORT,'reject'); END;").unwrap();
+                let select_b=tile(&mut app,&mut world_tree,world,"Объект Бета",b);
+                assert_eq!(gains(&actions(app.update(select_b.clone())),main),0);assert_eq!(app.selected_object,Some(a));assert_eq!(app.object_short,"Черновик QA");assert_eq!(db.get_world_object(a).unwrap().unwrap(),before_a);
+                db.connection().execute_batch("DROP TRIGGER reject_edit").unwrap();
+                // Repeated same-object click may bring the real form forward
+                // but must retain unsaved text, not reload its saved row.
+                let same=tile(&mut app,&mut world_tree,world,"Объект Альфа",a);
+                assert_eq!(gains(&actions(app.update(same)),main),1);assert_eq!(app.object_short,"Черновик QA");
+                if let Some(dir)=std::env::var_os("WW_DROPDOWN_FRAME_DIR"){
+                    toolbar_dropdown::tests::raster(&app,&mut main_tree,size,1.).save_png(PathBuf::from(&dir).join(format!("{tag}-detached-world-main-draft.png"))).unwrap();
+                }
+                // The user-visible re-dock button must keep draft and prefs.
+                let at_return=detached_label(&app,world,&mut world_tree,"Вернуть в основное окно");
+                let mut out=detached_event(&app,world,&mut world_tree,at_return,Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+                out.extend(detached_event(&app,world,&mut world_tree,at_return,Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))));
+                let m=out.into_iter().find(|m|matches!(m,Message::ReturnDetachedGroup(id)if *id==world)).expect("actual Return to main");
+                let task=actions(app.update(m));assert!(task.iter().any(|a|matches!(a,Action::Window(WindowAction::Close(id))if *id==world)));
+                assert!(!app.detached_kinds.contains(&PaneKind::World)&&app.detached_kinds.contains(&PaneKind::Pages));assert!(app.object_window&&app.object_dirty_since.is_some());assert_eq!(app.object_short,"Черновик QA");
+                assert_eq!(gains(&actions(app.update(select_a.clone())),main),0);assert_eq!(gains(&actions(app.update(select_b)),main),0);
+                let prefs=Settings::load();assert_eq!(prefs.detached_panels,vec!["pages"]);assert_eq!(prefs.detached_sizes["world"],json!([460.,720.]));assert_eq!(prefs.detached_positions["world"],json!([120.,86.]));
+                event_main(&mut app,&mut main_tree,&mut clipboard,at,escape.clone());assert!(!app.object_window);assert!(app.object_dirty_since.is_none());assert_eq!(db.get_world_object(a).unwrap().unwrap().short_description,"Черновик QA");
+                let again=detach(&mut app,&mut main_tree,PaneKind::World,Some((detached_size,expected_position)));assert_ne!(again,world);
+                // A removed tile's queued release is rejected before focus.
+                let mut tree=Tree::empty();let old=tile(&mut app,&mut tree,again,"Объект Бета",b);db.delete_world_object(b).unwrap();
+                assert_eq!(gains(&actions(app.update(old)),main),0);assert!(!app.object_window);
+                let fresh=tile(&mut app,&mut tree,again,"Объект Альфа",a);assert_eq!(gains(&actions(app.update(fresh)),main),1);assert!(app.object_window);
+                let at=focus_short(&mut app,&mut main_tree,&mut clipboard,"Черновик QA");
+                ctrl(&mut app,&mut main_tree,&mut clipboard,at,Code::KeyA,"ф");clipboard.0=Some("После закрытия QA".into());ctrl(&mut app,&mut main_tree,&mut clipboard,at,Code::KeyV,"м");
+                let _=app.update(Message::WindowClosed(again));assert!(!app.detached_kinds.contains(&PaneKind::World));assert!(app.object_window&&app.object_dirty_since.is_some());assert_eq!(app.object_short,"После закрытия QA");
+                event_main(&mut app,&mut main_tree,&mut clipboard,at,escape.clone());assert!(!app.object_window);assert_eq!(db.get_world_object(a).unwrap().unwrap().short_description,"После закрытия QA");
+                let at=toolbar_dropdown::tests::format_labels(&app,&mut main_tree,size).into_iter().find(|(t,r)|t=="Объект Альфа"&&r.x>1000.).expect("actual returned docked tile").1.center();
+                let m=toolbar_dropdown::tests::click(&app,&mut main_tree,size,at).into_iter().find(|m|matches!(m,Message::ObjectSelect(id)if *id==a)).expect("actual docked tile release");
+                assert_eq!(gains(&actions(app.update(m)),main),0,"normal docked tile must not issue an extra host focus task");assert!(app.object_window);
+                assert_eq!(db.list_pages().unwrap(),before_pages);assert_eq!(db.list_board_cards(board).unwrap(),before_cards);assert_eq!(db.get_project_setting_raw(&map_key).unwrap(),before_raw);
+                assert_eq!(db.connection().query_row("PRAGMA integrity_check",[],|r|r.get::<_,String>(0)).unwrap(),"ok");
+                eprintln!("Audit70 {tag} separate Pages/World: real tile focus, physical RU A/C/V/Delete, Escape owner, dirty refusal, re-dock/reopen/OS-close prefs, stale row/owner, docked no gain, exact data");
+            });
+        }
     }
 
     #[test]

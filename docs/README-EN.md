@@ -6,9 +6,9 @@ WorldWriter is a Windows desktop editor for writers, narrative designers, and ga
 
 ## Download
 
-**WorldWriter 0.83 Beta 1 is a prerelease for testing.**
+**WorldWriter 0.83 Beta 2 is a prerelease for testing.**
 
-[Portable Windows x64 ZIP](https://github.com/S-kotji/World-Writer/releases/download/v0.83-beta.1/WorldWriter-Windows-x64-v0.83-beta.1.zip) · [Standalone EXE](https://github.com/S-kotji/World-Writer/releases/download/v0.83-beta.1/WriterWorld.exe) · [Stable release](https://github.com/S-kotji/World-Writer/releases/latest)
+[Portable Windows x64 ZIP](https://github.com/S-kotji/World-Writer/releases/download/v0.83-beta.2/WorldWriter-Windows-x64-v0.83-beta.2.zip) · [Standalone EXE](https://github.com/S-kotji/World-Writer/releases/download/v0.83-beta.2/WriterWorld.exe) · [Stable release](https://github.com/S-kotji/World-Writer/releases/tag/v0.82)
 
 Back up your existing projects before updating. No installer is needed.
 
@@ -22,9 +22,16 @@ Back up your existing projects before updating. No installer is needed.
 
 The interface is available in Russian, English, Simplified Chinese, Japanese, and Spanish. The initial setup lets you choose language, theme, accent color, and a default project folder. Existing user-authored text is not translated or changed.
 
+## What's new in Beta 2
+
+- A multiline paste in a table cell is undoable and redoable as one edit; Enter remains a separate edit.
+- Opening a World object from a detached panel requests focus on the main editor.
+- Readable Chinese and Japanese welcome-screen theme buttons and localized story-play tooltips.
+- Clear mixed-script Ren’Py scope titles and warnings that do not overlap the scrollbar.
+
 ## Screenshots
 
-Actual application frames from the synthetic Lantern Coast project (Linux/Iced/TinySkia).
+Actual 0.83 Beta 1 application frames showing the unchanged general workspace layout, from the synthetic Lantern Coast project (Linux/Iced/TinySkia).
 
 ![Manuscript](showcase/v083-beta1/03-manuscript.webp)
 

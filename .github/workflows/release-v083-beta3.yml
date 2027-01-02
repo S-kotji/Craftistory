@@ -1,0 +1,200 @@
+name: Publish verified Craftistory 0.83 Beta 3
+on:
+  push:
+    branches:
+      - release/v0.83-beta.3
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EXPECTED_REPO: S-kotji/Craftistory
+      EXPECTED_REF: refs/heads/release/v0.83-beta.3
+      EXPECTED_MAIN: ad2c78ad2a3fdc7a363c6fda13b6d65a43412c3c
+      EXPECTED_BETA6: 739e3e4a20020d756fc1027def7f1d0a409caec9
+      EXPECTED_BETA1: 1039619087c084ac2176d3978dbf5adee1dca8bd
+      EXPECTED_BETA2: 490c9ef21537d2d82bcecc8c4ca46053c441700a
+      TAG: v0.83-beta.3
+      BUILD_BRANCH: beta/v0.83-beta.3-rc.4
+      BUILD_COMMIT: '1277a1f3a5822951b4f68167424ffbaf3859e90e'
+      RUN: '53306844514'
+      ARTIFACT: '18469932216'
+      ARTIFACT_SHA: '2705d4636847bd7597a77d01b19f7b5d732d69c031c4e4872da26aff0daeb8f9'
+      ARTIFACT_NAME: Craftistory-v0.83-beta.3-Windows-x64-candidate
+      SOURCE_MANIFEST_SHA: '03b2202c3b0d69a989afae22e63c72a098331ecc71b25a76f08683e36ea3e1ea'
+      SOURCE_FILES: '380'
+      EXE_SHA: '98f8acb2cdbc9f029bf185918833548e5bce9c2cc600adcaf35b1a6a9f65a46c'
+      ZIP_SHA: '1b6588e51dfe566dd8dd8301ea4c40a29d25bd39d97d87bbc8db7576a3eccd40'
+      EXE_SIZE: '33031680'
+      ZIP_SIZE: '13129687'
+      CHECKSUM_SHA: '457c1911d064be53cd0e6bed143f48a0f9dfe9f6e0424dfc4a038605e448d16a'
+      CHECKSUM_SIZE: '189'
+      MCP_ASSERTIONS: '106'
+      EXPECTED_NATIVE_TESTS_JSON: '["actual_five_languages_layout_and_glyphs_min_large_both_themes","actual_board_five_locale_types_cjk_glyphs_and_stable_hits","actual_world_five_locale_aliases_photo_action_and_linked_drop_keep_storage_identity","actual_drawing_main_trigger_toggles_both_surfaces_and_ring_is_only_details","actual_tamagotchi_about_toggle_paint_pointer_passthrough_and_persistence","actual_welcome_theme_switch_readable_and_toggles_all_five_locales","actual_story_entry_hover_and_duplicate_multilingual_scene_identity","actual_renpy_multilingual_duplicate_scope_and_exact_script_bytes","actual_dense_warning_rail_glyph_collision_and_last_warning_drag","audit70_actual_separate_world_pages_rehost_keys_and_stale_focus","audit71_actual_mixed_multiline_cell_paste_is_one_history_step","craftistory_new_profile_does_not_read_write_or_migrate_writerworld_settings","craftistory_defaults_and_existing_legacy_file_selection_never_rename_or_overwrite","audit82_actual_orphan_asset_destination_refuses_and_safe_retry","audit82_resource_path_appears_before_publish_never_installs_database","actual_craftistory_and_legacy_welcome_drop_recent_and_unsupported_guards","launch_argument_only_one_exact_craftistory_extension","actual_launch_path_waits_for_main_window_and_opens_exact_existing_project","launch_missing_or_malformed_project_never_creates_or_overwrites_a_file","unclaimed_craftistory_registers_distinct_icon_and_quoted_explorer_open","foreign_user_machine_and_userchoice_defaults_are_preserved","existing_own_choice_is_retained_and_portable_location_can_be_re_registered","registry_read_or_executable_validation_failure_is_fail_closed","rechecks_before_claiming_default_after_competing_registration","actual_auto_layout_keeps_rearranged_mixed_cards_in_view_with_exact_saved_rows","actual_card_composition_fixed_geometry_gallery","actual_pages_search_refining_a_scrolled_duplicate_query_reveals_first_result","actual_world_filter_change_reveals_first_result_without_inheriting_scroll","audit86_actual_category_switch_real_sqlite_busy_retains_correct_catalogue_and_retries","visible_edge_caption_hit_preserves_curve_occlusion_zoom_and_paint_order","actual_visible_map_marker_caption_over_route_selects_and_removes_only_marker","actual_flat_routes_visible_and_native_selection_keeps_exact_routes","audit93_actual_pages_search_new_long_manuscript_view_and_late_unicode_selection","actual_iced_rich_word_wrap_retains_caret_and_link_range","actual_open_moved_project_restores_owned_images_across_separators","actual_export_menu_publication_preview_page_and_pdf_saved_snapshot"]'
+    steps:
+      - name: Fetch and verify the exact successful build
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "$EXPECTED_REPO"
+          test "$GITHUB_REF" = "$EXPECTED_REF"
+          for v in BUILD_COMMIT ARTIFACT_SHA SOURCE_MANIFEST_SHA EXE_SHA ZIP_SHA CHECKSUM_SHA; do
+            if [ "$v" = BUILD_COMMIT ]; then [[ "${!v}" =~ ^[0-9a-f]{40}$ ]]; else [[ "${!v}" =~ ^[0-9a-f]{64}$ ]]; fi
+          done
+          for v in RUN ARTIFACT SOURCE_FILES EXE_SIZE ZIP_SIZE CHECKSUM_SIZE MCP_ASSERTIONS; do [[ "${!v}" =~ ^[1-9][0-9]*$ ]]; done
+          test "$MCP_ASSERTIONS" -ge 106
+          REPO="$EXPECTED_REPO"
+          gh api "repos/$REPO/actions/runs/$RUN" > run.json
+          jq -e --arg sha "$BUILD_COMMIT" --arg branch "$BUILD_BRANCH" --argjson id "$RUN" --arg repo "$REPO" '
+            .id==$id and .status=="completed" and .conclusion=="success" and .head_sha==$sha and
+            .head_branch==$branch and .repository.full_name==$repo and .head_repository.full_name==$repo
+          ' run.json >/dev/null
+          gh api "repos/$REPO/actions/artifacts/$ARTIFACT" > artifact.json
+          jq -e --arg sha "$BUILD_COMMIT" --arg name "$ARTIFACT_NAME" --arg digest "sha256:$ARTIFACT_SHA" --argjson id "$ARTIFACT" --argjson run "$RUN" '
+            .id==$id and .name==$name and .expired==false and .digest==$digest and
+            .workflow_run.id==$run and .workflow_run.head_sha==$sha
+          ' artifact.json >/dev/null
+          mkdir assets
+          gh run download "$RUN" --repo "$REPO" --name "$ARTIFACT_NAME" --dir assets
+          # Only read the CI report/logs, never execute anything downloaded.
+          python - <<'PY'
+          import hashlib, json, os, re, struct, zipfile
+          from pathlib import Path
+          a=Path("assets")
+          def sha(p): 
+              with p.open("rb") as f: return hashlib.file_digest(f,"sha256").hexdigest()
+          def read(name): return (a/name).read_text(encoding="utf-8",errors="strict")
+          e=os.environ
+          r=json.loads(read("BUILD-CHECK.json"))
+          names=set(json.loads(e["EXPECTED_NATIVE_TESTS_JSON"]))
+          assert r["version"]=="v0.83-beta.3" and r["commit"]==e["BUILD_COMMIT"] and r["locked"] is True
+          assert r["source_files"]==int(e["SOURCE_FILES"]) and r["source_manifest_sha256"]==e["SOURCE_MANIFEST_SHA"]
+          assert r["native_mcp_assertions"]==int(e["MCP_ASSERTIONS"])>=106
+          assert f'PASS: {r["native_mcp_assertions"]} assertions across 13 tools' in read("MCP-NATIVE-SMOKE.log")
+          assert r["native_gui_startup"]=="responsive_main_window_and_graceful_close"
+          assert "PASS: packaged EXE input-idle" in read("NATIVE-STARTUP.log")
+          assert r["native_gui_manual"] is False
+          assert r["native_external_sqlite_lock"] == "PASS: PATH Python, actual external SQLite rollback-mode exclusive lock, busy SELECT, release and exact retry"
+          assert r["native_external_sqlite_lock"] in read("NATIVE-DB-LOCK.log")
+          ui=r["native_targeted_ui"]
+          assert ui["renderer"]=="Windows native test executable / Iced TinySkia software renderer"
+          assert ui["passed"]==len(ui["tests"])==len(names) and ui["physical_mouse"] is False
+          assert {n.split("::")[-1] for n in ui["tests"]}==names
+          assert re.fullmatch(r"[a-f0-9]{64}",ui["test_binary_sha256"])
+          assert read("NATIVE-FONTS.log").strip()
+          for n in ui["tests"]:
+              log=read("NATIVE-UI-"+n.split("::")[-1]+".log")
+              assert f"test {n} ..." in log and "test result: ok. 1 passed; 0 failed; 0 ignored" in log,n
+          for k,n,sh,sz in [("exe","Craftistory.exe","EXE_SHA","EXE_SIZE"),("portable","Craftistory-Windows-x64-v0.83-beta.3.zip","ZIP_SHA","ZIP_SIZE")]:
+              p=a/n
+              assert p.is_file() and not p.is_symlink() and r[k]["name"]==n
+              assert sha(p)==r[k]["sha256"]==e[sh]
+              assert p.stat().st_size==r[k]["size"]==int(e[sz])
+          assert r["exe"]["architecture"]=="AMD64" and r["exe"]["subsystem"]=="Windows GUI (2)"
+          assert r["exe"]["icon_resources"] == {"1":{"source":"Craftistory-Lotus.ico","sha256":"93c04da467f264abab68cdfe295f34d80bf5e48d22ce438d95d1c78308943c26","images":10},"2":{"source":"Craftistory-Project.ico","sha256":"b215585c3cdea6183925f68d5040ef1416cff93999fd8deb70a2afb99e5a35e8","images":10}}
+          b=(a/"Craftistory.exe").read_bytes()
+          pe=struct.unpack_from("<I",b,0x3c)[0]
+          assert b[:2]==b"MZ" and b[pe:pe+4]==b"PE\0\0"
+          assert struct.unpack_from("<H",b,pe+4)[0]==0x8664
+          assert struct.unpack_from("<H",b,pe+24)[0]==0x20b and struct.unpack_from("<H",b,pe+24+68)[0]==2
+          with zipfile.ZipFile(a/"Craftistory-Windows-x64-v0.83-beta.3.zip") as z:
+              assert z.testzip() is None
+              paths=z.namelist()
+              assert len(paths)==len(set(paths))==r["portable"]["entries"]
+              assert z.read("Craftistory.exe")==b and z.read("BUILD_VERSION.txt").strip()==b"v0.83-beta.3"
+              assert all(x in paths for x in ["README-run.txt","CHANGELOG-RU.md","RuntimeNotices/README.md"])
+              assert all(not name.startswith("/") and "\\" not in name and ".." not in name.split("/") for name in paths)
+          print("Exact approved candidate, Windows startup, targeted native software UI tests, MCP, PE, and ZIP verified.")
+          PY
+          printf '%s  %s\n' "$EXE_SHA" Craftistory.exe "$ZIP_SHA" Craftistory-Windows-x64-v0.83-beta.3.zip > expected-checksums
+          cmp expected-checksums assets/SHA256SUMS
+          test "$(sha256sum assets/SHA256SUMS | cut -d' ' -f1)" = "$CHECKSUM_SHA"
+          test "$(stat -c %s assets/SHA256SUMS)" -eq "$CHECKSUM_SIZE"
+          (cd assets; sha256sum --strict -c SHA256SUMS)
+      - name: Publish only the exact independently approved prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO="$EXPECTED_REPO"
+          test "$GITHUB_REPOSITORY" = "$REPO"
+          test "$GITHUB_REF" = "$EXPECTED_REF"
+          test "$(gh api "repos/$REPO/git/ref/heads/main" --jq '.object.sha')" = "$EXPECTED_MAIN"
+          test "$(gh api "repos/$REPO/git/ref/tags/v0.82-beta.6" --jq '.object.sha')" = "$EXPECTED_BETA6"
+          test "$(gh api "repos/$REPO/git/ref/tags/v0.83-beta.1" --jq '.object.sha')" = "$EXPECTED_BETA1"
+          test "$(gh api "repos/$REPO/git/ref/tags/v0.83-beta.2" --jq '.object.sha')" = "$EXPECTED_BETA2"
+          test "$(gh api "repos/$REPO/releases/latest" --jq '.tag_name')" = v0.82
+          stable82="$(gh api "repos/$REPO/git/ref/tags/v0.82" --jq '.object.sha')"
+          test "$stable82" = "2074b77e8246c44422e4e4aa999bea68725dc3bc"
+          test -n "$stable82"
+          # The verified build must descend from the current main. Never use force.
+          gh api "repos/$REPO/compare/$EXPECTED_MAIN...${BUILD_COMMIT}" |
+            jq -e --arg base "$EXPECTED_MAIN" --arg sha "$BUILD_COMMIT" '.status=="ahead" and .merge_base_commit.sha==$base and .behind_by==0 and .ahead_by>0 and .commits[-1].sha==$sha' >/dev/null
+          gh api "repos/$REPO/git/commits/$BUILD_COMMIT" | jq -e --arg b "$EXPECTED_MAIN" '(.parents|length)==1 and .parents[0].sha==$b' >/dev/null
+          test "$(gh api --paginate "repos/$REPO/releases?per_page=100" --jq '.[]|select(.tag_name=="v0.83-beta.3")|.id')" = ""
+          test "$(gh api "repos/$REPO/git/matching-refs/tags/$TAG" --jq '.[]|select(.ref=="refs/tags/v0.83-beta.3")|.ref')" = ""
+          cat > notes.md <<'NOTES'
+          # Craftistory · 0.83 Beta 3
+          
+          WorldWriter становится Craftistory. Новое название, более аккуратная доска и исправления в редакторе.
+          
+          ### Что изменилось с предыдущей тестовой версии
+          
+          - Новый исполняемый файл `Craftistory.exe`, формат проектов `.cstory` и отдельный значок документа. Старые `.nw` и `.storyproj` продолжают открываться. Настройки создаются заново в отдельной папке, прежние не переносятся.
+          - Внутри сюжетных карточек лучше используется свободное место: увеличены полезные области изображений и содержания, уменьшены лишние отступы. Сохранённые размеры, текст и связи не меняются.
+          - Авторасположение смешанных карточек учитывает видимость заголовков. Исправлен выбор подписей связей на доске и меток на карте рядом с другими объектами.
+          - В «Страницах» раскрытие заголовков отделено от открытия документа; лишняя кнопка рядом с картой и пространством убрана. Поиск и смена категорий корректно прокручиваются к началу; смена главы открывает её на позиции нового курсора.
+          - Убраны устаревшие пресеты направления соединений и уведомление о сохранённом положении панелей.
+          - Исправлен перенос слова и знака препинания на границе форматирования или ссылки. Уменьшены лишние вычисления при вёрстке больших рукописей.
+          - В программной отрисовке исправлена видимость строго горизонтальных и вертикальных маршрутов. При открытии перенесённых проектов на Linux обрабатываются относительные пути изображений, записанные с разделителями Windows.
+          - Создание проекта не перезаписывает существующую папку ресурсов при конфликте имени; ошибка загрузки категории не подменяет выбранное содержимое.
+          
+          ### Перед обновлением
+          
+          Сделайте копию проекта и его одноимённой папки ресурсов. Старые настройки не переносятся; проекты можно открыть вручную. Регистрация значка и открытия `.cstory` через меню справки в Windows предусмотрена как добровольное действие текущего пользователя.
+          
+          Это тестовая версия. Для важных проектов доступна [стабильная 0.82](https://github.com/S-kotji/Craftistory/releases/tag/v0.82).
+          
+          ### Скачать
+          
+          [ZIP, 12,5 МиБ](https://github.com/S-kotji/Craftistory/releases/download/v0.83-beta.3/Craftistory-Windows-x64-v0.83-beta.3.zip) · [EXE, 31,5 МиБ](https://github.com/S-kotji/Craftistory/releases/download/v0.83-beta.3/Craftistory.exe)
+          
+          ### Проверка
+          
+          На этапе подготовки проверены целевые сценарии через реальный интерфейс приложения под Linux с программной отрисовкой и независимым тестером. [Windows x64 CI](https://github.com/S-kotji/Craftistory/actions/runs/53306844514) прошёл 36/36 целевых автоматизированных проверок приложения (программная отрисовка), 106 проверок MCP, автоматический запуск и корректное закрытие точного EXE, проверку внешней блокировки SQLite и двух групп значков PE. Ручная проверка, физическая мышь, Explorer и GPU-производительность не проверялись.
+          
+          [SHA256SUMS](https://github.com/S-kotji/Craftistory/releases/download/v0.83-beta.3/SHA256SUMS) · точные размеры и SHA-256 файлов проверены.
+          NOTES
+          if grep -Eq '^__[A-Z_]+__$' notes.md; then echo 'Missing approved notes'; exit 1; fi
+          # Exact immutable tag; an unexpected existing ref is a hard failure.
+          gh api --method POST "repos/$REPO/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$BUILD_COMMIT" > tag.json
+          jq -e --arg sha "$BUILD_COMMIT" '.ref=="refs/tags/v0.83-beta.3" and .object.type=="commit" and .object.sha==$sha' tag.json >/dev/null
+          # Keep the draft and latest stable untouched until assets are verified.
+          gh release create "$TAG" --repo "$REPO" --verify-tag --target "$BUILD_COMMIT" --draft --prerelease --latest=false --title "Craftistory 0.83 Beta 3" --notes-file notes.md assets/Craftistory.exe assets/Craftistory-Windows-x64-v0.83-beta.3.zip assets/SHA256SUMS
+          release_id="$(gh api --paginate "repos/$REPO/releases?per_page=100" --jq '.[]|select(.tag_name=="v0.83-beta.3" and .draft and .prerelease)|.id')"
+          [[ "$release_id" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$REPO/releases/$release_id/assets" > draft-assets.json
+          verify_asset_metadata() {
+            jq -e --arg e "sha256:$EXE_SHA" --arg z "sha256:$ZIP_SHA" --arg s "sha256:$CHECKSUM_SHA" --argjson es "$EXE_SIZE" --argjson zs "$ZIP_SIZE" --argjson ss "$CHECKSUM_SIZE" '
+              length==3 and ([.[]|{name,size,digest}]|sort_by(.name)) == ([{"name":"Craftistory.exe","size":$es,"digest":$e},{"name":"Craftistory-Windows-x64-v0.83-beta.3.zip","size":$zs,"digest":$z},{"name":"SHA256SUMS","size":$ss,"digest":$s}]|sort_by(.name))
+            ' "$1" >/dev/null
+          }
+          verify_asset_metadata draft-assets.json
+          # Prereleases must never advance stable main or the stable release.
+          test "$(gh api "repos/$REPO/git/ref/heads/main" --jq '.object.sha')" = "$EXPECTED_MAIN"
+          gh release edit "$TAG" --repo "$REPO" --draft=false --prerelease --latest=false
+          gh api "repos/$REPO/releases/tags/$TAG" > published.json
+          jq -e '.tag_name=="v0.83-beta.3" and .draft==false and .prerelease==true and (.assets|length)==3' published.json >/dev/null
+          jq '.assets' published.json > published-assets.json
+          verify_asset_metadata published-assets.json
+          test "$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq '.object.sha')" = "$BUILD_COMMIT"
+          test "$(gh api "repos/$REPO/git/ref/heads/main" --jq '.object.sha')" = "$EXPECTED_MAIN"
+          test "$(gh api "repos/$REPO/git/ref/tags/v0.82" --jq '.object.sha')" = "$stable82"
+          test "$(gh api "repos/$REPO/git/ref/tags/v0.82-beta.6" --jq '.object.sha')" = "$EXPECTED_BETA6"
+          test "$(gh api "repos/$REPO/git/ref/tags/v0.83-beta.1" --jq '.object.sha')" = "$EXPECTED_BETA1"
+          test "$(gh api "repos/$REPO/git/ref/tags/v0.83-beta.2" --jq '.object.sha')" = "$EXPECTED_BETA2"
+          test "$(gh api "repos/$REPO/releases/latest" --jq '.tag_name')" = v0.82
+          jq '{tag_name,draft,prerelease,html_url,assets:[.assets[]|{name,size,digest,browser_download_url}]}' published.json

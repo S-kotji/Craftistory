@@ -1,8 +1,8 @@
 # Ren'Py core prototype — отдельный патч, не релиз
 
-`renpy-core.patch` применяется поверх интегрированной типизированной доски (board_fields + story_play) из `ww082-redesign/source`. Точка входа `writer_world_core::story_play::renpy`:
+`renpy-core.patch` применяется поверх интегрированной типизированной доски (board_fields + story_play) из `ww082-redesign/source`. Точка входа `craftistory_core::story_play::renpy`:
 ```rust
-use writer_world_core::story_play::renpy::{compile_saved_board, EntryMode};
+use craftistory_core::story_play::renpy::{compile_saved_board, EntryMode};
 let script = compile_saved_board(&db, board_id, start_id, EntryMode::Standalone)?;
 // script.text — UTF-8 .rpy, script.exported_cards / script.warnings — отчёт.
 // Diagnostic содержит код, board/card/edge/variable ID, сообщение.
@@ -15,6 +15,6 @@ let script = compile_saved_board(&db, board_id, start_id, EntryMode::Standalone)
 
 В first release GUI: выбрать одну доску и старт, сохранить обычные авторские pending edits, вызвать compile_saved_board, показать предупреждения с ID, предложить сохранить новый .rpy (create_new / no overwrite; атомарная публикация). Standalone label start заменяет demo script in a new empty Ren'Py project; ExistingProject omits start, public namespaced label entry. Это не готовая игра и не EXE. Не перезаписывать проект Ren'Py/WorldWriter, не подключать user Python. Устойчивые IDs не гарантируют совместимость сохранений Ren'Py после изменений текста. Текущий JSON/MCP и source schema неизменны.
 
-Тесты: `cd writer-world-core && cargo test --test renpy_export` (5 bounded cases incl. real temp DB); также `cargo test --test story_play`. В этом draft не запускались: root управляет serial build. Patch application `git apply --check --whitespace=error-all` на merged source пройден. Реальный SDK отсутствовал; после merge обязательно официальный pinned Ren'Py 8.x `renpy.sh <temp-project> compile` / `lint --error-code` и actual branch/testcases. Не считать unit syntax check реальной игрой. Сценарий из test fixture можно сохранить в отдельный temp project из generated output; добавить unit fixture gate WW_RENPY_FIXTURE если понадобится, затем independent verification обеих веток и буквального текста. Опциональный bundle с images требует отдельной secure asset copier, explicit consent scope, validation и tests; см. vn-export-plan.md.
+Тесты: `cd craftistory-core && cargo test --test renpy_export` (5 bounded cases incl. real temp DB); также `cargo test --test story_play`. В этом draft не запускались: root управляет serial build. Patch application `git apply --check --whitespace=error-all` на merged source пройден. Реальный SDK отсутствовал; после merge обязательно официальный pinned Ren'Py 8.x `renpy.sh <temp-project> compile` / `lint --error-code` и actual branch/testcases. Не считать unit syntax check реальной игрой. Сценарий из test fixture можно сохранить в отдельный temp project из generated output; добавить unit fixture gate WW_RENPY_FIXTURE если понадобится, затем independent verification обеих веток и буквального текста. Опциональный bundle с images требует отдельной secure asset copier, explicit consent scope, validation и tests; см. vn-export-plan.md.
 
 Официальные источники: https://renpy.org/doc/html/dialogue.html, https://renpy.org/doc/html/label.html, https://renpy.org/doc/html/menus.html, https://renpy.org/doc/html/text.html, https://renpy.org/doc/html/cli.html.

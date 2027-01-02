@@ -12,7 +12,7 @@ from test_mcp import cli_config, fixture
 async def test():
     binary, prefix = cli_config()
     with tempfile.TemporaryDirectory(prefix='ww-mcp-sdk-') as d:
-        project=Path(d)/'История с пробелами.nw'
+        project=Path(d)/'История с пробелами.cstory'
         writer,text=fixture(project);writer.close()
         config={"mcpServers":{"worldwriter":{"command":str(binary),"args":[*prefix,"--project",str(project)]}}}
         parsed=json.loads(json.dumps(config))['mcpServers']['worldwriter']

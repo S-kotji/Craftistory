@@ -41,5 +41,5 @@ func _initialize() -> void:
 	check(not Importer.parse_text("{ invalid").ok, "malformed JSON")
 	check(not Importer.parse_text("[]").ok, "array root")
 	check(not Importer.load_file("res://missing.json").ok, "missing file")
-	print("WorldWriter Godot smoke: ", failures, " failures")
+	print("Craftistory Godot smoke: ", failures, " failures")
 	quit(0 if failures == 0 else 1)

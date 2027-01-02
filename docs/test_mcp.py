@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Process-level reproducible smoke/negative tests for WorldWriter MCP.
-Uses the actual WorldWriter schema as synthetic fixture, no real projects."""
+"""Process-level reproducible smoke/negative tests for Craftistory MCP.
+Uses the actual legacy-compatible Craftistory schema as synthetic fixture, no real projects."""
 import argparse
 import hashlib
 import json
@@ -12,20 +12,20 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 def cli_config(argv=None):
-    parser = argparse.ArgumentParser(description="Process-level WorldWriter MCP test against standalone or integrated EXE")
+    parser = argparse.ArgumentParser(description="Process-level Craftistory MCP test against standalone or integrated EXE")
     parser.add_argument("binary", nargs="?", type=pathlib.Path,
                         help="Path to the executable (standalone by default)")
     parser.add_argument("--integrated", action="store_true", help="Test the editor EXE with its explicit --mcp entry point")
     args = parser.parse_args(argv)
     exe = ".exe" if os.name == "nt" else ""
-    default = (ROOT / ("writer-world-app/target/release/writer-world-app" if args.integrated else
-                       "writer-world-core/target/release/worldwriter-mcp")).with_suffix(exe)
+    default = (ROOT / ("craftistory-app/target/release/craftistory-app" if args.integrated else
+                       "craftistory-core/target/release/craftistory-mcp")).with_suffix(exe)
     return (args.binary.resolve() if args.binary else default, ("--mcp",) if args.integrated else ())
 
-BIN = (ROOT / "writer-world-core/target/release/worldwriter-mcp").with_suffix(".exe" if os.name == "nt" else "")
+BIN = (ROOT / "craftistory-core/target/release/craftistory-mcp").with_suffix(".exe" if os.name == "nt" else "")
 MCP_PREFIX = ()
-SCHEMA = (ROOT / "writer-world-core/src/storage.rs").read_text(encoding="utf-8").split('const SCHEMA: &str = "', 1)[1].split('";', 1)[0]
-INIT = {"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"WorldWriter integration smoke","version":"1"}}
+SCHEMA = (ROOT / "craftistory-core/src/storage.rs").read_text(encoding="utf-8").split('const SCHEMA: &str = "', 1)[1].split('";', 1)[0]
+INIT = {"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"Craftistory integration smoke","version":"1"}}
 CHECKS = 0
 
 def check(condition, message):
@@ -99,7 +99,7 @@ def main():
     global BIN, MCP_PREFIX
     BIN, MCP_PREFIX = cli_config()
     with tempfile.TemporaryDirectory(prefix="ww-mcp-synthetic-") as d:
-        path=pathlib.Path(d)/"Мир.nw"
+        path=pathlib.Path(d)/"Мир.cstory"
         c, text=fixture(path); c.close()
         before=sha(path); files_before=sorted(p.name for p in path.parent.iterdir())
         init=req(1,"initialize",INIT)

@@ -26,6 +26,7 @@ try {
         throw 'Packaged EXE did not expose a responsive main window in 55 seconds.'
     }
     Write-Output ("MainWindowHandle={0}; title={1}; responding={2}" -f $process.MainWindowHandle,$process.MainWindowTitle,$process.Responding)
+    if ($process.MainWindowTitle -notlike '*Craftistory*') { throw 'Packaged EXE did not expose the Craftistory product title.' }
     # Verify a second refresh on the same live process before requesting close.
     Start-Sleep -Milliseconds 1000
     $process.Refresh()

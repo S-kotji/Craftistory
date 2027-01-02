@@ -1,0 +1,18 @@
+[package]
+name = "craftistory-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.79"
+description = "Ядро Craftistory: хранилище проекта (SQLite), граф сюжета, геометрия A4"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha1 = "0.10"
+image = { version = "=0.24.9", default-features = false, features = ["png","jpeg","gif","bmp","webp"] }
+fontdue = "0.9"
+unicode-segmentation = "~1.12.0"
+
+[dev-dependencies]
+tempfile = "3"

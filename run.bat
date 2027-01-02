@@ -1,7 +1,7 @@
 @echo off
 setlocal
-title Writer World
-cd /d "%~dp0writer-world-app"
+title Craftistory
+cd /d "%~dp0craftistory-app"
 if errorlevel 1 goto project_dir_failed
 
 rem rustup puts cargo here; add it to PATH for this window if it is missing.
@@ -9,34 +9,28 @@ set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 where cargo >nul 2>nul
 if errorlevel 1 goto no_rust
 if not exist "Cargo.toml" goto project_dir_failed
-if not exist "%~dp0writer-world-core\Cargo.toml" goto project_dir_failed
-if not exist "%~dp0writer-world-app\Cargo.lock" goto lock_missing
-if not exist "%~dp0writer-world-core\Cargo.lock" goto lock_missing
+if not exist "%~dp0craftistory-core\Cargo.toml" goto project_dir_failed
+if not exist "%~dp0craftistory-app\Cargo.lock" goto lock_missing
+if not exist "%~dp0craftistory-core\Cargo.lock" goto lock_missing
 
-echo Building Writer World - v0.82...
-rem Remove the old EXE so a failed build cannot launch a stale version.
-if exist "%~dp0WriterWorld.exe" del /q "%~dp0WriterWorld.exe"
-if errorlevel 1 goto build_failed
-if exist "%~dp0worldwriter-mcp.exe" del /q "%~dp0worldwriter-mcp.exe"
-if errorlevel 1 goto build_failed
-if exist "%~dp0BUILD_VERSION.txt" del /q "%~dp0BUILD_VERSION.txt"
-if errorlevel 1 goto build_failed
+echo Building Craftistory - v0.83-beta.3...
+rem Keep older executables and their data intact. Launch only after a successful new build and copy.
 
-if not exist "%~dp0writer-world-app\target" echo Cache not found: the first build downloads and compiles everything (slow). Keep the writer-world-app folder between builds.
-cargo build --locked --release --bin writer-world-app --target-dir "%~dp0writer-world-app\target"
+if not exist "%~dp0craftistory-app\target" echo Cache not found: the first build downloads and compiles everything (slow). Keep the craftistory-app folder between builds.
+cargo build --locked --release --bin craftistory-app --target-dir "%~dp0craftistory-app\target"
 if errorlevel 1 goto build_failed
-rem MCP is embedded in WriterWorld.exe and launched only by the --mcp flag.
-if not exist "target\release\writer-world-app.exe" goto exe_missing
-copy /y "target\release\writer-world-app.exe" "%~dp0WriterWorld.exe" >nul
+rem MCP is embedded in Craftistory.exe and launched only by the --mcp flag.
+if not exist "target\release\craftistory-app.exe" goto exe_missing
+copy /y "target\release\craftistory-app.exe" "%~dp0Craftistory.exe" >nul
 if errorlevel 1 goto copy_failed
 
-echo v0.82>"%~dp0BUILD_VERSION.txt"
+echo v0.83-beta.3>"%~dp0BUILD_VERSION.txt"
 if errorlevel 1 goto version_failed
 echo.
-echo Done: WriterWorld.exe (v0.82)
+echo Done: Craftistory.exe (v0.83-beta.3)
 echo MCP is embedded, read-only and opt-in via --mcp; see docs\MCP-RU.md for configuration.
-echo Starting Writer World...
-start "" "%~dp0WriterWorld.exe"
+echo Starting Craftistory...
+start "" "%~dp0Craftistory.exe"
 if errorlevel 1 goto launch_failed
 goto finish
 
@@ -50,8 +44,8 @@ goto finish
 
 :project_dir_failed
 echo.
-echo ERROR: A writer-world-app or writer-world-core folder/Cargo.toml was not found.
-echo Make sure run.bat is next to the writer-world-app folder.
+echo ERROR: A craftistory-app or craftistory-core folder/Cargo.toml was not found.
+echo Make sure run.bat is next to the craftistory-app folder.
 goto finish
 
 :lock_missing
@@ -63,7 +57,7 @@ goto finish
 :build_failed
 echo.
 echo ERROR: Cargo build failed with exit code %errorlevel%.
-echo The old EXE was removed to prevent running stale code.
+echo No executable will be launched from this failed build; older files remain intact.
 echo Copy the error text above and send it.
 goto finish
 
@@ -84,7 +78,7 @@ goto finish
 
 :launch_failed
 echo.
-echo ERROR: Windows could not start WriterWorld.exe.
+echo ERROR: Windows could not start Craftistory.exe.
 goto finish
 
 :finish

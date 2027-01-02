@@ -1,4 +1,4 @@
-"""Windows x64 stable candidate assembly on a standard GitHub-hosted runner.
+"""Windows x64 prerelease candidate assembly on a standard GitHub-hosted runner.
 Native packaged startup and targeted software-renderer checks; no publication,
 manual mouse interaction or source edits.
 """
@@ -18,7 +18,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_PATH = ROOT / ".github/ci/source.sha256"
 OUT = ROOT / "candidate-output"
-VERSION = "v0.82"
+VERSION = "v0.83-beta.3"
 
 def sha(p):
     with p.open("rb") as f:
@@ -68,6 +68,61 @@ def pe_info(exe):
         raise ValueError("No import table terminator")
     return {"architecture":"AMD64", "machine":hex(machine), "subsystem":"Windows GUI (2)", "dll_imports":imports}
 
+def exact_icon_resources(exe):
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    lib = kernel.LoadLibraryExW
+    lib.argtypes = [wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD]
+    lib.restype = wintypes.HMODULE
+    find = kernel.FindResourceW
+    find.argtypes = [wintypes.HMODULE, ctypes.c_void_p, ctypes.c_void_p]
+    find.restype = wintypes.HANDLE
+    size = kernel.SizeofResource
+    size.argtypes = [wintypes.HMODULE, wintypes.HANDLE]
+    size.restype = wintypes.DWORD
+    load = kernel.LoadResource
+    load.argtypes = [wintypes.HMODULE, wintypes.HANDLE]
+    load.restype = wintypes.HANDLE
+    lock = kernel.LockResource
+    lock.argtypes = [wintypes.HANDLE]
+    lock.restype = ctypes.c_void_p
+    free = kernel.FreeLibrary
+    free.argtypes = [wintypes.HMODULE]
+    free.restype = wintypes.BOOL
+    handle = lib(str(exe.resolve()), None, 0x22)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    def resource(kind, ident):
+        ref = find(handle, ident, kind)
+        if not ref:
+            raise ctypes.WinError(ctypes.get_last_error())
+        n = size(handle, ref)
+        pointer = lock(load(handle, ref))
+        assert n and pointer, (kind, ident)
+        return ctypes.string_at(pointer, n)
+    result = {}
+    try:
+        for ident, name in ((1, "Craftistory-Lotus.ico"), (2, "Craftistory-Project.ico")):
+            ico = (ROOT / "craftistory-app/assets" / name).read_bytes()
+            reserved, typ, count = struct.unpack_from("<HHH", ico)
+            assert reserved == 0 and typ == 1 and count > 0
+            group = resource(14, ident)  # RT_GROUP_ICON
+            assert group[:6] == ico[:6] and len(group) == 6 + 14 * count
+            for i in range(count):
+                entry = ico[6+16*i:6+16*(i+1)]
+                group_entry = group[6+14*i:6+14*(i+1)]
+                assert entry[:12] == group_entry[:12]
+                n, offset = struct.unpack_from("<II", entry, 8)
+                image_id = struct.unpack_from("<H", group_entry, 12)[0]
+                assert offset+n <= len(ico)
+                assert resource(3, image_id) == ico[offset:offset+n]  # RT_ICON
+            result[str(ident)] = {"source":name,"sha256":hashlib.sha256(ico).hexdigest(),"images":count}
+        assert result["1"]["sha256"] != result["2"]["sha256"]
+    finally:
+        assert free(handle)
+    return result
+
 def notices(meta):
     docs = {}
     rows = ["# Runtime dependency license notices", "", "Inventory from actual Windows-target Cargo metadata. This lists possible runtime, build and test dependencies; not all are linked. License text bytes are retained unchanged and deduplicated by SHA-256.", "", "| Package | License | Texts |", "|---|---|---|"]
@@ -98,11 +153,41 @@ def notices(meta):
 NATIVE_TESTS = (
     "actual_five_languages_layout_and_glyphs_min_large_both_themes",
     "actual_board_five_locale_types_cjk_glyphs_and_stable_hits",
-    "actual_adaptive_multilingual_canvas_form_and_confirmation_preserve_data",
     "actual_world_five_locale_aliases_photo_action_and_linked_drop_keep_storage_identity",
+    "actual_drawing_main_trigger_toggles_both_surfaces_and_ring_is_only_details",
     "actual_tamagotchi_about_toggle_paint_pointer_passthrough_and_persistence",
+    "actual_welcome_theme_switch_readable_and_toggles_all_five_locales",
+    "actual_story_entry_hover_and_duplicate_multilingual_scene_identity",
+    "actual_renpy_multilingual_duplicate_scope_and_exact_script_bytes",
+    "actual_dense_warning_rail_glyph_collision_and_last_warning_drag",
+    "audit70_actual_separate_world_pages_rehost_keys_and_stale_focus",
+    "audit71_actual_mixed_multiline_cell_paste_is_one_history_step",
+    "craftistory_new_profile_does_not_read_write_or_migrate_writerworld_settings",
+    "craftistory_defaults_and_existing_legacy_file_selection_never_rename_or_overwrite",
+    "audit82_actual_orphan_asset_destination_refuses_and_safe_retry",
+    "audit82_resource_path_appears_before_publish_never_installs_database",
+    "actual_craftistory_and_legacy_welcome_drop_recent_and_unsupported_guards",
+    "launch_argument_only_one_exact_craftistory_extension",
+    "actual_launch_path_waits_for_main_window_and_opens_exact_existing_project",
+    "launch_missing_or_malformed_project_never_creates_or_overwrites_a_file",
+    "unclaimed_craftistory_registers_distinct_icon_and_quoted_explorer_open",
+    "foreign_user_machine_and_userchoice_defaults_are_preserved",
+    "existing_own_choice_is_retained_and_portable_location_can_be_re_registered",
+    "registry_read_or_executable_validation_failure_is_fail_closed",
+    "rechecks_before_claiming_default_after_competing_registration",
+    "actual_auto_layout_keeps_rearranged_mixed_cards_in_view_with_exact_saved_rows",
+    "actual_card_composition_fixed_geometry_gallery",
+    "actual_pages_search_refining_a_scrolled_duplicate_query_reveals_first_result",
+    "actual_world_filter_change_reveals_first_result_without_inheriting_scroll",
+    "audit86_actual_category_switch_real_sqlite_busy_retains_correct_catalogue_and_retries",
+    "visible_edge_caption_hit_preserves_curve_occlusion_zoom_and_paint_order",
+    "actual_visible_map_marker_caption_over_route_selects_and_removes_only_marker",
+    "actual_flat_routes_visible_and_native_selection_keeps_exact_routes",
+    "audit93_actual_pages_search_new_long_manuscript_view_and_late_unicode_selection",
+    "actual_iced_rich_word_wrap_retains_caret_and_link_range",
+    "actual_open_moved_project_restores_owned_images_across_separators",
+    "actual_export_menu_publication_preview_page_and_pdf_saved_snapshot",
 )
-
 def isolated_env(env, profile):
     result = dict(env)
     for key, folder in (("APPDATA","roaming"),("LOCALAPPDATA","local"),("TEMP","temp"),("TMP","temp")):
@@ -137,7 +222,7 @@ def native_ui_tests(app, env):
                    "$f.Families.Name | Sort-Object; $f.Dispose()"],
                   OUT/"NATIVE-FONTS.log",env=env,cwd=app,timeout=30)
     build_log = OUT/"NATIVE-UI-TEST-BUILD.log"
-    command = ["cargo","+1.100.1","test","--locked","--release","--bin","writer-world-app",
+    command = ["cargo","+1.100.1","test","--locked","--release","--bin","craftistory-app",
                "--target","x86_64-pc-windows-msvc","-j","2","--no-run","--message-format","json"]
     with build_log.open("wb") as log:
         compiled = subprocess.run(command, env=env,cwd=app,stdout=log,stderr=subprocess.STDOUT,timeout=2400)
@@ -150,7 +235,7 @@ def native_ui_tests(app, env):
             row = json.loads(line)
         except ValueError:
             continue
-        if row.get("reason")=="compiler-artifact" and row.get("profile",{}).get("test") and row.get("target",{}).get("name")=="writer-world-app" and row.get("executable"):
+        if row.get("reason")=="compiler-artifact" and row.get("profile",{}).get("test") and row.get("target",{}).get("name")=="craftistory-app" and row.get("executable"):
             executables.append(Path(row["executable"]))
     assert len(set(executables))==1, executables
     binary=executables[0]
@@ -164,8 +249,12 @@ def native_ui_tests(app, env):
             matches=[row.removesuffix(": test") for row in listed.splitlines()
                      if row.endswith(": test") and row.removesuffix(": test").split("::")[-1]==name]
             assert len(matches)==1, (name,listed)
+            # Dense Ren'Py fixtures exercise all five locales and can exceed
+            # three minutes on hosted Windows runners. Keep checks identical.
+            timeout = 360 if name in {"actual_renpy_multilingual_duplicate_scope_and_exact_script_bytes",
+                                      "actual_dense_warning_rail_glyph_collision_and_last_warning_drag"} else 180
             log=capture_check([str(binary),"--exact",matches[0],"--nocapture","--test-threads=1"],
-                              OUT/f"NATIVE-UI-{name}.log",env=scope,cwd=profile,timeout=180)
+                              OUT/f"NATIVE-UI-{name}.log",env=scope,cwd=profile,timeout=timeout)
             assert "test result: ok. 1 passed; 0 failed; 0 ignored" in log,(name,log)
             results.append(matches[0])
     return {"renderer":"Windows native test executable / Iced TinySkia software renderer",
@@ -181,29 +270,30 @@ def main():
     assert commit == os.environ["GITHUB_SHA"]
     OUT.mkdir(exist_ok=False)
     env = dict(os.environ, CARGO_BUILD_JOBS="2", CARGO_PROFILE_RELEASE_INCREMENTAL="false",
-               CARGO_TARGET_DIR=str(Path(os.environ["RUNNER_TEMP"])/"worldwriter-target"), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
-    app = ROOT/"writer-world-app"
+               CARGO_TARGET_DIR=str(Path(os.environ["RUNNER_TEMP"])/"craftistory-target"), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
+    app = ROOT/"craftistory-app"
     metadata = subprocess.check_output(["cargo","+1.100.1","metadata","--locked","--format-version","1","--filter-platform","x86_64-pc-windows-msvc"], cwd=app, env=env)
     meta = json.loads(metadata)
     started = time.monotonic()
-    subprocess.run(["cargo","+1.100.1","build","--locked","--release","--bin","writer-world-app","--target","x86_64-pc-windows-msvc","-j","2"], cwd=app, env=env, check=True)
+    subprocess.run(["cargo","+1.100.1","build","--locked","--release","--bin","craftistory-app","--target","x86_64-pc-windows-msvc","-j","2"], cwd=app, env=env, check=True)
     elapsed = time.monotonic()-started
-    exe = OUT/"WriterWorld.exe"
-    shutil.copyfile(Path(env["CARGO_TARGET_DIR"])/"x86_64-pc-windows-msvc/release/writer-world-app.exe", exe)
+    exe = OUT/"Craftistory.exe"
+    shutil.copyfile(Path(env["CARGO_TARGET_DIR"])/"x86_64-pc-windows-msvc/release/craftistory-app.exe", exe)
     exe_info = pe_info(exe)
+    exe_info["icon_resources"] = exact_icon_resources(exe)
     print("PE:", json.dumps(exe_info), flush=True)
     smoke = subprocess.run([sys.executable,str(ROOT/"docs/test_mcp.py"),"--integrated",str(exe)],cwd=ROOT,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=180)
     smoke_log = smoke.stdout.decode("utf-8", errors="replace")
     (OUT/"MCP-NATIVE-SMOKE.log").write_bytes(smoke.stdout)
     print(smoke_log, flush=True)
     m = re.search(r"PASS: (\d+) assertions across 13 tools",smoke_log)
-    assert smoke.returncode == 0 and m and int(m[1]) >= 102
+    assert smoke.returncode == 0 and m and int(m[1]) >= 106
     startup = native_startup(exe, env)
     ui_tests = native_ui_tests(app, env)
     assert verify_source() == source_files and sha(MANIFEST_PATH) == source_digest
     license_files, index = notices(meta)
-    portable = OUT/f"WorldWriter-Windows-x64-{VERSION}.zip"
-    files = {"WriterWorld.exe":exe, "README-run.txt":ROOT/"README-run.txt", "CHANGELOG-RU.md":ROOT/"CHANGELOG-RU.md", "BUILD_VERSION.txt":ROOT/"BUILD_VERSION.txt"}
+    portable = OUT/f"Craftistory-Windows-x64-{VERSION}.zip"
+    files = {"Craftistory.exe":exe, "README-run.txt":ROOT/"README-run.txt", "CHANGELOG-RU.md":ROOT/"CHANGELOG-RU.md", "BUILD_VERSION.txt":ROOT/"BUILD_VERSION.txt"}
     for doc in (ROOT/"docs").rglob("*"):
         if doc.is_file() and "showcase" not in doc.relative_to(ROOT/"docs").parts and doc.suffix != ".py":
             files[doc.relative_to(ROOT).as_posix()] = doc
@@ -222,6 +312,7 @@ def main():
             "locked":True,"native_build_seconds":round(elapsed,2),"native_mcp_assertions":int(m[1]),
             "native_gui_startup":startup,"native_targeted_ui":ui_tests,"native_gui_manual":False,"exe":dict(exe_info,name=exe.name,size=exe.stat().st_size,sha256=sha(exe)),
             "portable":{"name":portable.name,"size":portable.stat().st_size,"sha256":sha(portable),"entries":len(files)+1}}
+    (OUT/"SHA256SUMS").write_bytes(f"{sha(exe)}  {exe.name}\n{sha(portable)}  {portable.name}\n".encode("ascii"))
     (OUT/"BUILD-CHECK.json").write_text(json.dumps(report,indent=2)+"\n",encoding="utf-8")
     print("Verified candidate:",json.dumps(report),flush=True)
 

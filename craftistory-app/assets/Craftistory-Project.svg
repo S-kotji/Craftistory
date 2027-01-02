@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Craftistory story document</title>
+  <defs>
+    <linearGradient id="page" x1="0" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#ffbe74"/>
+      <stop offset="0.55" stop-color="#f68d42"/>
+      <stop offset="1" stop-color="#db5c26"/>
+    </linearGradient>
+    <linearGradient id="fold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fff5df"/>
+      <stop offset="1" stop-color="#ffd298"/>
+    </linearGradient>
+  </defs>
+  <!-- Orange document, with a folded corner and a minimal branching story. -->
+  <path d="M56 19H153L214 80V221Q214 237 198 237H56Q40 237 40 221V35Q40 19 56 19Z"
+        fill="#532f24" opacity=".22" transform="translate(2 5)"/>
+  <path d="M56 16H153L214 77V220Q214 236 198 236H56Q40 236 40 220V32Q40 16 56 16Z"
+        fill="url(#page)" stroke="#8c3d21" stroke-width="9" stroke-linejoin="round"/>
+  <path d="M153 16V60Q153 77 170 77H214Z" fill="url(#fold)"
+        stroke="#8c3d21" stroke-width="7" stroke-linejoin="round"/>
+  <path d="M82 97H109Q125 97 125 113V144Q125 159 140 159H171M125 126Q125 143 109 143H82"
+        fill="none" stroke="#fff4e3" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="82" cy="97" r="13" fill="#fff4e3"/>
+  <circle cx="82" cy="143" r="13" fill="#fff4e3"/>
+  <circle cx="171" cy="159" r="13" fill="#fff4e3"/>
+  <path d="M74 194H177M74 211H143" fill="none" stroke="#a54725" stroke-width="9" stroke-linecap="round" opacity=".58"/>
+</svg>
